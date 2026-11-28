@@ -20,7 +20,7 @@ DormPanel 是一个面向 **小米 Redmi 小爱触屏音箱 Pro 8（X08E）** �
 
 | 组件 | 当前公开版本 | 适合谁 | 是否必需 |
 | --- | --- | --- | --- |
-| [X08E 应用](https://github.com/787x/DormPanel/releases/tag/v0.1.14) | **0.1.14** | 在小爱触屏音箱 Pro 8 上使用桌面、天气、控制与课表 | 核心应用 |
+| [X08E 应用](https://github.com/787x/DormPanel/releases/tag/v0.2.0) | **0.2.0** | 在小爱触屏音箱 Pro 8 上使用桌面、天气、控制与课表 | 核心应用 |
 | [Phone 应用](https://github.com/787x/DormPanel/releases/tag/v0.1.13) | **0.1.13** | 在 Android 手机上查看、编辑课程、Todo 和备忘，以及添加桌面小部件 | 可选 |
 | [fnOS Schedule Manager](https://github.com/787x/DormPanel/releases/tag/fpk-v0.8.3) | **0.8.3 · Pre-release** | 在 NAS 浏览器中管理课程、Todo、备忘、工作区和备份 | 可选 |
 | [Home Assistant 集成](https://github.com/787x/DormPanel/releases/tag/ha-v0.1.3) | **0.1.3** | 在 HA 中控制 X08E 并发送课表或 APK | 可选 |
@@ -47,9 +47,10 @@ X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不
 | --- | --- | --- |
 | 时间 | 时钟与日期 | 快速查看本地时间和日期 |
 | 天气 | **天气**、**经典天气**、**2×3 紧凑天气** | 实时温度、天气描述、温度范围、湿度及预报；各卡片可同时放置，分别选择地点和来源 |
-| 智能家居 | 灯光、传感器、独立开关、组合开关 | 开关灯、调光、查看传感器数值，逐路操作 HA 开关 |
+| 智能家居 | 灯光、传感器、独立开关、组合开关、空调、风扇 | 开关灯、调光、查看传感器数值、逐路操作开关，并调节受支持的空调与风扇 |
 | 效率工具 | Todo、备忘、计时器 | 勾选任务、编辑纯文本备忘、启动/暂停/重置倒计时 |
-| 日程 | 日历、课表 | 查看日期、课程与日程信息 |
+| 日程 | 日历、课表 | 查看日期、课程及本机/iCloud 日程；在日历页编辑受支持的日程 |
+| 媒体 | AirPlay 音乐 | 显示音频接收状态及发送端提供的曲目、封面、进度与可用控制 |
 | 课程速览 | 今日课程、近日课程 | 按卡片尺寸展示当天或近日课程；近日课程支持可滚动列表 |
 | 应用 | 应用快捷卡片 | 快速打开设备中的应用 |
 
@@ -57,7 +58,7 @@ X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不
 
 首页之外，还可以通过方向手势进入**应用列表、控制中心、完整课表/日历、完整家居控制**等页面。页面保留明确的返回首页操作；目前不承诺任意方向目标都可自定义。
 
-包含 iCloud 功能的 X08E 构建可在「日历 → iCloud 日历」本机输入 Apple Account 邮箱和专用 App 密码，选择要显示的日历并设置刷新周期。首页日历卡片默认跟随全局选择，在首页编辑模式点卡片齿轮可单独设置。iCloud 日程提供只读详情，离线时显示已缓存的月份并提示可能过期。凭据和日程缓存单独保存在设备上。专用密码的生成方式见 [Apple 支持](https://support.apple.com/zh-cn/102654)。
+X08E v0.2.0 可在「日历 → iCloud 日历」本机输入 Apple Account 邮箱和专用 App 密码，选择要显示的日历并设置刷新周期。首页日历卡片默认跟随全局选择，在首页编辑模式点卡片齿轮可单独设置。日历页支持查看本机与 iCloud 日程，并在具备写入权限的日历中创建、编辑和删除受支持的普通日程；重复系列、例外实例、邀请及无法安全写回的资源仍只读，写入冲突需由用户处理。离线时显示已缓存的月份并提示可能过期，不离线写回 iCloud。凭据和日程缓存单独保存在设备上。专用密码的生成方式见 [Apple 支持](https://support.apple.com/zh-cn/102654)。
 
 ### 2. 天气：一个桌面，查看多个地方
 
@@ -82,7 +83,7 @@ X08E 天气功能可以选择 **和风天气（QWeather）**或 **Home Assistant
 - 首页灯光卡片：开关、亮度和受支持的色温快捷控制；
 - 首页传感器卡片：温湿度等状态与单位；
 - 首页开关卡片：独立开关默认 1×1；组合开关支持同一 HA 设备的 1～3 路，可选 2×1 或 1×2，支持逐路控制、排序和自定义名称；
-- 完整家居控制页：按区域/设备浏览，支持灯、开关、传感器、场景和受支持的脚本；
+- 完整家居控制页：按区域/设备浏览，支持灯、开关、传感器、空调、风扇、加湿器、窗帘、虚拟开关、场景和受支持的脚本；
 - 离线、不可用或数据过期时区分状态，不在未确认成功前假定设备已执行命令。
 
 **普通设备控制不依赖 AI。** HA 不可用时，家居控制会受影响，但本地时间、Todo、备忘和已保存课程仍可使用。
@@ -95,14 +96,15 @@ X08E 天气功能可以选择 **和风天气（QWeather）**或 **Home Assistant
 
 一般的 HA 灯光/传感器控制不要求先安装此自定义集成；上述中继功能则需要它。更多信息见 [Home Assistant 接入](docs/PR4-home-assistant.md)、[完整家居控制](docs/PR5-home-control.md)及 [XLS 中继](docs/pr52-ha-xls.md)。
 
-HA 集成 0.1.3 与 X08E 0.1.13 配套，支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overview` 卡片切换设备、直接操作 X08E 的 10 项原生设置，并查看设备的实际状态与文件传输记录。原生实体也可用于仪表盘和自动化，无需创建 Helper；已有 Helper 绑定可用于兼容旧版 HA 集成。安装、升级和操作步骤见 [DormPanel HA 管理指南](docs/ha-dormpanel-management.md)。
+HA 集成 0.1.3 支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overview` 卡片切换设备、直接操作 X08E 的 10 项原生设置，并查看设备的实际状态与文件传输记录。原生实体也可用于仪表盘和自动化，无需创建 Helper；已有 Helper 绑定可用于兼容旧版 HA 集成。安装、升级和操作步骤见 [DormPanel HA 管理指南](docs/ha-dormpanel-management.md)。
 
 ### 4. X08E 控制中心与系统共存
 
-控制中心集中提供媒体音量、DormPanel 自身亮度、系统亮度、主题外观、常亮、黑屏、开机启动以及 HA/WebDAV/天气配置。
+控制中心集中提供媒体音量、AirPlay 音频接收、DormPanel 自身亮度、系统亮度、主题外观、常亮、黑屏、开机启动以及 HA/WebDAV/天气配置。
 
 - **应用亮度与系统亮度分开**：修改 Android 系统亮度需要系统的“修改系统设置”特殊授权；
 - **黑屏不是关闭背光**：黑屏功能以黑色界面遮住内容，仍可恢复操作，并非硬件断电；
+- **AirPlay 接收默认关闭**：可在控制中心开启、修改局域网名称并单独设置开机自动启动；只支持可互访局域网内的音频接收，不支持 PIN、视频镜像和 AirPlay 2 多房间。真实 Apple 发送端互通仍待验证；
 - **开机自启可选**：依赖 Android 正常启动广播，实际启动时间受小米系统影响；
 - **保持小米原生能力**：默认作为普通 Activity 运行，可以返回 MIUI Home，不要求删除小爱、Mesh 网关或原生闹钟。
 
@@ -206,7 +208,7 @@ fnOS FPK ──┘  （可选：网页管理、备份、历史、CLI/MCP）
 
 ### 第一步：下载安装
 
-1. **X08E**：从 [X08E v0.1.14 Release](https://github.com/787x/DormPanel/releases/tag/v0.1.14) 下载 `DormPanel-X08E-0.1.14.apk`。
+1. **X08E**：从 [X08E v0.2.0 Release](https://github.com/787x/DormPanel/releases/tag/v0.2.0) 下载 `DormPanel-X08E-0.2.0.apk`。
 2. **Phone**（可选）：从 [Android v0.1.13 Release](https://github.com/787x/DormPanel/releases/tag/v0.1.13) 下载 `DormPanel-Phone-0.1.13.apk`。
 3. **fnOS**（可选）：从 [fpk-v0.8.3](https://github.com/787x/DormPanel/releases/tag/fpk-v0.8.3) 下载 `dormpanel-schedule-manager-0.8.3.fpk`，通过官方应用中心安装。
 4. **HA 集成**（按需）：从 [ha-v0.1.3](https://github.com/787x/DormPanel/releases/tag/ha-v0.1.3) 获取 `DormPanel-HA-0.1.3.zip`，按 [安装说明](docs/RELEASE-ha-0.1.3.md) 复制代码后重启 HA。首次安装需添加 DormPanel 集成，升级保留已有配置。
@@ -214,7 +216,7 @@ fnOS FPK ──┘  （可选：网页管理、备份、历史、CLI/MCP）
 下载后请按 Release 内的 `SHA256SUMS.txt` 校验文件。Android APK 可以通过系统安装器安装，或在具备 ADB 的电脑上原位安装：
 
 ```bash
-adb install -r DormPanel-X08E-0.1.14.apk
+adb install -r DormPanel-X08E-0.2.0.apk
 # Phone 使用：adb install -r DormPanel-Phone-0.1.13.apk
 ```
 
@@ -269,10 +271,11 @@ X08E 的 HA、WebDAV 和和风天气配置支持**同一个限时扫码配置网
 
 ## 更多文档
 
-- [最新 X08E 发布说明](docs/RELEASE-0.1.14.md)
+- [最新 X08E 发布说明](https://github.com/787x/DormPanel/releases/tag/v0.2.0)
 - [Home Assistant 0.1.3 发布说明](docs/RELEASE-ha-0.1.3.md)
 - [fnOS 0.8.3 发布说明](docs/RELEASE-fpk-0.8.3.md)
 - [X08E 天气功能与和风配置](docs/x08e-weather.md)
+- [X08E AirPlay 音频接收](docs/x08e-airplay.md)
 - [扫码配置 HA / WebDAV / 和风天气](docs/PR26-settings-phone-entry.md)
 - [Phone 课程通知与 Live Updates 边界](docs/phone-course-notifications.md)
 - [Sync v3 通用共享记录与兼容性](docs/sync-v3-shared-state.md)
