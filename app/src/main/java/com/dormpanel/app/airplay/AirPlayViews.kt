@@ -125,12 +125,13 @@ private class AirPlayCardView(
     private val progress = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1_000 }
     private val buttons = row()
     private var artworkShown: android.graphics.Bitmap? = null
-    private val actions = mapOf(
+    private val actionLabels = mapOf(
         AirPlayCommand.PREVIOUS to R.string.airplay_previous,
         AirPlayCommand.PLAY to R.string.airplay_play,
         AirPlayCommand.PAUSE to R.string.airplay_pause,
         AirPlayCommand.NEXT to R.string.airplay_next,
-    ).mapValues { (command, label) ->
+    )
+    private val actions = actionLabels.mapValues { (command, label) ->
         Button(context).apply {
             setText(label)
             isAllCaps = false
@@ -205,11 +206,18 @@ private class AirPlayCardView(
         var hasControls = false
         actions.forEach { (command, button) ->
             val visible = expanded && interactions.enabled && !interactions.isResizePreview &&
-                command in snapshot.commands && when (command) {
+                snapshot.commands.canSend(command) && when (command) {
                     AirPlayCommand.PLAY -> snapshot.phase != AirPlayPhase.PLAYING
                     AirPlayCommand.PAUSE -> snapshot.phase == AirPlayPhase.PLAYING
                     else -> true
                 }
+            if (visible) {
+                val label = context.getString(actionLabels.getValue(command))
+                val unconfirmed = snapshot.commands[command] == AirPlayCommandSupport.UNCONFIRMED
+                button.text = if (unconfirmed) context.getString(R.string.airplay_command_try, label) else label
+                button.contentDescription = if (unconfirmed)
+                    context.getString(R.string.airplay_command_unconfirmed, label) else label
+            }
             button.show(visible)
             interactions.claimFromDown(button)
             hasControls = hasControls || visible

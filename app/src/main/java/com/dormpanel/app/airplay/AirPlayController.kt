@@ -11,6 +11,10 @@ internal enum class AirPlayPhase {
     OFF, STARTING, WAITING, CONNECTED, PLAYING, PAUSED, OFFLINE, FAILED
 }
 
+internal enum class AirPlayFailure { SERVICE_START, DISCOVERY, AUDIO_OUTPUT }
+
+internal enum class AirPlayCommandSupport { UNCONFIRMED, AVAILABLE, UNAVAILABLE }
+
 internal data class AirPlaySettings(val name: String, val enabled: Boolean, val autoStart: Boolean)
 internal data class AirPlayTrack(val title: String = "", val artist: String = "", val album: String = "")
 internal data class AirPlayProgress(val positionMs: Long, val durationMs: Long)
@@ -25,8 +29,13 @@ internal data class AirPlayState(
     val track: AirPlayTrack = AirPlayTrack(),
     val artwork: Bitmap? = null,
     val progress: AirPlayProgress? = null,
-    val commands: Set<AirPlayCommand> = emptySet(),
+    val failure: AirPlayFailure? = null,
+    val commands: Map<AirPlayCommand, AirPlayCommandSupport> = emptyMap(),
+    val commandSession: String? = null,
 )
+
+internal fun Map<AirPlayCommand, AirPlayCommandSupport>.canSend(command: AirPlayCommand): Boolean =
+    this[command] == AirPlayCommandSupport.AVAILABLE || this[command] == AirPlayCommandSupport.UNCONFIRMED
 
 /** Main-thread state for the Activity and the foreground service in the same process. */
 internal class AirPlayController(
@@ -60,7 +69,9 @@ internal class AirPlayController(
         if (!prefs.edit().putString("name", normalized).putBoolean("boot", autoStart)
                 .putBoolean("enabled", enabled).commit()) return false
         if (enabled) {
-            if (!previous.enabled || previous.name != normalized || state.phase == AirPlayPhase.FAILED ||
+            val retryableFailure = state.failure == AirPlayFailure.SERVICE_START ||
+                state.failure == AirPlayFailure.DISCOVERY
+            if (!previous.enabled || previous.name != normalized || retryableFailure ||
                 (serviceOwner == null && !startPending)) requestStart(normalized)
         } else if ((serviceOwner != null || startPending) && !stopping) {
             stopping = true
@@ -91,7 +102,7 @@ internal class AirPlayController(
             launchService(Intent(context, AirPlayService::class.java))
         } catch (_: RuntimeException) {
             startPending = false
-            update(AirPlayState(name, AirPlayPhase.FAILED, START_FAILED))
+            update(AirPlayState(name, AirPlayPhase.FAILED, START_FAILED, failure = AirPlayFailure.SERVICE_START))
         }
     }
 
@@ -115,9 +126,11 @@ internal class AirPlayController(
     }
 
     fun command(command: AirPlayCommand) {
-        if (!settings.enabled || stopping || serviceOwner == null || command !in state.commands) return
+        val session = state.commandSession ?: return
+        if (!settings.enabled || stopping || serviceOwner == null || !state.commands.canSend(command)) return
         runCatching {
-            context.startService(Intent(context, AirPlayService::class.java).putExtra("command", command.name))
+            context.startService(Intent(context, AirPlayService::class.java)
+                .putExtra("command", command.name).putExtra("commandSession", session))
         }
     }
 
@@ -136,7 +149,7 @@ internal class AirPlayController(
         startPending = false
         stopping = false
         val saved = settings
-        update(if (failed && saved.enabled) AirPlayState(saved.name, AirPlayPhase.FAILED, START_FAILED)
+        update(if (failed && saved.enabled) AirPlayState(saved.name, AirPlayPhase.FAILED, START_FAILED, failure = AirPlayFailure.SERVICE_START)
             else AirPlayState(saved.name))
     }
 

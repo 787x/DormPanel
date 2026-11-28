@@ -17,13 +17,13 @@ internal class AirPlayRemote(
     private val peer: InetAddress,
     id: String,
     private val token: String,
-    private val onCommands: (Set<AirPlayCommand>) -> Unit,
+    private val onCommands: (Map<AirPlayCommand, AirPlayCommandSupport>) -> Unit,
 ) {
     private val name = "iTunes_Ctrl_$id"
     private var open = true
     private var port = 0
     private var attempts = 0
-    private var commands = emptySet<AirPlayCommand>()
+    private var commands = emptyMap<AirPlayCommand, AirPlayCommandSupport>()
     private var request: Thread? = null
     @Volatile private var closed = false
     private val retry = Runnable { start() }
@@ -59,7 +59,10 @@ internal class AirPlayRemote(
         if (open && attempts < 3) worker.postDelayed(retry, 2_500)
     }
 
-    private data class Capabilities(val reachable: Boolean, val commands: Set<AirPlayCommand>)
+    private data class Capabilities(
+        val shouldRetry: Boolean,
+        val commands: Map<AirPlayCommand, AirPlayCommandSupport>,
+    )
 
     private fun discoverCommands() {
         runRequest({
@@ -71,39 +74,53 @@ internal class AirPlayRemote(
                     if (signature.contentEquals("cmst".toByteArray(Charsets.US_ASCII))) code else 0
                 }
             } ?: 0
-            if (status != 200) Capabilities(status == 401 || status == 403, emptySet())
-            else {
-                val confirmed = mutableSetOf<AirPlayCommand>()
-                for (command in AirPlayCommand.entries) {
-                    val code = exchange("OPTIONS", command.path) { connection, response ->
-                        if (response in 200..299 && connection.getHeaderField("Allow")
-                                ?.split(',')?.any { it.trim().equals("GET", ignoreCase = true) } == true) {
-                            confirmed += command
-                        }
-                        response
-                    }
-                    if (code == 401 || code == 403) {
-                        confirmed.clear()
-                        break
-                    }
-                }
-                Capabilities(true, confirmed.toSet())
+            when {
+                status == 401 || status == 403 -> Capabilities(false, unavailableCommands())
+                status == 200 || status in unsupportedCodes -> Capabilities(false, probeCommands())
+                else -> Capabilities(true, emptyMap())
             }
         }) { capability ->
-            if (!capability.reachable) retryIfOpen()
-            commands = capability.commands
-            onCommands(commands)
+            if (capability.shouldRetry) retryIfOpen()
+            setCommands(capability.commands)
         }
     }
 
+    private fun probeCommands(): Map<AirPlayCommand, AirPlayCommandSupport> {
+        val detected = mutableMapOf<AirPlayCommand, AirPlayCommandSupport>()
+        for (command in AirPlayCommand.entries) {
+            var advertisedGet = false
+            val code = exchange("OPTIONS", command.path) { connection, response ->
+                advertisedGet = response in 200..299 && connection.getHeaderField("Allow")
+                    ?.split(',')?.any { it.trim().equals("GET", ignoreCase = true) } == true
+                response
+            }
+            if (code == 401 || code == 403) return unavailableCommands()
+            detected[command] = if (advertisedGet) AirPlayCommandSupport.AVAILABLE else AirPlayCommandSupport.UNCONFIRMED
+        }
+        return detected
+    }
+
     fun send(command: AirPlayCommand) {
-        if (command !in commands) return
+        if (!commands.canSend(command)) return
         runRequest({ exchange("GET", command.path) { _, code -> code } ?: 0 }) { code ->
-            if (code in 200..299) return@runRequest
-            commands = if (code == 401 || code == 403) emptySet() else commands - command
-            onCommands(commands)
+            val next = when {
+                code in 200..299 -> commands + (command to AirPlayCommandSupport.AVAILABLE)
+                code == 401 || code == 403 -> unavailableCommands()
+                code in unsupportedCodes -> commands + (command to AirPlayCommandSupport.UNAVAILABLE)
+                else -> commands
+            }
+            setCommands(next)
         }
     }
+
+    private fun setCommands(value: Map<AirPlayCommand, AirPlayCommandSupport>) {
+        if (value == commands) return
+        commands = value
+        onCommands(value)
+    }
+
+    private fun unavailableCommands() =
+        AirPlayCommand.entries.associateWith { AirPlayCommandSupport.UNAVAILABLE }
 
     private fun <T> runRequest(action: () -> T, complete: (T) -> Unit) {
         if (!open || port == 0 || request != null) return
@@ -143,6 +160,10 @@ internal class AirPlayRemote(
         } catch (_: RuntimeException) {
             null
         }
+    }
+
+    private companion object {
+        val unsupportedCodes = setOf(404, 405, 410, 501)
     }
 
     fun close() {

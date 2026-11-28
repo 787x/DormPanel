@@ -21,12 +21,14 @@ import io.github.jqssun.airplay.bridge.NativeBridge
 import io.github.jqssun.airplay.bridge.RaopCallbackHandler
 import java.net.InetAddress
 import java.security.SecureRandom
+import java.util.UUID
 
 /** Owns native handles, discovery and focus. All mutations run on one service worker. */
 internal class AirPlayReceiver(
     private val context: Context,
     private val worker: Handler,
     private val wantsReceiver: () -> Boolean,
+    private val startNativeAudio: (Long) -> Boolean = { NativeBridge.nativeServerAudioStart(it) },
     private val publish: (AirPlayState) -> Unit,
 ) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -52,7 +54,6 @@ internal class AirPlayReceiver(
     private var output = false
     private var session = false
     private var packets = false
-    private var audioFailed = false
     private var peer: InetAddress? = null
     private var remote: AirPlayRemote? = null
     private var remoteIdentity: Pair<String, String>? = null
@@ -64,14 +65,17 @@ internal class AirPlayReceiver(
     private val discoveryTimeout = Runnable {
         if (pendingRegistrations > 0) startupFailed("局域网广播超时")
     }
-    private val silenceTimeout = Runnable { pauseStream() }
+    private val silenceTimeout = Runnable { pauseStream(explicit = false) }
 
     fun start(name: String) {
         if (running && state.name == name && networkCallback != null) {
-            if (handle == 0L && links.isNotEmpty() && state.phase == AirPlayPhase.FAILED) {
+            if (handle == 0L && links.isNotEmpty() && state.failure == AirPlayFailure.DISCOVERY) {
                 retries = 0
                 worker.removeCallbacks(restart)
                 openReceiver()
+            } else {
+                // A queued start can arrive after discovery recovered. Publish the actual phase.
+                publish(state)
             }
             return
         }
@@ -104,7 +108,7 @@ internal class AirPlayReceiver(
             phase(AirPlayPhase.OFFLINE, "等待 Wi-Fi 或有线局域网")
         } catch (_: RuntimeException) {
             networkCallback = null
-            phase(AirPlayPhase.FAILED, "无法监听局域网变化")
+            phase(AirPlayPhase.FAILED, "无法监听局域网变化", AirPlayFailure.DISCOVERY)
         }
     }
 
@@ -215,7 +219,7 @@ internal class AirPlayReceiver(
 
     private fun startupFailed(message: String, retry: Boolean = true) {
         releaseReceiver()
-        phase(AirPlayPhase.FAILED, message)
+        phase(AirPlayPhase.FAILED, message, AirPlayFailure.DISCOVERY)
         if (retry && running && links.isNotEmpty() && retries < 3) {
             worker.postDelayed(restart, 1_000L shl retries++)
         }
@@ -252,7 +256,6 @@ internal class AirPlayReceiver(
         session = false
         mediaSession = null
         packets = false
-        audioFailed = false
         worker.removeCallbacks(silenceTimeout)
         releaseFocus()
         remote?.close()
@@ -269,8 +272,8 @@ internal class AirPlayReceiver(
         phase(if (pendingRegistrations == 0) AirPlayPhase.WAITING else AirPlayPhase.STARTING)
     }
 
-    private fun phase(phase: AirPlayPhase, detail: String? = null) =
-        update(state.copy(phase = phase, detail = detail))
+    private fun phase(phase: AirPlayPhase, detail: String? = null, failure: AirPlayFailure? = null) =
+        update(state.copy(phase = phase, detail = detail, failure = failure))
 
     private fun update(value: AirPlayState) {
         state = value
@@ -282,16 +285,15 @@ internal class AirPlayReceiver(
         packets = true
         worker.removeCallbacks(silenceTimeout)
         worker.postDelayed(silenceTimeout, 3_000)
-        if (!output && !audioFailed) audioFocus.packet(SystemClock.elapsedRealtime())
+        if (!output && state.failure != AirPlayFailure.AUDIO_OUTPUT) audioFocus.packet(SystemClock.elapsedRealtime())
     }
 
-    private fun pauseStream() {
+    private fun pauseStream(explicit: Boolean = true) {
         if (!session) return
         packets = false
-        audioFailed = false
         worker.removeCallbacks(silenceTimeout)
-        releaseFocus()
-        phase(AirPlayPhase.PAUSED)
+        releaseFocus(preserveLoss = !explicit)
+        if (state.failure != AirPlayFailure.AUDIO_OUTPUT) phase(AirPlayPhase.PAUSED)
     }
 
     private fun requestFocus(onChange: (Int) -> Unit): Int {
@@ -341,15 +343,14 @@ internal class AirPlayReceiver(
 
     private fun startOutput() {
         applyGain()
-        if (NativeBridge.nativeServerAudioStart(handle)) {
+        if (startNativeAudio(handle)) {
             output = true
             wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DormPanel:AirPlayAudio")
                 .apply { setReferenceCounted(false); acquire() }
             phase(AirPlayPhase.PLAYING)
         } else {
-            audioFailed = true
             releaseFocus()
-            phase(AirPlayPhase.FAILED, "无法启动系统音频输出，请重新连接")
+            phase(AirPlayPhase.FAILED, "无法启动系统音频输出，请重新连接", AirPlayFailure.AUDIO_OUTPUT)
         }
     }
 
@@ -360,9 +361,9 @@ internal class AirPlayReceiver(
         wake = null
     }
 
-    private fun releaseFocus() {
+    private fun releaseFocus(preserveLoss: Boolean = false) {
         stopOutput()
-        audioFocus.release()
+        audioFocus.release(preserveLoss)
         duck = 1f
     }
 
@@ -373,8 +374,10 @@ internal class AirPlayReceiver(
 
     private fun applyGain() = NativeBridge.nativeServerAudioSetClientGain(handle, clientGain * duck)
 
-    fun command(command: AirPlayCommand) {
-        if (command in state.commands) remote?.send(command)
+    fun command(command: AirPlayCommand, commandSession: String?) {
+        if (commandSession != null && commandSession == state.commandSession && state.commands.canSend(command)) {
+            remote?.send(command)
+        }
     }
 
     private fun remoteIdentity(id: String, token: String) {
@@ -383,10 +386,11 @@ internal class AirPlayReceiver(
             token.toUIntOrNull() == null || links.none { sameSubnet(it, host) }) return
         if (remoteIdentity == (id to token)) return
         remote?.close()
-        update(state.copy(commands = emptySet()))
+        val commandSession = UUID.randomUUID().toString()
+        update(state.copy(commands = emptyMap(), commandSession = commandSession))
         remoteIdentity = id to token
         remote = AirPlayRemote(nsd, worker, host, id, token) { commands ->
-            update(state.copy(commands = commands))
+            if (state.commandSession == commandSession) update(state.copy(commands = commands))
         }.also { it.start() }
     }
 

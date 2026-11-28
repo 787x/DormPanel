@@ -24,4 +24,6 @@
     <string name="airplay_enable">开启 AirPlay</string>
     <string name="airplay_disable">关闭 AirPlay</string>
     <string name="airplay_lan_permission">请允许访问局域网，以便发现接收器并播放 AirPlay 音频。</string>
+    <string name="airplay_command_try">试%1$s</string>
+    <string name="airplay_command_unconfirmed">试%1$s，发送端支持情况未知</string>
 </resources>

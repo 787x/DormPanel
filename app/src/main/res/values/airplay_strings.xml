@@ -24,4 +24,6 @@
     <string name="airplay_enable">Enable AirPlay</string>
     <string name="airplay_disable">Disable AirPlay</string>
     <string name="airplay_lan_permission">Allow local network access to discover and receive AirPlay audio.</string>
+    <string name="airplay_command_try">Try %1$s</string>
+    <string name="airplay_command_unconfirmed">Try %1$s, sender support unconfirmed</string>
 </resources>

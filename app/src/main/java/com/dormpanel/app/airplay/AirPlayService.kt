@@ -75,7 +75,7 @@ internal class AirPlayService : Service() {
                 receiver.close()
                 main.post {
                     if (stopSelfResult(startId)) {
-                        controller.onServiceStop(this, failed = controller.state.phase == AirPlayPhase.FAILED)
+                        controller.onServiceStop(this, failed = controller.state.failure == AirPlayFailure.SERVICE_START)
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     }
                 }
@@ -83,18 +83,20 @@ internal class AirPlayService : Service() {
             return START_NOT_STICKY
         }
         controller.onServiceStart(this)
-        if (activeName != settings.name) {
+        val newActivation = activeName != settings.name
+        if (newActivation) {
             ++activation
             activeName = settings.name
         }
         val source = activation
         val command = AirPlayCommand.entries.firstOrNull { it.name == intent?.getStringExtra("command") }
+        val commandSession = intent?.getStringExtra("commandSession")
         worker.post {
             val current = controller.settings
             if (current.enabled && current.name == settings.name) {
                 receiverActivation = source
-                receiver.start(settings.name)
-                if (command != null) receiver.command(command)
+                if (newActivation || command == null) receiver.start(settings.name)
+                if (command != null) receiver.command(command, commandSession)
             }
         }
         return START_STICKY

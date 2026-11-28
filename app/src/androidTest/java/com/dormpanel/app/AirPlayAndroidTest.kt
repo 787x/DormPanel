@@ -27,6 +27,10 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.airplay.AirPlayController
 import com.dormpanel.app.airplay.AirPlayCommand
 import com.dormpanel.app.airplay.AirPlayFocus
+import com.dormpanel.app.airplay.AirPlayFailure
+import com.dormpanel.app.airplay.AirPlayReceiver
+import com.dormpanel.app.airplay.AirPlayCommandSupport
+import com.dormpanel.app.airplay.canSend
 import com.dormpanel.app.airplay.AirPlayPhase
 import com.dormpanel.app.airplay.AirPlayRemote
 import com.dormpanel.app.airplay.AirPlayService
@@ -218,6 +222,55 @@ class AirPlayAndroidTest {
         }
     }
 
+    @Test fun externalFixtureOutputFailureSurvivesSavingAndDuplicateStart() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("airplayFixture") == "true")
+        val context = object : ContextWrapper(instrumentation.targetContext) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences("airplay_output_failure_fixture", Context.MODE_PRIVATE)
+        }
+        val prefs = context.getSharedPreferences("airplay", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val main = Handler(android.os.Looper.getMainLooper())
+        val thread = HandlerThread("AirPlay output test").apply { start() }
+        val worker = Handler(thread.looper)
+        val owner = Any()
+        var launches = 0
+        var outputAttempts = 0
+        val isolated = AirPlayController(context) { launches++ }
+        val receiver = AirPlayReceiver(context.applicationContext, worker, { isolated.settings.enabled },
+            startNativeAudio = { outputAttempts++; false }) { value ->
+            main.post { isolated.onServiceState(owner, value) }
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity {
+                    assertTrue(isolated.configure("DormPanel X08E", true, false))
+                    isolated.onServiceStart(owner)
+                    worker.post { receiver.start("DormPanel X08E") }
+                }
+                await(AirPlayPhase.WAITING, isolated)
+                await(AirPlayPhase.FAILED, isolated)
+                scenario.onActivity {
+                    assertEquals(AirPlayFailure.AUDIO_OUTPUT, isolated.state.failure)
+                    assertTrue(isolated.configure("DormPanel X08E", true, true))
+                    assertEquals(1, launches)
+                    assertEquals(AirPlayPhase.FAILED, isolated.state.phase)
+                    assertTrue(isolated.state.detail.orEmpty().contains("请重新连接"))
+                }
+                val stillFailed = CountDownLatch(1)
+                worker.post { receiver.start("DormPanel X08E"); stillFailed.countDown() }
+                assertTrue(stillFailed.await(4, TimeUnit.SECONDS))
+                scenario.onActivity { assertEquals(AirPlayFailure.AUDIO_OUTPUT, isolated.state.failure) }
+                await(AirPlayPhase.WAITING, isolated)
+                assertEquals(1, outputAttempts)
+            }
+        } finally {
+            worker.post { receiver.close(); thread.quitSafely() }
+            thread.join(5_000)
+            prefs.edit().clear().commit()
+        }
+    }
+
     @Test fun cardCanBeAddedResizedAndRemovedWithoutChangingExistingCards() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val deadline = SystemClock.elapsedRealtime() + 8_000
@@ -260,7 +313,7 @@ class AirPlayAndroidTest {
         val thread = HandlerThread("DACP test").apply { start() }
         val worker = Handler(thread.looper)
         val registered = CountDownLatch(1)
-        val capabilities = LinkedBlockingQueue<Set<AirPlayCommand>>()
+        val capabilities = LinkedBlockingQueue<Map<AirPlayCommand, AirPlayCommandSupport>>()
         val service = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) { registered.countDown() }
             override fun onRegistrationFailed(info: NsdServiceInfo, code: Int) = Unit
@@ -295,44 +348,61 @@ class AirPlayAndroidTest {
                 }, NsdManager.PROTOCOL_DNS_SD, service)
                 assertTrue(registered.await(8, TimeUnit.SECONDS))
 
+                val unconfirmed = AirPlayCommand.entries.associateWith { AirPlayCommandSupport.UNCONFIRMED }
                 sender.enqueue(status())
-                repeat(4) { sender.enqueue(unavailable()) }
+                sender.enqueue(unavailable())
+                sender.enqueue(MockResponse().setResponseCode(204))
+                sender.enqueue(MockResponse().setResponseCode(501))
+                sender.enqueue(unavailable())
                 worker.post {
                     first.send(AirPlayCommand.NEXT)
                     first.start()
                 }
-                assertEquals(emptySet<AirPlayCommand>(), capabilities.poll(10, TimeUnit.SECONDS))
+                assertEquals(unconfirmed, capabilities.poll(10, TimeUnit.SECONDS))
                 readRequests()
+                assertEquals(null, sender.takeRequest(300, TimeUnit.MILLISECONDS))
 
-                sender.enqueue(status())
-                sender.enqueue(allowed())
-                sender.enqueue(unavailable())
-                sender.enqueue(unavailable())
-                sender.enqueue(allowed())
-                worker.post { first.close(); second.start() }
-                assertEquals(setOf(AirPlayCommand.PLAY, AirPlayCommand.NEXT), capabilities.poll(10, TimeUnit.SECONDS))
-                readRequests()
-
-                sender.enqueue(unavailable())
-                worker.post { second.send(AirPlayCommand.PAUSE); second.send(AirPlayCommand.NEXT) }
+                sender.enqueue(MockResponse().setResponseCode(204))
+                worker.post { first.send(AirPlayCommand.NEXT) }
                 val next = sender.takeRequest(4, TimeUnit.SECONDS)
                 assertEquals("GET", next?.method)
                 assertEquals("/ctrl-int/1/nextitem", next?.path)
-                assertEquals(setOf(AirPlayCommand.PLAY), capabilities.poll(4, TimeUnit.SECONDS))
+                val nextAvailable = unconfirmed + (AirPlayCommand.NEXT to AirPlayCommandSupport.AVAILABLE)
+                assertEquals(nextAvailable, capabilities.poll(4, TimeUnit.SECONDS))
 
-                sender.enqueue(MockResponse().setResponseCode(403))
-                worker.post { second.send(AirPlayCommand.PLAY) }
+                sender.enqueue(unavailable())
+                worker.post { first.send(AirPlayCommand.PAUSE) }
+                assertEquals("/ctrl-int/1/pause", sender.takeRequest(4, TimeUnit.SECONDS)?.path)
+                assertEquals(nextAvailable + (AirPlayCommand.PAUSE to AirPlayCommandSupport.UNAVAILABLE),
+                    capabilities.poll(4, TimeUnit.SECONDS))
+
+                sender.enqueue(MockResponse().setResponseCode(403).setHeadersDelay(800, TimeUnit.MILLISECONDS))
+                worker.post { first.send(AirPlayCommand.PLAY) }
                 assertEquals("/ctrl-int/1/play", sender.takeRequest(4, TimeUnit.SECONDS)?.path)
-                assertEquals(emptySet<AirPlayCommand>(), capabilities.poll(4, TimeUnit.SECONDS))
-
-                sender.enqueue(status())
+                sender.enqueue(MockResponse().setResponseCode(404)) // Sender lacks playstatusupdate, too.
                 sender.enqueue(unavailable())
                 sender.enqueue(allowed())
                 sender.enqueue(unavailable())
                 sender.enqueue(unavailable())
-                worker.post { second.close(); third.start() }
-                assertEquals(setOf(AirPlayCommand.PAUSE), capabilities.poll(10, TimeUnit.SECONDS))
+                worker.post { first.close(); second.start() }
+                assertEquals(unconfirmed + (AirPlayCommand.PAUSE to AirPlayCommandSupport.AVAILABLE),
+                    capabilities.poll(10, TimeUnit.SECONDS))
                 readRequests()
+                assertEquals(null, capabilities.poll(1_000, TimeUnit.MILLISECONDS))
+
+                sender.enqueue(MockResponse().setResponseCode(403))
+                worker.post { second.send(AirPlayCommand.PAUSE) }
+                assertEquals("/ctrl-int/1/pause", sender.takeRequest(4, TimeUnit.SECONDS)?.path)
+                val rejected = requireNotNull(capabilities.poll(4, TimeUnit.SECONDS))
+                assertEquals(AirPlayCommand.entries.associateWith { AirPlayCommandSupport.UNAVAILABLE }, rejected)
+                assertFalse(rejected.canSend(AirPlayCommand.NEXT))
+
+                sender.enqueue(status())
+                repeat(4) { sender.enqueue(unavailable()) }
+                worker.post { second.close(); third.start() }
+                assertEquals(unconfirmed, capabilities.poll(10, TimeUnit.SECONDS))
+                readRequests()
+
             }
         } finally {
             runCatching { nsd.unregisterService(service) }
@@ -340,14 +410,14 @@ class AirPlayAndroidTest {
         }
     }
 
-    private fun await(expected: AirPlayPhase) {
+    private fun await(expected: AirPlayPhase, source: AirPlayController = controller) {
         val end = SystemClock.elapsedRealtime() + 16_000
         var actual: AirPlayPhase? = null
         var detail: String? = null
         while (SystemClock.elapsedRealtime() < end) {
             instrumentation.runOnMainSync {
-                actual = controller.state.phase
-                detail = controller.state.detail
+                actual = source.state.phase
+                detail = source.state.detail
             }
             if (actual == expected) return
             Thread.sleep(100)

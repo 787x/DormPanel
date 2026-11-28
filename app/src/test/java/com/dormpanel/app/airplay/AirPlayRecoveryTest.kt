@@ -30,11 +30,14 @@ class AirPlayRecoveryTest {
         assertEquals(1, callbacks.size)
         assertEquals(AirPlayFocus.State.WAITING, states.last())
         callbacks[0](AudioManager.AUDIOFOCUS_GAIN)
+        callbacks[0](AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+        assertEquals(AirPlayFocus.State.DUCKED, states.last())
         callbacks[0](AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
         assertEquals(AirPlayFocus.State.WAITING, states.last())
         callbacks[0](AudioManager.AUDIOFOCUS_GAIN)
         assertEquals(AirPlayFocus.State.GRANTED, states.last())
         callbacks[0](AudioManager.AUDIOFOCUS_LOSS)
+        focus.release(preserveLoss = true)
         focus.packet(30_000)
         callbacks[0](AudioManager.AUDIOFOCUS_GAIN)
         assertEquals(AirPlayFocus.State.LOST, states.last())
@@ -80,13 +83,21 @@ class AirPlayRecoveryTest {
         assertEquals(2, current.artwork!!.single().toInt())
     }
 
-    @Test fun hardDenialsAreBoundedEvenWhilePacketsKeepComing() {
-        var attempts = 0
-        val focus = AirPlayFocus({ attempts++; AudioManager.AUDIOFOCUS_REQUEST_FAILED }, {}, {})
-        repeat(250) { focus.packet(it * 1_000L) }
-        assertEquals(7, attempts)
-        focus.release()
-        focus.packet(260_000)
-        assertEquals(8, attempts)
+    @Test fun cappedBackoffKeepsTryingOnPacketsAndCanRecoverAfterEightDenials() {
+        val states = mutableListOf<AirPlayFocus.State>()
+        val requestTimes = mutableListOf<Long>()
+        var now = 0L
+        val focus = AirPlayFocus({
+            requestTimes += now
+            if (requestTimes.size <= 8) AudioManager.AUDIOFOCUS_REQUEST_FAILED
+            else AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }, {}, states::add)
+        for (time in 0L..130_000L step 100) {
+            now = time
+            focus.packet(now)
+        }
+        assertEquals(listOf(0L, 1_000L, 3_000L, 7_000L, 15_000L, 31_000L, 63_000L, 95_000L, 127_000L),
+            requestTimes)
+        assertEquals(listOf(AirPlayFocus.State.UNAVAILABLE, AirPlayFocus.State.GRANTED), states)
     }
 }

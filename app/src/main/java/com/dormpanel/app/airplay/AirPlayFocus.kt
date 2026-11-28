@@ -12,26 +12,27 @@ internal class AirPlayFocus(
 
     private var generation = 0L
     private var held = false
-    private var attempts = 0
+    private var retryDelay = INITIAL_RETRY_MS
     private var retryAt = 0L
     private var state: State? = null
 
     fun packet(now: Long) {
-        if (held || state == State.LOST || attempts >= MAX_ATTEMPTS || now < retryAt) return
+        if (held || state == State.LOST || now < retryAt) return
         val attempt = ++generation
         when (request { change -> if (generation == attempt && held) focusChanged(change) }) {
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
                 held = true
-                attempts = 0
+                retryDelay = INITIAL_RETRY_MS
                 setState(State.GRANTED)
             }
             AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
                 held = true
-                attempts = 0
+                retryDelay = INITIAL_RETRY_MS
                 setState(State.WAITING)
             }
             else -> {
-                retryAt = now + (1_000L shl attempts++)
+                retryAt = now + retryDelay
+                retryDelay = (retryDelay * 2).coerceAtMost(MAX_RETRY_MS)
                 setState(State.UNAVAILABLE)
             }
         }
@@ -50,11 +51,11 @@ internal class AirPlayFocus(
         }
     }
 
-    fun release() {
+    fun release(preserveLoss: Boolean = false) {
         cancelRequest()
-        attempts = 0
+        retryDelay = INITIAL_RETRY_MS
         retryAt = 0
-        state = null
+        if (!preserveLoss || state != State.LOST) state = null
     }
 
     private fun cancelRequest() {
@@ -73,6 +74,7 @@ internal class AirPlayFocus(
     }
 
     private companion object {
-        const val MAX_ATTEMPTS = 7
+        const val INITIAL_RETRY_MS = 1_000L
+        const val MAX_RETRY_MS = 32_000L
     }
 }
