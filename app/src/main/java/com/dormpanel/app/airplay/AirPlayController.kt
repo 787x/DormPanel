@@ -29,10 +29,15 @@ internal data class AirPlayState(
 )
 
 /** Main-thread state for the Activity and the foreground service in the same process. */
-internal class AirPlayController private constructor(private val context: Context) {
+internal class AirPlayController(
+    private val context: Context,
+    private val launchService: (Intent) -> Unit = { ContextCompat.startForegroundService(context, it) },
+) {
     private val prefs = context.getSharedPreferences("airplay", Context.MODE_PRIVATE)
     private val listeners = linkedSetOf<(AirPlayState) -> Unit>()
     private var serviceOwner: Any? = null
+    private var startPending = false
+    private var stopping = false
 
     val settings: AirPlaySettings
         get() = AirPlaySettings(prefs.getString("name", DEFAULT_RECEIVER_NAME) ?: DEFAULT_RECEIVER_NAME,
@@ -56,30 +61,46 @@ internal class AirPlayController private constructor(private val context: Contex
                 .putBoolean("enabled", enabled).commit()) return false
         if (enabled) {
             if (!previous.enabled || previous.name != normalized || state.phase == AirPlayPhase.FAILED ||
-                state.phase == AirPlayPhase.OFF) {
-                update(AirPlayState(normalized, AirPlayPhase.STARTING))
-                try {
-                    ContextCompat.startForegroundService(context, Intent(context, AirPlayService::class.java))
-                } catch (_: RuntimeException) {
-                    update(AirPlayState(normalized, AirPlayPhase.FAILED, "系统未允许启动后台接收服务"))
+                (serviceOwner == null && !startPending)) requestStart(normalized)
+        } else if ((serviceOwner != null || startPending) && !stopping) {
+            stopping = true
+            val stop = Intent(context, AirPlayService::class.java).setAction(AirPlayService.STOP)
+            try {
+                launchService(stop)
+            } catch (_: RuntimeException) {
+                startPending = false
+                context.stopService(stop)
+                if (serviceOwner == null) {
+                    stopping = false
+                    update(AirPlayState(normalized))
                 }
             }
-        } else {
-            if (serviceOwner != null || state.phase == AirPlayPhase.STARTING) {
-                val stop = Intent(context, AirPlayService::class.java).setAction(AirPlayService.STOP)
-                try {
-                    ContextCompat.startForegroundService(context, stop)
-                } catch (_: RuntimeException) {
-                    context.stopService(stop)
-                }
-            } else update(AirPlayState(normalized))
+        } else if (serviceOwner == null && !startPending) {
+            update(AirPlayState(normalized))
         }
         return true
     }
 
+    private fun requestStart(name: String) {
+        // An initial launch already in the OS queue reads the latest settings on delivery.
+        if (startPending && serviceOwner == null && !stopping) return
+        stopping = false
+        startPending = true
+        update(AirPlayState(name, AirPlayPhase.STARTING))
+        try {
+            launchService(Intent(context, AirPlayService::class.java))
+        } catch (_: RuntimeException) {
+            startPending = false
+            update(AirPlayState(name, AirPlayPhase.FAILED, START_FAILED))
+        }
+    }
+
     fun restoreInForeground() {
-        if (settings.enabled && state.phase == AirPlayPhase.OFF) {
-            configure(settings.name, true, settings.autoStart)
+        val saved = settings
+        // MainActivity calls this once per foreground entry. A rejected request is retried
+        // on the next entry. The service handles its own bounded receiver/network retries.
+        if (saved.enabled && serviceOwner == null && !startPending && !stopping) {
+            requestStart(saved.name)
         }
     }
 
@@ -94,20 +115,29 @@ internal class AirPlayController private constructor(private val context: Contex
     }
 
     fun command(command: AirPlayCommand) {
-        if (command !in state.commands) return
-        context.startService(Intent(context, AirPlayService::class.java).putExtra("command", command.name))
+        if (!settings.enabled || stopping || serviceOwner == null || command !in state.commands) return
+        runCatching {
+            context.startService(Intent(context, AirPlayService::class.java).putExtra("command", command.name))
+        }
     }
 
-    fun onServiceStart(owner: Any) { serviceOwner = owner }
+    fun onServiceStart(owner: Any) {
+        serviceOwner = owner
+        startPending = false
+    }
 
     fun onServiceState(owner: Any, value: AirPlayState) {
-        if (serviceOwner == owner && settings.enabled && value.name == settings.name) update(value)
+        if (serviceOwner === owner && !stopping && settings.enabled && value.name == settings.name) update(value)
     }
 
-    fun onServiceStop(owner: Any) {
-        if (serviceOwner != owner) return
+    fun onServiceStop(owner: Any, failed: Boolean = false) {
+        if (serviceOwner !== owner) return
         serviceOwner = null
-        update(AirPlayState(settings.name))
+        startPending = false
+        stopping = false
+        val saved = settings
+        update(if (failed && saved.enabled) AirPlayState(saved.name, AirPlayPhase.FAILED, START_FAILED)
+            else AirPlayState(saved.name))
     }
 
     private fun update(value: AirPlayState) {
@@ -117,6 +147,7 @@ internal class AirPlayController private constructor(private val context: Contex
     }
 
     companion object {
+        private const val START_FAILED = "系统未允许启动后台接收服务"
         private var instance: AirPlayController? = null
         fun get(context: Context): AirPlayController =
             instance ?: AirPlayController(context.applicationContext).also { instance = it }

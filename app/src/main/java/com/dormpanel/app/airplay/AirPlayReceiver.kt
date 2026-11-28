@@ -21,12 +21,12 @@ import io.github.jqssun.airplay.bridge.NativeBridge
 import io.github.jqssun.airplay.bridge.RaopCallbackHandler
 import java.net.InetAddress
 import java.security.SecureRandom
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Owns native handles, discovery and focus. All mutations run on one service worker. */
 internal class AirPlayReceiver(
     private val context: Context,
     private val worker: Handler,
+    private val wantsReceiver: () -> Boolean,
     private val publish: (AirPlayState) -> Unit,
 ) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -44,9 +44,9 @@ internal class AirPlayReceiver(
     private var pendingRegistrations = 0
     private var registeredName: String? = null
     private val registrations = mutableListOf<NsdManager.RegistrationListener>()
-    private var focus: AudioFocusRequest? = null
-    private var focusGranted = false
-    private var focusBlocked = false
+    private var focusRequest: AudioFocusRequest? = null
+    private val audioFocus = AirPlayFocus(::requestFocus, ::abandonFocus, ::onFocusState)
+    private var mediaSession: AirPlayMediaUpdates? = null
     private var duck = 1f
     private var clientGain = 1f
     private var output = false
@@ -124,7 +124,7 @@ internal class AirPlayReceiver(
     }
 
     private fun openReceiver() {
-        if (!running || links.isEmpty() || handle != 0L) return
+        if (!running || !wantsReceiver() || links.isEmpty() || handle != 0L) return
         phase(AirPlayPhase.STARTING)
         val epoch = ++generation
         try {
@@ -142,8 +142,8 @@ internal class AirPlayReceiver(
             check(handle != 0L)
             NativeBridge.nativeSetH265Enabled(handle, false)
             NativeBridge.nativeSetHlsEnabled(handle, false)
-            // HomeView's audio profile with the remaining display-related flags cleared.
-            for (bit in listOf(1, 2, 5, 6, 7, 8)) NativeBridge.nativeSetFeature(handle, bit, false)
+            // Bits 1/5/13 are Photo/Slideshow/PhotoCaching. Preserve upstream audio and pairing bits.
+            for (bit in listOf(1, 2, 5, 6, 7, 8, 13)) NativeBridge.nativeSetFeature(handle, bit, false)
             NativeBridge.nativeSetCodecs(handle, true, true)
             check(NativeBridge.nativeServerAudioConfigure(handle, 0, 95, 0, true, false,
                 false, false, false))
@@ -250,6 +250,7 @@ internal class AirPlayReceiver(
 
     private fun clearSession() {
         session = false
+        mediaSession = null
         packets = false
         audioFailed = false
         worker.removeCallbacks(silenceTimeout)
@@ -277,13 +278,11 @@ internal class AirPlayReceiver(
     }
 
     private fun onPacket() {
-        if (!session) return
+        if (!session || !wantsReceiver()) return
         packets = true
         worker.removeCallbacks(silenceTimeout)
         worker.postDelayed(silenceTimeout, 3_000)
-        if (output || audioFailed || focusBlocked) return
-        if (focus == null) requestFocus()
-        if (focusGranted) startOutput()
+        if (!output && !audioFailed) audioFocus.packet(SystemClock.elapsedRealtime())
     }
 
     private fun pauseStream() {
@@ -295,45 +294,46 @@ internal class AirPlayReceiver(
         phase(AirPlayPhase.PAUSED)
     }
 
-    private fun requestFocus() {
-        lateinit var request: AudioFocusRequest
-        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+    private fun requestFocus(onChange: (Int) -> Unit): Int {
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAcceptsDelayedFocusGain(true)
             .setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener({ change ->
-                if (focus === request && session) onFocusChange(change)
-            }, worker)
+            .setOnAudioFocusChangeListener({ change -> onChange(change) }, worker)
             .build()
-        if (audio.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            focus = request
-            focusGranted = true
-        } else {
-            focusBlocked = true
-            phase(AirPlayPhase.PAUSED, "其他应用正在使用音频")
+        return runCatching { audio.requestAudioFocus(request) }
+            .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED).also { result ->
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ||
+                result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) focusRequest = request
         }
     }
 
-    private fun onFocusChange(change: Int) {
-        when (change) {
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                focusGranted = true
+    private fun onFocusState(value: AirPlayFocus.State) {
+        if (!session || !wantsReceiver()) {
+            releaseFocus()
+            return
+        }
+        when (value) {
+            AirPlayFocus.State.GRANTED -> {
                 duck = 1f
                 applyGain()
                 if (packets && !output) startOutput()
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+            AirPlayFocus.State.DUCKED -> {
                 duck = 0.2f
                 applyGain()
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                focusGranted = false
+            AirPlayFocus.State.WAITING -> {
                 stopOutput()
-                phase(AirPlayPhase.PAUSED, "音频暂被其他应用占用")
+                phase(AirPlayPhase.PAUSED, "等待系统恢复音频焦点")
             }
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                releaseFocus()
-                focusBlocked = true
+            AirPlayFocus.State.UNAVAILABLE -> {
+                stopOutput()
+                phase(AirPlayPhase.PAUSED, "其他应用正在使用音频")
+            }
+            AirPlayFocus.State.LOST -> {
+                stopOutput()
                 phase(AirPlayPhase.PAUSED, "音频已切换到其他应用")
             }
         }
@@ -362,11 +362,13 @@ internal class AirPlayReceiver(
 
     private fun releaseFocus() {
         stopOutput()
-        focus?.let(audio::abandonAudioFocusRequest)
-        focus = null
-        focusGranted = false
-        focusBlocked = false
+        audioFocus.release()
         duck = 1f
+    }
+
+    private fun abandonFocus() {
+        focusRequest?.let(audio::abandonAudioFocusRequest)
+        focusRequest = null
     }
 
     private fun applyGain() = NativeBridge.nativeServerAudioSetClientGain(handle, clientGain * duck)
@@ -394,64 +396,96 @@ internal class AirPlayReceiver(
     }
 
     private inner class Callbacks(private val epoch: Int) : RaopCallbackHandler {
-        private val metadataQueued = AtomicBoolean()
-        private val artworkQueued = AtomicBoolean()
-        private val progressQueued = AtomicBoolean()
-        private val volumeQueued = AtomicBoolean()
+        private var ingress: AirPlayMediaUpdates? = null
         @Volatile private var senderVolume = 0f
+
         private fun event(action: () -> Unit) {
             worker.post { if (epoch == generation && handle != 0L) action() }
         }
-        private fun bounded(pending: AtomicBoolean, action: () -> Unit) {
-            if (!pending.compareAndSet(false, true)) return
-            worker.post {
-                try {
-                    if (epoch == generation && handle != 0L && session) action()
-                } finally {
-                    pending.set(false)
+
+        // UxPlay joins the old RTP worker before reporting connection destruction.
+        // Serialize admission and posting with format/teardown on the RTSP worker.
+        @Synchronized private fun sessionEvent(action: () -> Unit) {
+            val source = ingress ?: return
+            event { if (mediaSession === source) action() }
+        }
+
+        @Synchronized private fun media(offer: AirPlayMediaUpdates.() -> Boolean) {
+            val source = ingress ?: return
+            if (!source.offer()) return
+            event {
+                val batch = source.take(mediaSession) ?: return@event
+                batch.volume?.let { volume ->
+                    clientGain = if (volume <= -144f) 0f
+                        else Math.pow(10.0, volume.coerceAtLeast(-30f) / 20.0).toFloat()
+                    applyGain()
                 }
+                val artwork = batch.artwork?.let(AirPlayMetadata::artwork)
+                val next = state.copy(
+                    track = batch.track ?: state.track,
+                    artwork = artwork ?: state.artwork.takeUnless { batch.trackChanged },
+                    progress = batch.progress ?: state.progress.takeUnless { batch.trackChanged },
+                )
+                if (next != state) update(next)
             }
         }
 
-        override fun onAudioPeer(peer: String) = event {
-            endSession()
-            this@AirPlayReceiver.peer = numericAddress(peer)
+        @Synchronized override fun onAudioPeer(peer: String) {
+            resetIngress()
+            senderVolume = 0f
+            event {
+                endSession()
+                this@AirPlayReceiver.peer = numericAddress(peer)
+            }
         }
-        override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) = event {
-            if (usingScreen || ct !in SUPPORTED_CODECS) return@event
-            NativeBridge.nativeServerAudioFormat(handle, ct, spf.takeIf { it in 1..2048 } ?: 0)
-            session = true
-            phase(AirPlayPhase.CONNECTED)
-        }
-        override fun onAudioPacket() = event { onPacket() }
-        override fun onAudioFlush() = event { pauseStream() }
-        override fun onAudioTeardown() = event { endSession() }
-        override fun onConnectionDestroy() = event { endSession() }
-        override fun onConnectionReset(reason: Int) = event { endSession() }
 
-        override fun onClientVolume(db: Float) {
-            if (!db.isFinite()) return
+        @Synchronized override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {
+            if (usingScreen || ct !in SUPPORTED_CODECS) return
+            val source = AirPlayMediaUpdates()
+            ingress = source
+            event {
+                NativeBridge.nativeServerAudioFormat(handle, ct, spf.takeIf { it in 1..2048 } ?: 0)
+                mediaSession = source
+                session = true
+                phase(AirPlayPhase.CONNECTED)
+            }
+        }
+
+        override fun onAudioPacket() = sessionEvent { onPacket() }
+        override fun onAudioFlush() = sessionEvent { pauseStream() }
+        override fun onAudioTeardown() = closeIngress()
+        override fun onConnectionDestroy() = closeIngress()
+        override fun onConnectionReset(reason: Int) = closeIngress()
+
+        @Synchronized private fun closeIngress() {
+            resetIngress()
+            event { endSession() }
+        }
+
+        private fun resetIngress() {
+            // Drop retained payloads immediately, even if the worker is decoding an older batch.
+            ingress?.take()
+            ingress = null
+        }
+
+        @Synchronized override fun onClientVolume(db: Float) {
+            if (!db.isFinite() || ingress == null) return
             senderVolume = db.coerceIn(-144f, 0f)
-            bounded(volumeQueued) {
-                clientGain = if (senderVolume <= -144f) 0f
-                    else Math.pow(10.0, senderVolume.coerceAtLeast(-30f) / 20.0).toFloat()
-                applyGain()
-            }
+            media { volume(senderVolume) }
         }
+
         override fun onClientVolumeQuery(): Float = senderVolume
-        override fun onMetadata(data: ByteArray) = bounded(metadataQueued) {
-            val track = AirPlayMetadata.track(data) ?: return@bounded
-            if (track != state.track) update(state.copy(track = track, artwork = null, progress = null))
+        override fun onMetadata(data: ByteArray) = media {
+            AirPlayMetadata.track(data)?.let(::track) ?: false
         }
-        override fun onCoverArt(data: ByteArray) = bounded(artworkQueued) {
-            update(state.copy(artwork = AirPlayMetadata.artwork(data)))
+        override fun onCoverArt(data: ByteArray) {
+            if (data.size in 8..1_048_576) media { artwork(data) }
         }
-        override fun onProgress(start: Long, curr: Long, end: Long) = bounded(progressQueued) {
-            val progress = AirPlayMetadata.progress(start, curr, end)
-            update(state.copy(progress = progress))
+        override fun onProgress(start: Long, curr: Long, end: Long) = media {
+            AirPlayMetadata.progress(start, curr, end)?.let(::progress) ?: false
         }
         override fun onDacpId(dacpId: String, activeRemote: String) =
-            event { remoteIdentity(dacpId, activeRemote) }
+            sessionEvent { remoteIdentity(dacpId, activeRemote) }
     }
 
     companion object {

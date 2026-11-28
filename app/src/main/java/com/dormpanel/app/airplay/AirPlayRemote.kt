@@ -46,14 +46,7 @@ internal class AirPlayRemote(
                         if (!open || !info.serviceName.equals(name, ignoreCase = true) ||
                             info.host != peer || info.port !in 1..65535) return@post
                         port = info.port
-                        query("playstatusupdate?revision-number=1", probe = true) { code ->
-                            if (code == 200) {
-                                commands = AirPlayCommand.entries.toSet()
-                                onCommands(commands)
-                            } else {
-                                retryIfOpen()
-                            }
-                        }
+                        discoverCommands()
                     }
                 }
             })
@@ -66,50 +59,90 @@ internal class AirPlayRemote(
         if (open && attempts < 3) worker.postDelayed(retry, 2_500)
     }
 
-    fun send(command: AirPlayCommand) {
-        if (command !in commands) return
-        query(command.path) { code ->
-            if (code == 401 || code == 403) commands = emptySet()
-            else if (code !in 200..299) commands -= command
+    private data class Capabilities(val reachable: Boolean, val commands: Set<AirPlayCommand>)
+
+    private fun discoverCommands() {
+        runRequest({
+            val status = exchange("GET", "playstatusupdate?revision-number=1") { connection, code ->
+                if (code != 200) code
+                else {
+                    val signature = ByteArray(4)
+                    java.io.DataInputStream(connection.inputStream).readFully(signature)
+                    if (signature.contentEquals("cmst".toByteArray(Charsets.US_ASCII))) code else 0
+                }
+            } ?: 0
+            if (status != 200) Capabilities(status == 401 || status == 403, emptySet())
+            else {
+                val confirmed = mutableSetOf<AirPlayCommand>()
+                for (command in AirPlayCommand.entries) {
+                    val code = exchange("OPTIONS", command.path) { connection, response ->
+                        if (response in 200..299 && connection.getHeaderField("Allow")
+                                ?.split(',')?.any { it.trim().equals("GET", ignoreCase = true) } == true) {
+                            confirmed += command
+                        }
+                        response
+                    }
+                    if (code == 401 || code == 403) {
+                        confirmed.clear()
+                        break
+                    }
+                }
+                Capabilities(true, confirmed.toSet())
+            }
+        }) { capability ->
+            if (!capability.reachable) retryIfOpen()
+            commands = capability.commands
             onCommands(commands)
         }
     }
 
-    private fun query(path: String, probe: Boolean = false, complete: (Int) -> Unit) {
+    fun send(command: AirPlayCommand) {
+        if (command !in commands) return
+        runRequest({ exchange("GET", command.path) { _, code -> code } ?: 0 }) { code ->
+            if (code in 200..299) return@runRequest
+            commands = if (code == 401 || code == 403) emptySet() else commands - command
+            onCommands(commands)
+        }
+    }
+
+    private fun <T> runRequest(action: () -> T, complete: (T) -> Unit) {
         if (!open || port == 0 || request != null) return
-        val targetPort = port
         request = Thread({
-            val host = if (peer is Inet6Address) "[${peer.hostAddress}]" else peer.hostAddress
-            val code = try {
-                if (closed) throw IOException()
-                val connection = URL("http", host, targetPort, "/ctrl-int/1/$path")
-                    .openConnection(Proxy.NO_PROXY) as HttpURLConnection
-                try {
-                    connection.connectTimeout = 1_500
-                    connection.readTimeout = 1_500
-                    connection.instanceFollowRedirects = false
-                    connection.useCaches = false
-                    connection.setRequestProperty("Active-Remote", token)
-                    connection.setRequestProperty("Connection", "close")
-                    val status = connection.responseCode
-                    if (probe && status == 200) {
-                        val signature = ByteArray(4)
-                        java.io.DataInputStream(connection.inputStream).readFully(signature)
-                        if (!signature.contentEquals("cmst".toByteArray(Charsets.US_ASCII))) 404 else status
-                    } else status
-                } finally {
-                    connection.disconnect()
-                }
-            } catch (_: IOException) {
-                0
-            } catch (_: RuntimeException) {
-                0
-            }
+            val result = action()
             worker.post {
                 request = null
-                if (open) complete(code)
+                if (open) complete(result)
             }
         }, "AirPlay DACP").apply { start() }
+    }
+
+    private fun <T> exchange(
+        method: String,
+        path: String,
+        read: (HttpURLConnection, Int) -> T,
+    ): T? {
+        if (closed) return null
+        val host = if (peer is Inet6Address) "[${peer.hostAddress}]" else peer.hostAddress
+        return try {
+            val connection = URL("http", host, port, "/ctrl-int/1/$path")
+                .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+            try {
+                connection.requestMethod = method
+                connection.connectTimeout = 1_500
+                connection.readTimeout = 1_500
+                connection.instanceFollowRedirects = false
+                connection.useCaches = false
+                connection.setRequestProperty("Active-Remote", token)
+                connection.setRequestProperty("Connection", "close")
+                read(connection, connection.responseCode)
+            } finally {
+                connection.disconnect()
+            }
+        } catch (_: IOException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
     }
 
     fun close() {

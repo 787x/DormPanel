@@ -22,6 +22,10 @@ internal class AirPlayService : Service() {
     private var notificationPhase: Pair<String, AirPlayPhase>? = null
     private var started = false
     private var destroyed = false
+    private var foregroundFailed = false
+    private var activation = 0
+    private var receiverActivation = 0 // worker only
+    private var activeName: String? = null
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -32,9 +36,10 @@ internal class AirPlayService : Service() {
             NotificationManager.IMPORTANCE_LOW))
         thread = HandlerThread("AirPlay receiver").apply { start() }
         worker = Handler(thread.looper)
-        receiver = AirPlayReceiver(applicationContext, worker) { value ->
+        receiver = AirPlayReceiver(applicationContext, worker, { controller.settings.enabled }) { value ->
+            val source = receiverActivation
             main.post {
-                if (!destroyed) {
+                if (!destroyed && source == activation) {
                     controller.onServiceState(this, value)
                     val key = value.name to value.phase
                     if (controller.settings.enabled && key != notificationPhase) {
@@ -49,30 +54,48 @@ internal class AirPlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val settings = controller.settings
         if (!started) {
-            started = true
             controller.onServiceStart(this)
-            startForeground(NOTIFICATION, notification(settings.name, AirPlayPhase.STARTING))
+            try {
+                startForeground(NOTIFICATION, notification(settings.name, AirPlayPhase.STARTING))
+                started = true
+            } catch (_: RuntimeException) {
+                foregroundFailed = true
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
         if (intent?.action == DISABLE) {
             controller.disableFromNotification()
             return START_NOT_STICKY
         }
         if (!settings.enabled || intent?.action == STOP) {
+            ++activation
+            activeName = null
             worker.post {
                 receiver.close()
                 main.post {
                     if (stopSelfResult(startId)) {
-                        controller.onServiceStop(this)
+                        controller.onServiceStop(this, failed = controller.state.phase == AirPlayPhase.FAILED)
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     }
                 }
             }
             return START_NOT_STICKY
         }
+        controller.onServiceStart(this)
+        if (activeName != settings.name) {
+            ++activation
+            activeName = settings.name
+        }
+        val source = activation
         val command = AirPlayCommand.entries.firstOrNull { it.name == intent?.getStringExtra("command") }
         worker.post {
-            receiver.start(settings.name)
-            if (command != null) receiver.command(command)
+            val current = controller.settings
+            if (current.enabled && current.name == settings.name) {
+                receiverActivation = source
+                receiver.start(settings.name)
+                if (command != null) receiver.command(command)
+            }
         }
         return START_STICKY
     }
@@ -81,7 +104,7 @@ internal class AirPlayService : Service() {
         destroyed = true
         worker.post {
             receiver.close()
-            main.post { controller.onServiceStop(this) }
+            main.post { controller.onServiceStop(this, failed = foregroundFailed) }
             thread.quitSafely()
         }
         super.onDestroy()
