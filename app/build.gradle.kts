@@ -30,8 +30,8 @@ android {
         applicationId = "com.dormpanel.app"
         minSdk = 28
         targetSdk = 37
-        versionCode = 19
-        versionName = "0.1.14"
+        versionCode = 20
+        versionName = "0.2.0-rc.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -98,6 +98,9 @@ android {
 tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) dependsOn(airPlayBuilds)
     if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(airPlayBuilds.first())
+    val analyzesLint = name.startsWith("lint") && name.contains("Analyze")
+    val generatesLintReportModel = name.startsWith("generate") && name.contains("Lint") && name.endsWith("ReportModel")
+    if (analyzesLint || generatesLintReportModel) dependsOn(airPlayBuilds.first())
 }
 
 dependencies {
