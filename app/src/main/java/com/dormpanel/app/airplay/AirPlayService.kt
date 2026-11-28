@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.widget.Toast
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.R
 
@@ -36,7 +37,14 @@ internal class AirPlayService : Service() {
             NotificationManager.IMPORTANCE_LOW))
         thread = HandlerThread("AirPlay receiver").apply { start() }
         worker = Handler(thread.looper)
-        receiver = AirPlayReceiver(applicationContext, worker, { controller.settings.enabled }) { value ->
+        receiver = AirPlayReceiver(applicationContext, worker, { controller.settings.enabled },
+            onCommandBusy = { session ->
+                main.post {
+                    if (!destroyed && controller.settings.enabled && controller.state.commandSession == session) {
+                        Toast.makeText(applicationContext, R.string.airplay_command_busy, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }) { value ->
             val source = receiverActivation
             main.post {
                 if (!destroyed && source == activation) {

@@ -29,6 +29,7 @@ internal class AirPlayReceiver(
     private val worker: Handler,
     private val wantsReceiver: () -> Boolean,
     private val startNativeAudio: (Long) -> Boolean = { NativeBridge.nativeServerAudioStart(it) },
+    private val onCommandBusy: (String) -> Unit = {},
     private val publish: (AirPlayState) -> Unit,
 ) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -389,7 +390,8 @@ internal class AirPlayReceiver(
         val commandSession = UUID.randomUUID().toString()
         update(state.copy(commands = emptyMap(), commandSession = commandSession))
         remoteIdentity = id to token
-        remote = AirPlayRemote(nsd, worker, host, id, token) { commands ->
+        remote = AirPlayRemote(nsd, worker, host, id, token, maySend = wantsReceiver,
+            onBusy = { onCommandBusy(commandSession) }) { commands ->
             if (state.commandSession == commandSession) update(state.copy(commands = commands))
         }.also { it.start() }
     }

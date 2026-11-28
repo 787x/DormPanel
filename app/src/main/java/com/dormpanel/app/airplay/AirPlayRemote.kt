@@ -9,6 +9,11 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.Proxy
 import java.net.URL
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /** One active RAOP session. The DACP address must be the actual RTSP peer. */
 internal class AirPlayRemote(
@@ -17,6 +22,8 @@ internal class AirPlayRemote(
     private val peer: InetAddress,
     id: String,
     private val token: String,
+    private val maySend: () -> Boolean = { true },
+    private val onBusy: () -> Unit = {},
     private val onCommands: (Map<AirPlayCommand, AirPlayCommandSupport>) -> Unit,
 ) {
     private val name = "iTunes_Ctrl_$id"
@@ -24,7 +31,10 @@ internal class AirPlayRemote(
     private var port = 0
     private var attempts = 0
     private var commands = emptyMap<AirPlayCommand, AirPlayCommandSupport>()
-    private var request: Thread? = null
+    // These fields are owned by the receiver worker.
+    private val pendingCommands = ArrayDeque<AirPlayCommand>()
+    private var busyReported = false
+    private var request: FutureTask<Unit>? = null
     @Volatile private var closed = false
     private val retry = Runnable { start() }
 
@@ -65,7 +75,7 @@ internal class AirPlayRemote(
     )
 
     private fun discoverCommands() {
-        runRequest({
+        val started = runRequest({
             val status = exchange("GET", "playstatusupdate?revision-number=1") { connection, code ->
                 if (code != 200) code
                 else {
@@ -83,6 +93,7 @@ internal class AirPlayRemote(
             if (capability.shouldRetry) retryIfOpen()
             setCommands(capability.commands)
         }
+        if (!started) retryIfOpen()
     }
 
     private fun probeCommands(): Map<AirPlayCommand, AirPlayCommandSupport> {
@@ -101,8 +112,24 @@ internal class AirPlayRemote(
     }
 
     fun send(command: AirPlayCommand) {
-        if (!commands.canSend(command)) return
-        runRequest({ exchange("GET", command.path) { _, code -> code } ?: 0 }) { code ->
+        if (!open || port == 0 || !maySend() || !commands.canSend(command)) return
+        if (pendingCommands.size >= MAX_PENDING_COMMANDS) {
+            if (!busyReported) {
+                busyReported = true
+                onBusy()
+            }
+            return
+        }
+        pendingCommands.addLast(command)
+        sendNext()
+    }
+
+    private fun sendNext() {
+        if (!open || !maySend() || request != null) return
+        pendingCommands.removeAll { !commands.canSend(it) }
+        busyReported = false
+        val command = pendingCommands.removeFirstOrNull() ?: return
+        val started = runRequest({ exchange("GET", command.path) { _, code -> code } ?: 0 }) { code ->
             val next = when {
                 code in 200..299 -> commands + (command to AirPlayCommandSupport.AVAILABLE)
                 code == 401 || code == 403 -> unavailableCommands()
@@ -110,6 +137,11 @@ internal class AirPlayRemote(
                 else -> commands
             }
             setCommands(next)
+        }
+        if (!started) {
+            // The shared I/O slot is unavailable. Report the rejected backlog.
+            pendingCommands.clear()
+            onBusy()
         }
     }
 
@@ -122,15 +154,26 @@ internal class AirPlayRemote(
     private fun unavailableCommands() =
         AirPlayCommand.entries.associateWith { AirPlayCommandSupport.UNAVAILABLE }
 
-    private fun <T> runRequest(action: () -> T, complete: (T) -> Unit) {
-        if (!open || port == 0 || request != null) return
-        request = Thread({
+    private fun <T> runRequest(action: () -> T, complete: (T) -> Unit): Boolean {
+        if (!open || port == 0 || request != null) return false
+        val task = FutureTask<Unit> {
             val result = action()
             worker.post {
                 request = null
-                if (open) complete(result)
+                if (open && maySend()) {
+                    complete(result)
+                    sendNext()
+                }
             }
-        }, "AirPlay DACP").apply { start() }
+        }
+        request = task
+        return try {
+            io.execute(task)
+            true
+        } catch (_: RejectedExecutionException) {
+            request = null
+            false
+        }
     }
 
     private fun <T> exchange(
@@ -138,7 +181,7 @@ internal class AirPlayRemote(
         path: String,
         read: (HttpURLConnection, Int) -> T,
     ): T? {
-        if (closed) return null
+        if (closed || !maySend()) return null
         val host = if (peer is Inet6Address) "[${peer.hostAddress}]" else peer.hostAddress
         return try {
             val connection = URL("http", host, port, "/ctrl-int/1/$path")
@@ -151,6 +194,7 @@ internal class AirPlayRemote(
                 connection.useCaches = false
                 connection.setRequestProperty("Active-Remote", token)
                 connection.setRequestProperty("Connection", "close")
+                if (closed || !maySend()) return null
                 read(connection, connection.responseCode)
             } finally {
                 connection.disconnect()
@@ -162,14 +206,26 @@ internal class AirPlayRemote(
         }
     }
 
-    private companion object {
-        val unsupportedCodes = setOf(404, 405, 410, 501)
+    companion object {
+        internal const val MAX_PENDING_COMMANDS = 8
+        private val unsupportedCodes = setOf(404, 405, 410, 501)
+
+        // A closing session may still be unwinding a socket call when the next one starts.
+        // Share a single I/O thread and one submission slot across all sessions.
+        private val io = ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS, ArrayBlockingQueue(1)) { runnable ->
+            Thread(runnable, "AirPlay DACP")
+        }
     }
 
     fun close() {
         closed = true
         open = false
         worker.removeCallbacks(retry)
-        request?.interrupt()
+        pendingCommands.clear()
+        request?.let {
+            it.cancel(true)
+            io.remove(it)
+        }
+        request = null
     }
 }

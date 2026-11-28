@@ -321,7 +321,9 @@ class AirPlayAndroidTest {
             override fun onUnregistrationFailed(info: NsdServiceInfo, code: Int) = Unit
         }
         val id = System.nanoTime().toString(16)
-        fun remote() = AirPlayRemote(nsd, worker, peer, id, "114283", capabilities::add)
+        val busy = LinkedBlockingQueue<Unit>()
+        fun remote() = AirPlayRemote(nsd, worker, peer, id, "114283",
+            onBusy = { busy.add(Unit) }, onCommands = capabilities::add)
         val first = remote()
         val second = remote()
         val third = remote()
@@ -362,19 +364,45 @@ class AirPlayAndroidTest {
                 readRequests()
                 assertEquals(null, sender.takeRequest(300, TimeUnit.MILLISECONDS))
 
+                sender.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(900, TimeUnit.MILLISECONDS))
+                sender.enqueue(MockResponse().setResponseCode(204))
+                sender.enqueue(MockResponse().setResponseCode(503)) // A temporary failure leaves the capability intact.
                 sender.enqueue(MockResponse().setResponseCode(204))
                 worker.post { first.send(AirPlayCommand.NEXT) }
                 val next = sender.takeRequest(4, TimeUnit.SECONDS)
                 assertEquals("GET", next?.method)
                 assertEquals("/ctrl-int/1/nextitem", next?.path)
+                val queued = CountDownLatch(1)
+                worker.post {
+                    first.send(AirPlayCommand.NEXT)
+                    first.send(AirPlayCommand.PREVIOUS)
+                    first.send(AirPlayCommand.PLAY)
+                    queued.countDown()
+                }
+                assertTrue(queued.await(2, TimeUnit.SECONDS))
+                assertEquals(null, sender.takeRequest(100, TimeUnit.MILLISECONDS))
+                for (path in listOf("nextitem", "previtem", "play")) {
+                    val request = sender.takeRequest(4, TimeUnit.SECONDS)
+                    assertEquals("GET", request?.method)
+                    assertEquals("/ctrl-int/1/$path", request?.path)
+                    assertEquals("114283", request?.getHeader("Active-Remote"))
+                }
                 val nextAvailable = unconfirmed + (AirPlayCommand.NEXT to AirPlayCommandSupport.AVAILABLE)
                 assertEquals(nextAvailable, capabilities.poll(4, TimeUnit.SECONDS))
+                val confirmed = nextAvailable + (AirPlayCommand.PLAY to AirPlayCommandSupport.AVAILABLE)
+                assertEquals(confirmed, capabilities.poll(4, TimeUnit.SECONDS))
 
-                sender.enqueue(unavailable())
+                sender.enqueue(unavailable().setHeadersDelay(750, TimeUnit.MILLISECONDS))
+                sender.enqueue(MockResponse().setResponseCode(204))
                 worker.post { first.send(AirPlayCommand.PAUSE) }
                 assertEquals("/ctrl-int/1/pause", sender.takeRequest(4, TimeUnit.SECONDS)?.path)
-                assertEquals(nextAvailable + (AirPlayCommand.PAUSE to AirPlayCommandSupport.UNAVAILABLE),
+                worker.post {
+                    first.send(AirPlayCommand.PAUSE)
+                    first.send(AirPlayCommand.NEXT)
+                }
+                assertEquals(confirmed + (AirPlayCommand.PAUSE to AirPlayCommandSupport.UNAVAILABLE),
                     capabilities.poll(4, TimeUnit.SECONDS))
+                assertEquals("/ctrl-int/1/nextitem", sender.takeRequest(4, TimeUnit.SECONDS)?.path)
 
                 sender.enqueue(MockResponse().setResponseCode(403).setHeadersDelay(800, TimeUnit.MILLISECONDS))
                 worker.post { first.send(AirPlayCommand.PLAY) }
@@ -384,15 +412,20 @@ class AirPlayAndroidTest {
                 sender.enqueue(allowed())
                 sender.enqueue(unavailable())
                 sender.enqueue(unavailable())
-                worker.post { first.close(); second.start() }
+                worker.post {
+                    first.send(AirPlayCommand.NEXT)
+                    first.close()
+                    second.start()
+                }
                 assertEquals(unconfirmed + (AirPlayCommand.PAUSE to AirPlayCommandSupport.AVAILABLE),
                     capabilities.poll(10, TimeUnit.SECONDS))
                 readRequests()
                 assertEquals(null, capabilities.poll(1_000, TimeUnit.MILLISECONDS))
 
-                sender.enqueue(MockResponse().setResponseCode(403))
+                sender.enqueue(MockResponse().setResponseCode(403).setHeadersDelay(750, TimeUnit.MILLISECONDS))
                 worker.post { second.send(AirPlayCommand.PAUSE) }
                 assertEquals("/ctrl-int/1/pause", sender.takeRequest(4, TimeUnit.SECONDS)?.path)
+                worker.post { second.send(AirPlayCommand.NEXT) }
                 val rejected = requireNotNull(capabilities.poll(4, TimeUnit.SECONDS))
                 assertEquals(AirPlayCommand.entries.associateWith { AirPlayCommandSupport.UNAVAILABLE }, rejected)
                 assertFalse(rejected.canSend(AirPlayCommand.NEXT))
@@ -403,6 +436,17 @@ class AirPlayAndroidTest {
                 assertEquals(unconfirmed, capabilities.poll(10, TimeUnit.SECONDS))
                 readRequests()
 
+                sender.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(900, TimeUnit.MILLISECONDS))
+                repeat(AirPlayRemote.MAX_PENDING_COMMANDS) { sender.enqueue(MockResponse().setResponseCode(204)) }
+                worker.post {
+                    repeat(AirPlayRemote.MAX_PENDING_COMMANDS + 3) { third.send(AirPlayCommand.NEXT) }
+                }
+                assertEquals(Unit, busy.poll(4, TimeUnit.SECONDS))
+                repeat(1 + AirPlayRemote.MAX_PENDING_COMMANDS) {
+                    assertEquals("/ctrl-int/1/nextitem", sender.takeRequest(4, TimeUnit.SECONDS)?.path)
+                }
+                assertEquals(null, sender.takeRequest(350, TimeUnit.MILLISECONDS))
+                assertEquals(null, busy.poll())
             }
         } finally {
             runCatching { nsd.unregisterService(service) }
