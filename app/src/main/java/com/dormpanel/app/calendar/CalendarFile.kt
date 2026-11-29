@@ -4,7 +4,9 @@ import com.dormpanel.app.icloud.CloudEvent
 import com.dormpanel.app.icloud.ExpansionBudget
 import com.dormpanel.app.icloud.PreparedCalendar
 import com.dormpanel.app.icloud.MAX_INSTANCES
+import com.dormpanel.app.icloud.OriginalCalendarIdentity
 import com.dormpanel.app.icloud.exchangeUidPattern
+import com.dormpanel.app.icloud.runImmediateExpansion
 import com.dormpanel.app.schedule.CalendarEvent
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -23,7 +25,10 @@ internal const val MAX_ICS_BYTES = 256 * 1024
 internal const val MAX_EXPORT_DAYS = 366L
 
 internal data class CalendarFile(val bytes: ByteArray, val fingerprint: String, val calendar: PreparedCalendar) {
-    fun events(from: LocalDate, through: LocalDate, zone: ZoneId, budget: ExpansionBudget = ExpansionBudget()): List<CloudEvent> {
+    fun events(from: LocalDate, through: LocalDate, zone: ZoneId, budget: ExpansionBudget = ExpansionBudget()): List<CloudEvent> =
+        runImmediateExpansion { projectEvents(from, through, zone, budget) }
+
+    suspend fun projectEvents(from: LocalDate, through: LocalDate, zone: ZoneId, budget: ExpansionBudget): List<CloudEvent> {
         checkRange(from, through)
         return calendar.events(from, through, zone, budget)
     }
@@ -101,18 +106,17 @@ internal object CalendarExport {
     private val base64 = Base64.getUrlEncoder().withoutPadding()
     private val date = DateTimeFormatter.BASIC_ISO_DATE
 
-    fun build(entries: List<ExportEvent>, now: Instant): PreparedExport {
-        require(entries.isNotEmpty()) { "所选来源在此范围内没有日程。" }
-        require(entries.size <= MAX_INSTANCES) { "导出超过 1200 个实例，请缩短日期范围或减少来源。" }
-        val preferred = entries.map {
-            it.item.uid.takeIf { uid -> it.sourceId != "local" && it.item.recurrence == null && exchangeUidPattern.matches(uid) }
-                ?: qualifiedUid(it.sourceId, it.item.uid, it.item.recurrence)
+    fun build(entries: List<ExportEvent>, now: Instant): PreparedExport = build(entries.asSequence(), now)
+
+    fun build(entries: Sequence<ExportEvent>, now: Instant): PreparedExport {
+        val indexed = linkedMapOf<String, ExchangeInstance>()
+        for (entry in entries) {
+            val instance = exchangeInstance(entry)
+            val previous = indexed.putIfAbsent(instance.uid, instance)
+            require(previous == null || previous.fields == instance.fields) { "导出包含冲突的日程身份。" }
+            require(indexed.size <= MAX_INSTANCES) { "导出超过 1200 个实例，请缩短日期范围或减少来源。" }
         }
-        val collisions = preferred.groupingBy { it }.eachCount()
-        val indexed = entries.zip(preferred).map { (entry, uid) ->
-            (if (collisions.getValue(uid) == 1) uid else qualifiedUid(entry.sourceId, entry.item.uid, entry.item.recurrence)) to entry.item
-        }
-        require(indexed.map { it.first }.toSet().size == indexed.size) { "导出包含重复的日程身份。" }
+        require(indexed.isNotEmpty()) { "所选来源在此范围内没有日程。" }
         val out = java.io.ByteArrayOutputStream()
         fun line(value: String) {
             require(Charsets.UTF_8.newEncoder().canEncode(value)) { "日程文本包含无效 Unicode 字符。" }
@@ -144,12 +148,14 @@ internal object CalendarExport {
         line("BEGIN:VCALENDAR")
         line("VERSION:2.0")
         line("PRODID:-//DormPanel//X08E Calendar//EN")
-        indexed.sortedWith(compareBy({ it.second.start }, { it.first })).forEach { (uid, event) ->
+        indexed.values.sortedWith(compareBy({ it.event.start }, { it.uid })).forEach { instance ->
+            val event = instance.event
+            val original = instance.original
             line("BEGIN:VEVENT")
-            line("UID:$uid")
-            val original = event.originalIdentity
-            line("X-DORMPANEL-UID:${base64.encodeToString((original?.uid ?: event.uid).toByteArray())}")
-            (original?.recurrenceId ?: event.recurrence)?.let {
+            line("UID:${instance.uid}")
+            line("X-DORMPANEL-EXCHANGE-UID:${instance.exchangeUid}")
+            line("X-DORMPANEL-UID:${base64.encodeToString(original.uid.toByteArray())}")
+            original.recurrenceId?.let {
                 line("X-DORMPANEL-RECURRENCE-ID:${base64.encodeToString(it.toByteArray())}")
             }
             line("DTSTAMP:${utc.format(now)}")
@@ -166,23 +172,56 @@ internal object CalendarExport {
             line("END:VEVENT")
         }
         line("END:VCALENDAR")
-        return PreparedExport(out.toByteArray(), entries.size)
+        return PreparedExport(out.toByteArray(), indexed.size)
     }
 
     fun matchesLocalCopy(event: CloudEvent, local: CalendarEvent): Boolean {
         val original = event.originalIdentity ?: return false
-        return original.uid == local.id && original.recurrenceId == null && event.recurrence == null &&
-            event.firstDay == null && event.start == local.start && event.end == local.end &&
-            event.title == normalizeText(local.title) && event.location.isEmpty() &&
-            event.description == normalizeText(local.note) &&
-            event.uid == qualifiedUid("local", local.id, null)
+        if (original.uid != local.id || original.recurrenceId != null || event.recurrence != null ||
+            event.firstDay != null || event.start != local.start || event.end != local.end ||
+            event.title != normalizeText(local.title) || event.location.isNotEmpty() ||
+            event.description != normalizeText(local.note)
+        ) return false
+        val localExchangeUid = qualifiedUid("local", local.id, null)
+        return if (original.exchangeUid == null) event.uid == localExchangeUid
+        else original.exchangeUid == localExchangeUid && event.uid == instanceUid(
+            exchangeFields(localExchangeUid, original, event)
+        )
     }
 
-    private fun qualifiedUid(sourceId: String, uid: String, recurrence: String?): String {
-        // Length-prefixed fields preserve source, UID and recurrence identity without delimiter ambiguity.
-        val fields = listOf(sourceId, uid, recurrence.orEmpty())
-        return fields.joinToString("") { "${it.length}:$it" }.toByteArray().sha256() + "@calendar.dormpanel"
+    private data class ExchangeInstance(
+        val uid: String, val exchangeUid: String, val original: OriginalCalendarIdentity,
+        val event: CloudEvent, val fields: List<String>,
+    )
+
+    private fun exchangeInstance(entry: ExportEvent): ExchangeInstance {
+        val event = entry.item
+        val inherited = event.originalIdentity?.takeIf {
+            entry.sourceId != "local" && event.recurrence == null && exchangeUidPattern.matches(event.uid)
+        }
+        val exchangeUid = inherited?.let { it.exchangeUid ?: event.uid }
+            ?: qualifiedUid(entry.sourceId, event.uid, event.recurrence)
+        val original = inherited ?: OriginalCalendarIdentity(event.uid, event.recurrence)
+        val fields = exchangeFields(exchangeUid, original, event)
+        return ExchangeInstance(instanceUid(fields), exchangeUid, original, event, fields)
     }
+
+    // Bind the wire UID to the normalized exchange payload. Two snapshots of the
+    // same origin with different contents keep their own UIDs in any selection.
+    private fun exchangeFields(exchangeUid: String, original: OriginalCalendarIdentity, event: CloudEvent): List<String> {
+        val time = if (event.firstDay == null) listOf("instant", event.start.toString(), event.end.toString())
+            else listOf("date", event.firstDay.toString(), checkNotNull(event.endDay).toString())
+        return listOf(exchangeUid, original.uid, original.recurrenceId.orEmpty()) + time +
+            listOf(normalizeText(event.title), normalizeText(event.location), normalizeText(event.description))
+    }
+
+    private fun instanceUid(fields: List<String>) = hashedUid(listOf("dormpanel-exchange-instance-v1") + fields)
+
+    private fun qualifiedUid(sourceId: String, uid: String, recurrence: String?) =
+        hashedUid(listOf(sourceId, uid, recurrence.orEmpty()))
+
+    private fun hashedUid(fields: List<String>) =
+        fields.joinToString("") { "${it.length}:$it" }.toByteArray().sha256() + "@calendar.dormpanel"
 
     private fun normalizeText(text: String) = text.replace("\r\n", "\n").replace('\r', '\n')
 

@@ -183,6 +183,59 @@ class CalendarFileTest {
         }
     }
 
+    @Test fun localExportAndImportedCopyShareOneUidInEverySelection() {
+        val local = CalendarEvent("local-a", "跨夜",
+            Instant.parse("2026-03-01T15:00:00Z").toEpochMilli(),
+            Instant.parse("2026-03-02T01:00:00Z").toEpochMilli(), "备注")
+        val original = ExportEvent.local(local)
+        fun export(vararg entries: ExportEvent) = CalendarExport.build(entries.toList(), Instant.EPOCH)
+        fun events(prepared: PreparedExport) = CalendarFile.read(prepared.bytes, zone).events(from, through, zone)
+        val uid = events(export(original)).single().uid
+        val copy = ExportEvent.from("file-source", events(export(original)).single())
+        assertEquals(uid, events(export(copy)).single().uid)
+        val together = export(original, copy)
+        assertEquals(1, together.count)
+        val reimport = events(together).single()
+        assertEquals(uid, reimport.uid)
+        assertTrue(CalendarExport.matchesLocalCopy(reimport, local))
+        assertArrayEquals(together.bytes, export(copy, original).bytes)
+
+        val changed = copy.copy(item = copy.item.copy(title = "独立修改"))
+        val changedUid = events(export(changed)).single().uid
+        assertNotEquals(uid, changedUid)
+        assertEquals(setOf(uid, changedUid), events(export(changed, original)).map { it.uid }.toSet())
+        assertFalse(CalendarExport.matchesLocalCopy(events(export(changed)).single(), local))
+    }
+
+    @Test fun legacyLocalExportsKeepTheirOriginAndMergeWithCurrentExports() {
+        val start = Instant.parse("2026-03-01T12:00:00Z").toEpochMilli()
+        val local = CalendarEvent("legacy-local", "原日程", start, start + 3_600_000)
+        val original = ExportEvent.local(local)
+        fun export(vararg entries: ExportEvent) = CalendarExport.build(entries.toList(), Instant.EPOCH)
+        fun events(bytes: ByteArray) = CalendarFile.read(bytes, zone).events(from, through, zone)
+        val modern = events(export(original).bytes).single()
+        val originUid = checkNotNull(modern.originalIdentity?.exchangeUid)
+        val encodedOriginal = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(local.id.toByteArray())
+        val legacy = events(fixture(event(originUid, "X-DORMPANEL-UID:$encodedOriginal",
+            "DTSTART:20260301T120000Z", "DTEND:20260301T130000Z", "SUMMARY:原日程")).toByteArray()).single()
+        assertTrue(CalendarExport.matchesLocalCopy(legacy, local))
+        val imported = ExportEvent.from("legacy-source", legacy)
+        assertEquals(modern.uid, events(export(imported).bytes).single().uid)
+        assertEquals(1, export(imported, original).count)
+    }
+
+    @Test fun generatedLookingUidWithoutExchangeMetadataRemainsSourceScoped() {
+        val sharedUid = "a".repeat(64) + "@calendar.dormpanel"
+        val ordinary = CalendarFile.read(fixture(event(sharedUid, "DTSTART:20260301T120000Z")).toByteArray(), zone)
+            .events(from, through, zone).single()
+        val first = ExportEvent.from("first", ordinary)
+        val second = ExportEvent.from("second", ordinary)
+        fun uids(vararg entries: ExportEvent) = CalendarFile.read(CalendarExport.build(entries.toList(), Instant.EPOCH).bytes, zone)
+            .events(from, through, zone).map { it.uid }.toSet()
+        assertEquals(2, uids(first, second).size)
+        assertEquals(uids(first) + uids(second), uids(second, first))
+    }
+
     internal companion object {
         fun fixture(vararg events: String) =
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//DormPanel//Test//EN\r\nX-WR-CALNAME:测试日历\r\n" +

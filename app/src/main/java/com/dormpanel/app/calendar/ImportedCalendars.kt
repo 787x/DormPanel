@@ -5,7 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import com.dormpanel.app.icloud.CalDavFailure
 import com.dormpanel.app.icloud.ExpansionBudget
-import com.dormpanel.app.icloud.MAX_EXPANSION_DATE_CHECKS
+import com.dormpanel.app.icloud.checkCalendarCapacity
 import com.dormpanel.app.schedule.CalendarAgendaItem
 import com.dormpanel.app.schedule.CalendarEvent
 import java.time.Instant
@@ -130,15 +130,15 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
         val events = mutableListOf<CalendarAgendaItem.Imported>()
         val unavailable = mutableListOf<String>()
         val visible = documents.filter { it.info.visible }
-        // Reserve a fixed share for each usable source. Even a failed scan stays
-        // within its share, and other sources retain their full allocation.
-        val dateChecks = MAX_EXPANSION_DATE_CHECKS / visible.count { it.file != null }.coerceAtLeast(1)
-        visible.forEach { document ->
-            val projected = runCatching {
-                val file = checkNotNull(document.file)
-                file.events(window.first, window.last, window.zone, ExpansionBudget(maxDateChecks = dateChecks))
-            }.getOrNull()
-            if (projected == null || events.size + projected.size > 4_800) unavailable += document.info.name
+        var retainedInstances = 0
+        val projections = expandCalendarWindow(visible) { document, budget ->
+            checkNotNull(document.file).projectEvents(window.first, window.last, window.zone, budget).also {
+                checkCalendarCapacity(retainedInstances + it.size <= 4_800)
+                retainedInstances += it.size
+            }
+        }
+        visible.zip(projections).forEach { (document, projected) ->
+            if (projected == null) unavailable += document.info.name
             else projected.mapTo(events) { CalendarAgendaItem.Imported(document.info, it, window.zone) }
         }
         return ImportedWindow(events, unavailable)
@@ -159,16 +159,16 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
         checkRange(first, last)
         val from = first.atStartOfDay(zone).toInstant()
         val until = last.plusDays(1).atStartOfDay(zone).toInstant()
-        val entries = mutableListOf<ExportEvent>()
-        if ("local" in selected) local.asSequence().filter {
-            it.start < until.toEpochMilli() && it.end > from.toEpochMilli()
-        }.map(ExportEvent::local).take(1201).toCollection(entries)
-        val budget = ExpansionBudget()
-        (selected - "local").forEach { id ->
-            val document = documents.singleOrNull { it.info.id == id }
-            val file = requireNotNull(document?.file) { "所选来源已移除或无法读取，请重新选择。" }
-            file.events(first, last, zone, budget).mapTo(entries) { ExportEvent.from(id, it) }
-            require(entries.size <= 1200) { "导出超过 1200 个实例，请缩短日期范围或减少来源。" }
+        val entries = sequence {
+            if ("local" in selected) yieldAll(local.asSequence().filter {
+                it.start < until.toEpochMilli() && it.end > from.toEpochMilli()
+            }.map(ExportEvent::local))
+            val budget = ExpansionBudget()
+            (selected - "local").forEach { id ->
+                val document = documents.singleOrNull { it.info.id == id }
+                val file = requireNotNull(document?.file) { "所选来源已移除或无法读取，请重新选择。" }
+                yieldAll(file.events(first, last, zone, budget).asSequence().map { ExportEvent.from(id, it) })
+            }
         }
         CalendarExport.build(entries, Instant.now())
     }, done)

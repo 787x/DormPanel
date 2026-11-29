@@ -23,7 +23,9 @@ internal data class CloudCalendar(
     val privileges: CalendarPrivileges = CalendarPrivileges(),
 )
 
-internal data class OriginalCalendarIdentity(val uid: String, val recurrenceId: String?)
+internal data class OriginalCalendarIdentity(
+    val uid: String, val recurrenceId: String?, val exchangeUid: String? = null,
+)
 
 internal data class CloudEvent(
     val uid: String, val recurrence: String?, val title: String, val location: String, val description: String,

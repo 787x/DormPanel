@@ -96,6 +96,25 @@ class CalendarFileProjectionAndroidTest {
                     it.importedCalendars.window(today, today.plusDays(13), zone)
                         ?.events?.any { item -> item.event.originalIdentity?.uid == localId } == true
                 }
+                val initialFingerprint = copy.fingerprint
+                scenario.onActivity { activity ->
+                    val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                    val target = model.importedCalendars.sources.single { it.filename == "local-copy.ics" }
+                    model.importedCalendars.export(today, today, zone, setOf("local", target.id), model.schedule.state.events) { result ->
+                        val output = result.getOrThrow()
+                        assertEquals(1, output.count)
+                        val roundTrip = CalendarFile.read(output.bytes, zone)
+                        assertEquals(copy.events(today, today, zone).single().uid,
+                            roundTrip.events(today, today, zone).single().uid)
+                        copy = roundTrip
+                        model.importedCalendars.save(copy, target.filename, target) { assertTrue(it.getOrThrow()) }
+                    }
+                }
+                awaitModel(scenario, "Combined export was not re-imported") {
+                    it.importedCalendars.sources.any { entry ->
+                        entry.filename == "local-copy.ics" && entry.fingerprint != initialFingerprint
+                    }
+                }
                 assertVisible("本机日程验收")
                 assertVisible(title)
                 onView(withId(R.id.page_container)).perform(swipeLeft())

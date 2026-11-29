@@ -84,16 +84,31 @@ class ImportedCalendarAndroidTest {
         db.calendars().save(calendar(5, old = true), "expensive.ics", null, 1)
         db.calendars().save(calendar(1, old = false), "normal.ics", null, 2)
         val service = ImportedCalendars(db)
-        try {
+        fun awaitWindow(): ImportedWindow {
             val deadline = SystemClock.uptimeMillis() + 10_000
             var result: ImportedWindow? = null
             while (result == null && SystemClock.uptimeMillis() < deadline) {
                 instrumentation.runOnMainSync { result = service.window(date, date, zone) }
                 if (result == null) Thread.sleep(50)
             }
-            val projected = checkNotNull(result)
+            return checkNotNull(result)
+        }
+        try {
+            val projected = awaitWindow()
             assertEquals(listOf("expensive"), projected.unavailable)
             assertEquals(listOf("normal"), projected.events.map { it.source })
+            val hidden = java.util.concurrent.CountDownLatch(1)
+            instrumentation.runOnMainSync {
+                val source = service.sources.single { it.name == "expensive" }
+                service.configure(source, source.name, source.color, false) {
+                    it.getOrThrow()
+                    hidden.countDown()
+                }
+            }
+            assertTrue(hidden.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            val refreshed = awaitWindow()
+            assertTrue(refreshed.unavailable.isEmpty())
+            assertEquals(listOf("normal"), refreshed.events.map { it.source })
         } finally {
             instrumentation.runOnMainSync { service.close() }
         }
