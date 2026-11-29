@@ -68,17 +68,134 @@ class F1ScheduleTest {
         assertEquals(LocalDate.parse("2026-03-08"), original.race.copy(start = null).day(newYork))
     }
 
-    @Test fun validatedSnapshotsReplaceTimesAndRemoveCancelledRounds() {
-        val races = arrayOf(race("Chinese Grand Prix", sprint = true), race("Japanese Grand Prix", round = 2))
-        val before = F1Season(F1Feed.JOLPICA, NOW, parseJolpica(2026, season(2026, *races))!!)
-        var writes = 0
-        val next = refreshF1Season(2026, before,
-            F1Api { _, _ -> F1Payload(F1Feed.JOLPICA, season(2026, race("Chinese Grand Prix", "2026-11-30", sprint = true))) },
-            { NOW.plusSeconds(60) }) { _, _ -> writes++ }
-        assertEquals(1, writes)
-        assertEquals(listOf("chinese"), next.rounds.map { it.id })
-        assertEquals(LocalDate.parse("2026-11-30"), next.rounds.single().race.date)
+    @Test fun credibleRescheduleAndWeekendFormatChangeKeepRoundIdentity() {
+        val old = completeSeason()
+        val sprint = race("Round 1 Grand Prix", "2026-11-30", sprint = true).apply {
+            getJSONObject("FirstPractice").put("time", "12:00:00Z")
+        }
+        val changed = old.copyOf().apply { this[0] = sprint }
+        val before = snapshot(season(2026, *old))
+        val next = refreshF1Season(2026, before, F1Api { _, _ ->
+            F1Payload(F1Feed.JOLPICA, season(2026, *changed))
+        }, { NOW.plusSeconds(60) }) { _, _ -> }
+        val moved = next.rounds.single { it.id == "round-1" }
+        assertEquals(Instant.parse("2026-11-30T23:15:00Z"), moved.race.start)
+        assertEquals(setOf(F1SessionType.RACE, F1SessionType.FP1, F1SessionType.QUALIFYING,
+            F1SessionType.SPRINT, F1SessionType.SPRINT_QUALIFYING), moved.sessions.map { it.type }.toSet())
+        val selected = F1Settings(true, setOf(F1SessionType.RACE), mapOf(2026 to setOf("round-1")))
+        assertEquals(selected.events(before).single().id, selected.events(next).single().id)
         assertEquals(NOW.plusSeconds(60), next.updatedAt)
+    }
+
+    @Test fun consistentlyTruncatedOrDegradedSnapshotsCannotChangeTheSavedSeason() {
+        val old = completeSeason()
+        val originalBody = season(2026, *old)
+        val before = snapshot(originalBody)
+        val mostlyMissingSessions = completeSeason().apply {
+            drop(1).forEach { it.remove("Qualifying"); it.remove("FirstPractice") }
+        }
+        val mostlyMissingTimes = completeSeason().apply {
+            drop(1).forEach { it.remove("time"); it.getJSONObject("Qualifying").remove("time") }
+        }
+        val partlyMissingFormats = completeSeason().apply {
+            drop(1).forEach { it.remove("SecondPractice"); it.remove("ThirdPractice") }
+        }
+        val sameSizeDifferentRound = old.copyOf().apply { this[23] = race("Replacement Grand Prix", round = 24) }
+        for (replacement in listOf(old.take(12).toTypedArray(), mostlyMissingSessions,
+            mostlyMissingTimes, partlyMissingFormats, sameSizeDifferentRound)) {
+            assertRejected(before, F1Api { _, _ -> F1Payload(F1Feed.JOLPICA, season(2026, *replacement)) })
+        }
+        assertEquals(24, before.rounds.size)
+        assertEquals(NOW, before.updatedAt)
+        assertEquals(before, snapshot(originalBody))
+    }
+
+    @Test fun dateOnlyCacheUpgradesOnlyWhenDetailedFeedCoversKnownRounds() {
+        val dateOnly = F1Payload(F1Feed.CALENDAR_F1, ics())
+        val previous = F1Season(dateOnly.feed, NOW, dateOnly.parse(2026))
+        val rounds = completeSeason()
+        assertRejected(previous, F1Api { _, _ ->
+            F1Payload(F1Feed.JOLPICA, season(2026, *rounds.take(12).toTypedArray()))
+        })
+        val updated = refreshF1Season(2026, previous, F1Api { _, _ ->
+            F1Payload(F1Feed.JOLPICA, season(2026, *rounds))
+        }, { NOW.plusSeconds(60) }) { _, _ -> }
+        assertEquals(previous.rounds.map { it.id }.toSet(), updated.rounds.map { it.id }.toSet())
+        assertEquals(F1Feed.JOLPICA, updated.feed)
+        assertTrue(updated.rounds.all { it.race.start != null })
+    }
+
+    @Test fun absenceRequiresExplicitCancellationForTheSameRound() {
+        val all = completeSeason()
+        val before = snapshot(season(2026, *all))
+        val shortened = F1Payload(F1Feed.JOLPICA, season(2026, *all.dropLast(1).toTypedArray()))
+        MockWebServer().use { server ->
+            val api = F1HttpApi(OkHttpClient(), server.url("/ergast/f1").toString(),
+                server.url("/").toString().trimEnd('/'))
+            for (confirmation in listOf(ics(), ics(cancel = 23), ics(cancel = 24).replace("Round 1 of 24", "Round 2 of 24"))) {
+                server.enqueue(MockResponse().setBody(shortened.body))
+                server.enqueue(MockResponse().setBody(confirmation))
+                assertRejected(before, api)
+            }
+            server.enqueue(MockResponse().setBody(shortened.body))
+            server.enqueue(MockResponse().setBody(ics(cancel = 24)))
+            var writes = 0
+            val next = refreshF1Season(2026, before, api, { NOW.plusSeconds(60) }) { _, _ -> writes++ }
+            assertEquals(1, writes)
+            assertEquals(before.rounds.map { it.id }.toSet() - "round-24", next.rounds.map { it.id }.toSet())
+            assertEquals(NOW.plusSeconds(60), next.updatedAt)
+        }
+
+        val previousDates = F1Season(F1Feed.CALENDAR_F1, NOW, F1Payload(F1Feed.CALENDAR_F1, ics()).parse(2026))
+        val nextDates = refreshF1Season(2026, previousDates,
+            F1Api { _, _ -> F1Payload(F1Feed.CALENDAR_F1, ics(cancel = 24)) }, { NOW }) { _, _ -> }
+        assertEquals(23, nextDates.rounds.size)
+        assertFalse(nextDates.rounds.any { it.id == "round-24" })
+    }
+
+    @Test fun timedCalendarRecognizesPublishedCancellationStatus() {
+        val timed = ics(cancel = 24)
+            .replace("DTSTART;VALUE=DATE:20260306", "DTSTART:20260306T140000Z")
+            .replace("DTEND;VALUE=DATE:20260309", "DTEND:20260306T160000Z")
+            .replace(Regex("DESCRIPTION:Round .*"), "DESCRIPTION:Race weekend")
+            .replace("Round 24 GP", "Round 24 GP (CANCELLED)")
+        assertEquals(setOf("round-24"), parseCalendarF1Cancellations(2026, timed))
+        assertTrue(parseCalendarF1Cancellations(2026, timed.replace("STATUS:CANCELLED", "STATUS:CONFIRMED")).isEmpty())
+    }
+
+    private fun assertRejected(previous: F1Season, api: F1Api) {
+        var writes = 0
+        assertTrue(runCatching { refreshF1Season(2026, previous, api, { NOW.plusSeconds(60) }) { _, _ -> writes++ } }.isFailure)
+        assertEquals(0, writes)
+    }
+
+    private fun snapshot(body: String) = F1Season(F1Feed.JOLPICA, NOW, parseJolpica(2026, body)!!)
+
+    private fun completeSeason(): Array<JSONObject> = Array(24) { index ->
+        val date = LocalDate.of(2026, 3, 8).plusWeeks(index.toLong()).toString()
+        race("Round ${index + 1} Grand Prix", date, index + 1).apply {
+            listOf("Qualifying", "FirstPractice", "SecondPractice", "ThirdPractice").forEach { field ->
+                put(field, JSONObject().put("date", date).put("time", "12:00:00Z"))
+            }
+        }
+    }
+
+    private fun ics(cancel: Int? = null) = buildString {
+        appendLine("BEGIN:VCALENDAR")
+        appendLine("VERSION:2.0")
+        appendLine("PRODID:-//CalendarF1.com//F1 Calendar 2026//EN")
+        for (round in 1..24) {
+            appendLine("BEGIN:VEVENT")
+            appendLine("UID:round-$round")
+            appendLine("DTSTART;VALUE=DATE:20260306")
+            appendLine("DTEND;VALUE=DATE:20260309")
+            appendLine("SUMMARY:F1 2026: Round $round GP")
+            appendLine("DESCRIPTION:Round $round of 24 in the 2026 F1 season.")
+            appendLine("LOCATION:Circuit\\, City")
+            appendLine("STATUS:${if (cancel == round) "CANCELLED" else "CONFIRMED"}")
+            appendLine("END:VEVENT")
+        }
+        appendLine("END:VCALENDAR")
     }
 
     @Test fun errorsAndPartialResponsesLeaveLastValidSnapshotOnDisk() {

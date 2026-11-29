@@ -3,8 +3,13 @@ package com.dormpanel.app.f1
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketException
+import java.net.UnknownHostException
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -15,9 +20,9 @@ import java.util.concurrent.Executors
 class F1CalendarService internal constructor(
     context: Context,
     private val api: F1Api = F1HttpApi(),
+    private val network: F1Network = AndroidF1Network(context.getSystemService(ConnectivityManager::class.java)),
 ) {
     private val storage = F1Storage(context.applicationContext)
-    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val seasons = mutableMapOf<Int, F1Season>()
@@ -30,14 +35,12 @@ class F1CalendarService internal constructor(
     private var visibleSeason: Int? = null
     private var started = false
     @Volatile private var closed = false
-    private var observingNetwork = false
+    @Volatile private var requestScope: Any? = null
+    private var stopObservingNetwork: (() -> Unit)? = null
+    private var networkState = F1NetworkState.OFFLINE
+    private var recovery = 0L
     private var projection = emptyList<F1Event>()
     private val wakeup = Runnable { refreshDue() }
-    private val network = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            main.post { refreshDue() }
-        }
-    }
 
     internal var settings = storage.settings()
         private set
@@ -66,6 +69,7 @@ class F1CalendarService internal constructor(
 
     internal fun stop() {
         started = false
+        requestScope = null
         main.removeCallbacks(wakeup)
         observeNetwork(false)
     }
@@ -83,8 +87,21 @@ class F1CalendarService internal constructor(
         val enabledChanged = this.settings.enabled != settings.enabled
         storage.save(settings)
         this.settings = settings
+        if (!settings.enabled) requestScope = null
         publish()
         if (enabledChanged) refreshDue()
+    }
+
+    internal fun setRoundSelection(year: Int, ids: Set<String>?): Boolean {
+        if (seasons[year]?.rounds.isNullOrEmpty()) return false
+        val selections = settings.selections
+        update(settings.copy(selections = if (ids == null) selections - year else selections + (year to ids)))
+        return true
+    }
+
+    internal fun selectAllRounds(year: Int): Boolean {
+        val rounds = seasons[year]?.rounds ?: return false
+        return setRoundSelection(year, rounds.mapTo(mutableSetOf()) { it.id })
     }
 
     internal fun showSeason(year: Int?) {
@@ -101,6 +118,10 @@ class F1CalendarService internal constructor(
         val active = started && settings.enabled && !closed
         observeNetwork(active)
         if (!active) return
+        if (requestScope == null) requestScope = Any()
+        val state = network.state()
+        if (state > networkState) recovery++
+        networkState = state
         val year = currentYear
         val wanted = setOf(year, year + 1) + listOfNotNull(visibleSeason)
         (wanted + (year - 1)).forEach { load(it) }
@@ -124,18 +145,20 @@ class F1CalendarService internal constructor(
     }
 
     private fun request(year: Int, force: Boolean) {
+        val scope = requestScope ?: return
         if (year in checking) return
         val now = Instant.now()
         val failure = attempts[year]
-        // Manual refresh can bypass ordinary retry delays, but not a server throttle.
-        if (failure != null && now < failure.retryAt && (!force || failure.throttled)) return
+        val recovered = failure?.recoverAfter?.let { recovery > it && networkState != F1NetworkState.OFFLINE } == true
+        if (failure != null && now < failure.retryAt && (failure.throttled || (!force && !recovered))) return
         val previous = seasons[year]
-        if (!force && previous != null && isFresh(previous, now)) return
+        if (!force && !recovered && previous != null && isFresh(previous, now)) return
+        val startedAtRecovery = recovery
         checking.add(year)
         notifyStatus()
         worker.execute {
-            if (closed) return@execute
-            val result = runCatching {
+            val result = if (requestScope !== scope) null else runCatching {
+                if (network.state() == F1NetworkState.OFFLINE) throw F1Offline()
                 refreshF1Season(year, previous, api, Instant::now) { payload, timestamp ->
                     if (!closed) storage.write(year, payload, timestamp)
                 }
@@ -143,16 +166,23 @@ class F1CalendarService internal constructor(
             main.post {
                 if (closed) return@post
                 checking.remove(year)
-                result.onSuccess {
+                result?.onSuccess {
                     seasons[year] = it
                     attempts.remove(year)
-                }.onFailure {
+                }?.onFailure {
                     val count = (attempts[year]?.count ?: 0) + 1
                     val error = it as? Exception ?: throw it
-                    val throttled = error is F1HttpException && error.status in setOf(429, 503)
-                    attempts[year] = Failure(
-                        count, Instant.now().plus(f1RetryDelay(count, error)), throttled, error is F1SeasonUnavailable,
-                    )
+                    val throttled = error is F1HttpException && error.holdRetry
+                    // Only one immediate recovery in a retry window, even if the link keeps flapping.
+                    val recoverAfter = when (error) {
+                        is F1Offline -> startedAtRecovery - 1
+                        is SocketException, is UnknownHostException, is InterruptedIOException ->
+                            startedAtRecovery.takeUnless { recovered }
+                        else -> null
+                    }
+                    val retryAt = runCatching { Instant.now().plus(f1RetryDelay(count, error)) }
+                        .getOrDefault(Instant.MAX)
+                    attempts[year] = Failure(count, retryAt, throttled, error is F1SeasonUnavailable, recoverAfter)
                 }
                 publish()
                 refreshDue()
@@ -173,12 +203,11 @@ class F1CalendarService internal constructor(
     }
 
     private fun observeNetwork(active: Boolean) {
-        if (active == observingNetwork) return
-        if (active) {
-            observingNetwork = runCatching { connectivity.registerDefaultNetworkCallback(network) }.isSuccess
-        } else {
-            connectivity.unregisterNetworkCallback(network)
-            observingNetwork = false
+        if (active && stopObservingNetwork == null) {
+            stopObservingNetwork = network.observe { main.post { refreshDue() } }
+        } else if (!active) {
+            stopObservingNetwork?.invoke()
+            stopObservingNetwork = null
         }
     }
 
@@ -198,5 +227,40 @@ class F1CalendarService internal constructor(
 
     private data class Failure(
         val count: Int, val retryAt: Instant, val throttled: Boolean, val unavailable: Boolean,
+        val recoverAfter: Long?,
     )
+}
+
+
+private class F1Offline : IOException("No default internet network")
+
+internal enum class F1NetworkState { OFFLINE, CONNECTED, VALIDATED }
+
+internal interface F1Network {
+    fun state(): F1NetworkState
+    fun observe(onChange: () -> Unit): (() -> Unit)?
+}
+
+private class AndroidF1Network(private val connectivity: ConnectivityManager) : F1Network {
+    override fun state(): F1NetworkState {
+        val caps = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+        return when {
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true -> F1NetworkState.OFFLINE
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> F1NetworkState.VALIDATED
+            else -> F1NetworkState.CONNECTED
+        }
+    }
+
+    override fun observe(onChange: () -> Unit): (() -> Unit)? {
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = onChange()
+            override fun onLost(network: Network) = onChange()
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = onChange()
+        }
+        return runCatching {
+            connectivity.registerDefaultNetworkCallback(callback)
+            val unregister: () -> Unit = { connectivity.unregisterNetworkCallback(callback) }
+            unregister
+        }.getOrNull()
+    }
 }

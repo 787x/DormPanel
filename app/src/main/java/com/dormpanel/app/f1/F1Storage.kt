@@ -77,8 +77,8 @@ internal val f1RefreshInterval: Duration = Duration.ofHours(24)
 internal fun f1RetryDelay(failures: Int, error: Exception): Duration {
     if (error is F1SeasonUnavailable) return f1RefreshInterval
     val delay = Duration.ofMinutes(15L shl (failures - 1).coerceIn(0, 7)).coerceAtMost(f1RefreshInterval)
-    if (error !is F1HttpException || error.status !in setOf(429, 503)) return delay
-    return maxOf(delay, error.retryAfter?.coerceAtMost(Duration.ofDays(7)) ?: Duration.ZERO)
+    if (error !is F1HttpException || !error.holdRetry) return delay
+    return maxOf(delay, error.retryAfter ?: Duration.ZERO)
 }
 
 internal fun refreshF1Season(
@@ -92,13 +92,44 @@ internal fun refreshF1Season(
     check(previous?.feed != F1Feed.JOLPICA || payload.feed == F1Feed.JOLPICA)
     val rounds = payload.parse(year)
     if (previous != null) {
-        // A drastically reduced season or a season-wide loss of timing fields suggests a partial feed.
-        require(rounds.size * 2 >= previous.rounds.size)
-        val oldSessions = previous.rounds.sumOf { it.sessions.size - 1 }
-        require(oldSessions < previous.rounds.size || rounds.any { it.sessions.size > 1 })
-        require(previous.rounds.none { it.race.start != null } || rounds.any { it.race.start != null })
+        val incoming = rounds.associateBy { it.id }
+        val missing = previous.rounds.filter { it.id !in incoming }.mapTo(mutableSetOf()) { it.id }
+        previous.rounds.forEach { old -> incoming[old.id]?.let { validateSessions(old, it) } }
+        if (missing.isNotEmpty()) {
+            // A valid response count only describes the response. Removal needs explicit cancellation.
+            val cancelled = when (payload.feed) {
+                F1Feed.CALENDAR_F1 -> parseCalendarF1(year, payload.body).cancelled
+                F1Feed.JOLPICA -> api.confirmedCancellations(year)
+            }
+            require(cancelled.containsAll(missing)) { "Missing rounds without cancellation confirmation" }
+        }
     }
     val updatedAt = now()
     save(payload, updatedAt)
     return F1Season(payload.feed, updatedAt, rounds)
+}
+
+
+private val extraPractice = setOf(F1SessionType.FP2, F1SessionType.FP3)
+private val sprintSessions = setOf(F1SessionType.SPRINT, F1SessionType.SPRINT_QUALIFYING)
+
+private fun validateSessions(previous: F1GrandPrix, next: F1GrandPrix) {
+    val old = previous.sessions.associateBy { it.type }
+    val upcoming = next.sessions.associateBy { it.type }
+    val removed = old.keys - upcoming.keys
+    if (removed.isNotEmpty()) {
+        // A complete replacement pair identifies a standard/sprint format change.
+        val validFormatChange = listOf(extraPractice to sprintSessions, sprintSessions to extraPractice)
+            .any { (oldFormat, newFormat) ->
+                removed.all { it in oldFormat } && old.keys.none { it in newFormat } &&
+                    upcoming.keys.none { it in oldFormat } && newFormat.all { upcoming[it]?.start != null }
+            }
+        require(validFormatChange) { "Missing published sessions for ${previous.id}" }
+    }
+    old.forEach { (type, session) ->
+        val replacement = upcoming[type]
+        require(replacement == null || session.start == null || replacement.start != null) {
+            "Missing published start time for ${previous.id}/$type"
+        }
+    }
 }

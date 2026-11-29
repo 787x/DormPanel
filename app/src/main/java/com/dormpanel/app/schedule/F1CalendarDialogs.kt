@@ -92,13 +92,9 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         modes.addView(custom)
         options.addView(modes)
         val stations = context.scheduleColumn()
-        fun select(ids: Set<String>?) {
-            val value = service.settings
-            service.update(value.copy(selections = if (ids == null) value.selections - year else value.selections + (year to ids)))
-        }
         val buttons = LinearLayout(context).apply {
-            addView(context.scheduleButton("全选") { select(service.season(year)?.rounds.orEmpty().map { it.id }.toSet()) })
-            addView(context.scheduleButton("清空") { select(emptySet()) })
+            addView(context.scheduleButton("全选") { service.selectAllRounds(year) })
+            addView(context.scheduleButton("清空") { service.setRoundSelection(year, emptySet()) })
         }
         options.addView(buttons)
         options.addView(stations)
@@ -109,15 +105,16 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         val update: () -> Unit = {
             val snapshot = service.season(year)
             val rounds = snapshot?.rounds.orEmpty()
+            val canSelect = rounds.isNotEmpty()
             val picked = service.settings.selections[year]
             val loading = service.loading(year)
             options.isVisible = service.settings.enabled
             refresh.isEnabled = service.refreshAllowed(year)
             status.text = when {
-                snapshot == null && loading -> "正在获取赛程…"
-                snapshot == null && service.unavailable(year) -> "数据源暂未提供该赛季赛程"
-                snapshot == null && service.failed(year) -> "暂时无法获取该赛季赛程，请稍后重试"
-                snapshot == null -> "暂无赛季赛程"
+                snapshot == null && loading -> "正在获取赛程，暂不可选择分站"
+                snapshot == null && service.unavailable(year) -> "数据源暂未公布该赛季赛程，暂不可选择分站"
+                snapshot == null && service.failed(year) -> "赛程获取失败，暂不可选择分站"
+                snapshot == null -> "赛程尚未加载，暂不可选择分站"
                 else -> buildString {
                     append(if (service.stale(year)) "缓存可能过期 · " else "更新于 ")
                     append(scheduleDate(snapshot.updatedAt.atZone(zone).toLocalDate()))
@@ -129,7 +126,9 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
             }
             updating = true
             modes.check(if (picked == null) all.id else custom.id)
-            buttons.isVisible = picked != null
+            all.isEnabled = canSelect
+            custom.isEnabled = canSelect
+            buttons.isVisible = canSelect && picked != null
             if (drawnYear != year || drawnRounds != rounds) {
                 drawnYear = year
                 drawnRounds = rounds
@@ -138,8 +137,8 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
                 rounds.sortedBy { it.race.day(zone) }.forEach { gp ->
                     val row = checkBox("${scheduleDate(gp.race.day(zone))}  ${gp.label}${if (gp.provisional) "（暂定）" else ""}", false) { checked ->
                         if (!updating) {
-                            val ids = service.settings.selections[year].orEmpty()
-                            select(if (checked) ids + gp.id else ids - gp.id)
+                            val ids = service.settings.selections[gp.season].orEmpty()
+                            service.setRoundSelection(gp.season, if (checked) ids + gp.id else ids - gp.id)
                         }
                     }
                     checks += gp.id to row
@@ -154,7 +153,10 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
             updating = false
         }
         modes.setOnCheckedChangeListener { _, chosen ->
-            if (!updating) select(if (chosen == all.id) null else service.season(year)?.rounds.orEmpty().map { it.id }.toSet())
+            if (!updating) {
+                val saved = if (chosen == all.id) service.setRoundSelection(year, null) else service.selectAllRounds(year)
+                if (!saved) update()
+            }
         }
         season.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
