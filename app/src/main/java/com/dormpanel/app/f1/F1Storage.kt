@@ -16,8 +16,13 @@ internal class F1Storage(context: Context) {
         decodeF1Settings(prefs.getString("settings", null) ?: "{}")
     }.getOrDefault(F1Settings())
 
-    fun save(settings: F1Settings) {
-        prefs.edit().putString("settings", encodeF1Settings(settings)).apply()
+    fun save(settings: F1Settings): Boolean {
+        val previous = prefs.getString("settings", null)
+        if (!prefs.edit().putString("settings", encodeF1Settings(settings)).commit()) {
+            prefs.edit().putString("settings", previous).apply()
+            return false
+        }
+        return true
     }
 
     private fun file(year: Int) = AtomicFile(File(directory, "$year.json"))

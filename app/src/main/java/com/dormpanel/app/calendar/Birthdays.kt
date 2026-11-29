@@ -82,7 +82,7 @@ internal class BirthdayStore(context: Context) {
         return loaded
     }
 
-    fun save(record: Birthday): Boolean = prefs.edit().putString(record.id, JSONObject().apply {
+    fun save(record: Birthday): Boolean = write(record.id, JSONObject().apply {
         put("name", record.name)
         put("calendar", record.calendar.name)
         put("month", record.month)
@@ -90,9 +90,19 @@ internal class BirthdayStore(context: Context) {
         put("leapMonth", record.leapMonth)
         put("birthYear", record.birthYear)
         put("notes", record.notes)
-    }.toString()).commit()
+    }.toString())
 
-    fun delete(id: String): Boolean = prefs.edit().remove(id).commit()
+    fun contains(id: String) = prefs.contains(id)
+    fun delete(id: String): Boolean = write(id, null)
+
+    private fun write(id: String, raw: String?): Boolean {
+        // Only the target record is touched, including when restoring after a storage error.
+        val previous = prefs.all[id] as? String
+        if (previous == null && prefs.contains(id)) return false
+        if (prefs.edit().putString(id, raw).commit()) return true
+        prefs.edit().putString(id, previous).apply()
+        return false
+    }
     fun listen(listener: SharedPreferences.OnSharedPreferenceChangeListener) = prefs.registerOnSharedPreferenceChangeListener(listener)
     fun unlisten(listener: SharedPreferences.OnSharedPreferenceChangeListener) = prefs.unregisterOnSharedPreferenceChangeListener(listener)
 }
@@ -149,6 +159,22 @@ internal class CalendarDisplaySettings(context: Context) {
         LUNAR("chineseLunar", "农历日期与传统节日"),
         BIRTHDAYS("birthdays", "生日"),
     }
+    data class Display(val week: Boolean, val courses: Boolean, val options: Set<Option>)
+
+    val week get() = prefs.getBoolean("week", false)
+    val courses get() = prefs.getBoolean("courses", false)
+    fun setWeek(value: Boolean) = prefs.edit().putBoolean("week", value).apply()
+    fun setCourses(value: Boolean) = prefs.edit().putBoolean("courses", value).apply()
+    fun display() = Display(week, courses, Option.entries.filterTo(mutableSetOf(), ::shows))
+    fun save(display: Display): Boolean {
+        val previous = display()
+        fun write(value: Display) = prefs.edit().putBoolean("week", value.week).putBoolean("courses", value.courses)
+            .also { editor -> Option.entries.forEach { editor.putBoolean(it.key, it in value.options) } }
+        if (write(display).commit()) return true
+        write(previous).apply()
+        return false
+    }
+
     fun shows(option: Option) = prefs.getBoolean(option.key, true)
     fun set(option: Option, show: Boolean) = prefs.edit().putBoolean(option.key, show).commit()
     fun listen(listener: SharedPreferences.OnSharedPreferenceChangeListener) = prefs.registerOnSharedPreferenceChangeListener(listener)

@@ -77,6 +77,87 @@ class TemporarySettingsEntryServerTest {
         }
     }
 
+    @Test fun onlyBirthdayNotesAcceptMultilineControls() {
+        val prefix = "_action=calendar_submit&kind=birthday_save&"
+        TemporarySettingsEntryServer.start("127.0.0.1", { _, _ -> "" },
+            { values -> SettingsEntryReply(200, values.getValue("birthday_notes")) },
+            { fail("Calendar operation should keep the capability") }).use { server ->
+            post(server.url, prefix + "birthday_notes=one%0D%0Atwo%09three").use {
+                assertEquals(200, it.code)
+                assertEquals("one\r\ntwo\tthree", it.body!!.string())
+            }
+            for (body in listOf(prefix + "birthday_name=one%0Atwo", prefix + "birthday_notes=one%00two",
+                "_action=submit&birthday_notes=one%0Atwo")) {
+                post(server.url, body).use { assertEquals(400, it.code) }
+            }
+        }
+    }
+
+    @Test fun acceptedOperationRetainsItsResultAcrossReplaysAndLaterOperations() {
+        val slot = PortalOperationSlot()
+        val first = checkNotNull(slot.accept("first", "create", "0") { "birthday id" }).revision
+        assertNull(slot.accept("first", "create", "0") { error("Replay prepared another birthday") })
+        assertThrows(SettingsEntryError::class.java) { slot.accept("first", "edited", "0") {} }
+        assertThrows(SettingsEntryError::class.java) { slot.accept("other", "create", "1") {} }
+        assertTrue(slot.run(first))
+        assertTrue(slot.finish(first, "running", "success", "已保存"))
+        val second = checkNotNull(slot.accept("other", "create", "1") { "different id" }).revision
+        assertTrue(slot.finish(second, "pending", "cancelled", "取消"))
+        assertEquals("success", slot.resolve("first")?.state)
+        assertEquals("cancelled", slot.resolve("other")?.state)
+        assertNull(slot.accept("first", "create", "0") { error("Completed request ran again") })
+        val third = checkNotNull(slot.accept("third", "create", "2") {}).revision
+        assertTrue(slot.run(third))
+        assertFalse(slot.finish(first, "running", "failed", "旧回调"))
+        assertTrue(slot.finish(third, "running", "failed", "存储失败"))
+        assertEquals("存储失败", slot.resolve("third")?.message)
+        val fourth = checkNotNull(slot.accept("fourth", "create", "3") {}).revision
+        slot.close()
+        assertFalse(slot.run(fourth))
+        assertEquals("cancelled", slot.resolve("fourth")?.state)
+        assertThrows(SettingsEntryError::class.java) { slot.accept("new", "create", "4") {} }
+    }
+
+    @Test fun resolvingUnacceptedRequestFencesDelayedDelivery() {
+        val slot = PortalOperationSlot()
+        assertNull(slot.resolve("delayed"))
+        assertThrows(SettingsEntryError::class.java) {
+            slot.accept("delayed", "create", "0") { error("Delayed request reached preparation") }
+        }
+        assertNotNull(slot.accept("retry", "create", "0") { "new attempt" })
+    }
+
+    @Test fun queuedMainTaskCannotRunAfterTimeout() {
+        val calls = AtomicInteger()
+        val task = CalendarMainTask { calls.incrementAndGet() }
+        assertEquals(CalendarMainTask.Result.NotStarted, task.await(0, TimeUnit.MILLISECONDS))
+        task.run()
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun runningMainTaskRemainsUncertainUntilItsReceiptExists() {
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val slot = PortalOperationSlot()
+        val task = CalendarMainTask {
+            entered.countDown()
+            check(finish.await(3, TimeUnit.SECONDS))
+            slot.accept("request", "create", "0") { "prepared" }
+        }
+        val worker = Thread(task).apply { start() }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertEquals(CalendarMainTask.Result.InProgress, task.await(0, TimeUnit.MILLISECONDS))
+            assertFalse(task.preventStart())
+        } finally {
+            finish.countDown()
+            worker.join(3000)
+        }
+        assertTrue(task.await(1, TimeUnit.SECONDS) is CalendarMainTask.Result.Done)
+        assertEquals("pending", slot.resolve("request")?.state)
+        assertNull(slot.accept("request", "create", "0") { error("Request already accepted") })
+    }
+
     @Test fun concurrentSubmissionIsRejectedAndExpiryClosesActiveSockets() {
         val entered = CountDownLatch(1)
         val expired = CountDownLatch(1)

@@ -14,12 +14,16 @@ import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.ViewActions.replaceText
 import androidx.test.espresso.action.ViewActions.swipeDown
+import androidx.test.espresso.action.ViewActions.swipeLeft
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.ha.*
 import com.dormpanel.app.lan.SettingsPortal
+import com.dormpanel.app.schedule.PreferencesScheduleModeStore
+import com.dormpanel.app.schedule.ScheduleMode
+import com.dormpanel.app.schedule.scheduleText
 import com.dormpanel.app.schedule.WebDavBinding
 import com.dormpanel.app.schedule.WebDavMode
 import com.dormpanel.app.weather.*
@@ -57,7 +61,7 @@ class SettingsPhoneEntryAndroidTest {
         return result.get()
     }
 
-    private fun request(url: String, body: String? = null): String {
+    private fun request(url: String, body: String? = null, discardReply: Boolean = false): String {
         val uri = URI(url)
         val path = uri.rawPath
         return Socket(uri.host, uri.port).use { socket ->
@@ -67,7 +71,7 @@ class SettingsPhoneEntryAndroidTest {
                 "POST $path HTTP/1.1\r\nHost: ${uri.host}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
             socket.getOutputStream().write(header.toByteArray(Charsets.US_ASCII))
             if (bytes != null) socket.getOutputStream().write(bytes)
-            socket.getInputStream().readBytes().toString(Charsets.UTF_8)
+            if (discardReply) "" else socket.getInputStream().readBytes().toString(Charsets.UTF_8)
         }
     }
 
@@ -405,6 +409,215 @@ class SettingsPhoneEntryAndroidTest {
             listOf("weather_service", "weather_budget", "weather_places", "weather_refresh")
                 .forEach { context.deleteSharedPreferences("$namespace-$it") }
             server.close()
+        }
+    }
+
+    @Test fun calendarPageEntryAppliesDisplayToTheOpenViewAndReopenedActivity() {
+        val display = com.dormpanel.app.calendar.CalendarDisplaySettings(context)
+        val modes = PreferencesScheduleModeStore(context)
+        val oldDisplay = display.display()
+        val oldMode = modes.read()
+        val phase = InstrumentationRegistry.getArguments().getString("calendarPortalPhase")
+        if (phase != null) check(context.packageName.endsWith(".pr110calendar"))
+        val expected = com.dormpanel.app.calendar.CalendarDisplaySettings.Display(true, true, emptySet())
+        val week = context.scheduleText("周视图", "Week view")
+        val courses = context.scheduleText("叠加课表", "Show classes")
+        var passed = false
+        try {
+            modes.write(ScheduleMode.CALENDAR)
+            if (phase != "verify") assertTrue(display.save(oldDisplay.copy(week = false, courses = false)))
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                fun openCalendar() = onView(withId(R.id.page_container)).perform(swipeLeft())
+                fun assertDisplay() {
+                    assertEquals(expected, display.display())
+                    onView(withText(week)).check(matches(isSelected()))
+                    onView(withText(courses)).check(matches(isChecked()))
+                    onView(withText("扫码管理日历")).check(matches(isDisplayed()))
+                }
+                openCalendar()
+                if (phase != "verify") {
+                    onView(withText("扫码管理日历")).perform(click())
+                    val url = qrUrl()
+                    assertTrue(request(url).contains("\"initialTab\":\"calendar\""))
+                    val response = request(url, "_action=calendar_state").substringAfter("\r\n\r\n")
+                    val version = org.json.JSONObject(response).getJSONObject("calendar").getJSONObject("display").getString("version")
+                    assertTrue(request(url, "_action=calendar_submit&_revision=0&_operation=${"1".repeat(32)}&kind=display&version=$version" +
+                        "&week=true&courses=true&chinaHolidays=false&chineseLunar=false&birthdays=false").startsWith("HTTP/1.1 200"))
+                    onView(withText("确认")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+                    onView(withText("关闭扫码会话")).perform(click())
+                }
+                assertDisplay()
+                if (phase == null) {
+                    scenario.recreate()
+                    if (runCatching { assertDisplay() }.isFailure) openCalendar()
+                    assertDisplay()
+                }
+            }
+            passed = true
+        } finally {
+            if (phase != "seed" || !passed) {
+                display.save(if (phase == "verify") oldDisplay.copy(week = false, courses = false,
+                    options = com.dormpanel.app.calendar.CalendarDisplaySettings.Option.entries.toSet()) else oldDisplay)
+            }
+            modes.write(oldMode)
+        }
+    }
+
+    @Test fun calendarPortalReviewsSequentialEditsAndPreservesDamagedRecords() {
+        val prefs = context.getSharedPreferences("x08e_birthdays_v1", Context.MODE_PRIVATE)
+        val displayPrefs = context.getSharedPreferences("x08e_calendar_display", Context.MODE_PRIVATE)
+        val previous = com.dormpanel.app.calendar.CalendarDisplaySettings(context).display()
+        val damaged = java.util.UUID.randomUUID().toString()
+        assertTrue(prefs.edit().putString(damaged, "{broken").commit())
+        val created = mutableSetOf<String>()
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var portal: SettingsPortal
+                scenario.onActivity {
+                    val model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    portal = SettingsPortal(it, model.dataSource, model.webDav.settings, model.webDav,
+                        localAddress = { "127.0.0.1" })
+                    portal.showCalendar(java.time.LocalDate.of(2020, 5, 23))
+                }
+                val url = qrUrl()
+                assertTrue(request(url).contains("\"initialTab\":\"calendar\""))
+                fun form(pairs: Array<out Pair<String, Any>>) =
+                    pairs.joinToString("&") { (key, value) -> "$key=${encoded(value.toString())}" }
+                fun send(pairs: Array<out Pair<String, Any>>) =
+                    org.json.JSONObject(request(url, form(pairs)).substringAfter("\r\n\r\n"))
+                fun post(vararg pairs: Pair<String, Any>) = send(pairs)
+                fun read() = post("_action" to "calendar_state")
+                fun org.json.JSONObject.data() = getJSONObject("calendar")
+                fun org.json.JSONObject.op() = getJSONObject("calendarOperation")
+                fun org.json.JSONObject.receipt() = getJSONObject("calendarReceipt")
+                fun operationId() = java.util.UUID.randomUUID().toString().replace("-", "")
+                fun submission(id: String, kind: String, version: String, vararg fields: Pair<String, Any>) =
+                    arrayOf("_action" to "calendar_submit", "_operation" to id, "_revision" to read().op().getInt("revision"),
+                        "kind" to kind, "version" to version, *fields)
+                fun submit(kind: String, version: String, vararg fields: Pair<String, Any>) =
+                    send(submission(operationId(), kind, version, *fields))
+                fun receipt(id: String) = post("_action" to "calendar_status", "_operation" to id).receipt()
+                fun clickReview(text: String) =
+                    onView(withText(text)).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+                val state = read().data()
+                assertTrue(state.getJSONObject("lunar").getBoolean("leap"))
+                assertTrue(state.getString("warning").contains("无法读取"))
+                val display = state.getJSONObject("display")
+                val displayFields = arrayOf("week" to !previous.week, "courses" to !previous.courses,
+                    "chinaHolidays" to false, "chineseLunar" to false, "birthdays" to false)
+                assertEquals("pending", submit("display", display.getString("version"), *displayFields).op().getString("state"))
+                assertEquals(display.getBoolean("week"), displayPrefs.getBoolean("week", false))
+                assertTrue(post("_action" to "submit", "_revision" to 0).getString("message").contains("日历请求"))
+                clickReview("取消")
+                val cancelled = read()
+                assertEquals("cancelled", cancelled.op().getString("state"))
+                assertTrue(post("_action" to "calendar_submit", "_operation" to operationId(), "_revision" to 0, "kind" to "display",
+                    "version" to display.getString("version"), *displayFields).getString("message").contains("已变化"))
+                submit("display", display.getString("version"), *displayFields)
+                clickReview("确认")
+                val saved = read()
+                assertEquals("success", saved.op().getString("state"))
+                for ((key, value) in displayFields) assertEquals(value, saved.data().getJSONObject("display").getBoolean(key))
+                val name = "扫码验收 <生日>"
+                val notes = "第一行\n第二行\t带制表"
+                fun birthday(id: String, year: Int, lunar: Boolean, memo: String) = arrayOf(
+                    "birthday_id" to id, "birthday_name" to name, "birthday_calendar" to if (lunar) "LUNAR" else "GREGORIAN",
+                    "birthday_month" to if (lunar) 4 else 2, "birthday_day" to if (lunar) 1 else 29,
+                    "birthday_year" to year, "birthday_leap" to lunar, "birthday_notes" to memo)
+                assertEquals("birthday_year", submit("birthday_save", "", *birthday("", 2021, true, notes)).getString("field"))
+                val fields = birthday("", 2020, true, notes)
+                val missing = operationId()
+                val undelivered = submission(missing, "birthday_save", "", *fields)
+                assertEquals("missing", receipt(missing).getString("state"))
+                assertTrue(send(undelivered).getString("message").contains("已结束"))
+
+                val cancelledId = operationId()
+                val cancelledBirth = submission(cancelledId, "birthday_save", "", *fields)
+                assertEquals("pending", send(cancelledBirth).receipt().getString("state"))
+                clickReview("取消")
+                assertEquals("cancelled", send(cancelledBirth).receipt().getString("state"))
+
+                val acceptedId = operationId()
+                val lostReply = submission(acceptedId, "birthday_save", "", *fields)
+                request(url, form(lostReply), discardReply = true)
+                val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+                var pendingBirth = false
+                while (!pendingBirth && android.os.SystemClock.elapsedRealtime() < deadline) {
+                    val op = runCatching { post("_action" to "status").op() }.getOrNull()
+                    pendingBirth = op?.optString("id") == acceptedId && op.optString("state") == "pending"
+                    if (!pendingBirth) android.os.SystemClock.sleep(25)
+                }
+                assertTrue("The device must stage the request even after the response is discarded", pendingBirth)
+                clickReview("确认")
+                assertEquals("success", receipt(acceptedId).getString("state"))
+                assertEquals("success", send(lostReply).receipt().getString("state"))
+                fun records(): List<org.json.JSONObject> {
+                    val rows = read().data().getJSONArray("birthdays")
+                    return (0 until rows.length()).map(rows::getJSONObject).filter { it.getString("name") == name }
+                }
+                fun record() = records().single()
+                val added = record()
+                val id = added.getString("id")
+                created += id
+
+                val independent = operationId()
+                send(submission(independent, "birthday_save", "", *fields))
+                clickReview("确认")
+                assertEquals("success", receipt(independent).getString("state"))
+                val second = records().single { it.getString("id") != id }
+                val secondId = second.getString("id")
+                created += secondId
+                assertEquals(2, records().size)
+                assertEquals("success", receipt(acceptedId).getString("state"))
+                submit("birthday_delete", second.getString("version"), "birthday_id" to secondId)
+                clickReview("确认")
+                assertEquals(id, record().getString("id"))
+
+                val failed = operationId()
+                val update = submission(failed, "birthday_save", added.getString("version"),
+                    *birthday(id, 2000, false, notes + "\n追加"))
+                send(update)
+                scenario.onActivity {
+                    val store = com.dormpanel.app.calendar.BirthdayStore(it)
+                    val old = store.load().records.single { row -> row.id == id }
+                    assertTrue(store.save(old.copy(name = "设备端修改")))
+                }
+                clickReview("确认")
+                assertEquals("failed", receipt(failed).getString("state"))
+                assertEquals("failed", send(update).receipt().getString("state"))
+                scenario.onActivity {
+                    val store = com.dormpanel.app.calendar.BirthdayStore(it)
+                    val old = store.load().records.single { row -> row.id == id }
+                    assertEquals("设备端修改", old.name)
+                    assertTrue(store.save(old.copy(name = name)))
+                }
+                assertEquals(notes, added.getString("notes"))
+                assertTrue(added.getBoolean("leap"))
+                submit("birthday_save", added.getString("version"), *birthday(id, 2000, false, notes + "\n追加"))
+                clickReview("确认")
+                val edited = record()
+                assertEquals(id, edited.getString("id"))
+                assertEquals("GREGORIAN", edited.getString("calendar"))
+                assertEquals(notes + "\n追加", edited.getString("notes"))
+                assertTrue(submit("birthday_delete", added.getString("version"), "birthday_id" to id)
+                    .getString("message").contains("已变化"))
+                submit("birthday_delete", edited.getString("version"), "birthday_id" to id)
+                clickReview("确认")
+                assertFalse(prefs.contains(id))
+                assertEquals("{broken", prefs.getString(damaged, null))
+                val latest = read().data().getJSONObject("display")
+                val pending = arrayOf("week" to latest.getBoolean("week"), "courses" to latest.getBoolean("courses"),
+                    "chinaHolidays" to true, "chineseLunar" to true, "birthdays" to true)
+                assertEquals("pending", submit("display", latest.getString("version"), *pending).op().getString("state"))
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                assertTrue(runCatching { request(url, "_action=calendar_state") }.isFailure)
+                assertFalse(displayPrefs.getBoolean("birthdays", true))
+            }
+        } finally {
+            val cleanup = prefs.edit().remove(damaged)
+            created.forEach(cleanup::remove)
+            cleanup.commit()
+            com.dormpanel.app.calendar.CalendarDisplaySettings(context).save(previous)
         }
     }
 
