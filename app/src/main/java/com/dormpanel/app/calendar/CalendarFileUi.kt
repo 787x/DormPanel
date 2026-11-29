@@ -4,6 +4,12 @@ import android.app.DatePickerDialog
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.text.InputType
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import com.dormpanel.app.lan.PhoneEntryUi
+import com.dormpanel.app.lan.SettingsEntryReply
+import okhttp3.HttpUrl
 import android.view.ContextThemeWrapper
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -41,6 +47,7 @@ class CalendarFileUi(
     private var dialog: AlertDialog? = null
     private var picker: DatePickerDialog? = null
     private var closed = false
+    private val phone = PhoneEntryUi(context)
 
     private val resolver get() = context.contentResolver
     private val dialogContext get() = calendarDialogContext(context, appearance.state.themeMode)
@@ -93,11 +100,11 @@ class CalendarFileUi(
             message("无法替换 ICS 来源", "来源已变化，请重新选择。")
             return
         }
-        val options = listOf(null) + calendars.sources
+        val options = listOf(null) + calendars.sources.filter { it.webcal == null }
         val labels = options.map { if (it == null) "新建来源" else "替换「${it.name}」· ${it.filename}" }
         val body = dialogContext.scheduleColumn()
         body.addView(dialogContext.scheduleLabel("$filename\n${file.calendar.name ?: "未命名日历"}\n${summary.label()}", 18f))
-        val duplicate = calendars.sources.firstOrNull { it.fingerprint == file.fingerprint }
+        val duplicate = calendars.sources.firstOrNull { it.webcal == null && it.fingerprint == file.fingerprint }
         if (duplicate != null) body.addView(dialogContext.scheduleLabel("相同文件已保存在「${duplicate.name}」。", 16f))
         body.addView(dialogContext.scheduleLabel("保存方式", 17f))
         val selection = spinner(labels)
@@ -121,18 +128,22 @@ class CalendarFileUi(
     }
 
     fun sources(date: LocalDate) {
-        val entries = calendars.sources
+        val entries = calendars.sources.filter { it.webcal == null }
+        val builder = alert("ICS 来源").setNegativeButton("关闭", null)
+        if (calendars.subscriptions != null) {
+            builder.setNeutralButton("网络订阅") { _, _ -> webcalSources(date) }
+        }
         val errors = calendars.loadError
         if (errors != null) {
-            show(alert("ICS 来源").setMessage(errors).setPositiveButton("重试") { _, _ -> calendars.reload() }
-                .setNegativeButton("关闭", null))
+            builder.setMessage(errors).setPositiveButton("重试") { _, _ -> calendars.reload() }
         } else if (calendars.loading || entries.isEmpty()) {
-            message("ICS 来源", if (calendars.loading) "正在读取来源…" else "尚无导入来源。")
+            builder.setMessage(if (calendars.loading) "正在读取来源…" else "尚无导入来源。")
         } else {
-            show(alert("ICS 来源").setItems(entries.map {
+            builder.setItems(entries.map {
                 "${it.name} · ${if (it.visible) "显示" else "隐藏"}\n${it.filename}"
-            }.toTypedArray()) { _, index -> configure(entries[index], date) }.setNegativeButton("关闭", null))
+            }.toTypedArray()) { _, index -> configure(entries[index], date) }
         }
+        show(builder)
     }
 
     private fun configure(entry: CalendarSourceInfo, date: LocalDate) {
@@ -186,7 +197,7 @@ class CalendarFileUi(
             if (!closed) result.onSuccess { items ->
                 val sorted = items.sortedBy { it.start }
                 val builder = alert("${entry.name} · $month")
-                    .setNegativeButton("返回") { _, _ -> configure(entry, date) }
+                    .setNegativeButton("返回") { _, _ -> if (entry.webcal == null) configure(entry, date) else webcalConfigure(entry.id, date) }
                     .setNeutralButton("选择月份") { _, _ -> datePicker(date) { browse(entry, it) } }
                 if (sorted.isEmpty()) builder.setMessage("所选月份没有日程。")
                 else builder.setItems(sorted.map { "${it.label(context, date, zone)} · ${it.title}" }.toTypedArray()) { _, index ->
@@ -201,7 +212,7 @@ class CalendarFileUi(
         val zone = source.clock.zone()
         val localReady = source.ready && !source.error
         val options = (if (localReady) listOf("local" to "本机日程") else emptyList()) +
-            calendars.sources.filter { it.summary != null }.map { it.id to it.name }
+            calendars.sources.filter { it.summary != null }.map { it.id to if (it.webcal == null) it.name else "${it.name} · 网络订阅" }
         if (options.isEmpty()) {
             message("导出 ICS", "目前没有可导出的来源。")
             return
@@ -273,6 +284,251 @@ class CalendarFileUi(
             .onFailure { message("导出失败", "未能写完 ICS，文件提供方可能保留了不完整的文件。") } }
     }
 
+    private fun webcalSources(date: LocalDate) {
+        val entries = calendars.sources.filter { it.webcal != null }
+        val builder = alert("网络日历订阅")
+            .setNegativeButton("返回") { _, _ -> sources(date) }
+            .setPositiveButton("添加订阅") { _, _ -> webcalLink(date, null) }
+        if (calendars.webcalLoadError) {
+            builder.setMessage("无法读取网络日历订阅。").setPositiveButton("重试") { _, _ ->
+                calendars.reload()
+                webcalSources(date)
+            }
+        } else if (entries.isEmpty()) builder.setMessage(if (calendars.loading) "正在读取…" else "尚无网络订阅。")
+        else builder.setItems(entries.map {
+            val display = if (it.visible) "显示" else "隐藏"
+            val automatic = if (it.webcal?.automatic == true) "自动刷新" else "仅手动刷新"
+            "${it.name} · $display · $automatic"
+        }.toTypedArray()) { _, index -> webcalConfigure(entries[index].id, date) }
+        show(builder)
+    }
+
+    private fun webcalConfigure(id: String, date: LocalDate) {
+        val service = calendars.subscriptions ?: return
+        val entry = calendars.sources.find { it.id == id } ?: return webcalSources(date)
+        val info = checkNotNull(entry.webcal)
+        val body = dialogContext.scheduleColumn()
+        val name = EditText(dialogContext).apply {
+            setSingleLine()
+            setText(entry.name)
+            hint = "来源名称"
+            contentDescription = hint
+        }
+        val visible = CheckBox(dialogContext).apply { text = "显示在月历、当天日程和首页卡片"; isChecked = entry.visible }
+        val automatic = CheckBox(dialogContext).apply { text = "启用自动刷新"; isChecked = info.automatic }
+        val colors = listOf(entry.color, DEFAULT_ICS_COLOR, 0xff397d4b.toInt(), 0xffaa4652.toInt(),
+            0xff7959af.toInt(), 0xffa15c1f.toInt())
+        val color = spinner(listOf("当前颜色", "蓝色", "绿色", "红色", "紫色", "橙色"))
+        val interval = spinner(listOf("30 分钟", "1 小时", "3 小时", "6 小时", "12 小时", "24 小时")).apply {
+            setSelection(webcalIntervals.indexOf(info.minutes))
+        }
+        val status = dialogContext.scheduleLabel("", 16f)
+        fun updateStatus() {
+            val latest = calendars.sources.find { it.id == id } ?: return
+            status.text = webcalStatus(latest)
+        }
+        updateStatus()
+        body.apply {
+            addView(status)
+            addView(name)
+            addView(visible)
+            addView(automatic)
+            addView(dialogContext.scheduleLabel("自动刷新周期", 17f))
+            addView(interval)
+            addView(dialogContext.scheduleLabel("展示颜色", 17f))
+            addView(color)
+            addView(dialogContext.scheduleButton("查看来源日程") { browse(entry, date) })
+            addView(dialogContext.scheduleButton("修改订阅链接") { webcalLink(date, entry) })
+            addView(dialogContext.scheduleButton("删除订阅") {
+                show(alert("删除订阅").setMessage("从本机移除「${entry.name}」及离线缓存？")
+                    .setNegativeButton("取消") { _, _ -> webcalConfigure(id, date) }
+                    .setPositiveButton("删除") { _, _ ->
+                        service.delete(entry) { result ->
+                            if (!closed) {
+                                result.onFailure { toast(it.webcalMessage()) }
+                                webcalSources(date)
+                            }
+                        }
+                    })
+            })
+        }
+        val edit = show(alert("管理网络日历").setView(ScrollView(dialogContext).apply { addView(body) })
+            .setNegativeButton("返回") { _, _ -> webcalSources(date) }
+            .setNeutralButton("立即刷新", null).setPositiveButton("保存设置", null))
+        val listener: () -> Unit = ::updateStatus
+        calendars.addListener(listener)
+        edit.setOnDismissListener { calendars.removeListener(listener) }
+        edit.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { button ->
+            if (service.refreshing(id)) {
+                toast("此来源正在刷新。")
+                return@setOnClickListener
+            }
+            button.isEnabled = false
+            status.text = "正在检查订阅…"
+            service.refresh(entry) { result ->
+                if (edit.isShowing) {
+                    updateStatus()
+                    button.isEnabled = true
+                    toast(result.fold({ "刷新完成。" }, Throwable::webcalMessage))
+                }
+            }
+        }
+        edit.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { button ->
+            val value = name.text.toString().trim()
+            if (value.isEmpty() || value.length > 120) {
+                name.error = "请输入 1–120 个字符"
+                return@setOnClickListener
+            }
+            button.isEnabled = false
+            service.configure(entry, value, colors[color.selectedItemPosition], visible.isChecked,
+                automatic.isChecked, webcalIntervals[interval.selectedItemPosition]) { result ->
+                if (edit.isShowing) result.onSuccess { webcalSources(date) }.onFailure {
+                    button.isEnabled = true
+                    toast(it.webcalMessage())
+                }
+            }
+        }
+    }
+
+    private fun webcalStatus(entry: CalendarSourceInfo): String {
+        val info = checkNotNull(entry.webcal)
+        val now = System.currentTimeMillis()
+        fun time(at: Long) = if (at == 0L) "无" else Instant.ofEpochMilli(at).atZone(source.clock.zone())
+            .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        val intervalEnded = now >= info.successAt + info.minutes * 60_000L
+        val cache = when {
+            entry.summary == null -> "无可用缓存"
+            info.error != null -> "刷新失败 · 保留上次有效缓存"
+            intervalEnded -> "缓存已过刷新周期"
+            else -> "已有离线缓存"
+        }
+        return listOfNotNull(
+            if (info.https) "HTTPS · 加密" else "HTTP · 允许明文传输",
+            if (info.automatic) "自动刷新已启用" else "自动刷新已停用（仍保留日程）",
+            cache, "最后检查 ${time(info.checkedAt)} · 最近成功 ${time(info.successAt)}",
+            "缓存更新 ${time(info.updatedAt)}", info.error,
+            if (info.retryAt > now) "服务器冷却至 ${time(info.retryAt)}" else null,
+        ).joinToString("\n")
+    }
+
+    private fun webcalLink(date: LocalDate, target: CalendarSourceInfo?, link: String? = null, fromPhone: Boolean = false) {
+        val input = EditText(dialogContext).apply {
+            hint = "https://… 或 webcal://…"
+            contentDescription = "订阅链接"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+            setText(link)
+        }
+        val body = dialogContext.scheduleColumn().apply {
+            isFocusableInTouchMode = true
+            addView(dialogContext.scheduleLabel(
+                if (fromPhone) "已收到手机提交的链接。请在本机核对并检查。"
+                else "建议使用 HTTPS。也可以用手机粘贴完整链接。", 17f))
+            addView(input)
+            addView(CheckBox(dialogContext).apply {
+                text = "显示输入的链接"
+                setOnCheckedChangeListener { _, checked ->
+                    input.transformationMethod = if (checked) null else android.text.method.PasswordTransformationMethod.getInstance()
+                    input.setSelection(input.length())
+                }
+            })
+            requestFocus()
+        }
+        val edit = show(alert(if (target == null) "添加网络日历" else "修改订阅链接")
+            .setView(ScrollView(dialogContext).apply { addView(body) })
+            .setNegativeButton("返回") { _, _ -> webcalBack(date, target) }
+            .setNeutralButton("手机扫码输入") { _, _ -> webcalPhone(date, target) }
+            .setPositiveButton("检查链接", null))
+        edit.window?.apply {
+            addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        input.setOnClickListener {
+            input.requestFocus()
+            context.getSystemService(InputMethodManager::class.java).showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }
+        edit.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            runCatching { webcalUrl(input.text.toString()) }
+                .onSuccess { webcalCheckTransport(date, target, it) }
+                .onFailure { input.error = it.webcalMessage() }
+        }
+    }
+
+    private fun webcalPhone(date: LocalDate, target: CalendarSourceInfo?) {
+        phone.start({ nonce, _ ->
+            """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+               <title>输入网络日历链接</title><h1>输入网络日历链接</h1>
+               <p>请在可信局域网使用。提交后回到 X08E 检查并确认。</p>
+               <form><label>Webcal 或 ICS 链接 <input name="link" required maxlength="4096" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+               <button>提交给 X08E</button></form><p role="status"></p>
+               <script nonce="$nonce">
+               const form = document.querySelector('form');
+               form.onsubmit = async event => {
+                 event.preventDefault();
+                 const status = document.querySelector('[role=status]');
+                 const button = form.querySelector('button');
+                 button.disabled = true;
+                 try {
+                   const reply = await fetch(location.pathname, {method:'POST', body:new URLSearchParams(new FormData(form))});
+                   status.textContent = await reply.text();
+                   if (reply.ok) form.remove(); else button.disabled = false;
+                 } catch { status.textContent = '提交失败，请检查会话。'; button.disabled = false; }
+               };
+               </script></html>""".trimIndent()
+        }, { values ->
+            val parsed = runCatching { webcalUrl(values["link"].orEmpty()) }
+            if (parsed.isSuccess) SettingsEntryReply(200, "链接已提交，请在 X08E 上继续。", terminal = true)
+            else SettingsEntryReply(400, checkNotNull(parsed.exceptionOrNull()).webcalMessage())
+        }) { values ->
+            if (!closed) webcalLink(date, target, values.getValue("link"), fromPhone = true)
+        }
+    }
+
+    private fun webcalCheckTransport(date: LocalDate, target: CalendarSourceInfo?, url: HttpUrl) {
+        if (url.isHttps) webcalPreview(date, target, url)
+        else show(alert("允许 HTTP 明文连接？")
+            .setMessage("此链接使用 HTTP。同一网络中的其他人可能看到链接中的令牌和日历内容。")
+            .setNegativeButton("返回") { _, _ -> webcalLink(date, target, url.toString()) }
+            .setPositiveButton("允许并检查") { _, _ -> webcalPreview(date, target, url) })
+    }
+
+    private fun webcalPreview(date: LocalDate, target: CalendarSourceInfo?, url: HttpUrl) {
+        val service = calendars.subscriptions ?: return
+        val zone = source.clock.zone()
+        val progress = show(alert("正在检查订阅")
+            .setMessage("正在下载和验证 ICS…").setNegativeButton("取消") { _, _ -> webcalBack(date, target) })
+        val request = service.preview(url, target, zone) { result ->
+            if (!closed && progress.isShowing) result.onSuccess { preview ->
+                val transport = if (url.isHttps) "HTTPS · 加密连接" else "HTTP · 已允许明文连接"
+                val title = if (target == null) "确认添加订阅" else "确认替换订阅链接"
+                val summary = preview.summary.label()
+                val save = show(alert(title)
+                    .setMessage("$transport\n${preview.file.calendar.name?.take(120) ?: "未命名日历"}\n$summary")
+                    .setNegativeButton("取消") { _, _ -> webcalBack(date, target) }
+                    .setPositiveButton("确认保存", null))
+                save.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { button ->
+                    button.isEnabled = false
+                    service.save(preview, target) { saved ->
+                        if (save.isShowing) saved.onSuccess { webcalBack(date, target) }.onFailure {
+                            button.isEnabled = true
+                            toast(it.webcalMessage())
+                        }
+                    }
+                }
+            }.onFailure {
+                show(alert("无法检查订阅").setMessage(it.webcalMessage())
+                    .setNegativeButton("返回") { _, _ -> webcalBack(date, target) }
+                    .setPositiveButton("重新输入") { _, _ -> webcalLink(date, target, url.toString()) })
+            }
+        }
+        progress.setOnDismissListener { request.cancel() }
+    }
+
+    private fun webcalBack(date: LocalDate, target: CalendarSourceInfo?) {
+        if (target == null) webcalSources(date) else webcalConfigure(target.id, date)
+    }
+
     private fun spinner(labels: List<String>) = Spinner(dialogContext).apply {
         minimumHeight = context.dp(48)
         adapter = ArrayAdapter(dialogContext, android.R.layout.simple_spinner_dropdown_item, labels)
@@ -292,6 +548,7 @@ class CalendarFileUi(
 
     fun close() {
         closed = true
+        phone.close()
         picker?.dismiss()
         picker = null
         dialog?.dismiss()
@@ -309,7 +566,7 @@ internal fun importedDetails(
     date: LocalDate, zone: ZoneId, back: (() -> Unit)? = null,
 ) {
     AlertDialog.Builder(calendarDialogContext(context, appearance.state.themeMode)).setTitle(event.title)
-        .setMessage(listOf(event.label(context, date, zone), "ICS · ${event.source} · 只读", event.location, event.description)
+        .setMessage(listOf(event.label(context, date, zone), "${if (event.calendar.webcal == null) "ICS" else "网络订阅"} · ${event.source} · 只读", event.location, event.description)
             .filter(String::isNotBlank).joinToString("\n\n"))
         .setPositiveButton(if (back != null) "返回" else "关闭") { _, _ -> back?.invoke() }
         .show().applyCalendarAppearance(appearance)

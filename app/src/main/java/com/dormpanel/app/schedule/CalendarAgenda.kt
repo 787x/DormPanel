@@ -15,7 +15,7 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-internal enum class CalendarSourceType { LOCAL, ICLOUD, FORMULA_1, ICS }
+internal enum class CalendarSourceType { LOCAL, ICLOUD, FORMULA_1, ICS, WEBCAL }
 internal data class CalendarIdentity(val type: CalendarSourceType, val sourceId: String, val uid: String,
     val recurrenceId: String? = null)
 
@@ -74,7 +74,10 @@ internal sealed class CalendarAgendaItem(val start: Instant, val end: Instant?) 
 
     class Imported(val calendar: CalendarSourceInfo, val event: CloudEvent, zone: ZoneId) :
         CalendarAgendaItem(event.start(zone), event.end(zone)) {
-        override val identity get() = CalendarIdentity(CalendarSourceType.ICS, calendar.id, event.uid, event.recurrence)
+        override val identity get() = CalendarIdentity(
+            if (calendar.webcal == null) CalendarSourceType.ICS else CalendarSourceType.WEBCAL,
+            calendar.id, event.uid, event.recurrence,
+        )
         override val title get() = event.title.ifBlank { "无标题日程" }
         override val source get() = calendar.name
         override val color get() = calendar.color

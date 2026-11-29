@@ -38,6 +38,7 @@ internal data class CalendarSourceInfo(
     val fingerprint: String,
     val importedAt: Long,
     val summary: CalendarFileSummary?,
+    val webcal: WebcalInfo? = null,
 )
 
 @Dao

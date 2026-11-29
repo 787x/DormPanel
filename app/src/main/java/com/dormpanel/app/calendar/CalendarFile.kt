@@ -60,17 +60,20 @@ internal data class CalendarFile(val bytes: ByteArray, val fingerprint: String, 
             return CalendarFile(bytes, bytes.sha256(), PreparedCalendar.parse(text, zone))
         }
 
-        fun read(stream: InputStream, zone: ZoneId): CalendarFile {
-            val buffer = ByteArray(MAX_ICS_BYTES + 1)
-            var size = 0
-            while (size < buffer.size) {
-                val count = stream.read(buffer, size, buffer.size - size)
-                if (count < 0) break
-                size += count
-            }
-            return read(buffer.copyOf(size), zone)
-        }
+        fun read(stream: InputStream, zone: ZoneId): CalendarFile = read(readCalendarBytes(stream), zone)
     }
+}
+
+internal fun readCalendarBytes(stream: InputStream): ByteArray {
+    val buffer = ByteArray(MAX_ICS_BYTES + 1)
+    var size = 0
+    while (size < buffer.size) {
+        val count = stream.read(buffer, size, buffer.size - size)
+        if (count < 0) break
+        size += count
+    }
+    require(size in 1..MAX_ICS_BYTES) { "ICS 文件须介于 1 字节和 256 KiB 之间。" }
+    return buffer.copyOf(size)
 }
 
 internal fun checkRange(from: LocalDate, through: LocalDate) {
