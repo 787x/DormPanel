@@ -37,6 +37,7 @@ class CalDavClientTest {
     private var partial = false
     private var truncate = false
     private var externalRedirect: String? = null
+    private var wellKnownResponse: String? = null
     private var manifestOverride: String? = null
     private var multigetOverride: String? = null
     private var alteredTag = false
@@ -61,7 +62,8 @@ class CalDavClientTest {
                 assertTrue(request.getHeader("Authorization").orEmpty().startsWith("Basic "))
                 if (status != 0) return MockResponse().setResponseCode(status).setHeader("Retry-After", "90")
                 return when (request.path) {
-                    "/.well-known/caldav" -> MockResponse().setResponseCode(301).setHeader("Location", externalRedirect ?: "/")
+                    "/.well-known/caldav" -> wellKnownResponse?.let(::dav)
+                        ?: MockResponse().setResponseCode(301).setHeader("Location", externalRedirect ?: "/")
                     "/" -> dav(item("/", "<D:current-user-principal><D:href>/account/</D:href></D:current-user-principal>"))
                     "/account/" -> dav(item("/account/", "<C:calendar-home-set><D:href>/account/calendars/</D:href></C:calendar-home-set>"))
                     "/account/calendars/" -> dav(item("/account/calendars/", type) +
@@ -103,6 +105,20 @@ class CalDavClientTest {
     }
 
     @After fun shutdown() { server.shutdown() }
+
+    @Test fun wellKnownResponseForAnotherResourceRestartsDiscoveryAtTrustedRoot() {
+        wellKnownResponse = item("/account/", "<D:current-user-principal><D:href>/ignored/</D:href></D:current-user-principal>")
+        assertEquals(listOf("Work", "Family"), client.discover().map { it.name })
+        assertEquals(listOf("/.well-known/caldav", "/", "/account/", "/account/calendars/"),
+            requests.map { it.first.removePrefix("PROPFIND ") })
+    }
+
+    @Test fun acceptsOnlyExactGlobalAndChinaCalDavHostPatterns() {
+        for (host in listOf("caldav.icloud.com", "p227-caldav.icloud.com", "caldav.icloud.com.cn", "p227-caldav.icloud.com.cn"))
+            assertTrue(host, isICloudHost(host))
+        for (host in listOf("www.icloud.com.cn", "caldav.icloud.com.cn.example.org", "p-caldav.icloud.com.cn", "p1-caldav.evil.icloud.com.cn"))
+            assertFalse(host, isICloudHost(host))
+    }
 
     @Test fun discoversMultipleCalendarsByPrincipalHomeAndPreservesPermissionsAndColors() {
         val calendars = client.discover()

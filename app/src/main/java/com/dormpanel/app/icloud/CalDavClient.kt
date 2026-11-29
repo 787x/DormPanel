@@ -48,9 +48,13 @@ internal class CalDavClient(
     fun discover(round: CalDavRound = CalDavRound()): List<CloudCalendar> {
         val properties = "<D:current-user-principal/><C:calendar-home-set/>"
         val bootstrap = try {
-            properties(round, at(root, "/.well-known/caldav"), "0", properties)
+            // iCloud can answer well-known with a 207 for a different resource.
+            // Restart at the configured root instead of trusting a mismatched href.
+            properties(round, at(root, "/.well-known/caldav"), "0", properties).takeIf { it.requestedItem() != null }
         } catch (e: DavHttpStatus) {
             if (e.code !in setOf(404, 405, 501)) throw e.failure()
+            null
+        } ?: run {
             try { properties(round, root, "0", properties) } catch (status: DavHttpStatus) { throw status.failure() }
         }
         val response = bootstrap.requiredCollection()
@@ -362,7 +366,7 @@ internal class CalDavClient(
         for (node in nodes) {
             val resolved = at(url, node.child(DAV, "href")?.text() ?: invalidCalendar())
             // iCloud may emit absolute member hrefs on its bootstrap hostname while serving the shard.
-            val href = if (isReport && resolved.host == "caldav.icloud.com" && iCloudShard.matches(url.host))
+            val href = if (isReport && iCloudShard.matches(url.host) && resolved.host == url.host.substringAfter("-"))
                 resolved.newBuilder().host(url.host).build() else resolved
             val status = node.child(DAV, "status")?.text()?.let(::statusCode)
             if (status != null && status != 200) throw DavHttpStatus(status).failure()
@@ -402,8 +406,9 @@ private class WriteTransmission { @Volatile var headersStarted = false }
 
 private val defaultCalDavTransport = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS)
     .readTimeout(12, TimeUnit.SECONDS).callTimeout(20, TimeUnit.SECONDS).retryOnConnectionFailure(false).build()
-private val iCloudShard = Regex("p[0-9]{1,5}-caldav\\.icloud\\.com")
-private fun isICloudHost(host: String) = host == "caldav.icloud.com" || iCloudShard.matches(host)
+private val iCloudShard = Regex("p[0-9]{1,5}-caldav\\.icloud\\.com(?:\\.cn)?")
+internal fun isICloudHost(host: String) =
+    host == "caldav.icloud.com" || host == "caldav.icloud.com.cn" || iCloudShard.matches(host)
 private val XML = "application/xml; charset=utf-8".toMediaType()
 private val WIRE_TIME = DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'", java.util.Locale.ROOT).withZone(ZoneOffset.UTC)
 private val REDIRECTS = setOf(301, 302, 303, 307, 308)
@@ -434,10 +439,12 @@ private data class DavItem(val url: HttpUrl, val props: Map<Pair<String?, String
 }
 
 private data class DavDocument(val url: HttpUrl, val items: Map<String, DavItem>) {
-    fun requiredCollection() = items[url.toString()] ?: items.values.singleOrNull {
+    fun requiredCollection() = requestedItem() ?: invalidCalendar()
+
+    fun requestedItem() = items[url.toString()] ?: items.values.singleOrNull {
         it.url.host == url.host && it.url.port == url.port && it.url.encodedQuery == url.encodedQuery &&
             it.url.encodedPath.trimEnd('/') == url.encodedPath.trimEnd('/')
-    } ?: invalidCalendar()
+    }
 
     fun eventObjects(): Map<String, String> = items.mapValues { (_, item) ->
         val directory = url.encodedPath.trimEnd('/') + "/"
