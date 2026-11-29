@@ -122,16 +122,18 @@ internal abstract class WebcalDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE webcal_sources ADD COLUMN retryElapsedAt INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE webcal_sources ADD COLUMN retryBoot INTEGER NOT NULL DEFAULT -1")
                 val boot = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
-                val wall = System.currentTimeMillis()
                 val elapsed = SystemClock.elapsedRealtime()
+                // V1 persisted only wall timestamps. Their difference bounds the cooldown, but
+                // the current wall clock cannot prove how much time has actually passed.
                 db.execSQL("""
-                    UPDATE webcal_sources SET retryDelay = MAX(0, MIN(retryAt - ?, retryAt - checkedAt, ?))
-                    WHERE retryAt > 0
-                """.trimIndent(), arrayOf(wall, MAX_COOLDOWN_MS))
+                    UPDATE webcal_sources SET retryDelay = MIN(retryAt - checkedAt, ?)
+                    WHERE typeof(checkedAt) = 'integer' AND typeof(retryAt) = 'integer'
+                        AND checkedAt > 0 AND retryAt > checkedAt
+                """.trimIndent(), arrayOf(MAX_COOLDOWN_MS))
                 db.execSQL("""
-                    UPDATE webcal_sources SET retryAt = ? + retryDelay, retryElapsedAt = ? + retryDelay, retryBoot = ?
+                    UPDATE webcal_sources SET retryElapsedAt = ? + retryDelay, retryBoot = ?
                     WHERE retryDelay > 0
-                """.trimIndent(), arrayOf(wall, elapsed, boot))
+                """.trimIndent(), arrayOf(elapsed, boot))
             }
         }
 
