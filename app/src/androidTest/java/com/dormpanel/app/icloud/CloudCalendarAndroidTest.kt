@@ -12,6 +12,8 @@ import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.IsolatedDashboardRule
+import com.dormpanel.app.CalendarUiTest
+import com.dormpanel.app.CalendarUiTestRule
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.R
 import com.dormpanel.app.dashboard.DashboardViewModel
@@ -30,6 +32,7 @@ import org.hamcrest.Matchers.*
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import java.io.File
 import java.time.LocalDate
@@ -39,12 +42,13 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class CloudCalendarAndroidTest {
-    @get:Rule val persistence = IsolatedDashboardRule()
+    @get:Rule val persistence: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
     private val day = LocalDate.now()
     private val zone = ZoneId.systemDefault()
 
+    @CalendarUiTest
     @Test fun twoCalendarsMergeLocallyAndCardOverrideAndOfflineCacheSurviveRelaunch() {
         val mode = PreferencesScheduleModeStore(context)
         val priorMode = mode.read()
@@ -89,6 +93,10 @@ class CloudCalendarAndroidTest {
                 onView(withContentDescription("Select $day")).check(matches(withText(containsString("•"))))
                 screenshot("calendar")
 
+                onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
+                onView(withText(allOf(containsString(dayLabel), containsString("Family"), containsString("Shared fixture"))))
+                    .check(matches(isDisplayed()))
+                onView(withText(context.scheduleText("月视图", "Month view"))).perform(click())
                 onView(withText(allOf(containsString("Family"), containsString("Shared fixture")))).perform(click())
                 onView(withText("iCloud · Family · 账户只读")).check(matches(isDisplayed()))
                 onView(withText("Remote description")).check(matches(isDisplayed()))
@@ -105,7 +113,7 @@ class CloudCalendarAndroidTest {
                 await(scenario) { it.cloudCalendar.refreshMinutes == 15 && !it.cloudCalendar.isBusy }
                 onView(withText("关闭")).perform(click())
                 onView(withText(allOf(containsString("Family"), containsString("Shared fixture")))).check(doesNotExist())
-                onView(withText(context.scheduleText("返回首页", "Home"))).perform(click())
+                androidx.test.espresso.Espresso.pressBack()
                 await(scenario) { it.cloudCalendar.eventsOn(day, zone).any { event -> event.calendar.name == "Main" } }
                 onView(withText(allOf(containsString("Main"), containsString("Shared fixture")))).check(matches(isDisplayed()))
                 onView(withText(allOf(containsString("Family"), containsString("Shared fixture")))).check(doesNotExist())

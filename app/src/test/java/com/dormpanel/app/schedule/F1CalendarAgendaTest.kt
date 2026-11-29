@@ -26,8 +26,11 @@ class F1CalendarAgendaTest {
         val cloud = cloud(now.plusSeconds(1800))
         val formula1 = CalendarAgendaItem.Formula1(race(now.plusSeconds(1200)), zone)
         val pending = CalendarAgendaItem.Formula1(race(null), zone)
-        val day = sortCalendarDay(listOf(pending, cloud, formula1, local))
-        assertEquals(listOf(local, formula1, cloud, pending), day)
+        val date = now.atZone(zone).toLocalDate()
+        val day = projectCalendarPage(listOf(date), zone, ScheduleState(events = listOf(local.event)),
+            mapOf(java.time.YearMonth.from(date) to listOf(cloud)), listOf(pending, formula1), emptyList(), false)
+            .single().entries.map { (it as CalendarPageEntry.Event).item }
+        assertEquals(listOf(local, formula1, cloud, pending).map { it.identity }, day.map { it.identity })
         assertEquals("F1", formula1.source)
         assertNull(formula1.end)
         assertEquals("iCloud fixture", cloud.source)
@@ -56,7 +59,7 @@ class F1CalendarAgendaTest {
         assertTrue(mergeUpcomingCalendar(emptyList(), emptyList(), now, until, zone, 4).isEmpty())
     }
 
-    private fun local(time: Instant) =
+    private fun local(time: Instant): CalendarAgendaItem.Local =
         CalendarAgendaItem.Local(CalendarEvent("local", "本机日程", time.toEpochMilli(), time.plusSeconds(60).toEpochMilli()))
 
     private fun cloud(time: Instant): CalendarAgendaItem.Cloud {
@@ -68,7 +71,8 @@ class F1CalendarAgendaTest {
     private fun race(time: Instant?): F1Event {
         val date = time?.atZone(zone)?.toLocalDate() ?: LocalDate.parse("2026-11-29")
         val session = F1Session(F1SessionType.RACE, date, time)
-        val gp = F1GrandPrix(date.year, date.toString(), "Fixture Grand Prix", "Fixture circuit", "Fixture city", listOf(session))
+        val gp = F1GrandPrix(date.year, if (time == null) "$date-pending" else date.toString(),
+            "Fixture Grand Prix", "Fixture circuit", "Fixture city", listOf(session))
         return F1Event(gp, session, F1Feed.JOLPICA)
     }
 }

@@ -14,6 +14,8 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.IsolatedDashboardRule
+import com.dormpanel.app.CalendarUiTest
+import com.dormpanel.app.CalendarUiTestRule
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.ThemeMode
@@ -21,6 +23,7 @@ import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.schedule.PreferencesScheduleModeStore
 import com.dormpanel.app.schedule.ScheduleMode
+import com.dormpanel.app.schedule.scheduleText
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -31,10 +34,12 @@ import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.endsWith
 import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -42,8 +47,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class WebcalUiAndroidTest {
-    @get:Rule val isolation = IsolatedDashboardRule()
+    @get:Rule val isolation: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
 
+    @CalendarUiTest
     @Test fun qrSubmissionPreviewManagementMonthAgendaCardAndExport() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -147,10 +153,14 @@ class WebcalUiAndroidTest {
                         clickText("关闭")
                         awaitVisible(title)
                         onView(withContentDescription("Select $date")).check(matches(withText("${date.dayOfMonth} •")))
-                        onView(withText(containsString(title))).perform(click())
+                        val requestCount = server.requestCount
+                        clickText(context.scheduleText("周视图", "Week view"))
+                        onView(withContentDescription(endsWith(" · $title"))).perform(click())
                         awaitVisible("网络订阅 · 扫码测试订阅 · 只读")
                         awaitVisible("测试地点")
                         clickText("关闭")
+                        clickText(context.scheduleText("月视图", "Month view"))
+                        assertEquals(requestCount, server.requestCount)
                         onView(withId(R.id.page_container)).perform(swipeRight())
                         awaitVisible(title)
 

@@ -14,6 +14,8 @@ import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.IsolatedDashboardRule
+import com.dormpanel.app.CalendarUiTest
+import com.dormpanel.app.CalendarUiTestRule
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.ThemeMode
@@ -21,11 +23,17 @@ import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.schedule.PreferencesScheduleModeStore
 import com.dormpanel.app.schedule.ScheduleMode
+import com.dormpanel.app.schedule.scheduleDate
+import com.dormpanel.app.schedule.scheduleText
+import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.endsWith
+import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.rules.RuleChain
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -34,8 +42,9 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class CalendarFileProjectionAndroidTest {
-    @get:Rule val persistence = IsolatedDashboardRule()
+    @get:Rule val persistence: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
 
+    @CalendarUiTest
     @Test fun visibleImportsJoinMonthAgendaAndCalendarCard() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val databaseName = "ics-projection-${UUID.randomUUID()}.db"
@@ -133,6 +142,10 @@ class CalendarFileProjectionAndroidTest {
                 assertVisible(title)
                 assertVisible("本机日程验收")
                 onView(withContentDescription("Select $today")).check(matches(withText("${today.dayOfMonth} •")))
+                onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
+                onView(allOf(withText(endsWith("\n$title")),
+                    withContentDescription(startsWith("${scheduleDate(today)} · ")))).check(matches(isDisplayed()))
+                onView(withText(context.scheduleText("月视图", "Month view"))).perform(click())
                 onView(withText(containsString(title))).perform(click())
                 assertVisible("ICS · 独立测试来源 · 只读")
                 onView(withText("关闭")).perform(click())

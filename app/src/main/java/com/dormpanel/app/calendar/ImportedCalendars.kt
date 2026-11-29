@@ -156,10 +156,14 @@ class ImportedCalendars internal constructor(
         }
     }
 
-    internal fun window(first: LocalDate, last: LocalDate, zone: ZoneId): ImportedWindow? {
+    internal fun window(first: LocalDate, last: LocalDate, zone: ZoneId, reuseCovering: Boolean = false): ImportedWindow? {
         if (closed || sources.none { it.visible }) return null
         val key = Window(first, last, zone)
         windows[key]?.let { return it }
+        // A complete larger projection also contains every instance for a nested week.
+        if (reuseCovering) windows.entries.firstOrNull { (cached, result) ->
+            cached.zone == zone && cached.first <= first && cached.last >= last && result.unavailable.isEmpty()
+        }?.let { return it.value }
         if (pending.size < 4 && pending.add(key)) {
             val version = generation
             run({ project(key) }) { result ->

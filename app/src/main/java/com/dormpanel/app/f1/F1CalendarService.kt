@@ -22,6 +22,11 @@ class F1CalendarService internal constructor(
     private val api: F1Api = F1HttpApi(),
     private val network: F1Network = AndroidF1Network(context.getSystemService(ConnectivityManager::class.java)),
 ) {
+    internal companion object {
+        var overrideFactory: ((Context) -> F1CalendarService)? = null
+        fun create(context: Context) = overrideFactory?.invoke(context) ?: F1CalendarService(context)
+    }
+
     private val storage = F1Storage(context.applicationContext)
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()

@@ -1,25 +1,43 @@
 package com.dormpanel.app
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.view.View
 import androidx.lifecycle.ViewModelProvider
+import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.*
+import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.appearance.*
+import com.dormpanel.app.calendar.CalendarFile
+import com.dormpanel.app.calendar.ImportedCalendarDatabase
+import com.dormpanel.app.calendar.ImportedCalendars
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.card.CardInteractionScope
 import com.dormpanel.app.dashboard.model.*
+import com.dormpanel.app.f1.F1Api
+import com.dormpanel.app.f1.F1CalendarService
+import com.dormpanel.app.f1.F1Feed
+import com.dormpanel.app.f1.F1Payload
+import com.dormpanel.app.f1.F1Settings
+import com.dormpanel.app.f1.F1Storage
 import com.dormpanel.app.schedule.*
 import org.hamcrest.Matchers.*
 import org.junit.*
 import org.junit.Assert.*
+import org.junit.rules.RuleChain
+import java.io.File
 import java.time.*
+import java.util.UUID
 
 class ScheduleAndroidTest {
-    @get:Rule val persistence = IsolatedDashboardRule()
+    @get:Rule val persistence: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private lateinit var savedAppearance: AppearanceState
     private lateinit var savedMode: ScheduleMode
@@ -46,13 +64,355 @@ class ScheduleAndroidTest {
             androidx.test.espresso.action.Swipe.FAST,
             { v -> val p = IntArray(2); v.getLocationOnScreen(p); floatArrayOf(p[0] + v.width * .8f, p[1] + v.height * .85f) },
             { v -> val p = IntArray(2); v.getLocationOnScreen(p); floatArrayOf(p[0] + v.width * .2f, p[1] + v.height * .85f) }, androidx.test.espresso.action.Press.FINGER))
-        onView(withText("+ Add event")).check(matches(isDisplayed()))
+        onView(withText(instrumentation.targetContext.scheduleText("+ 添加日程", "+ Add event"))).check(matches(isDisplayed()))
     }
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync(); Thread.sleep(220)
         val bitmap = instrumentation.uiAutomation.takeScreenshot()
         java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "schedule-$name.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle()
     }
+
+    private fun withFontScale(scenario: ActivityScenario<MainActivity>, scale: Float, verify: () -> Unit) {
+        lateinit var original: Configuration
+        scenario.onActivity {
+            val resources = it.resources
+            original = Configuration(resources.configuration)
+            @Suppress("DEPRECATION")
+            resources.updateConfiguration(Configuration(original).apply { fontScale = scale }, resources.displayMetrics)
+            assertEquals(scale, resources.configuration.fontScale, .01f)
+        }
+        try {
+            verify()
+        } finally {
+            scenario.onActivity {
+                @Suppress("DEPRECATION")
+                it.resources.updateConfiguration(original, it.resources.displayMetrics)
+            }
+        }
+    }
+
+    @CalendarUiTest
+    @Test fun calendarUntimedEntriesRemainAccessibleAtNormalAndLargeFont() {
+        val context = instrumentation.targetContext
+        val year = LocalDate.now().year
+        val zone = ZoneId.systemDefault()
+        val first = ScheduleProjection.weekStart(LocalDate.of(year, 7, 8), java.util.Locale.getDefault())
+        val singleDay = first.plusDays(1)
+        val groupDay = first.plusDays(2)
+        val raceDay = first.plusDays(3)
+        val longTitle = "非常长的中文全天事件用于检查大字号下的日期和标题是否能够完整分行展示"
+        val otherTitles = listOf("全天事件甲", "全天事件乙")
+        val raceTitle = "Panel Fixture Grand Prix"
+        val namespace = "calendar-untimed-${UUID.randomUUID()}"
+        val cacheDir = File(context.cacheDir, namespace)
+        val f1Context = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = cacheDir
+            override fun getSharedPreferences(name: String, mode: Int) = context.getSharedPreferences(namespace, mode)
+        }
+        val f1 = F1Storage(f1Context)
+        val database = Room.inMemoryDatabaseBuilder(context, ImportedCalendarDatabase::class.java).build()
+        fun date(date: LocalDate) = date.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+        fun fixture(product: String, entries: List<Pair<LocalDate, String>>, extra: (LocalDate) -> String = { "" }) =
+            buildString {
+                appendLine("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:$product")
+                entries.forEachIndexed { index, (day, title) ->
+                    appendLine("BEGIN:VEVENT\nUID:case-$index\nDTSTAMP:20260101T000000Z")
+                    appendLine("DTSTART;VALUE=DATE:${date(day)}\nDTEND;VALUE=DATE:${date(day.plusDays(1))}")
+                    appendLine("SUMMARY:$title")
+                    append(extra(day))
+                    appendLine("END:VEVENT")
+                }
+                appendLine("END:VCALENDAR")
+            }
+        try {
+            val ics = fixture("-//DormPanel//Review//EN", listOf(singleDay to longTitle) + otherTitles.map { groupDay to it })
+            database.calendars().save(CalendarFile.read(ics.toByteArray(), zone), "review.ics", null, 1)
+            ImportedCalendars.overrideFactory = { ImportedCalendars(database) }
+            (year..year + 1).forEach { season ->
+                val payload = fixture("-//CalendarF1.com//F1 Calendar $season//EN",
+                    listOf(raceDay.withYear(season) to "F1 $season: Panel Fixture GP")) {
+                    "DESCRIPTION:Round 1 of 1 in the $season F1 season.\nLOCATION:Fixture Circuit\\, Fixture City\n"
+                }
+                f1.write(season, F1Payload(F1Feed.CALENDAR_F1, payload), Instant.now())
+            }
+            f1.save(F1Settings(enabled = true))
+            F1CalendarService.overrideFactory = {
+                F1CalendarService(f1Context, api = F1Api { _, _ -> error("日历测试只使用本地 F1 缓存") })
+            }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity {
+                    val vm = model(it)
+                    assertTrue(vm.schedule.state.events.isEmpty())
+                    vm.scheduleSession.select(singleDay)
+                    vm.appearance.setTheme(ThemeMode.LIGHT)
+                    val start = singleDay.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+                    assertTrue(vm.schedule.saveEvent("普通定时事件", start, start + 3600000))
+                }
+                val deadline = android.os.SystemClock.uptimeMillis() + 8_000
+                var loaded = false
+                while (!loaded && android.os.SystemClock.uptimeMillis() < deadline) {
+                    scenario.onActivity {
+                        val vm = model(it)
+                        loaded = vm.f1Calendar.events.any { it.gp.label == raceTitle } &&
+                            vm.importedCalendars.window(first, first.plusDays(6), zone)?.events?.size == 3
+                    }
+                    if (!loaded) Thread.sleep(40)
+                }
+                assertTrue("Calendar fixtures did not load", loaded)
+                open()
+                val month = context.scheduleText("月视图", "Month view")
+                val week = context.scheduleText("周视图", "Week view")
+                onView(withText(week)).perform(click())
+                val single = onView(withContentDescription(endsWith(" · $longTitle")))
+                val pending = onView(withContentDescription(allOf(containsString("时间待定"), containsString(raceTitle))))
+                val group = onView(withContentDescription("${scheduleDate(groupDay)} · ${context.scheduleText("2 项", "2 items")}"))
+                fun checkUntimed(entry: androidx.test.espresso.ViewInteraction, status: String) {
+                    entry.check(matches(isCompletelyDisplayed())).check { view, missing ->
+                        if (missing != null) throw missing
+                        val label = view as android.widget.TextView
+                        val layout = label.layout
+                        assertEquals(2, layout.lineCount)
+                        assertEquals(status, label.text.subSequence(0, layout.getLineEnd(0)).toString().trim())
+                        assertTrue(layout.height <= label.height - label.totalPaddingTop - label.totalPaddingBottom)
+                        assertTrue(label.height <= context.dp(72))
+                    }
+                }
+                for (scale in listOf(1f, 1.3f)) {
+                    withFontScale(scenario, scale) {
+                        onView(withText(month)).perform(click())
+                        onView(withText(week)).perform(click())
+                        screenshot("calendar-untimed-$scale")
+                        checkUntimed(single, context.scheduleText("全天", "All day"))
+                        checkUntimed(pending, "时间待定")
+                        group.check(matches(isCompletelyDisplayed()))
+                        onView(withText("普通定时事件")).check(matches(isCompletelyDisplayed()))
+                        single.perform(click())
+                        onView(withText(longTitle)).inRoot(isDialog()).check(matches(isDisplayed()))
+                        onView(withText("关闭")).inRoot(isDialog()).perform(click())
+                        pending.perform(click())
+                        onView(withText("F1 · $raceTitle")).inRoot(isDialog()).check(matches(isDisplayed()))
+                        onView(withText("关闭")).inRoot(isDialog()).perform(click())
+                        otherTitles.forEach { title ->
+                            group.perform(click())
+                            onView(withText(endsWith("\n$title"))).inRoot(isDialog()).perform(click())
+                            onView(withText(title)).inRoot(isDialog()).check(matches(isDisplayed()))
+                            onView(withText("关闭")).inRoot(isDialog()).perform(click())
+                        }
+                        onView(withContentDescription(scheduleDate(singleDay))).perform(click())
+                    }
+                }
+            }
+        } finally {
+            ImportedCalendars.overrideFactory = null
+            F1CalendarService.overrideFactory = null
+            database.close()
+            val preferencesDeleted = context.deleteSharedPreferences(namespace)
+            val cacheDeleted = cacheDir.deleteRecursively()
+            assertTrue(preferencesDeleted)
+            assertTrue(cacheDeleted)
+        }
+    }
+
+    @CalendarUiTest
+    @Test fun calendarMonthAndWeekNavigationKeepTheAgendaInSync() {
+        val context = instrumentation.targetContext
+        val week = context.scheduleText("周视图", "Week view")
+        val month = context.scheduleText("月视图", "Month view")
+        val january = LocalDate.of(2027, 1, 31)
+        val december = LocalDate.of(2026, 12, 31)
+        val february = LocalDate.of(2027, 2, 28)
+        val march = LocalDate.of(2027, 3, 28)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            lateinit var today: LocalDate
+            lateinit var locale: java.util.Locale
+            fun title(date: LocalDate) = "日程边界 $date"
+            scenario.onActivity {
+                val vm = model(it)
+                assertTrue(vm.schedule.state.events.isEmpty())
+                locale = vm.schedule.clock.locale()
+                today = vm.schedule.clock.today()
+                listOf(december, january, february, march, december.plusWeeks(1), today).distinct().forEach { date ->
+                    val start = date.atTime(9, 0).atZone(vm.schedule.clock.zone()).toInstant().toEpochMilli()
+                    assertTrue(vm.schedule.saveEvent(title(date), start, start + 3600000))
+                }
+                vm.scheduleSession.select(january)
+            }
+            fun selected(date: LocalDate, weekly: Boolean) {
+                scenario.onActivity { assertEquals(date, model(it).scheduleSession.selectedDate) }
+                val label = if (weekly) {
+                    val dates = calendarDays(CalendarViewMode.WEEK, date, locale)
+                    "${scheduleDate(dates.first())} – ${scheduleDate(dates.last())}"
+                } else YearMonth.from(date).format(java.time.format.DateTimeFormatter.ofPattern("LLLL yyyy", locale))
+                onView(withText(label)).check(matches(isDisplayed()))
+                onView(withContentDescription(if (weekly) scheduleDate(date) else "Select $date")).check(matches(isSelected()))
+                onView(withText(endsWith("\n${title(date)}"))).check(matches(isDisplayed()))
+            }
+            fun navigate(zh: String, en: String) =
+                onView(withContentDescription(context.scheduleText(zh, en))).perform(click())
+            open()
+            selected(january, false)
+            navigate("上个月", "Previous month")
+            selected(december, false)
+            onView(withText(week)).perform(click())
+            selected(december, true)
+            navigate("下一周", "Next week")
+            selected(december.plusWeeks(1), true)
+            onView(withText(endsWith("\n${title(december)}"))).check(doesNotExist())
+            navigate("上一周", "Previous week")
+            selected(december, true)
+            onView(withText(month)).perform(click())
+            selected(december, false)
+            navigate("下个月", "Next month")
+            selected(january, false)
+            navigate("下个月", "Next month")
+            selected(february, false)
+            navigate("下个月", "Next month")
+            selected(march, false)
+            navigate("上个月", "Previous month")
+            selected(february, false)
+            onView(withText(week)).perform(click())
+            selected(february, true)
+            onView(withText(context.scheduleText("今天", "Today"))).perform(click())
+            selected(today, true)
+        }
+    }
+
+    @CalendarUiTest(supportsRestart = true)
+    @Test fun calendarWeekNavigationOverlapAndCourseDisplayPreferences() {
+        val context = instrumentation.targetContext
+        val month = context.scheduleText("月视图", "Month view")
+        val week = context.scheduleText("周视图", "Week view")
+        val overlay = context.scheduleText("叠加课表", "Show classes")
+        val courseTile = context.scheduleText("课程 · Physics overlay", "Class · Physics overlay")
+        val phase = InstrumentationRegistry.getArguments().getString("calendarDisplayPhase")
+        if (phase == "verify") {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario); open()
+                onView(withText(week)).check(matches(isSelected()))
+                onView(withText(overlay)).check(matches(isChecked()))
+            }
+            return
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            scenario.onActivity { activity ->
+                val model = model(activity)
+                model.appearance.setTheme(ThemeMode.LIGHT)
+                val source = model.schedule
+                assertTrue(source.state.events.isEmpty())
+                assertTrue(source.state.entries.isEmpty())
+                val today = source.clock.today()
+                val start = today.atTime(9, 0).atZone(source.clock.zone()).toInstant().toEpochMilli()
+                (1..3).forEach { assertTrue(source.saveEvent("Overlap $it", start, start + 3600000)) }
+                assertTrue(source.saveEntry("Physics overlay", today.dayOfWeek.value, 660, 720))
+            }
+            open()
+            onView(withText(month)).check(matches(isSelected()))
+            onView(withText(overlay)).check(matches(isNotChecked()))
+            onView(withText(containsString("Physics overlay"))).check(doesNotExist())
+            onView(withText(overlay)).perform(click())
+            onView(withText(containsString("Physics overlay"))).check(matches(isDisplayed()))
+            screenshot("calendar-overlay-month")
+            onView(withText(week)).perform(click())
+            onView(withText(week)).check(matches(isSelected()))
+            screenshot("calendar-week-light")
+            onView(withText(endsWith(context.scheduleText("\n3 项", "\n3 items")))).perform(click())
+            lateinit var chooser: android.widget.ListView
+            val list = onView(isAssignableFrom(android.widget.ListView::class.java)).inRoot(isDialog())
+            list.check { view, missing ->
+                if (missing != null) throw missing
+                chooser = view as android.widget.ListView
+                assertEquals(3, chooser.count)
+            }
+            val close = context.scheduleText("关闭", "Close")
+            for (theme in listOf(ThemeMode.DARK, ThemeMode.LIGHT)) {
+                scenario.onActivity { model(it).appearance.setTheme(theme) }
+                val palette = PanelPalette.forMode(theme)
+                list.check { view, missing ->
+                    if (missing != null) throw missing
+                    assertSame(chooser, view)
+                    assertEquals(3, chooser.count)
+                    assertEquals(palette.surface, (view.rootView.background as android.graphics.drawable.ColorDrawable).color)
+                    assertEquals(palette.text, (chooser.getChildAt(1) as android.widget.TextView).currentTextColor)
+                }
+                onView(withText(close)).inRoot(isDialog()).check { view, missing ->
+                    if (missing != null) throw missing
+                    val button = view as android.widget.Button
+                    assertEquals(palette.text, button.currentTextColor)
+                    assertEquals(palette.surface, button.backgroundTintList!!.defaultColor)
+                }
+                screenshot("calendar-overlap-${theme.name.lowercase()}")
+            }
+            onView(withText(endsWith("\nOverlap 2"))).inRoot(isDialog()).perform(click())
+            onView(withText("Edit event")).check(matches(isDisplayed()))
+            onView(withText(context.scheduleText("取消", "Cancel"))).perform(click())
+            onView(withText(endsWith(context.scheduleText("\n3 项", "\n3 items")))).perform(click())
+            list.check { view, missing ->
+                if (missing != null) throw missing
+                chooser = view as android.widget.ListView
+            }
+            onView(withText(close)).inRoot(isDialog()).perform(click())
+            scenario.onActivity {
+                assertFalse(chooser.isAttachedToWindow)
+                model(it).appearance.setTheme(ThemeMode.DARK)
+            }
+            onView(withText(week)).check(matches(isSelected()))
+            onView(withText(endsWith(context.scheduleText("\n3 项", "\n3 items")))).perform(click())
+            list.check { view, missing ->
+                if (missing != null) throw missing
+                chooser = view as android.widget.ListView
+            }
+            scenario.onActivity {
+                val container = it.findViewById<android.view.ViewGroup>(R.id.page_container)
+                container.getChildAt(0).visibility = View.INVISIBLE
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                assertFalse(chooser.isAttachedToWindow)
+                val container = it.findViewById<android.view.ViewGroup>(R.id.page_container)
+                container.getChildAt(0).visibility = View.VISIBLE
+            }
+            onView(withText(startsWith(courseTile))).perform(click())
+            onView(withText("Physics overlay")).inRoot(isDialog()).check(matches(isDisplayed()))
+            onView(withText(context.scheduleText("关闭", "Close"))).perform(click())
+            var today: LocalDate? = null
+            scenario.onActivity { today = model(it).schedule.clock.today() }
+            onView(withContentDescription(context.scheduleText("下一周", "Next week"))).perform(click())
+            scenario.onActivity { assertEquals(today!!.plusWeeks(1), model(it).scheduleSession.selectedDate) }
+            var otherDay: LocalDate? = null
+            scenario.onActivity {
+                val vm = model(it)
+                val selected = vm.scheduleSession.selectedDate
+                otherDay = calendarDays(CalendarViewMode.WEEK, selected, vm.schedule.clock.locale()).first { it != selected }
+            }
+            onView(withContentDescription(scheduleDate(otherDay!!))).perform(click()).check(matches(isSelected()))
+            scenario.onActivity { assertEquals(otherDay, model(it).scheduleSession.selectedDate) }
+            onView(withText(containsString("Overlap 1"))).check(doesNotExist())
+            onView(withText(context.scheduleText("今天", "Today"))).perform(click())
+            scenario.onActivity {
+                assertEquals(today, model(it).scheduleSession.selectedDate)
+                model(it).appearance.setTheme(ThemeMode.DARK)
+            }
+            withFontScale(scenario, 1.3f) {
+                onView(withText(month)).perform(click())
+                onView(withText(week)).perform(click())
+                onView(withText(startsWith(courseTile))).check(matches(isDisplayed()))
+                screenshot("calendar-week-dark-large-font")
+            }
+            onView(withText(overlay)).perform(click())
+            onView(withText(containsString("Physics overlay"))).check(doesNotExist())
+            onView(withText(overlay)).perform(click())
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario); open()
+            onView(withText(week)).check(matches(isSelected()))
+            onView(withText(overlay)).check(matches(isChecked()))
+        }
+    }
+
     private fun setTime(hour: Int, minute: Int) = object : androidx.test.espresso.ViewAction {
         override fun getConstraints() = isAssignableFrom(android.widget.TimePicker::class.java)
         override fun getDescription() = "Select native time"
