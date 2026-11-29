@@ -57,7 +57,7 @@ class CloudCalendarService internal constructor(
     private var configured = CloudSettings()
     private var settingsBusy = true
     private var syncing = false
-    private var refreshCompletion: ((CalDavProblem?) -> Unit)? = null
+    private var queuedReviewedRefresh: ((CalDavProblem?) -> Unit)? = null
     internal var settingsRevision = 0L
         private set
     internal val cachedWindows get() = visible.values.count { it.checkedAt > 0 }
@@ -78,6 +78,9 @@ class CloudCalendarService internal constructor(
     internal val connected get() = configured.connected
     internal val refreshMinutes get() = configured.refreshMinutes
     internal val isBusy get() = settingsBusy
+    internal val isSyncing get() = syncing
+    internal var maskedAccount: String? = null
+        private set
     internal val createCalendars get() = calendars.filter { it.privileges.bind && !queueUnavailable &&
         !settingsBusy && issue !in setOf(CalDavProblem.AUTH, CalDavProblem.ACCESS) }
     internal val accountId get() = configured.account
@@ -117,12 +120,15 @@ class CloudCalendarService internal constructor(
             val result = runCatching {
                 val saved = store.settings()
                 runCatching { store.pruneAccounts(saved.account) }
-                saved
+                saved to maskedAccountFor(saved)
             }
             val writes = runCatching(store::writes)
             main.post {
                 if (!closed) {
-                    result.onSuccess { configured = it }.onFailure { issue = CalDavProblem.STORAGE }
+                    result.onSuccess { (saved, label) ->
+                        configured = saved
+                        maskedAccount = label
+                    }.onFailure { issue = CalDavProblem.STORAGE }
                     writes.onSuccess { savedWrites = it }.onFailure { queueUnavailable = true }
                     settingsBusy = false
                     working = started && !offline
@@ -313,6 +319,8 @@ class CloudCalendarService internal constructor(
             val base = runCatching { store.settings() }.getOrNull()?.takeIf { it.account == old.account } ?: old
             val updated = runCatching { change(base) }
             val recovered = if (updated.isFailure) runCatching { store.settings() }.getOrNull() else null
+            val persisted = updated.getOrNull() ?: recovered
+            val label = persisted?.let(::maskedAccountFor)
             main.post {
                 if (closed) return@post
                 if (activeRound === round) activeRound = null
@@ -322,6 +330,7 @@ class CloudCalendarService internal constructor(
                     settingsRevision++
                     if (resetWindows || it.account != old.account) visible.clear()
                     configured = it
+                    maskedAccount = label
                     if (forceRefresh) {
                         issue = null
                         retryAt = 0
@@ -334,6 +343,7 @@ class CloudCalendarService internal constructor(
                     if (recovered != null && recovered.account != old.account) {
                         settingsRevision++
                         configured = recovered
+                        maskedAccount = label
                         visible.clear()
                     }
                     if (problem(it) != CalDavProblem.CANCELLED) {
@@ -357,26 +367,38 @@ class CloudCalendarService internal constructor(
         demandChanged()
     }
 
+    private fun refreshBlocked(at: Long): CalDavProblem? = when {
+        !started || closed || settingsBusy || !connected -> CalDavProblem.CANCELLED
+        offline -> CalDavProblem.NETWORK
+        at < serverRetryAt || issue == CalDavProblem.LIMITED && at < retryAt -> CalDavProblem.LIMITED
+        else -> null
+    }
+
     internal fun refreshReviewed(done: (CalDavProblem?) -> Unit): () -> Unit {
-        val blocked = when {
-            !started || settingsBusy || !connected || refreshCompletion != null -> CalDavProblem.CANCELLED
-            offline -> CalDavProblem.NETWORK
-            now() < serverRetryAt || issue == CalDavProblem.LIMITED && now() < retryAt -> CalDavProblem.LIMITED
-            else -> null
-        }
+        val blocked = refreshBlocked(now()) ?: CalDavProblem.CANCELLED.takeIf { queuedReviewedRefresh != null }
         if (blocked != null) {
             done(blocked)
-        } else {
-            refreshCompletion = done
-            demandChanged()
+            return {}
         }
-        // A started pass can also contain native reads and queued calendar writes.
-        return { if (refreshCompletion === done) refreshCompletion = null }
+        var completion: ((CalDavProblem?) -> Unit)? = done
+        val deliver: (CalDavProblem?) -> Unit = { problem ->
+            val callback = completion
+            completion = null
+            callback?.invoke(problem)
+        }
+        queuedReviewedRefresh = deliver
+        // The pass already running will schedule this request when it completes.
+        if (!syncing) scheduleNext()
+        return {
+            if (queuedReviewedRefresh === deliver) queuedReviewedRefresh = null
+            // A started pass can also contain native reads and queued calendar writes.
+            completion = null
+        }
     }
 
     private fun finishQueuedRefresh(problem: CalDavProblem) {
-        val done = refreshCompletion
-        refreshCompletion = null
+        val done = queuedReviewedRefresh
+        queuedReviewedRefresh = null
         done?.invoke(problem)
     }
 
@@ -542,13 +564,11 @@ class CloudCalendarService internal constructor(
         val active = activeRanges()
         wanted = active.flatMapTo(linkedSetOf()) { keys(it) }
         visible.keys.retainAll(wanted)
-        val readRetryAt = if (refreshCompletion != null && issue != CalDavProblem.LIMITED) 0L else retryAt
+        if (queuedReviewedRefresh != null) refreshBlocked(now)?.let(::finishQueuedRefresh)
+        val readRetryAt = if (queuedReviewedRefresh != null) 0L else retryAt
         val canSync = !offline && now >= maxOf(readRetryAt, serverRetryAt)
-        val refresh = canSync && (force || refreshCompletion != null)
-        val refreshReceipt = if (refresh) refreshCompletion.also { refreshCompletion = null } else null
-        if (!canSync && refreshCompletion != null) {
-            finishQueuedRefresh(if (offline) CalDavProblem.NETWORK else issue ?: CalDavProblem.CANCELLED)
-        }
+        val refresh = canSync && (force || queuedReviewedRefresh != null)
+        val refreshReceipt = if (refresh) queuedReviewedRefresh.also { queuedReviewedRefresh = null } else null
         val discover = canSync && (now >= discoveryAt + refreshMillis || refresh)
         val requested = wanted.filter { key ->
             val view = visible[key]
@@ -716,6 +736,8 @@ class CloudCalendarService internal constructor(
             if (writeFailure && effective.account == settings.account) recoveredWrites.orEmpty().filter {
                 it.id in writeIds && it.state == CalendarWriteState.CONFIRMED
             }.forEach { entry -> wanted.filter { it.calendarId == entry.ref.calendarId }.forEach(::load) }
+            val bindingChanged = effective.encryptedLogin != settings.encryptedLogin || effective.account != settings.account
+            val label = if (bindingChanged) maskedAccountFor(effective) else null
             main.post {
                 if (closed) return@post
                 syncing = false
@@ -728,6 +750,10 @@ class CloudCalendarService internal constructor(
                         manualWrites.clear()
                     }
                     configured = effective
+                    if (bindingChanged) {
+                        settingsRevision++
+                        maskedAccount = label
+                    }
                     val next = activeRanges().flatMapTo(linkedSetOf()) { keys(it) }
                     wanted = next
                     visible.keys.retainAll(next)
@@ -740,14 +766,17 @@ class CloudCalendarService internal constructor(
                     }
                 }
                 publish()
-                refreshReceipt?.invoke(failure?.let(::problem) ?: windowProblem ?: when {
+                refreshReceipt?.invoke(when {
                     !started || settingsBusy || configured.account != settings.account -> CalDavProblem.CANCELLED
                     offline -> CalDavProblem.NETWORK
                     rateLimit > now() -> CalDavProblem.LIMITED
-                    !discovered -> CalDavProblem.NETWORK
-                    else -> scopesForReceipt.firstNotNullOfOrNull { visible[it]?.issue }
+                    else -> failure?.let(::problem) ?: windowProblem ?:
+                        if (discovered) scopesForReceipt.firstNotNullOfOrNull { visible[it]?.issue }
+                        else CalDavProblem.NETWORK
                 })
-                if (pending) { pending = false; demandChanged() } else scheduleNext()
+                val hadPendingDemand = pending
+                pending = false
+                if (hadPendingDemand && queuedReviewedRefresh == null) demandChanged() else scheduleNext()
             }
         }
     }
@@ -784,6 +813,15 @@ class CloudCalendarService internal constructor(
     )
 
     private fun scheduleNext() {
+        if (queuedReviewedRefresh != null) {
+            val blocked = refreshBlocked(now())
+            if (blocked == null) {
+                main.removeCallbacks(timer)
+                main.post(timer)
+                return
+            }
+            finishQueuedRefresh(blocked)
+        }
         if (!started || closed || settingsBusy || offline || !connected) return
         val now = now()
         val readDue = maxOf(retryAt, serverRetryAt, minOf(discoveryAt + refreshMillis,
@@ -796,6 +834,14 @@ class CloudCalendarService internal constructor(
         main.removeCallbacks(timer)
         main.postDelayed(timer, (minOf(readDue, writeDue, feedbackDue) - now).coerceAtLeast(1000))
     }
+
+    // Called on the storage worker, using the credentials already protected by the account store.
+    private fun maskedAccountFor(settings: CloudSettings): String? = runCatching {
+        val email = store.login(settings)?.first ?: return@runCatching null
+        val separator = email.lastIndexOf('@')
+        if (separator !in 1 until email.lastIndex) null
+        else "${email.first()}***@${email.substring(separator + 1)}"
+    }.getOrNull()
 
     private fun eligibleWrites() = if (queueUnavailable) emptyList() else savedWrites.filter {
         it.ref.account == accountId && (it.canResumeAutomatically() || it.state == CalendarWriteState.FAILED && it.id in manualWrites)

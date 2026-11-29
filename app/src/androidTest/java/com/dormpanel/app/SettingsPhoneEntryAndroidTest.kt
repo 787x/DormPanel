@@ -766,6 +766,8 @@ class SettingsPhoneEntryAndroidTest {
                 portal.click("确认")
                 portal.expect(portal.id(submitted), "success")
                 val account = store.settings().account
+                assertEquals("f***@example.invalid", cloud().getString("account"))
+                assertFalse(cloud().toString().contains("first@example.invalid"))
                 assertEquals(2, cloud().getJSONArray("calendars").length())
                 assertFalse(cloud().toString().contains(secret))
                 assertEquals(2, cloud().getJSONArray("selected").length())
@@ -782,6 +784,7 @@ class SettingsPhoneEntryAndroidTest {
                 portal.click("确认")
                 assertTrue(portal.expect(portal.id(rejected), "failed").contains("认证失败"))
                 assertEquals(account, store.settings().account)
+                assertEquals("f***@example.invalid", cloud().getString("account"))
                 assertEquals(setOf(primary), store.settings().selected)
                 assertTrue(cloud().getInt("cachedWindows") > 0)
                 fixture.code = 0
@@ -806,10 +809,13 @@ class SettingsPhoneEntryAndroidTest {
                 portal.click("确认")
                 portal.expect(portal.id(switched), "success")
                 assertNotEquals(account, store.settings().account)
+                assertEquals("o***@example.invalid", cloud().getString("account"))
+                assertFalse(cloud().toString().contains("other@example.invalid"))
                 assertEquals(writeIds, store.writes().map { it.id })
                 assertTrue(cloud().getBoolean("retained"))
                 portal.expect(perform("icloud_disconnect"), "success")
                 assertFalse(cloud().getBoolean("connected"))
+                assertTrue(cloud().isNull("account"))
                 assertNull(store.login(store.settings()))
                 assertEquals(writeIds, store.writes().map { it.id })
             }

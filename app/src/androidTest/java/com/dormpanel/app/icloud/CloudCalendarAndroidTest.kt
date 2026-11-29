@@ -593,6 +593,72 @@ class CloudCalendarAndroidTest {
         }
     }
 
+    @Test fun reviewedRefreshRunsAfterLastWindowOfActivePassAndPreservesRetryAfter() {
+        val store = CloudCalendarStore(context, "test-reviewed-refresh-${UUID.randomUUID()}")
+        Fixture(day, ZoneId.systemDefault()).use { fixture ->
+            CloudCalendarService.overrideFactory = {
+                CloudCalendarService(it, fixture::open, { fixture.online }, store)
+            }
+            try {
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    await(scenario) { !it.cloudCalendar.isBusy }
+                    scenario.onActivity { model(it).cloudCalendar.connect("refresh@example.invalid", "fixture") }
+                    await(scenario) { it.cloudCalendar.connected && it.cloudCalendar.cachedWindows > 0 && !it.cloudCalendar.isSyncing }
+                    scenario.onActivity {
+                        val cloud = model(it).cloudCalendar
+                        cloud.setSelection(setOf(cloud.calendars.first().id))
+                    }
+                    await(scenario) { !it.cloudCalendar.isBusy && !it.cloudCalendar.isSyncing && it.cloudCalendar.cachedWindows == 1 }
+                    val completions = mutableListOf<CalDavProblem?>()
+                    var cancelledCallbacks = 0
+                    val discoveries = fixture.discoveryRequests.get()
+                    scenario.onActivity {
+                        val cloud = model(it).cloudCalendar
+                        val previousCheck = cloud.lastCacheCheck
+                        val queueAfterWindow = object : () -> Unit {
+                            override fun invoke() {
+                                // Cache dispatch precedes the active pass's completion on the main queue.
+                                if (!cloud.isSyncing || cloud.lastCacheCheck <= previousCheck) return
+                                cloud.removeListener(this)
+                                cloud.refreshReviewed { cancelledCallbacks++ }.invoke()
+                                cloud.refreshReviewed { completions.add(it) }
+                            }
+                        }
+                        cloud.addListener(queueAfterWindow)
+                        cloud.refresh()
+                    }
+                    await(scenario) { completions.isNotEmpty() && !it.cloudCalendar.isSyncing }
+                    scenario.onActivity {
+                        assertEquals(listOf<CalDavProblem?>(null), completions)
+                        assertEquals(0, cancelledCallbacks)
+                        assertEquals(2, fixture.discoveryRequests.get() - discoveries)
+                        fixture.code = 429
+                        model(it).cloudCalendar.refreshReviewed { completions.add(it) }
+                    }
+                    await(scenario) { completions.size == 2 }
+                    scenario.onActivity {
+                        val cloud = model(it).cloudCalendar
+                        val requestCount = fixture.requestCount.get()
+                        assertEquals(CalDavProblem.LIMITED, completions.last())
+                        cloud.refreshReviewed { completions.add(it) }
+                        assertEquals(listOf(null, CalDavProblem.LIMITED, CalDavProblem.LIMITED), completions)
+                        assertEquals(requestCount, fixture.requestCount.get())
+                        fixture.online = false
+                        cloud.stop()
+                        cloud.start()
+                        cloud.refreshReviewed { completions.add(it) }
+                        assertEquals(CalDavProblem.NETWORK, completions.last())
+                        assertEquals(4, completions.size)
+                        assertEquals(requestCount, fixture.requestCount.get())
+                    }
+                }
+            } finally {
+                CloudCalendarService.overrideFactory = null
+                store.disconnect()
+            }
+        }
+    }
+
     private fun awaitView(label: String) = awaitView(equalTo(label))
 
     private fun awaitView(label: org.hamcrest.Matcher<String>) {
@@ -645,6 +711,7 @@ class CloudCalendarAndroidTest {
         @Volatile var reportStarted: java.util.concurrent.CountDownLatch? = null
         @Volatile var stallReport = false
         val requestCount = java.util.concurrent.atomic.AtomicInteger()
+        val discoveryRequests = java.util.concurrent.atomic.AtomicInteger()
         val mutations = java.util.concurrent.atomic.AtomicInteger()
         @Volatile var dropNextWrite = false
         @Volatile var reportError = false
@@ -690,7 +757,10 @@ class CloudCalendarAndroidTest {
                     val path = request.path.orEmpty()
                     val xml = request.body.readUtf8()
                     return when (path) {
-                        "/.well-known/caldav" -> dav(item(path, "<C:calendar-home-set><D:href>$home</D:href></C:calendar-home-set>"))
+                        "/.well-known/caldav" -> {
+                            discoveryRequests.incrementAndGet()
+                            dav(item(path, "<C:calendar-home-set><D:href>$home</D:href></C:calendar-home-set>"))
+                        }
                         home -> dav(item(home, collection) +
                             item("${home}main/", calendar + "<D:displayname>Main</D:displayname><A:calendar-color>#1976D2</A:calendar-color>" +
                                 writable) +

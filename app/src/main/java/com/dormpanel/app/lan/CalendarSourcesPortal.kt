@@ -50,7 +50,8 @@ internal class CalendarSourcesPortal(
 
     fun icloudState(): Any = cloud?.let { service ->
         cloudConfig(service).put("intervals", JSONArray(refreshChoices))
-            .put("busy", service.isBusy).put("status", service.connectionLabel())
+            .put("busy", service.isBusy).put("syncing", service.isSyncing).put("status", service.connectionLabel())
+            .put("account", service.maskedAccount ?: JSONObject.NULL)
             .put("cachedWindows", service.cachedWindows).put("lastCheck", service.lastCacheCheck)
     } ?: JSONObject.NULL
 
@@ -101,7 +102,12 @@ internal class CalendarSourcesPortal(
             ReviewedPortalOperations.Operation(title, impact) { done ->
                 validate()
                 execute { problem ->
-                    done(problem == null, problem?.label ?: success)
+                    val applied = when (problem) {
+                        null -> true
+                        CalDavProblem.CANCELLED -> null
+                        else -> false
+                    }
+                    done(applied, problem?.label ?: success)
                 }
             }
         return when (kind) {

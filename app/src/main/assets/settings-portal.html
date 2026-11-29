@@ -288,6 +288,7 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 <small>支持 Webcal、Webcals、HTTP 和 HTTPS。链接可能包含访问令牌。设备上确认检查后，请核对预览再确认保存。</small>
 <p id="webcal_link_draft" role="status"></p>
 <div class="actions"><button class="primary" id="webcal_check">发送到 X08E 检查</button>
+<button type="button" id="webcal_link_rebase" hidden>确认使用设备最新版本</button>
 <button type="button" id="webcal_link_reset">清空链接输入</button></div>
 </form>
 </fieldset>
@@ -331,6 +332,7 @@ let calendarTab = model.initialTab;
 let weatherPage = "qw";
 let calendarPoll;
 let calendarReadQueued = false;
+let quietCalendarRead = false;
 const receiptStorageKey = "dormpanel-calendar:" + location.pathname;
 let submitted;
 try {
@@ -542,15 +544,19 @@ loadPlace();
 function renderState() {
   if (ended) return;
   const seconds = Math.ceil((expires - Date.now()) / 1000);
-  if (seconds <= 0 && !busy) {
-    end("会话已过期","请在 X08E 重新打开扫码配置。");
-    return;
+  if (seconds <= 0) {
+    clearWebcalLink();
+    if (!busy) {
+      end("会话已过期","请在 X08E 重新打开扫码配置。");
+      return;
+    }
   }
   $("state").textContent = !navigator.onLine ? "手机网络已断开" : disconnected ?
     "与 X08E 的连接中断" : "已连接 X08E · " + Math.max(0, seconds) + " 秒内有效";
 }
 function end(title,message) {
   ended = true;
+  clearWebcalLink();
   rememberSubmission(null);
   clearTimeout(stepPoll);
   clearTimeout(calendarPoll);
@@ -559,7 +565,7 @@ function end(title,message) {
   $("draft_confirmation").hidden = true;
   $("state").textContent = title;
   $("feedback").textContent = message;
-  for (const id of [...secrets, "icloud_password", "webcal_url"]) $(id).value = "";
+  for (const id of [...secrets, "icloud_password"]) $(id).value = "";
   document.querySelectorAll("input, select, button, textarea").forEach(element => {
     if (element.matches("[data-tab], [data-open-tab]")) return;
     if (element.matches("input:not([type=checkbox]), textarea")) element.readOnly = true;
@@ -592,13 +598,14 @@ function showError(data) {
   }
   $("feedback").textContent = data.message;
 }
-async function request(fields, rejected = () => {}) {
+async function request(fields, rejected = () => {}, quiet = false) {
   if (busy || ended) return;
   if (!["status", "calendar_state", "calendar_status"].includes(fields._action)) {
     document.querySelectorAll(".server-error").forEach(el => el.remove());
     document.querySelectorAll("[aria-invalid]").forEach(field => { field.removeAttribute("aria-invalid"); field.removeAttribute("aria-describedby"); });
   }
   busy = true;
+  quietCalendarRead = quiet;
   renderControls();
   const timeout = new AbortController();
   const deadline = setTimeout(() => timeout.abort(), 15000);
@@ -625,12 +632,13 @@ async function request(fields, rejected = () => {}) {
   } finally {
     clearTimeout(deadline);
     busy = false;
+    quietCalendarRead = false;
     if (!ended) {
       renderControls();
       if (calendarReadQueued) {
         calendarReadQueued = false;
         setTimeout(() => {
-          if (!document.hidden && (calendarTab === "calendar" || submitted)) requestCalendarRead();
+          if (calendarTab === "calendar" || submitted || calendarWaiting()) requestCalendarRead();
         }, 0);
       }
     }
@@ -980,7 +988,7 @@ function renderCalendarControls() {
   $("round_dirty").textContent = staleRounds ? "设备上的分站或筛选已变化，草稿已保留。请取消更改后重新核对。" :
     (roundChanged ? "有未保存的分站筛选" : "分站筛选已保存") +
     (noRounds ? " · 不显示任何分站" : "");
-  const marked = {...renderSourceControls(locked), display:displayChanged, f1:f1Changed || [...roundDrafts.values()].some(roundsDirty), birthdays:birthdayDraft?.dirty};
+  const marked = {...renderSourceControls(ended || awaitingDevice() || busy && !quietCalendarRead), display:displayChanged, f1:f1Changed || [...roundDrafts.values()].some(roundsDirty), birthdays:birthdayDraft?.dirty};
   for (const button of document.querySelectorAll("[data-calendar]")) {
     button.textContent = button.dataset.label + (marked[button.dataset.calendar] ? " · 草稿" : "");
   }
@@ -1035,6 +1043,7 @@ async function acceptReceipt(data) {
   receiptMessage = data.webcalPreview ? "订阅检查完成，请在 X08E 核对预览并确认保存。" : receipt.message || "设备未接受上次提交，可以重新发送。";
   if (!["pending", "running"].includes(receipt.state)) {
     submitted.receipt = receipt;
+    if (receipt.state === "success" && submitted.kind === "webcal_link") clearWebcalLink();
     await readCalendar();
   }
   renderCalendarProgress();
@@ -1044,17 +1053,30 @@ async function acceptReceipt(data) {
 function viewingF1() {
   return calendarTab === "calendar" && calendarPage === "f1";
 }
+function viewingSources() {
+  return calendarTab === "calendar" && ["icloud", "webcal"].includes(calendarPage);
+}
+function canReadCalendar() { return !ended && !document.hidden && navigator.onLine; }
 function scheduleCalendarRead() {
   clearTimeout(calendarPoll);
-  if (ended || document.hidden || !navigator.onLine) return;
+  if (!canReadCalendar()) return;
   if (submitted || calendarWaiting()) {
     calendarPoll = setTimeout(pollCalendarOperation, disconnected || !calendarWaiting() ? 8000 : 4000);
   } else if (viewingF1()) {
     const delay = disconnected ? 30000 : season()?.loading ? 4000 : 25000;
     calendarPoll = setTimeout(readCalendar, delay);
+  } else if (viewingSources()) {
+    const cloud = calendarState?.icloud, webcal = calendarState?.webcal;
+    const updating = calendarPage === "icloud" ? cloud?.busy || cloud?.syncing :
+      webcal?.busy || webcal?.sources.some(source => source.refreshing);
+    const delay = disconnected ? 30000 : updating ? 3000 : 15000;
+    calendarPoll = setTimeout(() => {
+      if (viewingSources() && canReadCalendar()) readCalendar(true);
+    }, delay);
   }
 }
 async function pollCalendarOperation(readSnapshot = false) {
+  if (!canReadCalendar()) return;
   if (busy) { scheduleCalendarRead(); return; }
   if (submitted?.receipt) { await readCalendar(); return; }
   const data = await request(submitted ? {_action:"calendar_status", _operation:submitted.id} : {_action:"status"});
@@ -1073,14 +1095,16 @@ async function pollCalendarOperation(readSnapshot = false) {
   scheduleCalendarRead();
 }
 function requestCalendarRead() {
+  if (!canReadCalendar()) return;
   if (busy) calendarReadQueued = true;
   else if (submitted) pollCalendarOperation(true);
   else readCalendar();
 }
-async function readCalendar() {
+async function readCalendar(quiet = false) {
+  if (!canReadCalendar()) return;
   if (busy) { scheduleCalendarRead(); return; }
   clearTimeout(calendarPoll);
-  const data = await request({_action:"calendar_state"});
+  const data = await request({_action:"calendar_state"}, undefined, quiet);
   if (data?.calendar) acceptCalendar(data);
   else if (!ended) {
     if (data) {
@@ -1101,7 +1125,7 @@ async function submitCalendar(kind, version, values) {
   renderCalendarProgress();
   let rejection;
   const data = await request({_action:"calendar_submit", _operation:id, _revision:calendarOperation.revision, kind, version, ...values},
-    (code, detail) => { if (code === 422 || code === 413) rejection = detail.message || "提交内容过长。"; });
+    (code, detail) => { if ([400, 413, 422].includes(code)) rejection = detail.message || "提交内容过长。"; });
   if (ended || await acceptReceipt(data)) return;
   if (rejection) {
     rememberSubmission(null);
@@ -1110,7 +1134,7 @@ async function submitCalendar(kind, version, values) {
     const field = document.querySelector("[aria-invalid=true]");
     if (field) field.focus();
     renderCalendarProgress();
-    scheduleCalendarRead();
+    if (kind === "webcal_link") await readCalendar(true); else scheduleCalendarRead();
   } else {
     receiptMessage = "提交结果暂不确定，正在核对设备状态。请保留当前页面。";
     renderCalendarProgress();
@@ -1125,7 +1149,7 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("offline", scheduleCalendarRead);
 window.addEventListener("online", () => {
-  if (!document.hidden && !ended && (submitted || calendarWaiting() || viewingF1())) requestCalendarRead();
+  if (!document.hidden && !ended && (submitted || calendarWaiting() || viewingF1() || viewingSources())) requestCalendarRead();
 });
 $("calendar_read").onclick = requestCalendarRead;
 $("display_save").onclick = () => {
@@ -1152,8 +1176,11 @@ $("birthday_form").onsubmit = event => {
 };
 function sourceOptions(id, items, selected) {
   const select = $(id);
-  select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
-  if (items.some(([value]) => String(value) === String(selected))) select.value = selected;
+  if (items.length !== select.options.length || items.some(([value, label], i) =>
+    String(value) !== select.options[i].value || label !== select.options[i].text)) {
+    select.replaceChildren(...items.map(([value, label]) => new Option(label, value)));
+  }
+  if (select.value !== String(selected) && items.some(([value]) => String(value) === String(selected))) select.value = selected;
 }
 function intervals(id, choices, selected) {
   sourceOptions(id, choices.map(minutes => [minutes, minutes < 60 ? minutes + " 分钟" : minutes / 60 + " 小时"]), selected);
@@ -1164,8 +1191,8 @@ const staleSourceText = "设备设置已变化。草稿已保留，请取消更�
 function showCloudSources() {
   const saved = calendarState.icloud;
   $("icloud_status").textContent = saved ? [
-    saved.status, "当前范围已检查 " + saved.cachedWindows + " 个缓存窗口", "最近检查 " + sourceTime(saved.lastCheck)
-  ].join(" · ") : "此设备暂未启用 iCloud 服务。";
+    saved.status, saved.account, "当前范围已检查 " + saved.cachedWindows + " 个缓存窗口", "最近检查 " + sourceTime(saved.lastCheck)
+  ].filter(Boolean).join(" · ") : "此设备暂未启用 iCloud 服务。";
   $("icloud_account_fields").hidden = !saved;
   $("icloud_connected").hidden = !saved?.connected && !cloudSelectionDraft && !cloudIntervalDraft;
   if (!saved) return;
@@ -1179,30 +1206,39 @@ function showCloudSources() {
   const picked = cloudSelectionDraft?.picked ?? new Set(saved.selected);
   const missing = base.selected.filter(id => !base.calendars.some(row => row.id === id));
   const list = $("icloud_choices");
-  list.replaceChildren();
-  [...base.calendars, ...missing.map((id, index) => ({id, name:"暂不可用的日历 " + (index + 1), access:"保留原选择"}))].forEach(row => {
-    const label = document.createElement("label");
-    label.className = "choice";
-    const check = document.createElement("input");
-    check.type = "checkbox";
-    check.checked = picked.has(row.id);
-    check.onchange = () => {
-      if (!cloudSelectionDraft) cloudSelectionDraft = {version:saved.version, saved, picked};
-      if (check.checked) picked.add(row.id); else picked.delete(row.id);
-      renderCalendarControls();
-    };
-    label.append(check);
-    if (row.color != null) {
-      const swatch = document.createElement("span");
-      swatch.className = "swatch";
-      swatch.style.backgroundColor = colorHex(row.color);
-      label.append(swatch);
+  const rows = [...base.calendars, ...missing.map((id, index) => ({
+    id, name:"暂不可用的日历 " + (index + 1), access:"保留原选择"
+  }))];
+  const options = JSON.stringify(rows);
+  if (list.dataset.options !== options) {
+    list.dataset.options = options;
+    list.replaceChildren();
+    for (const row of rows) {
+      const label = document.createElement("label");
+      label.className = "choice";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.value = row.id;
+      check.onchange = () => {
+        const saved = calendarState.icloud;
+        cloudSelectionDraft ??= {version:saved.version, saved, picked:new Set(saved.selected)};
+        if (check.checked) cloudSelectionDraft.picked.add(row.id); else cloudSelectionDraft.picked.delete(row.id);
+        renderCalendarControls();
+      };
+      label.append(check);
+      if (row.color != null) {
+        const swatch = document.createElement("span");
+        swatch.className = "swatch";
+        swatch.style.backgroundColor = colorHex(row.color);
+        label.append(swatch);
+      }
+      const permissions = [row.access, row.create && "添加", row.edit && "编辑", row.delete && "删除"].filter(Boolean);
+      label.append(document.createTextNode(row.name + " · " + permissions.join(" · ")));
+      list.append(label);
     }
-    const permissions = [row.access, row.create && "添加", row.edit && "编辑", row.delete && "删除"].filter(Boolean);
-    label.append(document.createTextNode(row.name + " · " + permissions.join(" · ")));
-    list.append(label);
-  });
-  if (!list.childElementCount) list.textContent = "未发现可选日历。";
+    if (!rows.length) list.textContent = "未发现可选日历。";
+  }
+  for (const check of list.querySelectorAll("input")) check.checked = picked.has(check.value);
   intervals("icloud_minutes", saved.intervals, cloudIntervalDraft?.minutes ?? saved.minutes);
 }
 function colorHex(color) { return "#" + (color & 0xffffff).toString(16).padStart(6, "0"); }
@@ -1228,7 +1264,7 @@ function showWebcalEditor() {
   const id = $("webcal_source").value;
   const row = webcalRow(id);
   const draft = webcalDrafts.get(id);
-  const fields = draft?.values ?? row;
+  const fields = draft ? {...(row ?? draft.base), ...draft.values} : row;
   $("webcal_current").hidden = !fields;
   if (!fields) return;
   $("webcal_details").textContent = row ? [
@@ -1241,7 +1277,7 @@ function showWebcalEditor() {
     "缓存更新 " + sourceTime(row.updatedAt), row.summary
   ].filter(Boolean).join("\n") : "此订阅已从设备移除。";
   $("webcal_edit").dataset.source = id;
-  $("webcal_name").value = fields.name;
+  if ($("webcal_name").value !== fields.name) $("webcal_name").value = fields.name;
   const colors = [...new Set([fields.color, ...calendarState.webcal.colors])];
   const labels = {"#1976d2":"蓝色", "#397d4b":"绿色", "#aa4652":"红色", "#7959af":"紫色", "#a15c1f":"橙色"};
   sourceOptions("webcal_color", colors.map(color => [color, labels[colorHex(color)] ?? colorHex(color).toUpperCase()]), fields.color);
@@ -1260,13 +1296,14 @@ function renderSourceControls(locked) {
   $("icloud_account_fields").disabled = cloudLocked;
   $("icloud_selection_fields").disabled = cloudLocked;
   $("icloud_refresh_fields").disabled = cloudLocked;
-  for (const id of ["icloud_refresh", "icloud_clear", "icloud_disconnect", "icloud_all", "icloud_none"]) $(id).disabled = !cloud?.connected;
+  for (const id of ["icloud_refresh", "icloud_clear", "icloud_disconnect"]) $(id).disabled = busy || !cloud?.connected;
+  for (const id of ["icloud_all", "icloud_none"]) $(id).disabled = !cloud?.connected;
   $("icloud_account_reset").disabled = !cloudAccountDraft;
   $("icloud_selection_reset").disabled = !cloudSelectionDraft;
   $("icloud_interval_reset").disabled = !cloudIntervalDraft;
-  $("icloud_connect").disabled = !cloudAccountDraft || sourceStale(cloudAccountDraft, cloud);
-  $("icloud_selection_save").disabled = !cloud?.connected || !cloudSelectionDraft || sourceStale(cloudSelectionDraft, cloud);
-  $("icloud_interval_save").disabled = !cloud?.connected || !cloudIntervalDraft || sourceStale(cloudIntervalDraft, cloud);
+  $("icloud_connect").disabled = busy || !cloudAccountDraft || sourceStale(cloudAccountDraft, cloud);
+  $("icloud_selection_save").disabled = busy || !cloud?.connected || !cloudSelectionDraft || sourceStale(cloudSelectionDraft, cloud);
+  $("icloud_interval_save").disabled = busy || !cloud?.connected || !cloudIntervalDraft || sourceStale(cloudIntervalDraft, cloud);
   for (const [id, draft] of [["icloud_account_draft", cloudAccountDraft], ["icloud_selection_draft", cloudSelectionDraft],
     ["icloud_interval_draft", cloudIntervalDraft]]) {
     $(id).textContent = sourceStale(draft, cloud) ? staleSourceText : draft ? "有未提交的更改" : "";
@@ -1279,15 +1316,20 @@ function renderSourceControls(locked) {
   $("webcal_source").disabled = locked;
   $("webcal_edit_fields").disabled = webcalLocked;
   $("webcal_link_fields").disabled = webcalLocked;
-  $("webcal_configure").disabled = !edit || !row || sourceStale(edit, row);
+  $("webcal_configure").disabled = busy || !edit || !row || sourceStale(edit, row);
   $("webcal_edit_reset").disabled = !edit;
-  $("webcal_refresh").disabled = !row || row.refreshing || row.remaining > 0;
-  $("webcal_delete").disabled = !row;
-  $("webcal_target").disabled = Boolean(webcalLinkDraft);
-  $("webcal_check").disabled = !webcalLinkDraft || webcalLinkDraft.version !== webcalLinkVersion(webcalLinkDraft.id);
+  $("webcal_refresh").disabled = busy || !row || row.refreshing || row.remaining > 0;
+  $("webcal_delete").disabled = busy || !row;
+  const latestLinkVersion = webcalLinkDraft && webcalLinkVersion(webcalLinkDraft.id);
+  const staleLink = webcalLinkDraft && webcalLinkDraft.version !== latestLinkVersion;
+  $("webcal_check").disabled = busy || !webcalLinkDraft || !latestLinkVersion || staleLink;
+  $("webcal_link_rebase").hidden = !staleLink || !latestLinkVersion;
+  $("webcal_link_rebase").disabled = busy;
   $("webcal_link_reset").disabled = !webcalLinkDraft;
   $("webcal_edit_draft").textContent = sourceStale(edit, row) ? staleSourceText : edit ? "有未保存的订阅设置" : "";
-  $("webcal_link_draft").textContent = $("webcal_check").disabled && webcalLinkDraft ? staleSourceText : "";
+  $("webcal_link_draft").textContent = staleLink ? latestLinkVersion ?
+    "设备设置已变化，链接仍在此页。请核对设备状态后确认使用最新版本。" :
+    "原订阅已移除，链接仍在此页。请选择其他操作。" : "";
   return {
     icloud:Boolean(cloudAccountDraft || cloudSelectionDraft || cloudIntervalDraft),
     webcal:Boolean(webcalDrafts.size || webcalLinkDraft)
@@ -1332,12 +1374,16 @@ for (const id of ["icloud_refresh", "icloud_clear", "icloud_disconnect"]) {
   $(id).onclick = () => submitCalendar(id, calendarState.icloud.version, {});
 }
 $("webcal_source").onchange = () => { showWebcalEditor(); renderCalendarControls(); };
-$("webcal_edit").oninput = () => {
+const webcalEditKeys = ["name", "color", "visible", "automatic", "minutes"];
+$("webcal_edit").oninput = event => {
+  const field = event.target;
+  const key = field.id.slice("webcal_".length);
+  if (!webcalEditKeys.includes(key)) return;
   const id = $("webcal_edit").dataset.source;
-  const base = webcalDrafts.get(id)?.base ?? webcalRow(id);
-  const values = {name:$("webcal_name").value, color:Number($("webcal_color").value), visible:$("webcal_visible").checked,
-    automatic:$("webcal_automatic").checked, minutes:Number($("webcal_minutes").value)};
-  webcalDrafts.set(id, {version:base.version, base, values});
+  const existing = webcalDrafts.get(id);
+  const base = existing?.base ?? webcalRow(id);
+  const value = field.type === "checkbox" ? field.checked : key === "name" ? field.value : Number(field.value);
+  webcalDrafts.set(id, {version:base.version, base, values:{...existing?.values, [key]:value}});
   renderCalendarControls();
 };
 $("webcal_edit").onsubmit = event => {
@@ -1345,7 +1391,7 @@ $("webcal_edit").onsubmit = event => {
   const id = $("webcal_edit").dataset.source;
   const draft = webcalDrafts.get(id);
   if (draft && !$("webcal_configure").disabled) submitCalendar("webcal_configure", draft.version, {webcal_id:id,
-    ...Object.fromEntries(Object.entries(draft.values).map(([key, value]) => ["webcal_" + key, value]))});
+    ...Object.fromEntries(webcalEditKeys.map(key => ["webcal_" + key, draft.values[key] ?? draft.base[key]]))});
 };
 $("webcal_edit_reset").onclick = () => { webcalDrafts.delete($("webcal_edit").dataset.source); showWebcalSources(); renderCalendarControls(); };
 for (const id of ["webcal_refresh", "webcal_delete"]) {
@@ -1359,15 +1405,30 @@ $("webcal_url").oninput = () => {
   webcalLinkDraft = $("webcal_url").value ? webcalLinkDraft ?? {id, version:webcalLinkVersion(id)} : null;
   renderCalendarControls();
 };
-$("webcal_link_reset").onclick = () => { webcalLinkDraft = null; $("webcal_url").value = ""; showWebcalSources(); renderCalendarControls(); };
+$("webcal_target").onchange = () => {
+  if (!webcalLinkDraft) return;
+  const id = $("webcal_target").value;
+  webcalLinkDraft = {id, version:webcalLinkVersion(id)};
+  renderCalendarControls();
+};
+$("webcal_link_rebase").onclick = () => {
+  webcalLinkDraft.version = webcalLinkVersion(webcalLinkDraft.id);
+  renderCalendarControls();
+};
+function clearWebcalLink() {
+  webcalLinkDraft = null;
+  $("webcal_url").value = "";
+}
+$("webcal_link_reset").onclick = () => { clearWebcalLink(); showWebcalSources(); renderCalendarControls(); };
+window.addEventListener("pagehide", () => {
+  clearWebcalLink();
+  if (!ended) renderCalendarControls();
+});
 $("webcal_link").onsubmit = event => {
   event.preventDefault();
   if ($("webcal_check").disabled || !webcalLinkDraft) return;
   const {id, version} = webcalLinkDraft;
-  const url = $("webcal_url").value;
-  $("webcal_url").value = "";
-  webcalLinkDraft = null;
-  submitCalendar("webcal_link", version, {webcal_id:id, webcal_url:url});
+  submitCalendar("webcal_link", version, {webcal_id:id, webcal_url:$("webcal_url").value});
 };
 openCalendarPage("display");
 openTab(model.initialTab || "ha");
