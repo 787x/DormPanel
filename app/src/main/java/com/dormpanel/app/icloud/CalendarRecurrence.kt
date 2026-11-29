@@ -7,12 +7,17 @@ import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 
-internal class ExpansionBudget(private val checkRound: () -> Unit = {}) {
+internal const val MAX_EXPANSION_DATE_CHECKS = 180_000L
+
+internal class ExpansionBudget(
+    private val checkRound: () -> Unit = {},
+    private val maxDateChecks: Long = MAX_EXPANSION_DATE_CHECKS,
+) {
     private var dateChecks = 0L
     fun scan(days: Long) {
         dateChecks += days
         checkRound()
-        checkCalendarCapacity(dateChecks <= 180_000)
+        checkCalendarCapacity(dateChecks <= maxDateChecks)
     }
 }
 

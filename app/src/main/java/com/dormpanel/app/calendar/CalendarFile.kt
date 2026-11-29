@@ -104,17 +104,13 @@ internal object CalendarExport {
     fun build(entries: List<ExportEvent>, now: Instant): PreparedExport {
         require(entries.isNotEmpty()) { "所选来源在此范围内没有日程。" }
         require(entries.size <= MAX_INSTANCES) { "导出超过 1200 个实例，请缩短日期范围或减少来源。" }
-        fun qualifiedUid(entry: ExportEvent): String {
-            // Length-prefixed fields preserve UID and recurrence identity without delimiter ambiguity.
-            val fields = listOf(entry.sourceId, entry.item.uid, entry.item.recurrence.orEmpty())
-            return fields.joinToString("") { "${it.length}:$it" }.toByteArray().sha256() + "@calendar.dormpanel"
-        }
         val preferred = entries.map {
-            it.item.uid.takeIf { uid -> it.item.recurrence == null && exchangeUidPattern.matches(uid) } ?: qualifiedUid(it)
+            it.item.uid.takeIf { uid -> it.sourceId != "local" && it.item.recurrence == null && exchangeUidPattern.matches(uid) }
+                ?: qualifiedUid(it.sourceId, it.item.uid, it.item.recurrence)
         }
         val collisions = preferred.groupingBy { it }.eachCount()
         val indexed = entries.zip(preferred).map { (entry, uid) ->
-            (if (collisions.getValue(uid) == 1) uid else qualifiedUid(entry)) to entry.item
+            (if (collisions.getValue(uid) == 1) uid else qualifiedUid(entry.sourceId, entry.item.uid, entry.item.recurrence)) to entry.item
         }
         require(indexed.map { it.first }.toSet().size == indexed.size) { "导出包含重复的日程身份。" }
         val out = java.io.ByteArrayOutputStream()
@@ -172,6 +168,23 @@ internal object CalendarExport {
         line("END:VCALENDAR")
         return PreparedExport(out.toByteArray(), entries.size)
     }
+
+    fun matchesLocalCopy(event: CloudEvent, local: CalendarEvent): Boolean {
+        val original = event.originalIdentity ?: return false
+        return original.uid == local.id && original.recurrenceId == null && event.recurrence == null &&
+            event.firstDay == null && event.start == local.start && event.end == local.end &&
+            event.title == normalizeText(local.title) && event.location.isEmpty() &&
+            event.description == normalizeText(local.note) &&
+            event.uid == qualifiedUid("local", local.id, null)
+    }
+
+    private fun qualifiedUid(sourceId: String, uid: String, recurrence: String?): String {
+        // Length-prefixed fields preserve source, UID and recurrence identity without delimiter ambiguity.
+        val fields = listOf(sourceId, uid, recurrence.orEmpty())
+        return fields.joinToString("") { "${it.length}:$it" }.toByteArray().sha256() + "@calendar.dormpanel"
+    }
+
+    private fun normalizeText(text: String) = text.replace("\r\n", "\n").replace('\r', '\n')
 
     private fun escape(text: String): String {
         require(text.none { it < ' ' && it !in "\r\n\t" || it == '\u007f' }) { "日程文本包含无效控制字符。" }

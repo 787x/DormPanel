@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import com.dormpanel.app.icloud.CalDavFailure
 import com.dormpanel.app.icloud.ExpansionBudget
+import com.dormpanel.app.icloud.MAX_EXPANSION_DATE_CHECKS
 import com.dormpanel.app.schedule.CalendarAgendaItem
 import com.dormpanel.app.schedule.CalendarEvent
 import java.time.Instant
@@ -128,11 +129,14 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
     private fun project(window: Window): ImportedWindow {
         val events = mutableListOf<CalendarAgendaItem.Imported>()
         val unavailable = mutableListOf<String>()
-        val budget = ExpansionBudget()
-        documents.filter { it.info.visible }.forEach { document ->
+        val visible = documents.filter { it.info.visible }
+        // Reserve a fixed share for each usable source. Even a failed scan stays
+        // within its share, and other sources retain their full allocation.
+        val dateChecks = MAX_EXPANSION_DATE_CHECKS / visible.count { it.file != null }.coerceAtLeast(1)
+        visible.forEach { document ->
             val projected = runCatching {
                 val file = checkNotNull(document.file)
-                file.events(window.first, window.last, window.zone, budget)
+                file.events(window.first, window.last, window.zone, ExpansionBudget(maxDateChecks = dateChecks))
             }.getOrNull()
             if (projected == null || events.size + projected.size > 4_800) unavailable += document.info.name
             else projected.mapTo(events) { CalendarAgendaItem.Imported(document.info, it, window.zone) }

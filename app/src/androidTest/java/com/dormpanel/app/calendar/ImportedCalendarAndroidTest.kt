@@ -1,10 +1,13 @@
 package com.dormpanel.app.calendar
 
+import android.os.SystemClock
+import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.time.LocalDate
 import java.time.ZoneOffset
 import java.util.UUID
 
@@ -59,6 +62,43 @@ class ImportedCalendarAndroidTest {
             context.deleteDatabase(name)
         }
     }
+    @Test fun exhaustedSourceKeepsOtherSourcesWithinTheirOwnWindowBudget() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val zone = ZoneOffset.UTC
+        val date = LocalDate.parse("2026-11-30")
+        fun calendar(components: Int, old: Boolean): CalendarFile {
+            val content = buildString {
+                append("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//DormPanel//Test//EN\n")
+                repeat(components) {
+                    append("BEGIN:VEVENT\nUID:fixture-$it\nDTSTAMP:20260101T000000Z\n")
+                    append(if (old) "DTSTART:19001130T120000Z\n" else "DTSTART:20261130T120000Z\n")
+                    append("RRULE:FREQ=YEARLY;COUNT=200\nEND:VEVENT\n")
+                }
+                append("END:VCALENDAR\n")
+            }
+            return CalendarFile.read(content.toByteArray(), zone)
+        }
+        val db = Room.inMemoryDatabaseBuilder(context, ImportedCalendarDatabase::class.java).build()
+        // This source alone needs more than 180,000 checks for the requested date.
+        db.calendars().save(calendar(5, old = true), "expensive.ics", null, 1)
+        db.calendars().save(calendar(1, old = false), "normal.ics", null, 2)
+        val service = ImportedCalendars(db)
+        try {
+            val deadline = SystemClock.uptimeMillis() + 10_000
+            var result: ImportedWindow? = null
+            while (result == null && SystemClock.uptimeMillis() < deadline) {
+                instrumentation.runOnMainSync { result = service.window(date, date, zone) }
+                if (result == null) Thread.sleep(50)
+            }
+            val projected = checkNotNull(result)
+            assertEquals(listOf("expensive"), projected.unavailable)
+            assertEquals(listOf("normal"), projected.events.map { it.source })
+        } finally {
+            instrumentation.runOnMainSync { service.close() }
+        }
+    }
+
     private fun withDatabase(context: android.content.Context, name: String, action: (ImportedCalendarDatabase) -> Unit) {
         val db = ImportedCalendarDatabase.open(context, name)
         try {

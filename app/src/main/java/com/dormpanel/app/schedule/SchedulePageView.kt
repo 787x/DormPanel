@@ -218,7 +218,8 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         val imported = if (queryFiles) importedCalendars?.window(days.first(), days.last(), source.clock.zone()) else null
         val selectedImported = if (session.selectedDate in days || !queryFiles) imported
             else importedCalendars?.window(session.selectedDate, session.selectedDate, source.clock.zone())
-        val marked = markedCalendarDays(source, cloudCalendar, days, f1Calendar?.events.orEmpty(), imported?.events.orEmpty())
+        val monthImports = withoutLocalExportCopies(source.state.events, imported?.events.orEmpty())
+        val marked = markedCalendarDays(source, cloudCalendar, days, f1Calendar?.events.orEmpty(), monthImports)
         val resetAgenda = agendaDate != session.selectedDate
         val offset = if (resetAgenda) 0 else agendaScroll?.scrollY ?: 0
         if (resetAgenda) agendaPage = 0
@@ -243,7 +244,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                     if (date in marked) {
                         val from = date.atStartOfDay(zone).toInstant()
                         val until = date.plusDays(1).atStartOfDay(zone).toInstant()
-                        val imports = imported?.events.orEmpty().asSequence().filter { it.overlaps(from, until) }
+                        val imports = monthImports.asSequence().filter { it.overlaps(from, until) }
                             .distinctBy { it.calendar.id }.take(3).toList()
                         if (imports.isNotEmpty()) {
                             val number = date.dayOfMonth.toString()

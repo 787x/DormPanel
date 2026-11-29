@@ -68,7 +68,7 @@ internal fun readCloudEvents(text: String, window: CalendarWindow, budget: Expan
  * single-resource/single-UID contract or cached-display text limits. */
 internal class PreparedCalendar private constructor(
     private val calendar: ICalendar, private val series: Map<String, List<VEvent>>,
-    val warnings: Set<String>, val name: String?,
+    val warnings: Set<String>, val name: String?, private val validatedZone: ZoneId,
 ) {
     val uniqueEvents = series.size
     val components = series.values.sumOf { it.size }
@@ -81,7 +81,7 @@ internal class PreparedCalendar private constructor(
         val window = EventWindow(from.atStartOfDay(zone).toInstant(), through.plusDays(1).atStartOfDay(zone).toInstant(), zone)
         val result = ArrayList<CloudEvent>()
         series.forEach { (uid, entries) ->
-            result += calendar.expand(uid, entries, window, budget, fullText = true)
+            result += calendar.expand(uid, entries, window, budget, fullText = true, validateOverrides = zone != validatedZone)
             checkCalendarCapacity(result.size <= MAX_INSTANCES)
         }
         return result
@@ -141,13 +141,14 @@ internal class PreparedCalendar private constructor(
                 val master = events.singleOrNull { it.recurrenceId == null } ?: invalidCalendar()
                 // Validate every master and override even when they never enter a display window.
                 val first = calendar.start(master, zone).instant
-                calendar.expand(uid, events, EventWindow(first, first.plusSeconds(1), zone), budget, fullText = true)
+                calendar.expand(uid, events, EventWindow(first, first.plusSeconds(1), zone), budget,
+                    fullText = true, validateOverrides = true)
                 checkCalendar(!master.cancelled() || events.size == 1 && master.recurrenceRule == null &&
                     master.recurrenceDates.isEmpty() && master.exceptionDates.isEmpty())
             }
             val name = calendar.getExperimentalProperty("X-WR-CALNAME")?.value
                 ?: calendar.getExperimentalProperty("NAME")?.value
-            return PreparedCalendar(calendar, grouped, warnings, name?.takeIf(String::isNotBlank)).also { it.dates(zone) }
+            return PreparedCalendar(calendar, grouped, warnings, name?.takeIf(String::isNotBlank), zone).also { it.dates(zone) }
         }
     }
 }
@@ -252,7 +253,10 @@ private data class FutureEdit(val original: EventTime, val event: VEvent, val st
     }
 }
 
-private fun ICalendar.expand(uid: String, events: List<VEvent>, window: EventWindow, budget: ExpansionBudget, fullText: Boolean = false): List<CloudEvent> {
+private fun ICalendar.expand(
+    uid: String, events: List<VEvent>, window: EventWindow, budget: ExpansionBudget,
+    fullText: Boolean = false, validateOverrides: Boolean = false,
+): List<CloudEvent> {
     val zone = window.zone
     var master: VEvent? = null
     val overrides = linkedMapOf<String, EventOverride>()
@@ -311,6 +315,10 @@ private fun ICalendar.expand(uid: String, events: List<VEvent>, window: EventWin
         }
         checkCalendarCapacity(excluded.size + included.size <= MAX_INSTANCES)
         val rule = master.recurrenceRule?.value
+        val unverified = if (validateOverrides) overrides.values.map { it.id }.filter { it.key !in included }
+            else emptyList()
+        // EXDATE hides display instances, but does not invalidate an override's original identity.
+        checkCalendar(unverified.isEmpty() || rule != null)
         if (rule != null) {
             val until = rule.until?.let { value ->
                 val raw = value.rawComponents ?: invalidCalendar()
@@ -321,6 +329,10 @@ private fun ICalendar.expand(uid: String, events: List<VEvent>, window: EventWin
             }
             if (until != null) checkCalendar(until.instant >= first.instant)
             val recurrence = CalendarRecurrence(rule, first.local.toLocalDate())
+            if (unverified.isNotEmpty()) {
+                checkCalendar(until == null || unverified.all { it.instant <= until.instant })
+                verifyRecurrenceIds(first, recurrence, rule.count != null, unverified, budget)
+            }
             val lookback = length.days + length.seconds / 86400 + (length.exactMillis ?: 0) / 86_400_000 + 2
             var from = first.localDate(window.start).minusDays(lookback)
             var last = first.localDate(window.end).plusDays(1)
@@ -362,6 +374,29 @@ private fun ICalendar.expand(uid: String, events: List<VEvent>, window: EventWin
         }
     }
     return result
+}
+
+private fun verifyRecurrenceIds(
+    first: EventTime, recurrence: CalendarRecurrence, countLimited: Boolean,
+    ids: List<EventTime>, budget: ExpansionBudget,
+) {
+    val dates = ids.mapTo(sortedSetOf()) { id ->
+        val day = first.originalLocal(id).toLocalDate()
+        checkCalendar(day >= first.local.toLocalDate() && first.at(day).key == id.key)
+        day
+    }
+    val validTime: (LocalDate) -> Boolean = { first.at(it).validLocalTime() }
+    if (countLimited) {
+        // COUNT is measured from DTSTART. Scan that prefix once for all exceptions.
+        val through = dates.last()
+        for (day in recurrence.dates(dates.first(), through, budget, validTime)) {
+            dates.remove(day)
+            if (dates.isEmpty()) return
+        }
+        invalidCalendar()
+    }
+    // A rule without COUNT can seek to each candidate period without spanning sparse IDs.
+    checkCalendar(dates.all { recurrence.dates(it, it, budget, validTime).any() })
 }
 
 private fun VEvent.cancelled() = status?.value.equals("CANCELLED", true)

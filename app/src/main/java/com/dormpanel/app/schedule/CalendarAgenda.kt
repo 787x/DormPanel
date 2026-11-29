@@ -1,6 +1,7 @@
 package com.dormpanel.app.schedule
 
 import android.content.Context
+import com.dormpanel.app.calendar.CalendarExport
 import com.dormpanel.app.calendar.CalendarSourceInfo
 import com.dormpanel.app.f1.F1Event
 import com.dormpanel.app.icloud.CalendarAccess
@@ -109,6 +110,18 @@ internal fun CalendarAgendaItem.label(context: Context, day: LocalDate, zone: Zo
     return "$startLabel – $endLabel"
 }
 
+internal fun withoutLocalExportCopies(
+    local: List<CalendarEvent>, imported: List<CalendarAgendaItem.Imported>,
+): List<CalendarAgendaItem.Imported> {
+    if (local.isEmpty() || imported.none { it.event.originalIdentity != null }) return imported
+    val byId = local.associateBy { it.id }
+    return imported.filterNot { item ->
+        val original = item.event.originalIdentity
+        val event = byId[original?.uid]
+        event != null && CalendarExport.matchesLocalCopy(item.event, event)
+    }
+}
+
 internal fun calendarAgenda(
     source: ScheduleSource, cloud: CloudCalendarService?, date: LocalDate, f1: List<F1Event> = emptyList(),
     imported: List<CalendarAgendaItem.Imported> = emptyList(),
@@ -118,7 +131,7 @@ internal fun calendarAgenda(
         ScheduleProjection.eventsOn(source.state, date, zone).map(CalendarAgendaItem::Local) +
             cloud?.eventsOn(date, zone).orEmpty().map { CalendarAgendaItem.Cloud(it, zone) } +
             f1.filter { it.session.day(zone) == date }.map { CalendarAgendaItem.Formula1(it, zone) } +
-            imported.filter { it.overlaps(date, zone) }
+            withoutLocalExportCopies(source.state.events, imported.filter { it.overlaps(date, zone) })
     )
 }
 
@@ -143,7 +156,7 @@ internal fun recentAgenda(
         cloud?.events(CloudRange(setOf(window), selection)).orEmpty().filter { it.event.overlaps(from, end, zone) }
     }.distinctBy { Triple(it.calendar.id, it.event.uid, it.event.recurrence) }
     val existing = ScheduleProjection.upcomingEvents(source.state, clock, limit).map(CalendarAgendaItem::Local) +
-        remote.map { CalendarAgendaItem.Cloud(it, zone) } + imported.filter { it.overlaps(now, until) }
+        remote.map { CalendarAgendaItem.Cloud(it, zone) } + withoutLocalExportCopies(source.state.events, imported.filter { it.overlaps(now, until) })
     return mergeUpcomingCalendar(existing, f1, now, until, zone, limit)
 }
 

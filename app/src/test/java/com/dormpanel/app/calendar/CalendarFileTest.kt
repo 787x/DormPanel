@@ -1,7 +1,11 @@
 package com.dormpanel.app.calendar
 
+import com.dormpanel.app.schedule.CalendarAgendaItem
+import com.dormpanel.app.schedule.CalendarEvent
+import com.dormpanel.app.schedule.withoutLocalExportCopies
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -96,6 +100,87 @@ class CalendarFileTest {
         }
         assertEquals(2, uids(listOf(a, b)).size)
         assertEquals(uids(listOf(a)) + uids(listOf(b)), uids(listOf(a, b)))
+    }
+
+    @Test fun recurrenceIdMustExistBeforeTheOverrideIsApplied() {
+        val invalidRules = listOf(
+            emptyList(),
+            listOf("RRULE:FREQ=DAILY;COUNT=2"),
+            listOf("RRULE:FREQ=DAILY;UNTIL=20260302"),
+            listOf("RRULE:FREQ=DAILY;INTERVAL=2", "EXDATE;VALUE=DATE:20260304")
+        )
+        invalidRules.forEach { rules ->
+            val input = fixture(
+                event("series", "DTSTART;VALUE=DATE:20260301", *rules.toTypedArray()),
+                event("series", "RECURRENCE-ID;VALUE=DATE:20260304", "DTSTART;VALUE=DATE:20260410")
+            )
+            assertThrows(com.dormpanel.app.icloud.CalDavFailure::class.java) {
+                CalendarFile.read(input.toByteArray(), zone)
+            }
+        }
+    }
+
+    @Test fun countLimitedAnchorFailsIfVerifyingThePrefixExceedsBudget() {
+        val input = fixture(
+            event("series", "DTSTART;VALUE=DATE:10000301", "RRULE:FREQ=YEARLY;COUNT=2000"),
+            event("series", "RECURRENCE-ID;VALUE=DATE:25000301", "STATUS:CANCELLED")
+        )
+        val failure = assertThrows(com.dormpanel.app.icloud.CalDavFailure::class.java) {
+            CalendarFile.read(input.toByteArray(), zone)
+        }
+        assertEquals(com.dormpanel.app.icloud.CalDavProblem.CAPACITY, failure.problem)
+    }
+
+    @Test fun originalRdateExdateAndRangeAnchorsRemainUsable() {
+        val input = fixture(
+            event("series", "DTSTART;VALUE=DATE:20260301", "RRULE:FREQ=DAILY;COUNT=5",
+                "EXDATE;VALUE=DATE:20260302,20260310", "RDATE;VALUE=DATE:20260310"),
+            event("series", "RECURRENCE-ID;VALUE=DATE:20260302", "STATUS:CANCELLED"),
+            event("series", "RECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20260303", "DTSTART;VALUE=DATE:20260403"),
+            event("series", "RECURRENCE-ID;VALUE=DATE:20260310", "DTSTART;VALUE=DATE:20260422")
+        )
+        val file = CalendarFile.read(input.toByteArray(), zone)
+        assertEquals(listOf("2026-03-01"), file.events(from, through, zone).map { it.recurrence })
+        val moved = file.events(LocalDate.parse("2026-04-01"), LocalDate.parse("2026-04-30"), zone)
+        assertEquals(
+            mapOf("2026-03-03" to "2026-04-03", "2026-03-04" to "2026-04-04",
+                "2026-03-05" to "2026-04-05", "2026-03-10" to "2026-04-22"),
+            moved.associate { it.recurrence to it.firstDay.toString() }
+        )
+    }
+
+    @Test fun recurrenceIdUsesMasterTimeZoneAndSkipsGeneratedDstGap() {
+        val master = event("series", "DTSTART;TZID=America/New_York:20260307T023000", "RRULE:FREQ=DAILY;COUNT=2")
+        val valid = event("series", "RECURRENCE-ID:20260309T063000Z", "DTSTART:20260401T120000Z")
+        val invalid = event("series", "RECURRENCE-ID;TZID=America/New_York:20260308T023000", "STATUS:CANCELLED")
+        assertEquals(listOf("2026-03-07T07:30:00Z"),
+            CalendarFile.read(fixture(master, valid).toByteArray(), zone).events(from, through, zone).map { it.recurrence })
+        assertThrows(com.dormpanel.app.icloud.CalDavFailure::class.java) {
+            CalendarFile.read(fixture(master, invalid).toByteArray(), zone)
+        }
+    }
+
+    @Test fun onlyRecognizedUnchangedLocalExportCopiesAreSuppressed() {
+        val start = Instant.parse("2026-03-01T15:00:00Z").toEpochMilli()
+        val end = Instant.parse("2026-03-02T01:00:00Z").toEpochMilli()
+        val local = CalendarEvent("original", "跨夜", start, end, "第一行\r\n第二行")
+        fun project(data: ByteArray, id: String, date: LocalDate): CalendarAgendaItem.Imported {
+            val file = CalendarFile.read(data, zone)
+            val info = CalendarSourceInfo(id, id, DEFAULT_ICS_COLOR, true, "$id.ics", file.fingerprint, 0, file.summary(zone))
+            return CalendarAgendaItem.Imported(info, file.events(date, date, zone).single(), zone)
+        }
+        val original = ExportEvent.local(local)
+        val own = CalendarExport.build(listOf(original), Instant.EPOCH).bytes
+        val other = CalendarExport.build(listOf(original.copy(sourceId = "independent")), Instant.EPOCH).bytes
+        val plain = fixture(event(local.id, "DTSTART:20260301T150000Z", "DTEND:20260302T010000Z",
+            "SUMMARY:跨夜", "DESCRIPTION:第一行\\n第二行")).toByteArray()
+        for (date in listOf(from, from.plusDays(1))) {
+            val copy = project(own, "copy", date)
+            val expected = listOf(project(other, "other", date), project(plain, "plain", date))
+            assertEquals(expected, withoutLocalExportCopies(listOf(local), listOf(copy) + expected))
+            assertEquals(listOf(copy), withoutLocalExportCopies(emptyList(), listOf(copy)))
+            assertEquals(listOf(copy), withoutLocalExportCopies(listOf(local.copy(note = "新描述")), listOf(copy)))
+        }
     }
 
     internal companion object {

@@ -26,6 +26,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -73,19 +74,34 @@ class CalendarFileProjectionAndroidTest {
                             model.stateHolder.state.cards.toList().forEach { model.stateHolder.delete(it.id) }
                             model.stateHolder.add(model.catalog.candidates.first { it.providerType == "calendar" })
                             model.stateHolder.resize(model.stateHolder.state.cards.single().id, CardSize(3, 2))
-                            val start = today.atTime(23, 0).atZone(zone).toInstant().toEpochMilli()
-                            assertTrue(model.schedule.saveEvent("本机日程验收", start, start + 60_000))
+                            val start = today.atTime(22, 0).atZone(zone).toInstant().toEpochMilli()
+                            val finish = today.plusDays(1).atTime(1, 0).atZone(zone).toInstant().toEpochMilli()
+                            assertTrue(model.schedule.saveEvent("本机日程验收", start, finish))
                             prepared = true
                         }
                     }
                     if (!prepared) Thread.sleep(50)
                 }
                 assertTrue("Dashboard did not become editable", prepared)
+                lateinit var localId: String
+                lateinit var copy: CalendarFile
+                scenario.onActivity { activity ->
+                    val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                    val local = model.schedule.state.events.single { it.title == "本机日程验收" }
+                    localId = local.id
+                    copy = CalendarFile.read(CalendarExport.build(listOf(ExportEvent.local(local)), Instant.EPOCH).bytes, zone)
+                    model.importedCalendars.save(copy, "local-copy.ics", null) { assertTrue(it.getOrThrow()) }
+                }
+                awaitModel(scenario, "Round-trip file was not projected") {
+                    it.importedCalendars.window(today, today.plusDays(13), zone)
+                        ?.events?.any { item -> item.event.originalIdentity?.uid == localId } == true
+                }
+                assertVisible("本机日程验收")
                 assertVisible(title)
                 onView(withId(R.id.page_container)).perform(swipeLeft())
                 assertVisible(title)
                 assertVisible("本机日程验收")
-                onView(withContentDescription("Select $today")).check(matches(withText(containsString("•"))))
+                onView(withContentDescription("Select $today")).check(matches(withText("${today.dayOfMonth} •")))
                 onView(withText(containsString(title))).perform(click())
                 assertVisible("ICS · 独立测试来源 · 只读")
                 onView(withText("关闭")).perform(click())
@@ -97,6 +113,35 @@ class CalendarFileProjectionAndroidTest {
                 onView(withText("关闭")).perform(click())
                 onView(withText(containsString(title))).check(doesNotExist())
                 assertVisible("本机日程验收")
+                // Manage the persisted copy independently of the event it matches.
+                onView(withText("ICS 来源")).perform(click())
+                onView(withText(containsString("local-copy · 显示"))).perform(click())
+                onView(withText("在月历和首页卡片显示")).perform(click())
+                onView(withText("保存设置")).perform(click())
+                assertVisible("local-copy · 隐藏")
+                onView(withText("关闭")).perform(click())
+                assertVisible("本机日程验收")
+                assertArrayEquals(copy.bytes, database.calendars().sources().single { it.filename == "local-copy.ics" }.payload)
+                onView(withText("ICS 来源")).perform(click())
+                onView(withText(containsString("local-copy · 隐藏"))).perform(click())
+                onView(withText("在月历和首页卡片显示")).perform(click())
+                onView(withText("保存设置")).perform(click())
+                assertVisible("local-copy · 显示")
+                onView(withText("关闭")).perform(click())
+                onView(withText("ICS 来源")).perform(click())
+                onView(withText(containsString("local-copy · 显示"))).perform(click())
+                onView(withText("删除此来源")).perform(click())
+                onView(withText("删除")).perform(click())
+                awaitModel(scenario, "Imported copy was not deleted") {
+                    it.importedCalendars.sources.none { source -> source.filename == "local-copy.ics" }
+                }
+                assertVisible("本机日程验收")
+                scenario.onActivity { activity ->
+                    val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                    model.importedCalendars.save(copy, "local-copy.ics", null) { assertTrue(it.getOrThrow()) }
+                    model.schedule.deleteEvent(localId)
+                }
+                assertVisible("· local-copy")
                 checkLargeFontExport(scenario, today)
             }
         } finally {
@@ -123,6 +168,19 @@ class CalendarFileProjectionAndroidTest {
             onView(withText(containsString("结束日期（含）"))).check(matches(isCompletelyDisplayed()))
             scenario.onActivity { files.close() }
         }
+    }
+
+    private fun awaitModel(
+        scenario: ActivityScenario<MainActivity>, message: String, condition: (DashboardViewModel) -> Boolean,
+    ) {
+        val deadline = SystemClock.uptimeMillis() + 10_000
+        do {
+            var ready = false
+            scenario.onActivity { ready = condition(ViewModelProvider(it)[DashboardViewModel::class.java]) }
+            if (ready) return
+            Thread.sleep(75)
+        } while (SystemClock.uptimeMillis() < deadline)
+        fail(message)
     }
 
     private fun assertVisible(value: String) {
