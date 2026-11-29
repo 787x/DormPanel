@@ -1,6 +1,10 @@
 package com.dormpanel.app.schedule
 
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.drawable.ColorDrawable
+import android.view.View
+import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.LinearLayout
@@ -8,6 +12,7 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.view.isVisible
@@ -51,7 +56,18 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         val season = Spinner(context).apply {
             contentDescription = "F1 赛季"
             minimumHeight = context.dp(48)
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, years.map { "$it 赛季" })
+            adapter = object : ArrayAdapter<String>(context, android.R.layout.simple_spinner_dropdown_item, years.map { "$it 赛季" }) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                    style(super.getView(position, convertView, parent))
+
+                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View =
+                    style(super.getDropDownView(position, convertView, parent))
+
+                private fun style(view: View): View = (view as TextView).apply {
+                    setTextColor(PanelPalette.forMode(appearance.state.themeMode).text)
+                    minHeight = context.dp(48)
+                }
+            }
             setSelection(years.indexOf(year))
         }
         val status = context.scheduleLabel("", 16f)
@@ -150,7 +166,11 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         }
         show(AlertDialog.Builder(context).setTitle("F1 赛程")
             .setView(ScrollView(context).apply { addView(fields) })
-            .setPositiveButton("关闭", null)) {
+            .setPositiveButton("关闭", null), decorate = { state ->
+                val palette = PanelPalette.forMode(state.themeMode)
+                season.backgroundTintList = ColorStateList.valueOf(palette.secondary)
+                season.setPopupBackgroundDrawable(ColorDrawable(palette.surface))
+            }) {
             service.removeStatusListener(update)
             service.showSeason(null)
         }
@@ -189,7 +209,11 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         textSize = 16f
     }
 
-    private fun show(builder: AlertDialog.Builder, dismiss: () -> Unit = {}) {
+    private fun show(
+        builder: AlertDialog.Builder,
+        decorate: (AppearanceState) -> Unit = {},
+        dismiss: () -> Unit = {},
+    ) {
         close()
         val dialog = builder.create()
         val theme: (AppearanceState) -> Unit = { state ->
@@ -197,6 +221,7 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
                 it.setBackgroundColor(PanelPalette.forMode(state.themeMode).surface)
                 applyAppearanceTree(it, state)
             }
+            decorate(state)
         }
         dialog.setOnDismissListener {
             appearance.removeListener(theme)
