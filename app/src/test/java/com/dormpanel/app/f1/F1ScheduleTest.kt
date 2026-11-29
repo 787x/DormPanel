@@ -134,6 +134,11 @@ class F1ScheduleTest {
             server.enqueue(MockResponse().setBody(season(2027)))
             assertTrue(runCatching { api.fetch(2027, F1Feed.JOLPICA) }.isFailure)
             assertEquals(3, server.requestCount)
+            server.enqueue(MockResponse().setBody(season(2028)))
+            server.enqueue(MockResponse().setResponseCode(404))
+            val unpublished = runCatching { api.fetch(2028, null) }.exceptionOrNull()
+            assertTrue(unpublished is F1SeasonUnavailable)
+            assertEquals(Duration.ofHours(24), f1RetryDelay(1, unpublished as F1SeasonUnavailable))
         }
     }
 

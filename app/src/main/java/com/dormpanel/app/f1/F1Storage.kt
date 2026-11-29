@@ -75,6 +75,7 @@ internal fun decodeF1Settings(text: String): F1Settings {
 internal val f1RefreshInterval: Duration = Duration.ofHours(24)
 
 internal fun f1RetryDelay(failures: Int, error: Exception): Duration {
+    if (error is F1SeasonUnavailable) return f1RefreshInterval
     val delay = Duration.ofMinutes(15L shl (failures - 1).coerceIn(0, 7)).coerceAtMost(f1RefreshInterval)
     if (error !is F1HttpException || error.status !in setOf(429, 503)) return delay
     return maxOf(delay, error.retryAfter?.coerceAtMost(Duration.ofDays(7)) ?: Duration.ZERO)

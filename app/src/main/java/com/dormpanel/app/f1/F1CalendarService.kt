@@ -47,6 +47,7 @@ class F1CalendarService internal constructor(
     internal fun season(year: Int) = seasons[year]
     internal fun loading(year: Int) = year in loads || year in checking
     internal fun failed(year: Int) = year in attempts
+    internal fun unavailable(year: Int) = attempts[year]?.unavailable == true
     internal fun refreshAllowed(year: Int): Boolean {
         val failure = attempts[year]
         return !loading(year) && (failure == null || !failure.throttled || Instant.now() >= failure.retryAt)
@@ -149,7 +150,9 @@ class F1CalendarService internal constructor(
                     val count = (attempts[year]?.count ?: 0) + 1
                     val error = it as? Exception ?: throw it
                     val throttled = error is F1HttpException && error.status in setOf(429, 503)
-                    attempts[year] = Failure(count, Instant.now().plus(f1RetryDelay(count, error)), throttled)
+                    attempts[year] = Failure(
+                        count, Instant.now().plus(f1RetryDelay(count, error)), throttled, error is F1SeasonUnavailable,
+                    )
                 }
                 publish()
                 refreshDue()
@@ -193,5 +196,7 @@ class F1CalendarService internal constructor(
     private fun isFresh(season: F1Season, now: Instant): Boolean =
         season.updatedAt <= now && now < season.updatedAt.plus(f1RefreshInterval)
 
-    private data class Failure(val count: Int, val retryAt: Instant, val throttled: Boolean)
+    private data class Failure(
+        val count: Int, val retryAt: Instant, val throttled: Boolean, val unavailable: Boolean,
+    )
 }

@@ -99,6 +99,7 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
             refresh.isEnabled = service.refreshAllowed(year)
             status.text = when {
                 snapshot == null && loading -> "正在获取赛程…"
+                snapshot == null && service.unavailable(year) -> "数据源暂未提供该赛季赛程"
                 snapshot == null && service.failed(year) -> "暂时无法获取该赛季赛程，请稍后重试"
                 snapshot == null -> "暂无赛季赛程"
                 else -> buildString {

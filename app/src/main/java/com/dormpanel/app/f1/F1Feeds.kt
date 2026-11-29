@@ -24,6 +24,8 @@ internal fun interface F1Api {
     fun fetch(year: Int, previousFeed: F1Feed?): F1Payload
 }
 
+internal class F1SeasonUnavailable : IOException("No published season")
+
 internal class F1HttpException(val status: Int, val retryAfter: Duration?) : IOException("HTTP $status")
 
 internal class F1HttpApi(
@@ -40,7 +42,12 @@ internal class F1HttpApi(
         if (parseJolpica(year, primary) != null) return F1Payload(F1Feed.JOLPICA, primary)
         // An empty primary response cannot erase previously published session data.
         check(previousFeed != F1Feed.JOLPICA) { "Previously available season returned empty" }
-        return F1Payload(F1Feed.CALENDAR_F1, get("$calendar/f1-calendar-$year.ics"))
+        return try {
+            F1Payload(F1Feed.CALENDAR_F1, get("$calendar/f1-calendar-$year.ics"))
+        } catch (error: F1HttpException) {
+            if (error.status == 404 || error.status == 410) throw F1SeasonUnavailable()
+            throw error
+        }
     }
 
     private fun get(url: String): String = client.newCall(Request.Builder().url(url).build()).execute().use { response ->
