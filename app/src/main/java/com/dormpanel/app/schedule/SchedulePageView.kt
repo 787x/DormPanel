@@ -25,9 +25,11 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     private val importTimetable: () -> Unit = {}, private val receiveTimetable: () -> Unit = {},
     private val manageTimetables: () -> Unit = {}, private val viewport: ScheduleViewport = ScheduleViewport(),
     private val sharedSchedule: SharedScheduleController? = null,
-    private val cloudCalendar: CloudCalendarService? = null) : LinearLayout(context), PageInteraction, AppearanceAware {
+    private val cloudCalendar: CloudCalendarService? = null,
+    private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val editors = ScheduleEditors(context, source, appearance)
     private val cloudDialogs = CloudCalendarDialogs(context, appearance)
+    private val f1Dialogs = F1CalendarDialogs(context, appearance)
     private var agendaScroll: ScrollView? = null
     private var agendaDate: LocalDate? = null
     private var agendaPage = 0
@@ -86,12 +88,15 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         latestSync = sharedSchedule?.latestSyncId ?: 0L
         sharedSchedule?.addSyncListener(syncListener)
         cloudCalendar?.addListener(cloudListener)
+        f1Calendar?.addListener(cloudListener)
         sharedSchedule?.refreshPresentation()
         display.visibility(isShown)
     }
     override fun onDetachedFromWindow() {
         sharedSchedule?.removeSyncListener(syncListener)
         cloudCalendar?.removeListener(cloudListener)
+        f1Calendar?.removeListener(cloudListener)
+        f1Dialogs.close()
         cloudCalendar?.watch(this, null)
         removeCallbacks(renderCloud)
         cloudDialogs.close()
@@ -199,7 +204,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             it.copy(months = it.months + CloudRange.between(session.selectedDate, session.selectedDate, source.clock.zone()).months)
         }
         if (visible && windowVisibility == VISIBLE && isAttachedToWindow) cloudCalendar?.watch(this, cloudRange)
-        val marked = markedCalendarDays(source, cloudCalendar, days)
+        val marked = markedCalendarDays(source, cloudCalendar, days, f1Calendar?.events.orEmpty())
         val resetAgenda = agendaDate != session.selectedDate
         val offset = if (resetAgenda) 0 else agendaScroll?.scrollY ?: 0
         if (resetAgenda) agendaPage = 0
@@ -247,6 +252,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             }
         }.apply { isEnabled = source.editable || cloudCalendar?.createCalendars?.isNotEmpty() == true })
         if (cloudCalendar != null) actions.addView(button("iCloud 日历") { cloudDialogs.settings(cloudCalendar, cloudRange) })
+        if (f1Calendar != null) actions.addView(button("F1 赛程") { f1Dialogs.settings(f1Calendar, source.clock.zone()) })
         agenda.addView(actions)
         if (cloudCalendar != null) agenda.addView(context.scheduleLabel(cloudCalendar.connectionLabel(cloudRange), 15f).apply {
             maxLines = 2
@@ -256,7 +262,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                 .apply { maxLines = 2 })
         }
         val events = context.scheduleColumn()
-        val selected = calendarAgenda(source, cloudCalendar, session.selectedDate)
+        val selected = calendarAgenda(source, cloudCalendar, session.selectedDate, f1Calendar?.events.orEmpty())
         val pageSize = 40
         agendaPage = agendaPage.coerceAtMost((selected.size - 1).coerceAtLeast(0) / pageSize)
         val firstItem = agendaPage * pageSize
@@ -266,9 +272,15 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             val range = event.label(context, session.selectedDate, source.clock.zone())
             val note = event.note.takeUnless(String::isBlank)?.let { "\n$it" }.orEmpty()
             events.addView(button("$range · ${event.source}\n${event.title}$note") {
-                val remote = event.remote
-                if (remote != null && cloudCalendar != null) cloudDialogs.details(cloudCalendar, remote, range, source.clock.zone())
-                else event.local?.let { editors.event(session.selectedDate, it) }
+                when (event) {
+                    is CalendarAgendaItem.Local -> editors.event(session.selectedDate, event.event)
+                    is CalendarAgendaItem.Cloud -> cloudCalendar?.let { cloudDialogs.details(it, event.event, range, source.clock.zone()) }
+                    is CalendarAgendaItem.Formula1 -> f1Calendar?.let { service ->
+                        service.events.firstOrNull { it.id == event.event.id }?.let {
+                            f1Dialogs.details(it, source.clock.zone(), service.stale(it.gp.season))
+                        }
+                    }
+                }
             }.apply {
                 gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL; maxLines = 4; textSize = 18f
                 ellipsize = android.text.TextUtils.TruncateAt.END

@@ -8,6 +8,8 @@ import com.dormpanel.app.appearance.*
 import com.dormpanel.app.dashboard.card.*
 import com.dormpanel.app.dashboard.catalog.*
 import com.dormpanel.app.dashboard.model.*
+import com.dormpanel.app.f1.F1CalendarService
+import com.dormpanel.app.f1.F1Event
 import com.dormpanel.app.icloud.CardCalendars
 import com.dormpanel.app.icloud.CloudCalendarDialogs
 import com.dormpanel.app.icloud.CloudCalendarService
@@ -22,22 +24,25 @@ class ScheduleCatalog(private val context: Context) : CardCatalog {
     override fun removeListener(listener: (List<CardAddCandidate>) -> Unit) = Unit
 }
 class ScheduleCardProvider(override val typeKey: String, private val source: ScheduleSource,
-    private val appearance: AppearanceController, private val cloudCalendar: CloudCalendarService? = null) : DashboardCardProvider {
+    private val appearance: AppearanceController, private val cloudCalendar: CloudCalendarService? = null,
+    private val f1Calendar: F1CalendarService? = null) : DashboardCardProvider {
     init { require(typeKey == "calendar" || typeKey == "timetable") }
     override val displayMetadata = CardDisplayMetadata(typeKey, "", if (typeKey == "calendar") R.string.schedule_calendar else R.string.schedule_timetable, R.string.productivity_local)
     override val sizePolicy = ExplicitCardSizePolicy(listOf(CardSize(2, 1), CardSize(2, 2), CardSize(3, 2)))
     override val defaultSize = CardSize(2, 2)
-    override fun createView(context: Context): View = ScheduleCardView(context, appearance, source, typeKey, cloudCalendar)
+    override fun createView(context: Context): View = ScheduleCardView(context, appearance, source, typeKey, cloudCalendar, f1Calendar)
     override fun bind(view: View, card: PlacedCard, interactions: CardInteractionScope) = (view as ScheduleCardView).bind(card, interactions)
 }
 @SuppressLint("ViewConstructor")
 class ScheduleCardView(context: Context, appearance: AppearanceController, private val source: ScheduleSource,
-    private val kind: String, private val cloudCalendar: CloudCalendarService? = null) : DashboardCardView(context, appearance) {
+    private val kind: String, private val cloudCalendar: CloudCalendarService? = null,
+    private val f1Calendar: F1CalendarService? = null) : DashboardCardView(context, appearance) {
     private val heading = label(18f, true)
     private val status = label(18f, true)
     private val content = column()
     private val editors = ScheduleEditors(context, source, appearance) { interactions.enabled }
     private val cloudDialogs = CloudCalendarDialogs(context, appearance)
+    private val f1Dialogs = F1CalendarDialogs(context, appearance)
     private var settings = CardCalendars()
     private var cloudBoundary: Instant? = null
     private val display = ScheduleDisplay(this, source, ::refresh) {
@@ -50,15 +55,18 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
     init { heading.maxLines = 1; status.maxLines = 1; addView(heading); addView(status); addView(content) }
     override fun onBound(previous: PlacedCard?) {
         if (kind == "calendar" && previous?.configurationJson != card.configurationJson) settings = CardCalendars.decode(card.configurationJson)
-        if (!interactions.enabled) cloudDialogs.close()
+        if (!interactions.enabled) { cloudDialogs.close(); f1Dialogs.close() }
     }
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         cloudCalendar?.addListener(cloudListener)
+        f1Calendar?.addListener(cloudListener)
         display.visibility(isShown)
     }
     override fun onDetachedFromWindow() {
         cloudCalendar?.removeListener(cloudListener)
+        f1Calendar?.removeListener(cloudListener)
+        f1Dialogs.close()
         cloudCalendar?.watch(this, null)
         removeCallbacks(renderCloud)
         display.visibility(false)
@@ -85,19 +93,23 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
         content.removeAllViews()
         val limit = ScheduleProjection.cardLimit(card.size.columnSpan, card.size.rowSpan)
         val large = card.size.rowSpan > 1
-        fun line(text: String, color: Int? = null) {
+        fun line(text: String, color: Int? = null, f1: F1Event? = null) {
             content.addView(context.scheduleLabel(text, if (large) 19f else 18f).apply {
                 maxLines = if (large && card.size.columnSpan == 2) 2 else 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 setPadding(if (color == null) 0 else context.dp(7), context.dp(3), 0, 0)
                 color?.let { foreground = stripe(it, context.dp(3)) }
+                if (f1 != null && interactions.enabled) setOnClickListener {
+                    interactions.claimGesture()
+                    openF1(f1)
+                }
             })
         }
         if (kind == "calendar") {
             val range = recentCloudRange(clock, settings.selected)
             if (visible && windowVisibility == VISIBLE && isAttachedToWindow && !interactions.isResizePreview) cloudCalendar?.watch(this, range)
-            val events = recentAgenda(source, cloudCalendar, settings.selected, limit)
-            cloudBoundary = events.map { it.end }.filter { it > clock.instant() }.minOrNull()
+            val events = recentAgenda(source, cloudCalendar, settings.selected, limit, f1Calendar?.events.orEmpty())
+            cloudBoundary = events.mapNotNull { if (it is CalendarAgendaItem.Formula1) it.start.plusMillis(1) else it.end }.filter { it > clock.instant() }.minOrNull()
             val stale = cloudCalendar?.hasStaleData(range) == true
             status.text = if (cloudConnected) {
                 if (events.isEmpty()) context.scheduleText("近期没有日程", "No upcoming events") else context.scheduleText("近期日程", "Upcoming events")
@@ -111,11 +123,16 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
             }
             events.forEach { event ->
                 val time = event.label(context, clock.today(), clock.zone(), compact = true)
-                val calendar = event.remote?.let { " · ${it.calendar.name}" }.orEmpty()
+                val title = when (event) {
+                    is CalendarAgendaItem.Formula1 -> "F1 · ${event.title}"
+                    is CalendarAgendaItem.Cloud -> "${event.title} · ${event.source}"
+                    is CalendarAgendaItem.Local -> event.title
+                }
+                val f1 = (event as? CalendarAgendaItem.Formula1)?.event
                 val color = event.color ?: PanelPalette.forMode(appearance.state.themeMode).accent
-                if (large) line("$time  ${event.title}$calendar", color) else {
+                if (large) line("$time  $title", color, f1) else {
                     status.text = time
-                    line("${event.title}$calendar", color)
+                    line(title, color, f1)
                 }
             }
         } else {
@@ -132,16 +149,25 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
         applyAppearance(appearance.state)
     }
     override fun applyAppearance(state: AppearanceState) { super.applyAppearance(state); applyAppearanceTree(content, state) }
+    private fun openF1(event: F1Event) {
+        val service = f1Calendar ?: return
+        val current = service.events.firstOrNull { it.id == event.id } ?: return
+        f1Dialogs.details(current, source.clock.zone(), service.stale(current.gp.season))
+    }
+
     override fun primaryAction() {
         if (!interactions.enabled) return
         interactions.claimGesture()
         if (kind == "calendar") {
             val day = source.clock.today()
-            val event = recentAgenda(source, cloudCalendar, settings.selected, 1).firstOrNull()
-            val remote = event?.remote
-            if (remote != null && cloudCalendar != null)
-                cloudDialogs.details(cloudCalendar, remote, event.label(context, day, source.clock.zone()), source.clock.zone())
-            else if (source.ready) editors.event(day, event?.local)
+            when (val event = recentAgenda(source, cloudCalendar, settings.selected, 1, f1Calendar?.events.orEmpty()).firstOrNull()) {
+                is CalendarAgendaItem.Formula1 -> openF1(event.event)
+                is CalendarAgendaItem.Cloud -> cloudCalendar?.let {
+                    cloudDialogs.details(it, event.event, event.label(context, day, source.clock.zone()), source.clock.zone())
+                }
+                is CalendarAgendaItem.Local -> if (source.ready) editors.event(day, event.event)
+                null -> if (source.ready) editors.event(day)
+            }
         } else if (source.ready) {
             val occurrence = ScheduleProjection.occurrences(source.state, source.clock).firstOrNull()
             if (occurrence != null) editors.classDetail(occurrence) else editors.entry(null)
