@@ -121,12 +121,19 @@ class F1CalendarServiceAndroidTest {
             releaseRequest.countDown()
             await { service.season(year) != null && service.season(year + 1) != null }
             assertEquals(2, requests.get())
+
+            // Leave an otherwise eligible offline retry pending when the user switches F1 off.
+            onMain {
+                network.change(F1NetworkState.OFFLINE)
+                service.refresh(year)
+            }
+            await { service.failed(year) }
             onMain {
                 service.update(service.settings.copy(enabled = false))
-                network.replay(F1NetworkState.OFFLINE)
                 network.replay(F1NetworkState.VALIDATED)
             }
             instrumentation.waitForIdleSync()
+            onMain { assertFalse(service.loading(year)) }
             assertEquals(2, requests.get())
         } finally {
             releaseRequest.countDown()
