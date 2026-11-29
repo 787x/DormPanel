@@ -12,6 +12,8 @@ import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.IsolatedDashboardRule
+import com.dormpanel.app.CalendarUiTest
+import com.dormpanel.app.CalendarUiTestRule
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.R
 import com.dormpanel.app.dashboard.DashboardViewModel
@@ -30,6 +32,7 @@ import org.hamcrest.Matchers.*
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import java.io.File
 import java.time.LocalDate
@@ -39,12 +42,13 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class CloudCalendarAndroidTest {
-    @get:Rule val persistence = IsolatedDashboardRule()
+    @get:Rule val persistence: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
     private val day = LocalDate.now()
     private val zone = ZoneId.systemDefault()
 
+    @CalendarUiTest
     @Test fun twoCalendarsMergeLocallyAndCardOverrideAndOfflineCacheSurviveRelaunch() {
         val mode = PreferencesScheduleModeStore(context)
         val priorMode = mode.read()

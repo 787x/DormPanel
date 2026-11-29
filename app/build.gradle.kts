@@ -81,6 +81,7 @@ android {
         }
     }
     testBuildType = providers.gradleProperty("dormpanel.testBuildType").getOrElse("debug")
+    buildFeatures.buildConfig = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11

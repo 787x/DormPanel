@@ -14,6 +14,8 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.IsolatedDashboardRule
+import com.dormpanel.app.CalendarUiTest
+import com.dormpanel.app.CalendarUiTestRule
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.ThemeMode
@@ -37,6 +39,7 @@ import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -44,8 +47,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class WebcalUiAndroidTest {
-    @get:Rule val isolation = IsolatedDashboardRule()
+    @get:Rule val isolation: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
 
+    @CalendarUiTest
     @Test fun qrSubmissionPreviewManagementMonthAgendaCardAndExport() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

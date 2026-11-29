@@ -14,6 +14,8 @@ import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.IsolatedDashboardRule
+import com.dormpanel.app.CalendarUiTest
+import com.dormpanel.app.CalendarUiTestRule
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.ThemeMode
@@ -31,6 +33,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.rules.RuleChain
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -39,8 +42,9 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class CalendarFileProjectionAndroidTest {
-    @get:Rule val persistence = IsolatedDashboardRule()
+    @get:Rule val persistence: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
 
+    @CalendarUiTest
     @Test fun visibleImportsJoinMonthAgendaAndCalendarCard() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val databaseName = "ics-projection-${UUID.randomUUID()}.db"
