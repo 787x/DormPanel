@@ -2,8 +2,10 @@ package com.dormpanel.app
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import android.view.View
 import androidx.lifecycle.ViewModelProvider
+import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.*
@@ -70,6 +72,25 @@ class ScheduleAndroidTest {
         java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "schedule-$name.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle()
     }
 
+    private fun withFontScale(scenario: ActivityScenario<MainActivity>, scale: Float, verify: () -> Unit) {
+        lateinit var original: Configuration
+        scenario.onActivity {
+            val resources = it.resources
+            original = Configuration(resources.configuration)
+            @Suppress("DEPRECATION")
+            resources.updateConfiguration(Configuration(original).apply { fontScale = scale }, resources.displayMetrics)
+            assertEquals(scale, resources.configuration.fontScale, .01f)
+        }
+        try {
+            verify()
+        } finally {
+            scenario.onActivity {
+                @Suppress("DEPRECATION")
+                it.resources.updateConfiguration(original, it.resources.displayMetrics)
+            }
+        }
+    }
+
     @CalendarUiTest
     @Test fun calendarUntimedEntriesRemainAccessibleAtNormalAndLargeFont() {
         val context = instrumentation.targetContext
@@ -83,7 +104,6 @@ class ScheduleAndroidTest {
         val otherTitles = listOf("全天事件甲", "全天事件乙")
         val raceTitle = "Panel Fixture Grand Prix"
         val namespace = "calendar-untimed-${UUID.randomUUID()}"
-        val dbName = "$namespace.db"
         val cacheDir = File(context.cacheDir, namespace)
         val f1Context = object : ContextWrapper(context) {
             override fun getApplicationContext(): Context = this
@@ -91,6 +111,7 @@ class ScheduleAndroidTest {
             override fun getSharedPreferences(name: String, mode: Int) = context.getSharedPreferences(namespace, mode)
         }
         val f1 = F1Storage(f1Context)
+        val database = Room.inMemoryDatabaseBuilder(context, ImportedCalendarDatabase::class.java).build()
         fun date(date: LocalDate) = date.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
         fun fixture(product: String, entries: List<Pair<LocalDate, String>>, extra: (LocalDate) -> String = { "" }) =
             buildString {
@@ -106,13 +127,8 @@ class ScheduleAndroidTest {
             }
         try {
             val ics = fixture("-//DormPanel//Review//EN", listOf(singleDay to longTitle) + otherTitles.map { groupDay to it })
-            val database = ImportedCalendarDatabase.open(context, dbName)
-            try {
-                database.calendars().save(CalendarFile.read(ics.toByteArray(), zone), "review.ics", null, 1)
-            } finally {
-                database.close()
-            }
-            ImportedCalendars.overrideFactory = { ImportedCalendars(ImportedCalendarDatabase.open(it, dbName)) }
+            database.calendars().save(CalendarFile.read(ics.toByteArray(), zone), "review.ics", null, 1)
+            ImportedCalendars.overrideFactory = { ImportedCalendars(database) }
             (year..year + 1).forEach { season ->
                 val payload = fixture("-//CalendarF1.com//F1 Calendar $season//EN",
                     listOf(raceDay.withYear(season) to "F1 $season: Panel Fixture GP")) {
@@ -152,7 +168,6 @@ class ScheduleAndroidTest {
                 val single = onView(withContentDescription(endsWith(" · $longTitle")))
                 val pending = onView(withContentDescription(allOf(containsString("时间待定"), containsString(raceTitle))))
                 val group = onView(withContentDescription("${scheduleDate(groupDay)} · ${context.scheduleText("2 项", "2 items")}"))
-                val original = android.content.res.Configuration(context.resources.configuration)
                 fun checkUntimed(entry: androidx.test.espresso.ViewInteraction, status: String) {
                     entry.check(matches(isCompletelyDisplayed())).check { view, missing ->
                         if (missing != null) throw missing
@@ -165,45 +180,36 @@ class ScheduleAndroidTest {
                     }
                 }
                 for (scale in listOf(1f, 1.3f)) {
-                    scenario.onActivity {
-                        @Suppress("DEPRECATION")
-                        it.resources.updateConfiguration(android.content.res.Configuration(original).apply { fontScale = scale },
-                            it.resources.displayMetrics)
-                        assertEquals(scale, it.resources.configuration.fontScale, .01f)
-                    }
-                    onView(withText(month)).perform(click())
-                    onView(withText(week)).perform(click())
-                    screenshot("calendar-untimed-$scale")
-                    checkUntimed(single, context.scheduleText("全天", "All day"))
-                    checkUntimed(pending, "时间待定")
-                    group.check(matches(isCompletelyDisplayed()))
-                    onView(withText("普通定时事件")).check(matches(isCompletelyDisplayed()))
-                    single.perform(click())
-                    onView(withText(longTitle)).inRoot(isDialog()).check(matches(isDisplayed()))
-                    onView(withText("关闭")).inRoot(isDialog()).perform(click())
-                    pending.perform(click())
-                    onView(withText("F1 · $raceTitle")).inRoot(isDialog()).check(matches(isDisplayed()))
-                    onView(withText("关闭")).inRoot(isDialog()).perform(click())
-                    otherTitles.forEach { title ->
-                        group.perform(click())
-                        onView(withText(endsWith("\n$title"))).inRoot(isDialog()).perform(click())
-                        onView(withText(title)).inRoot(isDialog()).check(matches(isDisplayed()))
+                    withFontScale(scenario, scale) {
+                        onView(withText(month)).perform(click())
+                        onView(withText(week)).perform(click())
+                        screenshot("calendar-untimed-$scale")
+                        checkUntimed(single, context.scheduleText("全天", "All day"))
+                        checkUntimed(pending, "时间待定")
+                        group.check(matches(isCompletelyDisplayed()))
+                        onView(withText("普通定时事件")).check(matches(isCompletelyDisplayed()))
+                        single.perform(click())
+                        onView(withText(longTitle)).inRoot(isDialog()).check(matches(isDisplayed()))
                         onView(withText("关闭")).inRoot(isDialog()).perform(click())
+                        pending.perform(click())
+                        onView(withText("F1 · $raceTitle")).inRoot(isDialog()).check(matches(isDisplayed()))
+                        onView(withText("关闭")).inRoot(isDialog()).perform(click())
+                        otherTitles.forEach { title ->
+                            group.perform(click())
+                            onView(withText(endsWith("\n$title"))).inRoot(isDialog()).perform(click())
+                            onView(withText(title)).inRoot(isDialog()).check(matches(isDisplayed()))
+                            onView(withText("关闭")).inRoot(isDialog()).perform(click())
+                        }
+                        onView(withContentDescription(scheduleDate(singleDay))).perform(click())
                     }
-                    onView(withContentDescription(scheduleDate(singleDay))).perform(click())
-                }
-                scenario.onActivity {
-                    @Suppress("DEPRECATION")
-                    it.resources.updateConfiguration(original, it.resources.displayMetrics)
                 }
             }
         } finally {
             ImportedCalendars.overrideFactory = null
             F1CalendarService.overrideFactory = null
-            context.deleteDatabase(dbName)
+            database.close()
             val preferencesDeleted = context.deleteSharedPreferences(namespace)
             val cacheDeleted = cacheDir.deleteRecursively()
-            assertFalse(context.getDatabasePath(dbName).exists())
             assertTrue(preferencesDeleted)
             assertTrue(cacheDeleted)
         }
@@ -388,16 +394,14 @@ class ScheduleAndroidTest {
             onView(withText(context.scheduleText("今天", "Today"))).perform(click())
             scenario.onActivity {
                 assertEquals(today, model(it).scheduleSession.selectedDate)
-                val resources = it.resources
-                val config = android.content.res.Configuration(resources.configuration).apply { fontScale = 1.3f }
-                @Suppress("DEPRECATION")
-                resources.updateConfiguration(config, resources.displayMetrics)
                 model(it).appearance.setTheme(ThemeMode.DARK)
             }
-            onView(withText(month)).perform(click())
-            onView(withText(week)).perform(click())
-            onView(withText(startsWith(courseTile))).check(matches(isDisplayed()))
-            screenshot("calendar-week-dark-large-font")
+            withFontScale(scenario, 1.3f) {
+                onView(withText(month)).perform(click())
+                onView(withText(week)).perform(click())
+                onView(withText(startsWith(courseTile))).check(matches(isDisplayed()))
+                screenshot("calendar-week-dark-large-font")
+            }
             onView(withText(overlay)).perform(click())
             onView(withText(containsString("Physics overlay"))).check(doesNotExist())
             onView(withText(overlay)).perform(click())

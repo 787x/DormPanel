@@ -113,7 +113,7 @@ class CloudCalendarAndroidTest {
                 await(scenario) { it.cloudCalendar.refreshMinutes == 15 && !it.cloudCalendar.isBusy }
                 onView(withText("关闭")).perform(click())
                 onView(withText(allOf(containsString("Family"), containsString("Shared fixture")))).check(doesNotExist())
-                onView(withText(context.scheduleText("返回首页", "Home"))).perform(click())
+                androidx.test.espresso.Espresso.pressBack()
                 await(scenario) { it.cloudCalendar.eventsOn(day, zone).any { event -> event.calendar.name == "Main" } }
                 onView(withText(allOf(containsString("Main"), containsString("Shared fixture")))).check(matches(isDisplayed()))
                 onView(withText(allOf(containsString("Family"), containsString("Shared fixture")))).check(doesNotExist())
