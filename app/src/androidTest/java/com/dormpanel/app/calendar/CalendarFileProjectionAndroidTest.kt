@@ -96,6 +96,18 @@ class CalendarFileProjectionAndroidTest {
                     it.importedCalendars.window(today, today.plusDays(13), zone)
                         ?.events?.any { item -> item.event.originalIdentity?.uid == localId } == true
                 }
+                val standaloneUid = exportCopyUid(scenario, today, zone)
+                scenario.onActivity { activity ->
+                    val schedule = ViewModelProvider(activity)[DashboardViewModel::class.java].schedule
+                    val local = schedule.state.events.single { it.id == localId }
+                    assertTrue(schedule.saveEvent("仅编辑本机", local.start, local.end, id = localId))
+                }
+                assertEquals(standaloneUid, exportCopyUid(scenario, today, zone))
+                scenario.onActivity { activity ->
+                    val schedule = ViewModelProvider(activity)[DashboardViewModel::class.java].schedule
+                    val local = schedule.state.events.single { it.id == localId }
+                    assertTrue(schedule.saveEvent("本机日程验收", local.start, local.end, id = localId))
+                }
                 val initialFingerprint = copy.fingerprint
                 scenario.onActivity { activity ->
                     val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
@@ -147,6 +159,12 @@ class CalendarFileProjectionAndroidTest {
                 onView(withText("保存设置")).perform(click())
                 assertVisible("local-copy · 显示")
                 onView(withText("关闭")).perform(click())
+                assertEquals(standaloneUid, exportCopyUid(scenario, today, zone))
+                scenario.onActivity { activity ->
+                    ViewModelProvider(activity)[DashboardViewModel::class.java].schedule.deleteEvent(localId)
+                }
+                assertVisible("· local-copy")
+                assertEquals(standaloneUid, exportCopyUid(scenario, today, zone))
                 onView(withText("ICS 来源")).perform(click())
                 onView(withText(containsString("local-copy · 显示"))).perform(click())
                 onView(withText("删除此来源")).perform(click())
@@ -154,13 +172,7 @@ class CalendarFileProjectionAndroidTest {
                 awaitModel(scenario, "Imported copy was not deleted") {
                     it.importedCalendars.sources.none { source -> source.filename == "local-copy.ics" }
                 }
-                assertVisible("本机日程验收")
-                scenario.onActivity { activity ->
-                    val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
-                    model.importedCalendars.save(copy, "local-copy.ics", null) { assertTrue(it.getOrThrow()) }
-                    model.schedule.deleteEvent(localId)
-                }
-                assertVisible("· local-copy")
+                onView(withText(containsString("本机日程验收"))).check(doesNotExist())
                 checkLargeFontExport(scenario, today)
             }
         } finally {
@@ -187,6 +199,17 @@ class CalendarFileProjectionAndroidTest {
             onView(withText(containsString("结束日期（含）"))).check(matches(isCompletelyDisplayed()))
             scenario.onActivity { files.close() }
         }
+    }
+
+    private fun exportCopyUid(scenario: ActivityScenario<MainActivity>, day: LocalDate, zone: ZoneId): String {
+        val result = java.util.concurrent.CompletableFuture<Result<PreparedExport>>()
+        scenario.onActivity { activity ->
+            val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+            val id = model.importedCalendars.sources.single { it.filename == "local-copy.ics" }.id
+            model.importedCalendars.export(day, day, zone, setOf(id), model.schedule.state.events) { result.complete(it) }
+        }
+        val file = CalendarFile.read(result.get(10, java.util.concurrent.TimeUnit.SECONDS).getOrThrow().bytes, zone)
+        return file.events(day, day, zone).single().uid
     }
 
     private fun awaitModel(

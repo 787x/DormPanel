@@ -194,7 +194,7 @@ class CalendarFileTest {
             start = start + 86_400_000, end = start + 90_000_000)))
     }
 
-    @Test fun localExportAndImportedCopyShareOneUidInEverySelection() {
+    @Test fun identicalCopyUsesItsOwnUidAloneAndExportsOnlyTheLocalOriginalTogether() {
         val local = CalendarEvent("local-a", "跨夜",
             Instant.parse("2026-03-01T15:00:00Z").toEpochMilli(),
             Instant.parse("2026-03-02T01:00:00Z").toEpochMilli(), "备注")
@@ -203,7 +203,9 @@ class CalendarFileTest {
         fun events(prepared: PreparedExport) = CalendarFile.read(prepared.bytes, zone).events(from, through, zone)
         val uid = events(export(original)).single().uid
         val copy = ExportEvent.from("file-source", events(export(original)).single())
-        assertEquals(uid, events(export(copy)).single().uid)
+        val copyUid = events(export(copy)).single().uid
+        assertNotEquals(uid, copyUid)
+        assertTrue(CalendarExport.matchesLocalCopy(events(export(copy)).single(), local))
         val together = export(original, copy)
         assertEquals(1, together.count)
         val reimport = events(together).single()
@@ -213,7 +215,7 @@ class CalendarFileTest {
 
         val changed = copy.copy(item = copy.item.copy(title = "独立修改"))
         val changedUid = events(export(changed)).single().uid
-        assertNotEquals(uid, changedUid)
+        assertEquals(copyUid, changedUid)
         val editedAgain = changed.copy(item = changed.item.copy(title = "再次修改",
             start = changed.item.start + 3600_000, end = changed.item.end + 3600_000,
             location = "新地点", description = "新描述"))
@@ -224,14 +226,10 @@ class CalendarFileTest {
         assertEquals(changedUid, events(export(transferred.copy(item = transferred.item.copy(title = "转入后修改")))).single().uid)
 
         val updatedLocal = local.copy(title = "本机已编辑")
-        fun exportAgainstCurrent(vararg entries: ExportEvent) =
-            CalendarExport.build(entries.toList(), Instant.EPOCH, currentLocal = listOf(updatedLocal))
-        val archivedUid = events(exportAgainstCurrent(copy)).single().uid
-        assertEquals(changedUid, archivedUid)
-        val combined = events(exportAgainstCurrent(ExportEvent.local(updatedLocal), copy))
-        assertEquals(mapOf(uid to updatedLocal.title, archivedUid to local.title), combined.associate { it.uid to it.title })
+        val combined = events(export(ExportEvent.local(updatedLocal), copy))
+        assertEquals(mapOf(uid to updatedLocal.title, copyUid to local.title), combined.associate { it.uid to it.title })
         val aligned = copy.copy(item = copy.item.copy(title = updatedLocal.title))
-        assertEquals(uid, events(exportAgainstCurrent(aligned, ExportEvent.local(updatedLocal))).single().uid)
+        assertEquals(uid, events(export(aligned, ExportEvent.local(updatedLocal))).single().uid)
     }
 
     @Test fun legacyLocalExportsKeepTheirOriginAndMergeWithCurrentExports() {
@@ -247,8 +245,11 @@ class CalendarFileTest {
             "DTSTART:20260301T120000Z", "DTEND:20260301T130000Z", "SUMMARY:原日程")).toByteArray()).single()
         assertTrue(CalendarExport.matchesLocalCopy(legacy, local))
         val imported = ExportEvent.from("legacy-source", legacy)
-        assertEquals(modern.uid, events(export(imported).bytes).single().uid)
-        assertEquals(1, export(imported, original).count)
+        val archived = events(export(imported).bytes).single()
+        assertNotEquals(modern.uid, archived.uid)
+        assertEquals(originUid, archived.originalIdentity?.exchangeUid)
+        assertTrue(CalendarExport.matchesLocalCopy(archived, local))
+        assertEquals(modern.uid, events(export(imported, original).bytes).single().uid)
     }
 
     @Test fun previousSnapshotFormatReimportsAndConvergesToPersistentIdentity() {
@@ -301,24 +302,63 @@ class CalendarFileTest {
     }
 
     @Test fun archivedRevisionsWithTheSameRootCannotCreateDuplicateWireUids() {
-        val raw = CalendarFile.read(fixture(event("original", "DTSTART:20260301T120000Z", "SUMMARY:原版")).toByteArray(), zone)
-            .events(from, through, zone).single()
+        val start = Instant.parse("2026-03-01T12:00:00Z").toEpochMilli()
+        val original = CalendarEvent("original", "原版", start, start + 3_600_000)
+        val revised = original.copy(title = "新版")
         fun export(vararg items: ExportEvent) = CalendarExport.build(items.toList(), Instant.EPOCH)
         fun events(output: PreparedExport) = CalendarFile.read(output.bytes, zone).events(from, through, zone)
-        val first = ExportEvent.from("archive-a", events(export(ExportEvent.from("owner", raw))).single())
-        val revised = raw.copy(title = "新版")
-        val second = ExportEvent.from("archive-b", events(export(ExportEvent.from("owner", revised))).single())
+        val first = ExportEvent.from("archive-a", events(export(ExportEvent.local(original))).single())
+        val second = ExportEvent.from("archive-b", events(export(ExportEvent.local(revised))).single())
         assertEquals(first.item.uid, second.item.uid)
 
+        val independent = listOf(first, second).associate { it.item.title to events(export(it)).single().uid }
         val combined = export(first, second)
         assertEquals(2, combined.count)
+        assertEquals(independent, events(combined).associate { it.title to it.uid })
+        assertEquals(independent.getValue(second.item.title), events(export(second)).single().uid)
         assertArrayEquals(combined.bytes, export(second, first).bytes)
         val saved = events(combined)
-        assertEquals(setOf(raw.title, revised.title), saved.map { it.title }.toSet())
+        assertEquals(setOf(original.title, revised.title), saved.map { it.title }.toSet())
         assertEquals(2, saved.map { it.uid }.toSet().size)
-        val fork = saved.single { it.originalIdentity?.forkUid != null }
+        val fork = saved.single { it.title == revised.title }
         val edited = ExportEvent.from("archive-c", fork.copy(title = "分叉后修改"))
         assertEquals(fork.uid, events(export(edited)).single().uid)
+    }
+
+    @Test fun differentHistoricalWireUidsInOneFileKeepSeparateIdentities() {
+        val root = "a".repeat(64) + "@calendar.dormpanel"
+        val firstWire = "b".repeat(64) + "@calendar.dormpanel"
+        val secondWire = "c".repeat(64) + "@calendar.dormpanel"
+        fun snapshot(uid: String, title: String) =
+            event(uid, "X-DORMPANEL-EXCHANGE-UID:$root", "X-DORMPANEL-UID:b3JpZ2luYWw",
+                "DTSTART:20260301T120000Z", "SUMMARY:$title")
+        val file = CalendarFile.read(fixture(snapshot(firstWire, "原版"), snapshot(secondWire, "新版")).toByteArray(), zone)
+        fun uids(entries: List<ExportEvent>): Map<String, String> {
+            val output = CalendarExport.build(entries, Instant.EPOCH)
+            val actual = CalendarFile.read(output.bytes, zone).events(from, through, zone)
+            assertEquals(output.count, actual.size)
+            return actual.associate { it.title to it.uid }
+        }
+        val archives = file.events(from, through, zone).map { ExportEvent.from("archive", it) }
+        val standalone = archives.flatMap { uids(listOf(it)).entries }.associate { it.toPair() }
+        assertEquals(2, standalone.values.toSet().size)
+        assertEquals(standalone, uids(archives))
+    }
+
+    @Test fun contradictoryClaimsToTheSameExplicitBranchFailWithoutRewritingIt() {
+        val raw = CalendarFile.read(fixture(event("event", "DTSTART:20260301T120000Z", "SUMMARY:原版")).toByteArray(), zone)
+            .events(from, through, zone).single()
+        val output = CalendarExport.build(listOf(ExportEvent.from("origin", raw)), Instant.EPOCH)
+        val branch = CalendarFile.read(output.bytes, zone).events(from, through, zone).single()
+        val first = ExportEvent.from("copy-a", branch)
+        val second = ExportEvent.from("copy-b", branch.copy(title = "不同内容"))
+        assertThrows(IllegalArgumentException::class.java) {
+            CalendarExport.build(listOf(first, second), Instant.EPOCH)
+        }
+        for (item in listOf(first, second)) {
+            val standalone = CalendarExport.build(listOf(item), Instant.EPOCH)
+            assertEquals(branch.uid, CalendarFile.read(standalone.bytes, zone).events(from, through, zone).single().uid)
+        }
     }
 
     @Test fun generatedLookingUidWithoutExchangeMetadataRemainsSourceScoped() {

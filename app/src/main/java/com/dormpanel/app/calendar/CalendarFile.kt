@@ -106,33 +106,21 @@ internal object CalendarExport {
     private val base64 = Base64.getUrlEncoder().withoutPadding()
     private val date = DateTimeFormatter.BASIC_ISO_DATE
 
-    fun build(entries: List<ExportEvent>, now: Instant, currentLocal: List<CalendarEvent> = emptyList()): PreparedExport =
-        build(entries.asSequence(), now, currentLocal)
+    fun build(entries: List<ExportEvent>, now: Instant): PreparedExport = build(entries.asSequence(), now)
 
-    fun build(entries: Sequence<ExportEvent>, now: Instant, currentLocal: List<CalendarEvent> = emptyList()): PreparedExport {
-        val localById by lazy { currentLocal.associateBy { it.id } }
+    fun build(entries: Sequence<ExportEvent>, now: Instant): PreparedExport {
         val variants = linkedMapOf<VariantKey, ExchangeInstance>()
         for (entry in entries) {
-            val original = entry.item.originalIdentity
-            val local = original?.let { localById[it.uid] }
-            val instance = exchangeInstance(entry, local)
-            val key = VariantKey(instance.uid, instance.original.uid, instance.original.recurrenceId, instance.fingerprint)
+            val instance = exchangeInstance(entry)
+            val key = VariantKey(instance.exchangeUid, instance.original.uid, instance.original.recurrenceId, instance.fingerprint)
             val previous = variants[key]
             if (previous == null || exportPriority.compare(instance, previous) < 0) variants[key] = instance
             require(variants.size <= MAX_INSTANCES) { "导出超过 1200 个实例，请缩短日期范围或减少来源。" }
         }
         require(variants.isNotEmpty()) { "所选来源在此范围内没有日程。" }
-        val indexed = linkedMapOf<String, ExchangeInstance>()
-        for (group in variants.values.groupBy { it.uid }.values) {
-            // Older snapshots may share an exchange UID with another revision but
-            // carry no baseline from which to establish which file was edited.
-            group.sortedWith(exportPriority).forEachIndexed { position, instance ->
-                val chosen = if (position == 0) instance else instance.fork()
-                val previous = indexed.putIfAbsent(chosen.uid, chosen)
-                require(previous == null || previous.fingerprint == chosen.fingerprint &&
-                    previous.exchangeUid == chosen.exchangeUid && previous.original.uid == chosen.original.uid &&
-                    previous.original.recurrenceId == chosen.original.recurrenceId) { "导出包含冲突的日程身份。" }
-            }
+        val instances = variants.values
+        require(instances.map { it.uid }.toSet().size == instances.size) {
+            "所选文件为同一个已声明的分叉 UID 提供了不同版本，请分别导出这些来源。"
         }
         val out = java.io.ByteArrayOutputStream()
         fun line(value: String) {
@@ -165,7 +153,7 @@ internal object CalendarExport {
         line("BEGIN:VCALENDAR")
         line("VERSION:2.0")
         line("PRODID:-//DormPanel//X08E Calendar//EN")
-        indexed.values.sortedWith(compareBy({ it.event.start }, { it.uid })).forEach { instance ->
+        instances.sortedWith(compareBy({ it.event.start }, { it.uid })).forEach { instance ->
             val event = instance.event
             val original = instance.original
             line("BEGIN:VEVENT")
@@ -191,33 +179,32 @@ internal object CalendarExport {
             line("END:VEVENT")
         }
         line("END:VCALENDAR")
-        return PreparedExport(out.toByteArray(), indexed.size)
+        return PreparedExport(out.toByteArray(), instances.size)
     }
 
     fun matchesLocalCopy(event: CloudEvent, local: CalendarEvent): Boolean {
         val original = event.originalIdentity ?: return false
-        if (original.forkUid != null || original.uid != local.id || original.recurrenceId != null ||
-            event.recurrence != null || !sameLocalContent(event, local)
+        if (original.uid != local.id || original.recurrenceId != null || event.recurrence != null ||
+            !sameLocalContent(event, local)
         ) return false
         val uid = qualifiedUid("local", local.id, null)
+        original.forkUid?.let { return original.exchangeUid == uid && event.uid == it }
         if (event.uid == uid) return original.exchangeUid == null || original.exchangeUid == uid
         return original.exchangeUid == uid && original.contentFingerprint == null &&
             event.uid == legacySnapshotUid(uid, original, event)
     }
 
-    private data class VariantKey(val uid: String, val originalUid: String, val recurrenceId: String?, val fingerprint: String)
+    private data class VariantKey(val exchangeUid: String, val originalUid: String, val recurrenceId: String?, val fingerprint: String)
 
     private data class ExchangeInstance(
         val uid: String, val exchangeUid: String, val original: OriginalCalendarIdentity,
-        val event: CloudEvent, val fingerprint: String, val sourceId: String, val owner: Boolean,
-    ) {
-        fun fork() = copy(uid = hashedUid(listOf("dormpanel-exchange-fork-v1", exchangeUid, uid, sourceId)))
-    }
+        val event: CloudEvent, val fingerprint: String, val sourceId: String,
+    )
 
-    private val exportPriority = compareByDescending<ExchangeInstance> { it.owner }
-        .thenBy { it.sourceId }.thenBy { it.event.uid }
+    private val exportPriority = compareByDescending<ExchangeInstance> { it.sourceId == "local" }
+        .thenBy { it.uid }.thenBy { it.sourceId }
 
-    private fun exchangeInstance(entry: ExportEvent, local: CalendarEvent?): ExchangeInstance {
+    private fun exchangeInstance(entry: ExportEvent): ExchangeInstance {
         val event = entry.item
         val inherited = event.originalIdentity?.takeIf {
             entry.sourceId != "local" && event.recurrence == null && exchangeUidPattern.matches(event.uid)
@@ -225,17 +212,15 @@ internal object CalendarExport {
         val original = inherited ?: OriginalCalendarIdentity(event.uid, event.recurrence)
         val scopedUid = qualifiedUid(entry.sourceId, original.uid, original.recurrenceId)
         val exchangeUid = inherited?.let { it.exchangeUid ?: event.uid } ?: scopedUid
-        val owner = scopedUid == exchangeUid
-        val currentFingerprint = fingerprint(event)
-        val instance = ExchangeInstance(inherited?.forkUid ?: exchangeUid, exchangeUid, original, event,
-            currentFingerprint, entry.sourceId, owner)
-        if (inherited == null || inherited.forkUid != null || owner) return instance
-        if (local != null && matchesLocalCopy(event, local)) return instance
-        val edited = inherited.contentFingerprint?.let { it != currentFingerprint }
-            ?: (inherited.exchangeUid != null && event.uid != exchangeUid && event.uid != legacySnapshotUid(exchangeUid, original, event))
-        val staleLocalCopy = local != null && original.recurrenceId == null &&
-            exchangeUid == qualifiedUid("local", local.id, null)
-        return if (edited || staleLocalCopy) instance.fork() else instance
+        val uid = when {
+            entry.sourceId == "local" -> scopedUid
+            inherited?.forkUid != null -> inherited.forkUid
+            // Bind every unassigned file event to its own source. An older file may
+            // contain several historical wire UIDs for the same exchange identity.
+            else -> hashedUid(listOf("dormpanel-source-fork-v1", entry.sourceId, exchangeUid,
+                inherited?.let { event.uid } ?: scopedUid))
+        }
+        return ExchangeInstance(uid, exchangeUid, original, event, fingerprint(event), entry.sourceId)
     }
 
     private fun sameLocalContent(event: CloudEvent, local: CalendarEvent) =
