@@ -57,9 +57,10 @@ internal fun projectCalendarPage(
     birthdays: List<CalendarAgendaItem.Birthday> = emptyList(), showBirthdays: Boolean = true,
     dateInfo: (LocalDate) -> CalendarDateInfo? = { null },
 ): List<CalendarPageDay> {
+    val visibleBirthdays = if (showBirthdays) birthdays else emptyList()
     val events = state.events.map(CalendarAgendaItem::Local) + races +
-        withoutLocalExportCopies(state.events, withoutBirthdayExportCopies(birthdays, imports))
-    val birthdaysByDay = if (showBirthdays) birthdays.groupBy { it.firstDay } else emptyMap()
+        withoutLocalExportCopies(state.events, withoutBirthdayExportCopies(visibleBirthdays, imports))
+    val birthdaysByDay = visibleBirthdays.groupBy { it.firstDay }
     val courses = if (overlay) days.chunked(7).flatMap { ScheduleProjection.week(state, it.first(), zone) }
         .distinctBy { CourseInstance(it.sourceId, it.seriesId, it.entry.id, it.anchorDate) }
         .map(CalendarPageEntry::Course) else emptyList()

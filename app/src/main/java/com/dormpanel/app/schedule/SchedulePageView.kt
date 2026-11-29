@@ -272,9 +272,10 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         val cloudByMonth = CloudRange.between(days.first(), days.last(), zone).months.associate { month ->
             month.month to cloudCalendar?.events(CloudRange(setOf(month))).orEmpty().map { CalendarAgendaItem.Cloud(it, zone) }
         }
+        val birthdayLoad = birthdays.load()
         val projection = projectCalendarPage(days, zone, source.state, cloudByMonth,
             f1Calendar?.events.orEmpty().map { CalendarAgendaItem.Formula1(it, zone) }, imported?.events.orEmpty(), overlayCourses,
-            birthdayWindow(birthdays.records(), days.first(), days.last()).map { CalendarAgendaItem.Birthday(it, zone) }.toList(),
+            birthdayWindow(birthdayLoad.records, days.first(), days.last()).map { CalendarAgendaItem.Birthday(it, zone) }.toList(),
             dateSettings.shows(CalendarDisplaySettings.Option.BIRTHDAYS), dateSettings::dateInfo)
         val resetAgenda = agendaDate != date
         val offset = if (resetAgenda) 0 else agendaScroll?.scrollY ?: 0
@@ -366,6 +367,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         selectedDay.info?.details?.takeIf { it.isNotEmpty() }?.let {
             events.addView(context.scheduleLabel(it, 16f))
         }
+        birthdayLoad.warning?.let { events.addView(context.scheduleLabel(it, 16f)) }
         val unavailable = imported?.unavailable.orEmpty()
         val importStatus = importedCalendars?.loadError ?: when {
             unavailable.isNotEmpty() -> "部分 ICS 无法显示：${unavailable.joinToString()}"

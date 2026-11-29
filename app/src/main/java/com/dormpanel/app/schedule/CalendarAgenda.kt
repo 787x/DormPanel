@@ -171,10 +171,11 @@ internal fun recentAgenda(
         val end = minOf(window.end, until)
         cloud?.events(CloudRange(setOf(window), selection)).orEmpty().filter { it.event.overlaps(from, end, zone) }
     }.distinctBy { Triple(it.calendar.id, it.event.uid, it.event.recurrence) }
+    val visibleBirthdays = if (showBirthdays) birthdays.filter { it.overlaps(now, until) } else emptyList()
     val existing = ScheduleProjection.upcomingEvents(source.state, clock, limit).map(CalendarAgendaItem::Local) +
         remote.map { CalendarAgendaItem.Cloud(it, zone) } +
-        withoutLocalExportCopies(source.state.events, withoutBirthdayExportCopies(birthdays, imported).filter { it.overlaps(now, until) }) +
-        birthdays.filter { showBirthdays && it.overlaps(now, until) }
+        withoutLocalExportCopies(source.state.events, withoutBirthdayExportCopies(visibleBirthdays, imported).filter { it.overlaps(now, until) }) +
+        visibleBirthdays
     return mergeUpcomingCalendar(existing, f1, now, until, zone, limit)
 }
 

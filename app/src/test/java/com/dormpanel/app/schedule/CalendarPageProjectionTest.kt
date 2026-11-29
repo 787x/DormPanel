@@ -6,6 +6,7 @@ import com.dormpanel.app.calendar.CalendarExport
 import com.dormpanel.app.calendar.CalendarFile
 import com.dormpanel.app.calendar.CalendarSourceInfo
 import com.dormpanel.app.calendar.ExportEvent
+import com.dormpanel.app.calendar.birthdayExport
 import com.dormpanel.app.calendar.WebcalCooldown
 import com.dormpanel.app.calendar.WebcalInfo
 import com.dormpanel.app.f1.F1Event
@@ -85,6 +86,57 @@ class CalendarPageProjectionTest {
         assertEquals(listOf(1380f, 1440f, 0f, 60f), listOf(before.startMinute, before.endMinute, after.startMinute, after.endMinute))
         val groups = calendarBlockGroups(january.entries.mapNotNull { january.timeSpan(it, UTC) }, 2400, 48)
         assertEquals(4, groups.single().size)
+    }
+
+    @Test fun onlyVisibleLocalBirthdaysFoldMatchingIcsCopiesInAllProjections() {
+        val date = LocalDate.parse("2027-02-05")
+        val clock = object : ScheduleClock {
+            override fun instant() = date.atTime(12, 0).toInstant(UTC)
+            override fun zone() = UTC
+            override fun locale() = Locale.US
+        }
+        val store = object : ScheduleStore {
+            override fun load(callback: (Result<ScheduleState>) -> Unit) = callback(Result.success(ScheduleState()))
+            override fun put(event: CalendarEvent, callback: (Result<Unit>) -> Unit) = error("Unexpected write")
+            override fun put(entry: TimetableEntry, callback: (Result<Unit>) -> Unit) = error("Unexpected write")
+            override fun deleteEvent(id: String, callback: (Result<Unit>) -> Unit) = error("Unexpected write")
+            override fun deleteEntry(id: String, callback: (Result<Unit>) -> Unit) = error("Unexpected write")
+            override fun close() = Unit
+        }
+        val schedule = ScheduleSource(store, clock)
+        val record = Birthday("birthday", "同名", BirthdayCalendar.GREGORIAN, 2, 5)
+        fun instance(value: Birthday) = value.occurrences(date, date).single()
+        val wire = CalendarExport.build(listOf(birthdayExport(instance(record))), Instant.EPOCH)
+        val file = CalendarFile.read(wire.bytes, UTC)
+        val copyEvent = file.events(date, date, UTC).single()
+        val copied = CalendarSourceInfo("copied", "副本", 0, true, "copy.ics", file.fingerprint, 0, null)
+        val exact = CalendarAgendaItem.Imported(copied, copyEvent, UTC)
+        val independent = CalendarAgendaItem.Imported(copied.copy(id = "independent"),
+            copyEvent.copy(uid = "independent", originalIdentity = null), UTC)
+        fun checkVisible(local: Birthday?, show: Boolean, showIcsCopy: Boolean, expected: Set<CalendarIdentity>) {
+            val birthdays = listOfNotNull(local?.let { CalendarAgendaItem.Birthday(instance(it), UTC) })
+            val imports = listOfNotNull(independent, exact.takeIf { showIcsCopy })
+            for (mode in CalendarViewMode.entries) {
+                val selected = projectCalendarPage(calendarDays(mode, date, Locale.US), UTC, schedule.state,
+                    emptyMap(), emptyList(), imports, false, birthdays, showBirthdays = show).single { it.date == date }
+                val items = selected.entries.filterIsInstance<CalendarPageEntry.Event>()
+                assertEquals(expected, items.map { it.item.identity }.toSet())
+                assertEquals(expected.size, items.size)
+                assertTrue(items.all { selected.timeSpan(it, UTC) == null })
+            }
+            val recent = recentAgenda(schedule, null, null, 10, imported = imports, birthdays = birthdays, showBirthdays = show)
+            assertEquals(expected, recent.map { it.identity }.toSet())
+            assertEquals(expected.size, recent.size)
+        }
+        val bothImports = setOf(exact.identity, independent.identity)
+        val localIdentity = CalendarAgendaItem.Birthday(instance(record), UTC).identity
+        val withLocal = setOf(localIdentity, independent.identity)
+        checkVisible(record, true, true, withLocal)
+        checkVisible(record, false, true, bothImports)
+        checkVisible(record, true, true, withLocal)
+        checkVisible(null, true, true, bothImports)
+        checkVisible(record, false, false, setOf(independent.identity))
+        checkVisible(record.copy(notes = "已编辑"), true, true, bothImports + localIdentity)
     }
 
     @Test fun projectionUsesCurrentZoneAndKeepsBothFallbackHourEventsAccessible() {

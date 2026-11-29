@@ -15,6 +15,9 @@ import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.appearance.*
+import com.dormpanel.app.calendar.Birthday
+import com.dormpanel.app.calendar.BirthdayCalendar
+import com.dormpanel.app.calendar.BirthdayStore
 import com.dormpanel.app.calendar.CalendarFile
 import com.dormpanel.app.calendar.ImportedCalendarDatabase
 import com.dormpanel.app.calendar.ImportedCalendars
@@ -132,7 +135,7 @@ class ScheduleAndroidTest {
                     name.perform(typeText(birthdayName), closeSoftKeyboard())
                     screenshot("birthday-editor-light-large")
                     tap("保存")
-                    id = store.records().single { it.name == birthdayName }.id
+                    id = store.load().records.single { it.name == birthdayName }.id
                     tap("关闭")
                     val today = LocalDate.now()
                     onView(withContentDescription("Select $today")).check(matches(withText(containsString(" 生"))))
@@ -152,7 +155,7 @@ class ScheduleAndroidTest {
                     tap("生日")
                     tap("关闭")
                     onView(withText(containsString(birthdayName))).check(doesNotExist())
-                    assertEquals(id, store.records().single { it.name == birthdayName }.id)
+                    assertEquals(id, store.load().records.single { it.name == birthdayName }.id)
                     tap("日历显示")
                     tap("生日")
                     tap("关闭")
@@ -164,21 +167,129 @@ class ScheduleAndroidTest {
                 tap("编辑")
                 onView(withContentDescription("备注（可选）")).inRoot(isDialog()).perform(replaceText("编辑备注"))
                 tap("保存")
-                assertEquals("编辑备注", store.records().single { it.id == id }.notes)
+                assertEquals("编辑备注", store.load().records.single { it.id == id }.notes)
                 onView(withText(containsString("${birthdayName}的生日"))).perform(click())
                 shown("编辑备注")
                 tap("删除")
                 tap("取消")
                 tap("删除")
                 tap("确认删除")
-                assertTrue(store.records().none { it.id == id })
+                assertTrue(store.load().records.none { it.id == id })
             }
         } finally {
-            (id ?: store.records().firstOrNull { it.name == birthdayName }?.id)?.let { store.delete(it) }
+            (id ?: store.load().records.firstOrNull { it.name == birthdayName }?.id)?.let { store.delete(it) }
             settings.set(showBirthdays, previousShow)
         }
     }
 
+
+    @CalendarUiTest
+    @Test fun birthdayCalendarSwitchConvertsDefaultsAndProtectsEditedDates() {
+        val store = BirthdayStore(instrumentation.targetContext)
+        val initial = Birthday("birthday-switch-test", "CalendarSwitchFixture", BirthdayCalendar.GREGORIAN, 2, 5, birthYear = 2027)
+        val eve = LocalDate.parse("2027-02-05")
+        val lunar = "采用农历（取消勾选为公历）"
+        fun tap(text: String) = onView(withText(text)).perform(click())
+        fun input(key: String) = onView(withContentDescription(key))
+        fun verify(month: String, day: String, year: String) {
+            input("月份").check(matches(withText(month)))
+            input("日期").check(matches(withText(day)))
+            input("出生年份（可选）").check(matches(withText(year)))
+        }
+        fun manager() {
+            tap("日历显示")
+            tap("生日管理")
+        }
+        val addedName = "LunarDefaultFixture"
+        try {
+            assertTrue(store.save(initial))
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity {
+                    model(it).scheduleSession.select(eve)
+                    model(it).appearance.setTheme(ThemeMode.LIGHT)
+                }
+                open()
+                withFontScale(scenario, 1.35f) {
+                    manager()
+                    tap("添加生日")
+                    verify("2", "5", "")
+                    tap(lunar)
+                    verify("12", "29", "")
+                    onView(withHint("农历出生年（可选）")).check(matches(isDisplayed()))
+                    onView(withText("闰月")).check(matches(isNotChecked()))
+                    tap(lunar)
+                    verify("2", "5", "")
+                    input("月份").perform(replaceText("3"))
+                    tap(lunar)
+                    tap("取消")
+                    verify("3", "5", "")
+                    tap(lunar)
+                    tap("切换并重填")
+                    verify("", "", "")
+                    onView(withText("闰月")).check(matches(isNotChecked()))
+                    tap("取消")
+                    tap("添加生日")
+                    tap(lunar)
+                    verify("12", "29", "")
+                    input("姓名").perform(replaceText(addedName))
+                    screenshot("birthday-switch-light-large")
+                    tap("保存")
+                    val added = store.load().records.single { it.name == addedName }
+                    assertEquals(Triple(BirthdayCalendar.LUNAR, 12, 29), Triple(added.calendar, added.month, added.day))
+                    assertNull(added.birthYear)
+                    tap("${initial.name} · ${initial.dateLabel}")
+                    tap("编辑")
+                    verify("2", "5", "2027")
+                    tap(lunar)
+                    tap("切换并重填")
+                    verify("", "", "")
+                    input("月份").perform(replaceText("12"))
+                    input("日期").perform(replaceText("29"))
+                    input("出生年份（可选）").perform(replaceText("2026"))
+                    tap("保存")
+                    val updated = initial.copy(calendar = BirthdayCalendar.LUNAR, month = 12, day = 29, birthYear = 2026)
+                    assertEquals(updated, store.load().records.single { it.id == updated.id })
+                    assertEquals(eve, updated.occurrences(eve, eve).single().date)
+                    tap("关闭")
+
+                    onView(withContentDescription("Select $eve")).check(matches(isDisplayed()))
+                    scenario.onActivity { model(it).appearance.setTheme(ThemeMode.DARK) }
+                    val leap = updated.copy(month = 6, day = 1, leapMonth = true, birthYear = 2025)
+                    assertTrue(store.save(leap))
+                    manager()
+                    tap("${leap.name} · ${leap.dateLabel}")
+                    tap("编辑")
+                    verify("6", "1", "2025")
+                    onView(withText("闰月")).check(matches(isChecked()))
+                    screenshot("birthday-switch-black-large")
+                    tap(lunar)
+                    tap("切换并重填")
+                    verify("", "", "")
+                    onView(withText("闰月")).check(matches(withEffectiveVisibility(Visibility.GONE)))
+                    tap("取消")
+                    tap("${leap.name} · ${leap.dateLabel}")
+                    tap("编辑")
+                    verify("6", "1", "2025")
+                    onView(withText("闰月")).check(matches(isChecked()))
+                    assertEquals(leap, store.load().records.single { it.id == leap.id })
+                    tap(lunar)
+                    tap("切换并重填")
+                    tap("保存")
+                    onView(withText("请填写有效的姓名、月份和日期。")).check(matches(isDisplayed()))
+                    assertEquals(leap, store.load().records.single { it.id == leap.id })
+                    input("月份").perform(replaceText("7"))
+                    input("日期").perform(replaceText("25"))
+                    tap("保存")
+                    assertEquals(initial.copy(month = 7, day = 25, birthYear = null),
+                        store.load().records.single { it.id == initial.id })
+                }
+            }
+        } finally {
+            store.delete(initial.id)
+            store.load().records.firstOrNull { it.name == addedName }?.let { store.delete(it.id) }
+        }
+    }
 
     @CalendarUiTest
     @Test fun officialDatesAndLunarFestivalsHaveIndependentDisplayFlags() {

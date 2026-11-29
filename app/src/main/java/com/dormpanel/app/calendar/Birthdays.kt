@@ -2,6 +2,10 @@ package com.dormpanel.app.calendar
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.JsonReader
+import android.util.JsonToken
+import java.io.IOException
+import java.io.StringReader
 import java.time.LocalDate
 import java.time.Month
 import java.time.YearMonth
@@ -57,23 +61,25 @@ internal data class BirthdayOccurrence(val birthday: Birthday, val date: LocalDa
 internal fun birthdayWindow(records: List<Birthday>, first: LocalDate, last: LocalDate) =
     records.asSequence().flatMap { it.occurrences(first, last) }
 
+internal data class BirthdayLoad(val records: List<Birthday>, val invalidCount: Int) {
+    val warning get() = if (invalidCount > 0) "有 ${invalidCount} 条生日无法读取，原始记录已保留。" else null
+}
+
 internal class BirthdayStore(context: Context) {
     private val prefs = context.getSharedPreferences("x08e_birthdays_v1", Context.MODE_PRIVATE)
 
     private var previous: Map<String, *>? = null
-    private var records = emptyList<Birthday>()
+    private var loaded = BirthdayLoad(emptyList(), 0)
 
-    fun records(): List<Birthday> {
+    fun load(): BirthdayLoad {
         val snapshot = prefs.all
-        if (snapshot == previous) return records
-        records = snapshot.map { (id, raw) ->
-            val json = JSONObject(raw as String)
-            Birthday(id, json.getString("name"), BirthdayCalendar.valueOf(json.getString("calendar")),
-                json.getInt("month"), json.getInt("day"), json.getBoolean("leapMonth"),
-                if (json.has("birthYear")) json.getInt("birthYear") else null, json.getString("notes"))
+        if (snapshot == previous) return loaded
+        val valid = snapshot.mapNotNull { (id, raw) ->
+            (raw as? String)?.let { readBirthday(id, it) }
         }.sortedWith(compareBy({ it.name }, { it.id }))
+        loaded = BirthdayLoad(valid, snapshot.size - valid.size)
         previous = snapshot
-        return records
+        return loaded
     }
 
     fun save(record: Birthday): Boolean = prefs.edit().putString(record.id, JSONObject().apply {
@@ -89,6 +95,51 @@ internal class BirthdayStore(context: Context) {
     fun delete(id: String): Boolean = prefs.edit().remove(id).commit()
     fun listen(listener: SharedPreferences.OnSharedPreferenceChangeListener) = prefs.registerOnSharedPreferenceChangeListener(listener)
     fun unlisten(listener: SharedPreferences.OnSharedPreferenceChangeListener) = prefs.unregisterOnSharedPreferenceChangeListener(listener)
+}
+
+// SharedPreferences stores the original bytes as supplied. Reject bad entries at the
+// record boundary without rewriting them or including their values in diagnostics.
+private fun readBirthday(id: String, raw: String): Birthday? {
+    val fields = try {
+        JsonReader(StringReader(raw)).use { reader ->
+            buildMap<String, Any> {
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    val field = reader.nextName()
+                    require(field !in this)
+                    when (field) {
+                        "name", "calendar", "notes" -> {
+                            require(reader.peek() == JsonToken.STRING)
+                            put(field, reader.nextString())
+                        }
+                        "month", "day", "birthYear" -> {
+                            require(reader.peek() == JsonToken.NUMBER)
+                            put(field, reader.nextString().toInt())
+                        }
+                        "leapMonth" -> put(field, reader.nextBoolean())
+                        else -> reader.skipValue()
+                    }
+                }
+                reader.endObject()
+                require(reader.peek() == JsonToken.END_DOCUMENT)
+            }
+        }
+    } catch (_: IOException) {
+        return null
+    } catch (_: IllegalStateException) {
+        return null
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
+    return try {
+        Birthday(id, fields["name"] as? String ?: return null,
+            BirthdayCalendar.valueOf(fields["calendar"] as? String ?: return null),
+            fields["month"] as? Int ?: return null, fields["day"] as? Int ?: return null,
+            fields["leapMonth"] as? Boolean ?: return null, fields["birthYear"] as? Int,
+            fields["notes"] as? String ?: return null)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
 }
 
 internal class CalendarDisplaySettings(context: Context) {

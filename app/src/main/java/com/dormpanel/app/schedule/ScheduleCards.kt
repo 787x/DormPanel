@@ -5,6 +5,7 @@ import android.content.Context
 import android.view.View
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.*
+import com.dormpanel.app.calendar.Birthday
 import com.dormpanel.app.calendar.BirthdayDialogs
 import com.dormpanel.app.calendar.BirthdayStore
 import com.dormpanel.app.calendar.CalendarDisplaySettings
@@ -135,7 +136,8 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
             val imported = if (visible && !interactions.isResizePreview) importedCalendars?.window(
                 clock.today(), clock.today().plusDays(13), clock.zone()
             ) else null
-            val events = agenda(limit, imported?.events.orEmpty())
+            val birthdayLoad = birthdays.load()
+            val events = agenda(limit, imported?.events.orEmpty(), birthdayLoad.records)
             cloudBoundary = events.mapNotNull { if (it is CalendarAgendaItem.Formula1) it.start.plusMillis(1) else it.end }.filter { it > clock.instant() }.minOrNull()
             val stale = cloudCalendar?.hasStaleData(range) == true
             status.text = if (cloudConnected) {
@@ -170,6 +172,10 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
                     line(title, color, open)
                 }
             }
+            if (birthdayLoad.invalidCount > 0) {
+                status.text = "有生日无法读取 · ${status.text}"
+                status.contentDescription = birthdayLoad.warning
+            } else status.contentDescription = null
         } else {
             val projection = ScheduleProjection.timetableCard(source.state, clock, card.size.columnSpan, card.size.rowSpan)
             status.text = when (projection.status) { ClassStatus.CURRENT -> "Current class"; ClassStatus.NEXT_TODAY -> "Next class today"; ClassStatus.NO_MORE_TODAY -> "No more classes today" }
@@ -190,10 +196,12 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
         f1Dialogs.details(current, source.clock.zone(), service.stale(current.gp.season))
     }
 
-    private fun agenda(limit: Int, imported: List<CalendarAgendaItem.Imported>): List<CalendarAgendaItem> {
+    private fun agenda(
+        limit: Int, imported: List<CalendarAgendaItem.Imported>, records: List<Birthday>,
+    ): List<CalendarAgendaItem> {
         val day = source.clock.today()
         val zone = source.clock.zone()
-        val instances = birthdayWindow(birthdays.records(), day, day.plusDays(13))
+        val instances = birthdayWindow(records, day, day.plusDays(13))
             .map { CalendarAgendaItem.Birthday(it, zone) }.toList()
         return recentAgenda(source, cloudCalendar, settings.selected, limit, f1Calendar?.events.orEmpty(), imported,
             instances, dateSettings.shows(CalendarDisplaySettings.Option.BIRTHDAYS))
@@ -209,7 +217,7 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
             val day = source.clock.today()
             val zone = source.clock.zone()
             val imported = importedCalendars?.window(day, day.plusDays(13), zone)
-            when (val event = agenda(1, imported?.events.orEmpty()).firstOrNull()) {
+            when (val event = agenda(1, imported?.events.orEmpty(), birthdays.load().records).firstOrNull()) {
                 is CalendarAgendaItem.Imported -> importedDetails(context, appearance, event, day, zone)
                 is CalendarAgendaItem.Birthday -> openBirthday(event)
                 is CalendarAgendaItem.Formula1 -> openF1(event.event)

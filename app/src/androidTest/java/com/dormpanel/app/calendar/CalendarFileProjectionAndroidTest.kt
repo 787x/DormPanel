@@ -45,6 +45,120 @@ class CalendarFileProjectionAndroidTest {
     @get:Rule val persistence: RuleChain = RuleChain.outerRule(CalendarUiTestRule()).around(IsolatedDashboardRule())
 
     @CalendarUiTest
+    @Test fun birthdayVisibilityKeepsVisibleIcsCopyAndBadRecordsDoNotBlockCalendar() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val modes = PreferencesScheduleModeStore(context)
+        val previousMode = modes.read()
+        val settings = CalendarDisplaySettings(context)
+        val option = CalendarDisplaySettings.Option.BIRTHDAYS
+        val previousShow = settings.shows(option)
+        val store = BirthdayStore(context)
+        val prefs = context.getSharedPreferences("x08e_birthdays_v1", android.content.Context.MODE_PRIVATE)
+        val damaged = "invalid-display-test"
+        val today = LocalDate.now()
+        val zone = ZoneId.systemDefault()
+        val record = Birthday("copy-display-test", "生日副本测试", BirthdayCalendar.GREGORIAN, today.monthValue, today.dayOfMonth)
+        val occurrence = record.occurrences(today, today).single()
+        val copy = CalendarFile.read(CalendarExport.build(listOf(birthdayExport(occurrence)), Instant.EPOCH).bytes, zone)
+        val databaseName = "birthday-copy-${UUID.randomUUID()}.db"
+        val database = ImportedCalendarDatabase.open(context, databaseName)
+        fun tap(text: String) = onView(withText(text)).perform(click())
+        fun absent(value: String) = onView(withText(containsString(value))).check(doesNotExist())
+        fun toggle() {
+            tap("日历显示")
+            tap("生日")
+            tap("关闭")
+        }
+        try {
+            assertTrue(store.save(record))
+            assertTrue(prefs.edit().putString(damaged, "{").commit())
+            assertTrue(settings.set(option, true))
+            assertTrue(database.calendars().save(copy, "回导副本.ics", null, 1))
+            modes.write(ScheduleMode.CALENDAR)
+            ImportedCalendars.overrideFactory = { ImportedCalendars(ImportedCalendarDatabase.open(it, databaseName)) }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                awaitModel(scenario, "Dashboard did not become editable") {
+                    it.stateHolder.state.loaded && it.schedule.editable
+                }
+                scenario.onActivity { activity ->
+                    val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                    model.stateHolder.state.cards.toList().forEach { model.stateHolder.delete(it.id) }
+                    model.stateHolder.add(model.catalog.candidates.first { it.providerType == "calendar" })
+                    model.stateHolder.resize(model.stateHolder.state.cards.single().id, CardSize(3, 2))
+                }
+                awaitModel(scenario, "Birthday export did not reach import window") {
+                    it.importedCalendars.window(today, today.plusDays(13), zone)?.events?.size == 1
+                }
+                val copyLabel = "${occurrence.title} · 回导副本"
+                val localAgenda = "全天 · 生日\n${occurrence.title}"
+                val copiedAgenda = "全天 · 回导副本\n${occurrence.title}"
+                assertVisible(occurrence.title)
+                absent(copyLabel)
+                assertVisible("有生日无法读取")
+                onView(withId(R.id.page_container)).perform(swipeLeft())
+                assertVisible(localAgenda)
+                absent(copiedAgenda)
+                assertVisible("有 1 条生日无法读取")
+                tap("日历显示")
+                tap("生日管理")
+                assertVisible("有 1 条生日无法读取")
+                assertVisible(record.dateLabel)
+                tap("关闭")
+
+                toggle()
+                assertVisible(copiedAgenda)
+                absent(localAgenda)
+                onView(withContentDescription("Select $today")).check(matches(withText(org.hamcrest.Matchers.not(containsString(" 生")))))
+                tap(context.scheduleText("周视图", "Week view"))
+                onView(withContentDescription(endsWith(" · 回导副本 · ${occurrence.title}"))).check(matches(isDisplayed()))
+                androidx.test.espresso.Espresso.pressBack()
+                assertVisible(copyLabel)
+
+                onView(withId(R.id.page_container)).perform(swipeLeft())
+                toggle()
+                assertVisible(localAgenda)
+                absent(copiedAgenda)
+                scenario.onActivity { assertTrue(store.save(record.copy(notes = "已修改本机内容"))) }
+                assertVisible("已修改本机内容")
+                assertVisible(copiedAgenda)
+                onView(withText(containsString("已修改本机内容"))).perform(click())
+                tap("删除")
+                tap("确认删除")
+                absent(localAgenda)
+                assertVisible(copiedAgenda)
+
+                val configured = java.util.concurrent.CompletableFuture<Result<Int>>()
+                scenario.onActivity { activity ->
+                    val service = ViewModelProvider(activity)[DashboardViewModel::class.java].importedCalendars
+                    val source = service.sources.single()
+                    service.configure(source, source.name, source.color, false) { configured.complete(it) }
+                }
+                assertEquals(1, configured.get(10, java.util.concurrent.TimeUnit.SECONDS).getOrThrow())
+                scenario.onActivity { activity ->
+                    val service = ViewModelProvider(activity)[DashboardViewModel::class.java].importedCalendars
+                    assertFalse(service.sources.single().visible)
+                    assertNull(service.window(today, today.plusDays(13), zone))
+                }
+                tap(context.scheduleText("月视图", "Month view"))
+                absent(copiedAgenda)
+                assertVisible("有 1 条生日无法读取")
+                assertEquals("{", prefs.getString(damaged, null))
+                androidx.test.espresso.Espresso.pressBack()
+                assertVisible("有生日无法读取")
+                absent(copyLabel)
+            }
+        } finally {
+            ImportedCalendars.overrideFactory = null
+            modes.write(previousMode)
+            store.delete(record.id)
+            prefs.edit().remove(damaged).commit()
+            settings.set(option, previousShow)
+            database.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @CalendarUiTest
     @Test fun visibleImportsJoinMonthAgendaAndCalendarCard() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val databaseName = "ics-projection-${UUID.randomUUID()}.db"

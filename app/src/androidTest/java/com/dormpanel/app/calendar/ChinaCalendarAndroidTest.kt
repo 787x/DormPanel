@@ -92,6 +92,55 @@ class ChinaCalendarAndroidTest {
         }
     }
 
+    @Test fun invalidBirthdayRecordsStayIntactAcrossWritesAndRestart() {
+        val test = InstrumentationRegistry.getInstrumentation()
+        val context = test.targetContext
+        check(BuildConfig.BUILD_TYPE == "x08eTest" && context.packageName == BuildConfig.APPLICATION_ID &&
+            context.packageName.startsWith("com.dormpanel.app."))
+        val prefs = context.getSharedPreferences("x08e_birthdays_v1", android.content.Context.MODE_PRIVATE)
+        val store = BirthdayStore(context)
+        val record = Birthday("invalid-test-good", "有效记录", BirthdayCalendar.GREGORIAN, 2, 28)
+        val valid = """{"name":"样本","calendar":"GREGORIAN","month":2,"day":28,"leapMonth":false,"notes":""}"""
+        val broken = mapOf(
+            "invalid-test-json" to "{",
+            "invalid-test-missing" to valid.replace("\"name\":\"样本\",", ""),
+            "invalid-test-enum" to valid.replace("GREGORIAN", "UNKNOWN"),
+            "invalid-test-gregorian" to valid.replace("28", "31"),
+            "invalid-test-lunar" to valid.replace("GREGORIAN", "LUNAR").replace("28", "31"),
+            "invalid-test-type" to valid.replace("\"month\":2", "\"month\":\"2\""),
+            "invalid-test-trailing" to "$valid trailing",
+        )
+        val nonString = "invalid-test-pref-type"
+        val phase = InstrumentationRegistry.getArguments().getString("birthdayDamagePhase")
+        try {
+            if (phase != "verify") {
+                assertTrue(prefs.edit().apply {
+                    broken.forEach { (id, raw) -> putString(id, raw) }
+                    putInt(nonString, 123)
+                }.commit())
+                assertTrue(store.save(record))
+            }
+            val loaded = store.load()
+            assertEquals(listOf(record), loaded.records)
+            assertEquals(broken.size + 1, loaded.invalidCount)
+            assertTrue(loaded.warning!!.contains("无法读取"))
+            if (phase != "seed") {
+                assertTrue(store.save(record.copy(notes = "已编辑")))
+                assertEquals(listOf(record.copy(notes = "已编辑")), store.load().records)
+                assertTrue(store.delete(record.id))
+                assertTrue(store.load().records.isEmpty())
+                assertEquals(broken.size + 1, store.load().invalidCount)
+            }
+            assertEquals(broken, prefs.all.filterKeys { it in broken })
+            assertEquals(123, prefs.getInt(nonString, 0))
+        } finally {
+            if (phase != "seed") {
+                store.delete(record.id)
+                assertTrue(prefs.edit().apply { (broken.keys + nonString).forEach(::remove) }.commit())
+            }
+        }
+    }
+
     @Test fun savedRecordsAndDisplayFlagsSurviveForceStop() {
         val test = InstrumentationRegistry.getInstrumentation()
         val context = test.targetContext
@@ -106,7 +155,7 @@ class ChinaCalendarAndroidTest {
                 assertTrue(display.set(option, false))
             }
             "verify" -> {
-                assertEquals(birthday, records.records().single { it.id == birthday.id })
+                assertEquals(birthday, records.load().records.single { it.id == birthday.id })
                 assertFalse(display.shows(option))
                 assertTrue(display.shows(CalendarDisplaySettings.Option.LUNAR))
                 assertTrue(display.shows(CalendarDisplaySettings.Option.BIRTHDAYS))
@@ -119,10 +168,10 @@ class ChinaCalendarAndroidTest {
                     assertTrue(records.save(birthday))
                     assertTrue(records.save(other))
                     assertTrue(records.save(birthday.copy(name = "修改")))
-                    assertEquals("修改", BirthdayStore(context).records().single { it.id == birthday.id }.name)
+                    assertEquals("修改", BirthdayStore(context).load().records.single { it.id == birthday.id }.name)
                     assertTrue(records.delete(birthday.id))
-                    assertEquals(other, BirthdayStore(context).records().single { it.id == other.id })
-                    assertFalse(BirthdayStore(context).records().any { it.id == birthday.id })
+                    assertEquals(other, BirthdayStore(context).load().records.single { it.id == other.id })
+                    assertFalse(BirthdayStore(context).load().records.any { it.id == birthday.id })
                 } finally {
                     records.delete(other.id)
                     records.delete(birthday.id)
