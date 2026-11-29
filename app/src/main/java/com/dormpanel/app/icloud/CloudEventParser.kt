@@ -19,6 +19,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.Locale
+import java.util.Base64
 import java.util.TimeZone
 
 internal fun readEditableEvent(text: String, zone: ZoneId): CloudEvent {
@@ -55,7 +56,7 @@ internal fun readCloudEvents(text: String, window: CalendarWindow, budget: Expan
         val uids = calendar.events.groupBy { it.uid?.value?.takeIf { uid -> uid.isNotBlank() && uid.length <= 1024 } ?: invalidCalendar() }
         checkCalendar(uids.size == 1)
         val (uid, events) = uids.entries.single()
-        return calendar.expand(uid, events, window, budget)
+        return calendar.expand(uid, events, EventWindow(window.start, window.end, window.zone), budget)
     } catch (e: CalDavFailure) {
         throw e
     } catch (e: Exception) {
@@ -63,7 +64,100 @@ internal fun readCloudEvents(text: String, window: CalendarWindow, budget: Expan
     }
 }
 
-private data class EventTime(val local: LocalDateTime, val zone: ZoneId, val dateOnly: Boolean, val embedded: TimeZone? = null) {
+/** Prepared generic ICS reuses the CalDAV time and recurrence machinery without its
+ * single-resource/single-UID contract or cached-display text limits. */
+internal class PreparedCalendar private constructor(
+    private val calendar: ICalendar, private val series: Map<String, List<VEvent>>,
+    val warnings: Set<String>, val name: String?,
+) {
+    val uniqueEvents = series.size
+    val components = series.values.sumOf { it.size }
+    val recurring = series.values.count { events -> events.any {
+        it.recurrenceRule != null || it.recurrenceDates.isNotEmpty() || it.recurrenceId != null
+    } }
+    val allDay = calendar.events.count { it.dateStart?.value?.hasTime() == false }
+
+    fun events(from: LocalDate, through: LocalDate, zone: ZoneId, budget: ExpansionBudget): List<CloudEvent> {
+        val window = EventWindow(from.atStartOfDay(zone).toInstant(), through.plusDays(1).atStartOfDay(zone).toInstant(), zone)
+        val result = ArrayList<CloudEvent>()
+        series.forEach { (uid, entries) ->
+            result += calendar.expand(uid, entries, window, budget, fullText = true)
+            checkCalendarCapacity(result.size <= MAX_INSTANCES)
+        }
+        return result
+    }
+
+    // This range describes the explicit input, excluding generated repetitions.
+    fun dates(zone: ZoneId): Pair<LocalDate, LocalDate>? {
+        var first: LocalDate? = null
+        var last: LocalDate? = null
+        fun include(start: LocalDate, end: LocalDate = start) {
+            first = first?.let { minOf(it, start) } ?: start
+            last = last?.let { maxOf(it, end) } ?: end
+        }
+        calendar.events.forEach { event ->
+            if (event.dateStart != null) {
+                val time = calendar.start(event, zone)
+                val length = calendar.length(event, time, zone)
+                val day = time.day ?: time.instant.atZone(zone).toLocalDate()
+                val end = length.end(time)
+                include(day, if (time.dateOnly) day.plusDays(length.days - 1)
+                    else (if (end > time.instant) end.minusNanos(1) else end).atZone(zone).toLocalDate())
+                event.recurrenceDates.forEach { property ->
+                    property.dates.forEach {
+                        val date = calendar.timestamp(property, it, zone)
+                        val startDay = date.day ?: date.instant.atZone(zone).toLocalDate()
+                        val finish = length.end(date)
+                        include(startDay, if (date.dateOnly) startDay.plusDays(length.days - 1)
+                            else (if (finish > date.instant) finish.minusNanos(1) else finish).atZone(zone).toLocalDate())
+                    }
+                }
+            }
+            event.recurrenceId?.let {
+                val id = calendar.timestamp(it, it.value ?: invalidCalendar(), zone)
+                include(id.day ?: id.instant.atZone(zone).toLocalDate())
+            }
+        }
+        return first?.let { it to checkNotNull(last) }
+    }
+
+    companion object {
+        fun parse(text: String, zone: ZoneId): PreparedCalendar {
+            val warnings = linkedSetOf<String>()
+            val input = text.removePrefix("\uFEFF")
+            val count = validateCalendar(input, warnings)
+            val calendar = ICalReader(input).use { reader ->
+                reader.defaultTimezone = TimeZone.getTimeZone(zone)
+                val value = reader.readNext() ?: invalidCalendar()
+                checkCalendar(reader.warnings.all { it.code == 37 } && reader.readNext() == null)
+                value
+            }
+            checkCalendar(calendar.events.size == count && calendar.method?.value?.uppercase(Locale.ROOT) in setOf(null, "PUBLISH"))
+            val grouped = calendar.events.groupBy {
+                it.uid?.value?.takeIf { uid -> uid.isNotBlank() && uid.length <= 1024 } ?: invalidCalendar()
+            }
+            val budget = ExpansionBudget()
+            grouped.forEach { (uid, events) ->
+                val master = events.singleOrNull { it.recurrenceId == null } ?: invalidCalendar()
+                // Validate every master and override even when they never enter a display window.
+                val first = calendar.start(master, zone).instant
+                calendar.expand(uid, events, EventWindow(first, first.plusSeconds(1), zone), budget, fullText = true)
+                checkCalendar(!master.cancelled() || events.size == 1 && master.recurrenceRule == null &&
+                    master.recurrenceDates.isEmpty() && master.exceptionDates.isEmpty())
+            }
+            val name = calendar.getExperimentalProperty("X-WR-CALNAME")?.value
+                ?: calendar.getExperimentalProperty("NAME")?.value
+            return PreparedCalendar(calendar, grouped, warnings, name?.takeIf(String::isNotBlank)).also { it.dates(zone) }
+        }
+    }
+}
+
+private data class EventWindow(val start: Instant, val end: Instant, val zone: ZoneId)
+
+private data class EventTime(
+    val local: LocalDateTime, val zone: ZoneId, val dateOnly: Boolean, val embedded: TimeZone? = null,
+    val timezoneId: String? = null,
+) {
     val day: LocalDate? get() = if (dateOnly) local.toLocalDate() else null
     val instant: Instant by lazy(LazyThreadSafetyMode.NONE) { resolve(local) }
     val key: String get() = day?.toString() ?: instant.toString()
@@ -112,7 +206,8 @@ private fun ICalendar.timestamp(property: ICalProperty, value: ICalDate, deviceZ
         timezoneInfo.isFloating(property) -> deviceZone
         else -> invalidCalendar()
     }
-    return EventTime(local, zone, !value.hasTime(), embedded.takeIf { value.hasTime() && !raw.isUtc })
+    val timezoneId = if (!value.hasTime()) null else if (raw.isUtc) "UTC" else property.parameters.timezoneId
+    return EventTime(local, zone, !value.hasTime(), embedded.takeIf { value.hasTime() && !raw.isUtc }, timezoneId)
 }
 
 private data class EventLength(val days: Long = 0, val seconds: Long = 0, val exactMillis: Long? = null) {
@@ -157,7 +252,7 @@ private data class FutureEdit(val original: EventTime, val event: VEvent, val st
     }
 }
 
-private fun ICalendar.expand(uid: String, events: List<VEvent>, window: CalendarWindow, budget: ExpansionBudget): List<CloudEvent> {
+private fun ICalendar.expand(uid: String, events: List<VEvent>, window: EventWindow, budget: ExpansionBudget, fullText: Boolean = false): List<CloudEvent> {
     val zone = window.zone
     var master: VEvent? = null
     val overrides = linkedMapOf<String, EventOverride>()
@@ -186,10 +281,13 @@ private fun ICalendar.expand(uid: String, events: List<VEvent>, window: Calendar
         val end = length.end(time)
         checkCalendar(end >= start)
         val (title, location, description) = text.getOrPut(event) {
-            Triple(event.summary?.value.clean(512), event.location?.value.clean(512), event.description?.value.clean(4096))
+            fun limit(cloudLimit: Int) = if (fullText) Int.MAX_VALUE else cloudLimit
+            Triple(event.summary?.value.clean(limit(512)), event.location?.value.clean(limit(512)),
+                event.description?.value.clean(limit(4096)))
         }
         val instance = CloudEvent(uid, id, title, location, description, start.toEpochMilli(), end.toEpochMilli(),
-            time.day, time.day?.plusDays(length.days))
+            time.day, time.day?.plusDays(length.days), if (fullText) event.exchangeIdentity(uid) else null,
+            time.timezoneId.takeIf { fullText })
         if (instance.overlaps(window.start, window.end, zone)) {
             result.add(instance)
             checkCalendarCapacity(result.size <= MAX_INSTANCES)
@@ -246,7 +344,8 @@ private fun ICalendar.expand(uid: String, events: List<VEvent>, window: Calendar
         }
         for ((key, time) in included) {
             if (key in excluded || key in overrides) continue
-            val id = key.takeUnless { it == first.key }
+            val recurring = rule != null || master.recurrenceDates.isNotEmpty() || overrides.isNotEmpty()
+            val id = key.takeUnless { it == first.key && (!fullText || !recurring) }
             val editIndex = rangeEdits.binarySearchBy(time.instant) { it.original.instant }
             val edit = rangeEdits.getOrNull(if (editIndex >= 0) editIndex else -editIndex - 2)
             if (edit == null) add(master, time, length, id)
@@ -259,7 +358,7 @@ private fun ICalendar.expand(uid: String, events: List<VEvent>, window: Calendar
             val time = start(event, zone)
             val recurring = event.recurrenceId.value
             checkCalendar(recurring.hasTime() != time.dateOnly)
-            add(event, time, length(event, time, zone), id.takeUnless { it == masterStart?.key })
+            add(event, time, length(event, time, zone), id.takeUnless { !fullText && it == masterStart?.key })
         }
     }
     return result
@@ -269,7 +368,7 @@ private fun VEvent.cancelled() = status?.value.equals("CANCELLED", true)
 private fun String?.clean(limit: Int) = orEmpty().replace("\r\n", "\n").replace('\r', '\n').take(limit)
 
 /** Reject malformed content before the decoder can normalize it or drop a duplicate property. */
-private fun validateCalendar(text: String): Int {
+private fun validateCalendar(text: String, fileWarnings: MutableSet<String>? = null): Int {
     val stack = mutableListOf<String>()
     var calendars = 0
     var versions = 0
@@ -290,6 +389,7 @@ private fun validateCalendar(text: String): Int {
                     else -> false
                 })
                 if (name in setOf("VEVENT", "STANDARD", "DAYLIGHT")) componentProperties.clear()
+                if (fileWarnings != null && name == "VALARM") fileWarnings += "文件含 VALARM，导入后不会设置提醒。"
                 stack.add(name)
             }
 
@@ -302,6 +402,16 @@ private fun validateCalendar(text: String): Int {
             override fun onProperty(property: VObjectProperty, context: Context) {
                 checkCalendar(stack.isNotEmpty() && ++properties <= 16000 && property.value.length <= 16384)
                 val name = property.name.uppercase(Locale.ROOT)
+                if (fileWarnings != null) {
+                    if (stack.last() in setOf("VEVENT", "STANDARD", "DAYLIGHT")) {
+                        if (name in timestampProperties) validateFileDates(property, name)
+                        if (name == "RRULE") validateFileRule(property.value)
+                        if (name == "EXRULE") invalidCalendar()
+                    }
+                    if (stack.last() == "VEVENT" && name !in displayedProperties) {
+                        fileWarnings += "仅显示日程内容，不应用参会人、忙闲状态或其他附加属性。"
+                    }
+                }
                 when (stack.last()) {
                     "VEVENT" -> {
                         if (name in singletonProperties) checkCalendar(componentProperties.add(name))
@@ -359,3 +469,74 @@ private val timezoneDay = Regex("[+-]?[1-5]?(MO|TU|WE|TH|FR|SA|SU)")
 private val observanceRequired = setOf("DTSTART", "TZOFFSETFROM", "TZOFFSETTO")
 private val eventStatuses = setOf("TENTATIVE", "CONFIRMED", "CANCELLED")
 private val singletonProperties = setOf("DTSTART", "DTEND", "DURATION", "SUMMARY", "LOCATION", "DESCRIPTION", "STATUS", "UID", "RECURRENCE-ID", "RRULE")
+
+private val timestampProperties = setOf("DTSTART", "DTEND", "RECURRENCE-ID", "RDATE", "EXDATE")
+private val displayedProperties = singletonProperties + timestampProperties + setOf("DTSTAMP", "CREATED", "LAST-MODIFIED",
+    "SEQUENCE", "X-DORMPANEL-UID", "X-DORMPANEL-RECURRENCE-ID")
+private val fileRuleFields = setOf("FREQ", "INTERVAL", "COUNT", "UNTIL", "WKST", "BYDAY", "BYMONTHDAY", "BYMONTH", "BYSETPOS")
+private val fileDate = Regex("[0-9]{8}")
+private val fileDateTime = Regex("[0-9]{8}T[0-9]{6}Z?")
+private val fileTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss", Locale.ROOT)
+    .withResolverStyle(java.time.format.ResolverStyle.STRICT)
+
+private fun validateFileDate(value: String): Boolean {
+    if (fileDate.matches(value)) {
+        LocalDate.parse(value, java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+        return true
+    }
+    checkCalendar(fileDateTime.matches(value))
+    LocalDateTime.parse(value.removeSuffix("Z"), fileTimeFormatter)
+    return false
+}
+
+private fun validateFileDates(property: VObjectProperty, name: String) {
+    val types = property.parameters.get("VALUE").orEmpty()
+    val zones = property.parameters.get("TZID").orEmpty()
+    checkCalendar(types.size <= 1 && zones.size <= 1)
+    val type = types.singleOrNull()?.uppercase(Locale.ROOT) ?: "DATE-TIME"
+    checkCalendar(type in setOf("DATE", "DATE-TIME"))
+    val values = if (name in setOf("RDATE", "EXDATE")) property.value.split(',') else listOf(property.value)
+    checkCalendarCapacity(values.size <= MAX_INSTANCES)
+    values.forEach {
+        checkCalendar(validateFileDate(it) == (type == "DATE"))
+        checkCalendar(zones.isEmpty() || type == "DATE-TIME" && !it.endsWith('Z'))
+    }
+}
+
+private fun validateFileRule(value: String) {
+    val weekdays = setOf("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+    val keys = hashSetOf<String>()
+    value.uppercase(Locale.ROOT).split(';').forEach { field ->
+        val parts = field.split('=', limit = 2)
+        checkCalendar(parts.size == 2 && parts[0] in fileRuleFields && keys.add(parts[0]))
+        val item = parts[1]
+        when (parts[0]) {
+            "FREQ" -> checkCalendar(item in setOf("DAILY", "WEEKLY", "MONTHLY", "YEARLY"))
+            "UNTIL" -> validateFileDate(item)
+            "WKST" -> checkCalendar(item in weekdays)
+            "COUNT", "INTERVAL" -> checkCalendar(item.toIntOrNull() != null)
+            "BYDAY" -> checkCalendar(item.split(',').all {
+                it.takeLast(2) in weekdays && (it.length == 2 || it.dropLast(2).toIntOrNull() in -53..53)
+            })
+            else -> checkCalendar(item.split(',').all { it.toIntOrNull() != null })
+        }
+    }
+    checkCalendar("FREQ" in keys)
+}
+
+internal val exchangeUidPattern = Regex("[0-9a-f]{64}@calendar.dormpanel")
+
+private fun VEvent.exchangeIdentity(uid: String): OriginalCalendarIdentity? {
+    if (!exchangeUidPattern.matches(uid)) return null
+    fun decode(key: String): String? {
+        val property = getExperimentalProperty(key) ?: return null
+        val value = property.value
+        checkCalendar(value.length <= 5500 && value.matches(Regex("[A-Za-z0-9_-]+")))
+        val bytes = Base64.getUrlDecoder().decode(value)
+        return Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+    }
+    val original = decode("X-DORMPANEL-UID") ?: return null
+    val recurrence = decode("X-DORMPANEL-RECURRENCE-ID")
+    checkCalendar(original.isNotBlank() && original.length <= 1024 && (recurrence?.length ?: 0) <= 64)
+    return OriginalCalendarIdentity(original, recurrence)
+}

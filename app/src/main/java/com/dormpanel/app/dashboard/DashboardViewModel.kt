@@ -36,6 +36,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val termProfiles = TermScheduleProfileStore(application)
     private val productivityBindings = ProductivityBindings(application, "dashboard-productivity-bindings")
     val schedule = ScheduleSource(ScheduleStores.create(application, termProfiles), profileResolver = termProfiles::get)
+    val importedCalendars = com.dormpanel.app.calendar.ImportedCalendars.create(application)
     val f1Calendar = com.dormpanel.app.f1.F1CalendarService(application)
     val cloudCalendar = com.dormpanel.app.icloud.CloudCalendarService.create(application)
     private val productivityData = AndroidProductivity(application, schedule.syncStore)
@@ -60,7 +61,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val registry = com.dormpanel.app.dashboard.card.DashboardCardRegistry(coreCardRegistry(dataSource, appearance, dataSource.weatherRepository).providers +
         CONTROL_CARD_KINDS.map { DeviceControlCardProvider(it, dataSource, appearance) } +
         com.dormpanel.app.apps.AppCardProvider(apps, apps.icons, appearance) + listOf("todo", "memo", "timer").map { ProductivityCardProvider(it, productivity, appearance, productivityData, productivityBindings) } +
-        ScheduleCardProvider("calendar", schedule, appearance, cloudCalendar, f1Calendar) + ScheduleCardProvider("timetable", schedule, appearance) +
+        ScheduleCardProvider("calendar", schedule, appearance, cloudCalendar, f1Calendar, importedCalendars) + ScheduleCardProvider("timetable", schedule, appearance) +
         listOf(false, true).map { CourseListCardProvider(it, schedule, appearance) } +
         com.dormpanel.app.airplay.AirPlayCardProvider(appearance, airPlay))
     val catalog: CardCatalog = CombinedCardCatalog(dataSource.catalog, com.dormpanel.app.apps.AppCardCatalog(apps),
@@ -110,6 +111,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         apkInstall.close()
         haRelay.close()
         f1Calendar.close()
+        importedCalendars.close()
         cloudCalendar.close()
         schedule.close()
         productivity.close()

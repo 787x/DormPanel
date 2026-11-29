@@ -23,9 +23,13 @@ internal data class CloudCalendar(
     val privileges: CalendarPrivileges = CalendarPrivileges(),
 )
 
+internal data class OriginalCalendarIdentity(val uid: String, val recurrenceId: String?)
+
 internal data class CloudEvent(
     val uid: String, val recurrence: String?, val title: String, val location: String, val description: String,
     val start: Long, val end: Long, val firstDay: LocalDate? = null, val endDay: LocalDate? = null,
+    val originalIdentity: OriginalCalendarIdentity? = null,
+    val timezoneId: String? = null,
 ) {
     fun start(zone: ZoneId) = firstDay?.atStartOfDay(zone)?.toInstant() ?: Instant.ofEpochMilli(start)
     fun end(zone: ZoneId) = endDay?.atStartOfDay(zone)?.toInstant() ?: Instant.ofEpochMilli(end)
