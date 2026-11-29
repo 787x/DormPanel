@@ -553,7 +553,9 @@ async function request(fields, rejected = () => {}) {
       renderControls();
       if (calendarReadQueued) {
         calendarReadQueued = false;
-        if (calendarTab === "calendar" || submitted) setTimeout(requestCalendarRead, 0);
+        setTimeout(() => {
+          if (!document.hidden && (calendarTab === "calendar" || submitted)) requestCalendarRead();
+        }, 0);
       }
     }
   }
@@ -695,10 +697,20 @@ function showDisplay() {
 }
 for (const key of displayKeys) $(key).onchange = () => {
   displayDraft.values = readDisplay();
+  reconcileDisplayDraft();
+  if (!displayDraft) showDisplay();
   renderCalendarControls();
 };
 function displayDirty() {
   return displayDraft && displayKeys.some(key => displayDraft.values[key] !== displayDraft.saved[key]);
+}
+function displayStale() {
+  return displayDirty() && displayDraft.saved.version !== calendarState.display.version;
+}
+function reconcileDisplayDraft() {
+  if (!displayDirty() || displayKeys.every(key => displayDraft.values[key] === calendarState.display[key])) {
+    displayDraft = null;
+  }
 }
 function choice(parent, text, value, checked, change) {
   const label = document.createElement("label");
@@ -872,12 +884,15 @@ function renderCalendarControls() {
   for (const id of ["display_fields","f1_fields","birthday_fields","birthday_add","birthday_save","birthday_reset"]) $(id).disabled = locked;
   for (const button of document.querySelectorAll("[data-birthday-action]")) button.disabled = locked;
   const displayChanged = displayDirty(), f1Changed = f1Dirty(), roundChanged = roundsDirty(roundDraft());
-  $("display_save").disabled = $("display_reset").disabled = locked || !displayChanged;
+  const staleDisplay = displayStale();
+  $("display_save").disabled = locked || !displayChanged || staleDisplay;
+  $("display_reset").disabled = locked || !displayChanged;
   const staleF1 = f1Changed && f1Draft.saved.version !== calendarState.f1.version;
   const staleRounds = roundChanged && roundDraft().saved.version !== season()?.version;
   $("f1_save").disabled = locked || !f1Changed || staleF1;
   $("f1_reset").disabled = locked || !f1Changed;
-  $("display_dirty").textContent = displayChanged ? "有未保存的显示设置" : "显示设置已保存";
+  $("display_dirty").textContent = staleDisplay ? "设备上的日历显示设置已变化，草稿已保留。请取消更改后重新核对。" :
+    displayChanged ? "有未保存的显示设置" : "显示设置已保存";
   $("f1_dirty").textContent = staleF1 ? "设备上的 F1 设置已变化，草稿已保留。请取消更改后重新核对。" :
     f1Changed ? "有未保存的 F1 显示设置" : "F1 显示设置已保存";
   $("birthday_dirty").textContent = birthdayDraft?.dirty ? "有未保存的生日更改" : "";
@@ -919,7 +934,7 @@ function acceptCalendar(data) {
     }
     rememberSubmission(null);
   }
-  if (!displayDirty()) displayDraft = null;
+  reconcileDisplayDraft();
   if (!f1Dirty()) f1Draft = null;
   for (const [year, draft] of roundDrafts) if (!roundsDirty(draft)) roundDrafts.delete(year);
   showDisplay();
@@ -942,13 +957,17 @@ async function acceptReceipt(data) {
   scheduleCalendarRead();
   return true;
 }
+function viewingF1() {
+  return calendarTab === "calendar" && calendarPage === "f1";
+}
 function scheduleCalendarRead() {
   clearTimeout(calendarPoll);
-  if (ended || document.hidden) return;
+  if (ended || document.hidden || !navigator.onLine) return;
   if (submitted || calendarWaiting()) {
     calendarPoll = setTimeout(pollCalendarOperation, disconnected || !calendarWaiting() ? 8000 : 4000);
-  } else if (calendarTab === "calendar" && calendarPage === "f1" && season()?.loading) {
-    calendarPoll = setTimeout(readCalendar, 4000);
+  } else if (viewingF1()) {
+    const delay = disconnected ? 30000 : season()?.loading ? 4000 : 25000;
+    calendarPoll = setTimeout(readCalendar, delay);
   }
 }
 async function pollCalendarOperation(readSnapshot = false) {
@@ -976,9 +995,15 @@ function requestCalendarRead() {
 }
 async function readCalendar() {
   if (busy) { scheduleCalendarRead(); return; }
+  clearTimeout(calendarPoll);
   const data = await request({_action:"calendar_state"});
-  if (data) acceptCalendar(data);
+  if (data?.calendar) acceptCalendar(data);
   else if (!ended) {
+    if (data) {
+      disconnected = true;
+      renderState();
+      $("feedback").textContent = "未能读取完整的日历状态，请稍后重试。";
+    }
     if (!receiptMessage) $("calendar_progress").textContent = $("feedback").textContent;
     scheduleCalendarRead();
   }
@@ -1001,6 +1026,7 @@ async function submitCalendar(kind, version, values) {
     const field = document.querySelector("[aria-invalid=true]");
     if (field) field.focus();
     renderCalendarProgress();
+    scheduleCalendarRead();
   } else {
     receiptMessage = "提交结果暂不确定，正在核对设备状态。请保留当前页面。";
     renderCalendarProgress();
@@ -1008,13 +1034,19 @@ async function submitCalendar(kind, version, values) {
   }
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !ended && (submitted || calendarWaiting() || calendarTab === "calendar")) requestCalendarRead();
+  scheduleCalendarRead();
+  if (!document.hidden && !ended && navigator.onLine && (submitted || calendarWaiting() || calendarTab === "calendar")) {
+    requestCalendarRead();
+  }
 });
+window.addEventListener("offline", scheduleCalendarRead);
 window.addEventListener("online", () => {
-  if (!ended && (submitted || calendarWaiting() || calendarTab === "calendar" && calendarPage === "f1")) requestCalendarRead();
+  if (!document.hidden && !ended && (submitted || calendarWaiting() || viewingF1())) requestCalendarRead();
 });
 $("calendar_read").onclick = requestCalendarRead;
-$("display_save").onclick = () => submitCalendar("display", displayDraft.saved.version, readDisplay());
+$("display_save").onclick = () => {
+  if (displayDirty() && !displayStale()) submitCalendar("display", displayDraft.saved.version, readDisplay());
+};
 $("display_reset").onclick = () => { displayDraft = null; showDisplay(); renderCalendarControls(); };
 $("f1_save").onclick = () => submitCalendar("f1_settings", f1Draft.saved.version,
   {f1_enabled:f1Draft.enabled, f1_types:[...f1Draft.types].join(",")});
