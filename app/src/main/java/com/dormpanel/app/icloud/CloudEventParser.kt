@@ -517,7 +517,7 @@ private val singletonProperties = setOf("DTSTART", "DTEND", "DURATION", "SUMMARY
 
 private val timestampProperties = setOf("DTSTART", "DTEND", "RECURRENCE-ID", "RDATE", "EXDATE")
 private val displayedProperties = singletonProperties + timestampProperties + setOf("DTSTAMP", "CREATED", "LAST-MODIFIED",
-    "SEQUENCE", "X-DORMPANEL-UID", "X-DORMPANEL-RECURRENCE-ID", "X-DORMPANEL-EXCHANGE-UID")
+    "SEQUENCE", "X-DORMPANEL-UID", "X-DORMPANEL-RECURRENCE-ID", "X-DORMPANEL-EXCHANGE-UID", "X-DORMPANEL-CONTENT-SHA256", "X-DORMPANEL-FORK-UID")
 private val fileRuleFields = setOf("FREQ", "INTERVAL", "COUNT", "UNTIL", "WKST", "BYDAY", "BYMONTHDAY", "BYMONTH", "BYSETPOS")
 private val fileDate = Regex("[0-9]{8}")
 private val fileDateTime = Regex("[0-9]{8}T[0-9]{6}Z?")
@@ -585,5 +585,9 @@ private fun VEvent.exchangeIdentity(uid: String): OriginalCalendarIdentity? {
     checkCalendar(original.isNotBlank() && original.length <= 1024 && (recurrence?.length ?: 0) <= 64)
     val exchangeUid = getExperimentalProperty("X-DORMPANEL-EXCHANGE-UID")?.value
     checkCalendar(exchangeUid == null || exchangeUidPattern.matches(exchangeUid))
-    return OriginalCalendarIdentity(original, recurrence, exchangeUid)
+    val contentFingerprint = getExperimentalProperty("X-DORMPANEL-CONTENT-SHA256")?.value
+    checkCalendar(contentFingerprint == null || contentFingerprint.matches(Regex("[0-9a-f]{64}")))
+    val forkUid = getExperimentalProperty("X-DORMPANEL-FORK-UID")?.value
+    checkCalendar(forkUid == null || (exchangeUid != null && forkUid == uid && forkUid != exchangeUid))
+    return OriginalCalendarIdentity(original, recurrence, exchangeUid, contentFingerprint, forkUid)
 }

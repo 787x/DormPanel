@@ -25,6 +25,7 @@ internal data class CloudCalendar(
 
 internal data class OriginalCalendarIdentity(
     val uid: String, val recurrenceId: String?, val exchangeUid: String? = null,
+    val contentFingerprint: String? = null, val forkUid: String? = null,
 )
 
 internal data class CloudEvent(

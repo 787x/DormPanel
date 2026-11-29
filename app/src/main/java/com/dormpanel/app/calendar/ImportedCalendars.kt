@@ -170,7 +170,7 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
                 yieldAll(file.events(first, last, zone, budget).asSequence().map { ExportEvent.from(id, it) })
             }
         }
-        CalendarExport.build(entries, Instant.now())
+        CalendarExport.build(entries, Instant.now(), currentLocal = local)
     }, done)
 
     internal fun <T> run(action: () -> T, done: (Result<T>) -> Unit) {
