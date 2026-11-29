@@ -6,14 +6,38 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.startCoroutine
 
-internal class ExpansionBudget(private val checkRound: () -> Unit = {}) {
+internal const val MAX_EXPANSION_DATE_CHECKS = 180_000L
+
+internal class ExpansionBudget(
+    private val checkRound: () -> Unit = {},
+    private val reserveDates: (suspend (Long) -> Unit)? = null,
+) {
     private var dateChecks = 0L
+
     fun scan(days: Long) {
-        dateChecks += days
         checkRound()
-        checkCalendarCapacity(dateChecks <= 180_000)
+        checkCalendarCapacity(days <= MAX_EXPANSION_DATE_CHECKS - dateChecks)
+        dateChecks += days
     }
+
+    suspend fun scanPeriod(days: Long) {
+        reserveDates?.invoke(days)
+        scan(days)
+    }
+}
+
+/** File validation, export and CalDAV use budgets that never yield. */
+internal fun <T> runImmediateExpansion(block: suspend () -> T): T {
+    var outcome: Result<T>? = null
+    block.startCoroutine(object : Continuation<T> {
+        override val context = EmptyCoroutineContext
+        override fun resumeWith(result: Result<T>) { outcome = result }
+    })
+    return checkNotNull(outcome).getOrThrow()
 }
 
 /** RFC 5545 day-level rules. Times are resolved separately using the event's timezone. */
@@ -53,28 +77,30 @@ internal class CalendarRecurrence(private val rule: Recurrence, private val firs
         })
     }
 
-    fun dates(from: LocalDate, through: LocalDate, budget: ExpansionBudget, validTime: (LocalDate) -> Boolean): Sequence<LocalDate> = sequence {
+    suspend fun visitDates(
+        from: LocalDate, through: LocalDate, budget: ExpansionBudget,
+        validTime: (LocalDate) -> Boolean, visit: (LocalDate) -> Boolean,
+    ) {
         // DTSTART and the recurrence rule must describe the same first occurrence.
         checkCalendar(first in datesInPeriod(firstPeriod, budget))
         val skip = if (rule.count == null) (periodUnit.between(firstPeriod, from).coerceAtLeast(0) / interval) * interval else 0L
         var period = firstPeriod.plus(skip, periodUnit)
         var count = 0
         while (period <= through) {
-            val candidates = datesInPeriod(period, budget)
-            for (day in candidates) {
+            for (day in datesInPeriod(period, budget)) {
                 if (day < first) continue
-                if (day > through) return@sequence
+                if (day > through) return
                 if (day != first && !validTime(day)) continue
-                if (rule.count != null && ++count > rule.count!!) return@sequence
-                if (day >= from) yield(day)
+                if (rule.count != null && ++count > rule.count!!) return
+                if (day >= from && !visit(day)) return
             }
             period = period.plus(interval, periodUnit)
         }
     }
 
-    private fun datesInPeriod(period: LocalDate, budget: ExpansionBudget): List<LocalDate> {
+    private suspend fun datesInPeriod(period: LocalDate, budget: ExpansionBudget): List<LocalDate> {
         val days = ChronoUnit.DAYS.between(period, period.plus(1, periodUnit))
-        budget.scan(days)
+        budget.scanPeriod(days)
         val dates = (0 until days).map { period.plusDays(it) }.filter(::matches)
         if (bySetPosition.isEmpty()) return dates
         return bySetPosition.mapNotNull { dates.getOrNull(if (it > 0) it - 1 else dates.size + it) }.distinct().sorted()

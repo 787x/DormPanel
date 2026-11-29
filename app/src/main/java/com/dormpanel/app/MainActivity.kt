@@ -30,6 +30,17 @@ import com.dormpanel.app.appearance.applyAppearanceTree
 class MainActivity : AppCompatActivity() {
     private val router = NavigationRouter.default()
     private val dashboardViewModel: DashboardViewModel by viewModels()
+    private lateinit var calendarFiles: com.dormpanel.app.calendar.CalendarFileUi
+    private val calendarImportPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        val replace = calendarReplacing
+        calendarReplacing = false
+        if (uri != null) calendarFiles.selected(uri, replace)
+        else dashboardViewModel.importedCalendars.pendingImportTarget = null
+    }
+    private val calendarExportPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/calendar")) {
+        calendarFiles.saveExport(it)
+    }
+    private var calendarReplacing = false
     private lateinit var scheduleImports: com.dormpanel.app.schedule.ScheduleImportUi
     private lateinit var apkImports: com.dormpanel.app.apps.ApkImportUi
     private val haLanPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
@@ -130,6 +141,15 @@ class MainActivity : AppCompatActivity() {
                 true
             }
         }
+        calendarReplacing = savedInstanceState?.getBoolean("calendar_replacing") == true
+        calendarFiles = com.dormpanel.app.calendar.CalendarFileUi(
+            this, dashboardViewModel.schedule, dashboardViewModel.importedCalendars, dashboardViewModel.appearance,
+            pick = {
+                calendarReplacing = dashboardViewModel.importedCalendars.pendingImportTarget != null
+                calendarImportPicker.launch(arrayOf("*/*"))
+            },
+            create = calendarExportPicker::launch,
+        )
         scheduleImports = com.dormpanel.app.schedule.ScheduleImportUi(this, dashboardViewModel.schedule, dashboardViewModel.appearance,
             dashboardViewModel.webDav, dashboardViewModel.termProfiles, dashboardViewModel.sharedSchedule) {
             // Generic MIME allows .ics/.csv documents from providers that do not report text/calendar or text/csv.
@@ -165,6 +185,8 @@ class MainActivity : AppCompatActivity() {
             scheduleViewport = dashboardViewModel.scheduleViewport,
             cloudCalendar = dashboardViewModel.cloudCalendar,
             f1Calendar = dashboardViewModel.f1Calendar,
+            importedCalendars = dashboardViewModel.importedCalendars,
+            calendarFiles = calendarFiles,
             sharedSchedule = dashboardViewModel.sharedSchedule,
             onReturnHome = ::returnHome,
             onPageGestureClaimed = {
@@ -239,6 +261,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("calendar_replacing", calendarReplacing)
         outState.putString(STATE_CURRENT_PAGE, currentPage.name)
         if (currentPage == PanelPage.WEATHER) {
             outState.putString("weather_return_page", weatherReturnPage.name)
@@ -250,6 +273,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::calendarFiles.isInitialized) calendarFiles.close()
         dashboardViewModel.haRelay.detach()
         scheduleImports.close()
         apkImports.close()
