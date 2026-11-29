@@ -105,6 +105,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         dashboardViewModel.airPlay.restoreInForeground()
         dashboardViewModel.cloudCalendar.start()
+        dashboardViewModel.f1Calendar.start()
         val visible = blackoutView.visibility != View.VISIBLE
         dashboardViewModel.dataSource.weatherRepository.setForeground(visible)
         (activePageInteraction as? WeatherCenterView)?.setActive(visible)
@@ -112,6 +113,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         dashboardViewModel.cloudCalendar.stop()
+        dashboardViewModel.f1Calendar.stop()
         dashboardViewModel.dataSource.weatherRepository.setForeground(false)
         (activePageInteraction as? WeatherCenterView)?.setActive(false)
         super.onStop()
@@ -162,6 +164,7 @@ class MainActivity : AppCompatActivity() {
             webDavSync = dashboardViewModel.webDav,
             scheduleViewport = dashboardViewModel.scheduleViewport,
             cloudCalendar = dashboardViewModel.cloudCalendar,
+            f1Calendar = dashboardViewModel.f1Calendar,
             sharedSchedule = dashboardViewModel.sharedSchedule,
             onReturnHome = ::returnHome,
             onPageGestureClaimed = {
@@ -212,6 +215,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        dashboardViewModel.f1Calendar.refreshOnResume()
         dashboardViewModel.apps.refresh()
         if (::apkImports.isInitialized) apkImports.refreshPermission()
         dashboardViewModel.schedule.refresh()
