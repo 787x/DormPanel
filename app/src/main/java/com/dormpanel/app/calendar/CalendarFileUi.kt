@@ -570,7 +570,7 @@ class CalendarFileUi(
     }
 }
 
-private fun CalendarFileSummary.label(): String =
+internal fun CalendarFileSummary.label(): String =
     "$uniqueEvents 个事件 · $series 个重复系列 · ${components - uniqueEvents} 个例外 · $allDay 个全天组件\n" +
         (dates?.let { "显式日期 ${it.first} 至 ${it.second}（重复规则可能延伸到此范围外）" } ?: "没有显式日期") +
         warnings.joinToString("") { "\n$it" }

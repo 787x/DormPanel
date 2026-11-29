@@ -20,6 +20,7 @@ internal class WebcalPreview(
     val url: HttpUrl, val download: WebcalDownload, val checkedAt: Long, val summary: CalendarFileSummary,
 ) {
     val file: CalendarFile get() = checkNotNull(download.file)
+    val publicName get() = file.calendar.name?.redactWebcalLink(url)?.take(120)?.ifBlank { null }
 }
 
 /** Main thread owns scheduling and request lifetimes. Room writes share the projection worker. */
@@ -93,8 +94,13 @@ internal class WebcalSubscriptions(
 
     fun refreshing(id: String) = id in active
 
-    fun refresh(source: CalendarSourceInfo, manual: Boolean = true, done: (Result<Unit>) -> Unit = {}) {
-        if (closed || source.id in active) return
+    fun refresh(source: CalendarSourceInfo, manual: Boolean = true, checkSettings: Boolean = false,
+        done: (Result<Unit>) -> Unit = {},
+    ): (() -> Unit)? {
+        if (closed || source.id in active) {
+            if (manual) done(Result.failure(WebcalFailure("订阅正在刷新或服务已关闭。")))
+            return null
+        }
         val request = WebcalRequest()
         active[source.id] = request
         if (!manual) automaticRequests += source.id
@@ -107,7 +113,7 @@ internal class WebcalSubscriptions(
             }
         }
         calendars.run({
-            val row = current(source)
+            val row = current(source, checkSettings)
             require(manual || row.automatic)
             if (cooldownRemaining(row.cooldown) > 0) throw WebcalFailure("服务器冷却中，请稍后刷新。")
             row
@@ -158,9 +164,17 @@ internal class WebcalSubscriptions(
                 finish(Result.failure(it))
             }
         }
+        return {
+            if (active[source.id] === request) {
+                cancel(source.id)
+                schedule()
+            }
+        }
     }
 
-    fun preview(url: HttpUrl, target: CalendarSourceInfo?, zone: ZoneId, done: (Result<WebcalPreview>) -> Unit): WebcalRequest {
+    fun preview(url: HttpUrl, target: CalendarSourceInfo?, zone: ZoneId, checkSettings: Boolean = false,
+        done: (Result<WebcalPreview>) -> Unit,
+    ): WebcalRequest {
         val request = WebcalRequest()
         val current = elapsed()
         previewCooldowns.entries.removeAll { it.value <= current }
@@ -173,7 +187,7 @@ internal class WebcalSubscriptions(
             previews.remove(request)
             if (!closed && !request.cancelled) done(result)
         }
-        calendars.run({ validateTarget(url, target) }) { validation ->
+        calendars.run({ validateTarget(url, target, checkSettings) }) { validation ->
             if (request.cancelled) {
                 previews.remove(request)
                 return@run
@@ -200,13 +214,13 @@ internal class WebcalSubscriptions(
         return request
     }
 
-    fun save(preview: WebcalPreview, target: CalendarSourceInfo?, done: (Result<Unit>) -> Unit) =
+    fun save(preview: WebcalPreview, target: CalendarSourceInfo?, checkSettings: Boolean = false, done: (Result<Unit>) -> Unit) =
         calendars.mutate({
-            val old = validateTarget(preview.url, target)
+            val old = validateTarget(preview.url, target, checkSettings)
             val row = StoredWebcal(
                 old?.id ?: UUID.randomUUID().toString(), cipher.encrypt(preview.url.toString()),
                 (old?.revision ?: 0) + 1,
-                old?.name ?: preview.file.calendar.name?.take(120)?.ifBlank { null } ?: "网络日历",
+                old?.let(::publicName) ?: preview.publicName ?: "网络日历",
                 old?.color ?: DEFAULT_ICS_COLOR, old?.visible ?: true, old?.automatic ?: true,
                 old?.minutes ?: 60, preview.url.isHttps, preview.file.fingerprint, preview.file.bytes,
                 preview.download.etag, preview.download.modified, preview.checkedAt, preview.checkedAt,
@@ -221,10 +235,10 @@ internal class WebcalSubscriptions(
         }
 
     fun configure(source: CalendarSourceInfo, name: String, color: Int, visible: Boolean,
-        automatic: Boolean, minutes: Int, done: (Result<Unit>) -> Unit,
+        automatic: Boolean, minutes: Int, checkSettings: Boolean = false, done: (Result<Unit>) -> Unit,
     ) {
         calendars.mutate({
-            current(source)
+            current(source, checkSettings)
             require(name.isNotBlank() && name.length <= 120 && minutes in webcalIntervals)
             check(dao.configure(source.id, name, color, visible, automatic, minutes) == 1)
         }) { result ->
@@ -241,20 +255,28 @@ internal class WebcalSubscriptions(
         active.remove(id)?.cancel()
     }
 
-    fun delete(source: CalendarSourceInfo, done: (Result<Unit>) -> Unit) {
-        cancel(source.id)
+    fun delete(source: CalendarSourceInfo, checkSettings: Boolean = false, done: (Result<Unit>) -> Unit) {
         calendars.mutate({
-            current(source)
+            current(source, checkSettings)
             check(dao.delete(source.id) == 1)
-        }, done)
+        }) { result ->
+            if (result.isSuccess) cancel(source.id)
+            done(result)
+            schedule()
+        }
     }
 
-    private fun current(source: CalendarSourceInfo): StoredWebcal =
-        dao.source(source.id)?.takeIf { it.revision == source.webcal?.revision }
+    private fun current(source: CalendarSourceInfo, checkSettings: Boolean = false): StoredWebcal =
+        dao.source(source.id)?.takeIf { row ->
+            val info = source.webcal ?: return@takeIf false
+            row.revision == info.revision && (!checkSettings ||
+                row.name == source.name && row.color == source.color && row.visible == source.visible &&
+                row.automatic == info.automatic && row.minutes == info.minutes)
+        }
             ?: throw WebcalFailure("订阅已变化，请重新打开来源。")
 
-    private fun validateTarget(url: HttpUrl, target: CalendarSourceInfo?): StoredWebcal? {
-        val old = target?.let(::current)
+    private fun validateTarget(url: HttpUrl, target: CalendarSourceInfo?, checkSettings: Boolean = false): StoredWebcal? {
+        val old = target?.let { current(it, checkSettings) }
         val canonical = url.toString()
         if (old != null && cipher.decrypt(old.encryptedUrl) == canonical) {
             throw WebcalFailure("订阅链接未变化。")
@@ -265,6 +287,11 @@ internal class WebcalSubscriptions(
         }
         if (old == null && links.size >= 16) throw WebcalFailure("最多保存 16 个网络日历订阅。")
         return old
+    }
+
+    fun publicName(row: StoredWebcal): String {
+        val url = runCatching { cipher.decrypt(row.encryptedUrl)?.let(::webcalUrl) }.getOrNull()
+        return if (url != null) row.name.redactWebcalLink(url) else row.name.redactWebcalLink()
     }
 
     fun cooldownRemaining(cooldown: WebcalCooldown): Long = cooldown.remaining(elapsed(), boot)
@@ -280,3 +307,17 @@ internal class WebcalSubscriptions(
 }
 
 internal fun Throwable.webcalMessage(): String = (this as? WebcalFailure)?.label ?: "无法读取或保存订阅，请重试。"
+
+private val webcalLinkText = Regex("(?i)(?:https?|webcals?)://\\S+")
+
+internal fun String.redactWebcalLink(url: HttpUrl? = null): String {
+    var safe = webcalLinkText.replace(this, "〔链接已隐藏〕")
+    if (url != null) {
+        val tokens = (0 until url.querySize).mapNotNull(url::queryParameterValue) +
+            url.pathSegments.filter { it.length >= 12 && !it.endsWith(".ics", ignoreCase = true) }
+        for (token in tokens.filter(String::isNotBlank).distinct().sortedByDescending(String::length)) {
+            safe = safe.replace(token, "〔已隐藏〕")
+        }
+    }
+    return safe.take(120)
+}

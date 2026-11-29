@@ -637,7 +637,7 @@ class CloudCalendarAndroidTest {
         bitmap.recycle()
     }
 
-    private class Fixture(private val day: LocalDate, private val zone: ZoneId) : AutoCloseable {
+    internal class Fixture(private val day: LocalDate, private val zone: ZoneId) : AutoCloseable {
         private val server = MockWebServer()
         private val transport: OkHttpClient
         @Volatile var online = true

@@ -89,8 +89,12 @@ class ImportedCalendars internal constructor(
             val file = previous[row.id]?.file?.takeIf { it.fingerprint == row.digest } ?: runCatching {
                 CalendarFile.read(row.payload, zone).also { check(it.fingerprint == row.digest) }
             }.getOrNull()
+            val previousInfo = previous[row.id]?.info
+            val publicName = previousInfo?.webcal?.publicName?.takeIf {
+                previousInfo.name == row.name && previousInfo.webcal.revision == row.revision
+            } ?: this.subscriptions?.publicName(row)
             val info = WebcalInfo(row.revision, row.automatic, row.minutes, row.https, row.checkedAt,
-                row.successAt, row.updatedAt, row.cooldown, row.failures, row.error)
+                row.successAt, row.updatedAt, row.cooldown, row.failures, row.error, publicName)
             Document(CalendarSourceInfo(row.id, row.name, row.color, row.visible, "", row.digest,
                 row.updatedAt, file?.summary(zone), info), file)
         }

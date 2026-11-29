@@ -62,9 +62,9 @@ class WebcalSubscriptionsAndroidTest {
                     MockResponse().setBody(fixture(title)).setHeader("ETag", etag)
                 )
                 fun preview(url: okhttp3.HttpUrl, target: CalendarSourceInfo? = null) =
-                    await<WebcalPreview>("preview") { service().preview(url, target, zone, it) }
+                    await<WebcalPreview>("preview") { service().preview(url, target, zone, done = it) }
                 fun save(preview: WebcalPreview, target: CalendarSourceInfo? = null) =
-                    await<Unit>("save") { service().save(preview, target, it) }.getOrThrow()
+                    await<Unit>("save") { service().save(preview, target, done = it) }.getOrThrow()
                 fun refresh(id: String) = await<Unit>("refresh") { service().refresh(entryOnMain(calendars, id), done = it) }
                 fun request(path: String) = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS)).also {
                     assertEquals(path, it.path)
@@ -94,7 +94,7 @@ class WebcalSubscriptionsAndroidTest {
                 assertEquals(4, exportBefore.size)
 
                 val current = entry(id)
-                await<Unit>("configure") { service().configure(current, "自定义名称", 7, false, false, 30, it) }.getOrThrow()
+                await<Unit>("configure") { service().configure(current, "自定义名称", 7, false, false, 30, done = it) }.getOrThrow()
                 assertFalse(project().events.any { it.identity.sourceId == id })
                 assertTrue(project().events.any { it.identity.sourceId == other.id })
                 val hidden = entry(id)
@@ -149,13 +149,13 @@ class WebcalSubscriptionsAndroidTest {
 
                 val hiddenAfterRestart = entry(id)
                 await<Unit>("enable") {
-                    service().configure(hiddenAfterRestart, "自定义名称", 7, true, true, 30, it)
+                    service().configure(hiddenAfterRestart, "自定义名称", 7, true, true, 30, done = it)
                 }.getOrThrow()
                 val normalWall = now
                 // Pause the unrelated source so the fake jump only exercises the target.
                 val otherSource = entry(other.id)
                 await<Unit>("pause other") {
-                    service().configure(otherSource, otherSource.name, otherSource.color, true, false, 60, it)
+                    service().configure(otherSource, otherSource.name, otherSource.color, true, false, 60, done = it)
                 }.getOrThrow()
                 now += 4 * 60 * 60_000
                 assertTrue(refresh(id).isFailure)
@@ -199,7 +199,7 @@ class WebcalSubscriptionsAndroidTest {
                 server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
                 main { service().refresh(entryOnMain(calendars, id)) }
                 request("/new")
-                await<Unit>("delete") { service().delete(entryOnMain(calendars, id), it) }.getOrThrow()
+                await<Unit>("delete") { service().delete(entryOnMain(calendars, id), done = it) }.getOrThrow()
                 assertEquals(setOf(fileId, other.id), entries().map { it.id }.toSet())
                 assertFalse(project().events.any { it.identity.sourceId == id })
             }

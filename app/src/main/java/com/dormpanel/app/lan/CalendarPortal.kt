@@ -20,6 +20,7 @@ internal class CalendarPortal(
     context: Context,
     private val f1: F1CalendarService?,
     private val date: LocalDate,
+    private val sources: CalendarSourcesPortal = CalendarSourcesPortal(context, null, null) { true },
 ) {
     private val display = CalendarDisplaySettings(context)
     private val birthdays = BirthdayStore(context)
@@ -30,6 +31,7 @@ internal class CalendarPortal(
         val loaded = birthdays.load()
         val today = LocalDate.now()
         return JSONObject().put("display", displayJson())
+            .put("icloud", sources.icloudState()).put("webcal", sources.webcalState())
             .put("f1", f1?.let(::f1Json) ?: JSONObject.NULL)
             .put("date", JSONObject().put("month", date.monthValue).put("day", date.dayOfMonth))
             .put("lunar", ChineseLunarDates.fromGregorian(date)?.let {
@@ -87,7 +89,7 @@ internal class CalendarPortal(
         .put("year", record.birthYear ?: JSONObject.NULL).put("notes", record.notes).stamped()
 
     fun prepare(values: Map<String, String>): ReviewedPortalOperations.Operation {
-        val form = Form(values)
+        val form = CalendarPortalForm(values)
         return when (values["kind"]) {
             "display" -> {
                 form.fields("week", "courses", *options.map { it.key }.toTypedArray())
@@ -167,11 +169,11 @@ internal class CalendarPortal(
                 }
             }
             "birthday_save", "birthday_delete" -> birthday(form, values["kind"] == "birthday_delete")
-            else -> throw SettingsEntryError("", "日历操作无效")
+            else -> sources.prepare(form, values["kind"].orEmpty())
         }
     }
 
-    private fun birthday(form: Form, delete: Boolean): ReviewedPortalOperations.Operation {
+    private fun birthday(form: CalendarPortalForm, delete: Boolean): ReviewedPortalOperations.Operation {
         if (delete) form.fields("birthday_id")
         else form.fields("birthday_id", "birthday_name", "birthday_calendar", "birthday_month",
             "birthday_day", "birthday_leap", "birthday_year", "birthday_notes")
@@ -224,33 +226,34 @@ internal class CalendarPortal(
 
     private fun enabled(value: Boolean) = if (value) "开启" else "关闭"
     private fun needF1() = f1 ?: throw SettingsEntryError("", "设备暂不支持 F1 赛程")
-    private fun JSONObject.stamped() = put("version", toString().toByteArray(Charsets.UTF_8).sha256())
+}
 
-    private class Form(private val values: Map<String, String>) {
-        fun fields(vararg names: String) = requireField(
-            values.keys == names.toSet() + setOf("_action", "_revision", "_operation", "kind", "version"), "", "提交字段不完整或无效")
-        fun version(current: JSONObject?) = requireField(
-            values["version"] == (current?.getString("version") ?: ""), "", "设备配置已变化，请放弃相应草稿并读取设备状态")
-        fun text(key: String, max: Int) = values.getValue(key).also {
-            requireField(it.length <= max, key, "输入超出长度限制")
-        }
-        fun flag(key: String) = one(key, setOf("true", "false")) == "true"
-        fun int(key: String, range: IntRange): Int {
-            val parsed = values[key]?.toIntOrNull()
-            requireField(parsed != null && parsed in range, key, "请输入 ${range.first}–${range.last} 范围内的整数")
-            return checkNotNull(parsed)
-        }
-        fun one(key: String, allowed: Set<String>) = values.getValue(key).also {
-            requireField(it in allowed, key, "请选择有效选项")
-        }
-        fun set(key: String, allowed: Set<String>): Set<String> {
-            val items = values.getValue(key).takeIf { it.isNotEmpty() }?.split(',').orEmpty()
-            requireField(items.size == items.toSet().size && allowed.containsAll(items), key, "包含无效或重复选项，请重新读取")
-            return items.toSet()
-        }
+internal class CalendarPortalForm(private val values: Map<String, String>) {
+    fun fields(vararg names: String) = requireField(
+        values.keys == names.toSet() + setOf("_action", "_revision", "_operation", "kind", "version"), "", "提交字段不完整或无效")
+    fun version(current: JSONObject?) = requireField(
+        values["version"] == (current?.getString("version") ?: ""), "", "设备配置已变化，请放弃相应草稿并读取设备状态")
+    fun text(key: String, max: Int) = (values[key] ?: throw SettingsEntryError(key, "提交字段不完整")).also {
+        requireField(it.length <= max, key, "输入超出长度限制")
+    }
+    fun flag(key: String) = one(key, setOf("true", "false")) == "true"
+    fun int(key: String, range: IntRange): Int {
+        val parsed = values[key]?.toIntOrNull()
+        requireField(parsed != null && parsed in range, key, "请输入 ${range.first}–${range.last} 范围内的整数")
+        return checkNotNull(parsed)
+    }
+    fun one(key: String, allowed: Set<String>) = values.getValue(key).also {
+        requireField(it in allowed, key, "请选择有效选项")
+    }
+    fun set(key: String, allowed: Set<String>): Set<String> {
+        val items = values.getValue(key).takeIf { it.isNotEmpty() }?.split(',').orEmpty()
+        requireField(items.size == items.toSet().size && allowed.containsAll(items), key, "包含无效或重复选项，请重新读取")
+        return items.toSet()
     }
 }
 
-private fun requireField(condition: Boolean, field: String, message: String) {
+internal fun requireField(condition: Boolean, field: String, message: String) {
     if (!condition) throw SettingsEntryError(field, message)
 }
+
+internal fun JSONObject.stamped() = put("version", toString().toByteArray(Charsets.UTF_8).sha256())

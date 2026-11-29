@@ -78,6 +78,7 @@ internal data class WebcalInfo(
     val cooldown: WebcalCooldown,
     val failures: Int,
     val error: String?,
+    val publicName: String? = null,
 )
 
 @Dao

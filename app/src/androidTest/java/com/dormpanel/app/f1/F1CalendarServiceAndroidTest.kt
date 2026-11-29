@@ -56,7 +56,7 @@ class F1CalendarServiceAndroidTest {
             "f1_year" to year.toString(), "f1_mode" to mode, "f1_rounds" to ids)
         fun apply(fields: Map<String, String>) {
             var completed = false
-            portal.prepare(fields).execute { success, message -> assertTrue(message, success); completed = true }
+            portal.prepare(fields).execute { success, message -> assertTrue(message, success == true); completed = true }
             assertTrue(completed)
         }
         try {
@@ -85,7 +85,7 @@ class F1CalendarServiceAndroidTest {
                     fail.set(true)
                     stop = portal.prepare(header + mapOf("kind" to "f1_refresh", "version" to f1().getString("version"),
                         "f1_year" to year.toString())).execute { success, message ->
-                        assertFalse(success)
+                        assertFalse(success == true)
                         assertTrue(message.contains("已有缓存"))
                         completion.countDown()
                     }

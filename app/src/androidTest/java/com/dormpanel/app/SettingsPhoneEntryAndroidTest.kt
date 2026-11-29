@@ -621,6 +621,264 @@ class SettingsPhoneEntryAndroidTest {
         }
     }
 
+    @Test fun calendarPortalManagesWebcalWithReviewedPreviewAndKeepsFailedCache() {
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.start()
+        val day = java.time.LocalDate.now()
+        val date = day.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+        val token = "private-webcal-test-token"
+        val original = server.url("/first.ics?access=$token").toString()
+        val replacement = server.url("/second.ics?access=$token").toString()
+        fun feed(name: String) = okhttp3.mockwebserver.MockResponse().setBody(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:$name\r\nBEGIN:VEVENT\r\nUID:fixture\r\n" +
+                "DTSTART;VALUE=DATE:$date\r\nSUMMARY:Fixture meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        val suffix = java.util.UUID.randomUUID().toString()
+        com.dormpanel.app.calendar.ImportedCalendars.overrideFactory = {
+            com.dormpanel.app.calendar.ImportedCalendars(
+                androidx.room.Room.inMemoryDatabaseBuilder(it, com.dormpanel.app.calendar.ImportedCalendarDatabase::class.java).build(),
+                it.applicationContext,
+                androidx.room.Room.inMemoryDatabaseBuilder(it, com.dormpanel.app.calendar.WebcalDatabase::class.java).build(),
+            )
+        }
+        try {
+            withSourcePortal { scenario, portal ->
+                fun webcal() = portal.read().getJSONObject("webcal")
+                fun row() = webcal().getJSONArray("sources").getJSONObject(0)
+                fun link(url: String, target: org.json.JSONObject? = null) = portal.submit("webcal_link",
+                    target ?: webcal(), "webcal_id" to target?.getString("id").orEmpty(), "webcal_url" to url)
+                portal.await { !webcal().getBoolean("busy") }
+                assertTrue(link("file:///test.ics").getString("message").contains("链接"))
+                server.enqueue(feed("<img src=x> $token"))
+                val submitted = link(original)
+                val id = portal.id(submitted)
+                assertEquals("pending", submitted.getJSONObject("calendarReceipt").getString("state"))
+                onView(withText(org.hamcrest.Matchers.containsString("HTTP 明文连接"))).check(matches(isDisplayed()))
+                assertEquals(0, server.requestCount)
+                portal.click("确认")
+                val preview = portal.untilReceipt(id) { it.optJSONObject("webcalPreview") != null }
+                assertFalse(preview.toString().contains(token))
+                assertTrue(preview.getJSONObject("webcalPreview").getString("name").contains("<img src=x>"))
+                assertTrue(preview.getJSONObject("webcalPreview").getString("summary").contains("1 个事件"))
+                assertEquals(0, webcal().getJSONArray("sources").length())
+                portal.click("确认保存")
+                portal.expect(id, "success")
+                val added = row()
+                val sourceId = added.getString("id")
+                assertFalse(webcal().toString().contains(token))
+                assertFalse(webcal().toString().contains(original))
+                val modify = portal.submit("webcal_configure", added, "webcal_id" to sourceId,
+                    "webcal_name" to "会议 $suffix", "webcal_color" to 0xff397d4b.toInt(), "webcal_visible" to true,
+                    "webcal_automatic" to false, "webcal_minutes" to 30)
+                portal.click("确认")
+                portal.expect(portal.id(modify), "success")
+                val configured = row()
+                assertEquals("会议 $suffix", configured.getString("name"))
+                assertFalse(configured.getBoolean("automatic"))
+                val duplicate = link(original)
+                portal.click("确认")
+                assertTrue(portal.expect(portal.id(duplicate), "failed").contains("已保存"))
+                assertEquals(1, server.requestCount)
+                server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(404))
+                val failedReplacement = link(replacement, configured)
+                portal.click("确认")
+                portal.expect(portal.id(failedReplacement), "failed")
+                assertEquals(configured.getLong("successAt"), row().getLong("successAt"))
+                server.enqueue(feed("Replacement"))
+                val replaced = link(replacement, row())
+                portal.click("确认")
+                portal.untilReceipt(portal.id(replaced)) { it.optJSONObject("webcalPreview") != null }
+                portal.click("确认保存")
+                portal.expect(portal.id(replaced), "success")
+                assertEquals(sourceId, row().getString("id"))
+                assertEquals(configured.getString("name"), row().getString("name"))
+                server.enqueue(feed("Refresh OK"))
+                val refreshed = portal.submit("webcal_refresh", row(), "webcal_id" to sourceId)
+                portal.click("确认")
+                portal.expect(portal.id(refreshed), "success")
+                val goodCheck = row().getLong("successAt")
+                server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(429).setHeader("Retry-After", "120"))
+                val limited = portal.submit("webcal_refresh", row(), "webcal_id" to sourceId)
+                portal.click("确认")
+                assertTrue(portal.expect(portal.id(limited), "failed").contains("429"))
+                assertEquals(goodCheck, row().getLong("successAt"))
+                assertTrue(row().getLong("remaining") > 0)
+                val rejected = portal.submit("webcal_refresh", row(), "webcal_id" to sourceId)
+                portal.click("确认")
+                assertTrue(portal.expect(portal.id(rejected), "failed").contains("冷却"))
+                val pendingDelete = portal.submit("webcal_delete", row(), "webcal_id" to sourceId)
+                scenario.onActivity {
+                    val imported = ViewModelProvider(it)[DashboardViewModel::class.java].importedCalendars
+                    imported.subscriptions!!.configure(imported.sources.single(), "设备端新名称", 7, true, false, 30) {}
+                }
+                portal.await { row().getString("name") == "设备端新名称" }
+                portal.click("确认")
+                assertTrue(portal.expect(portal.id(pendingDelete), "failed").contains("已变化"))
+                val deleted = portal.submit("webcal_delete", row(), "webcal_id" to sourceId)
+                portal.click("确认")
+                portal.expect(portal.id(deleted), "success")
+                assertEquals(0, webcal().getJSONArray("sources").length())
+
+                server.enqueue(feed("Cancelled"))
+                val cancelled = link(original)
+                portal.click("确认")
+                portal.untilReceipt(portal.id(cancelled)) { it.optJSONObject("webcalPreview") != null }
+                portal.click("取消")
+                portal.expect(portal.id(cancelled), "cancelled")
+                assertEquals(0, webcal().getJSONArray("sources").length())
+
+                server.enqueue(feed("Session closed before save"))
+                val closed = link(original)
+                portal.click("确认")
+                portal.untilReceipt(portal.id(closed)) { it.optJSONObject("webcalPreview") != null }
+                assertTrue(portal.closeSession().contains("已关闭扫码会话"))
+                assertTrue(runCatching { webcal() }.isFailure)
+                scenario.onActivity {
+                    assertTrue(ViewModelProvider(it)[DashboardViewModel::class.java].importedCalendars.sources.isEmpty())
+                }
+            }
+        } finally {
+            com.dormpanel.app.calendar.ImportedCalendars.overrideFactory = null
+            server.shutdown()
+        }
+    }
+
+    @Test fun calendarPortalIcloudUsesHttpsAndPreservesAccountAndPendingWrites() {
+        val day = java.time.LocalDate.now()
+        val zone = java.time.ZoneId.systemDefault()
+        val namespace = "test-portal-caldav-${java.util.UUID.randomUUID()}"
+        val store = com.dormpanel.app.icloud.CloudCalendarStore(context, namespace)
+        val fixture = com.dormpanel.app.icloud.CloudCalendarAndroidTest.Fixture(day, zone)
+        val secret = "test-app-password"
+        com.dormpanel.app.icloud.CloudCalendarService.overrideFactory = {
+            com.dormpanel.app.icloud.CloudCalendarService(it, fixture::open, { fixture.online }, store)
+        }
+        try {
+            withSourcePortal { scenario, portal ->
+                fun cloud() = portal.read().getJSONObject("icloud")
+                fun connect(email: String) = portal.submit("icloud_connect", cloud(),
+                    "icloud_email" to email, "icloud_password" to secret)
+                fun perform(kind: String, vararg fields: Pair<String, Any>) =
+                    portal.submit(kind, cloud(), *fields).also { portal.click("确认") }.let { portal.id(it) }
+                portal.await { !cloud().getBoolean("busy") }
+                val submitted = connect("first@example.invalid")
+                assertFalse(submitted.toString().contains(secret))
+                portal.click("确认")
+                portal.expect(portal.id(submitted), "success")
+                val account = store.settings().account
+                assertEquals(2, cloud().getJSONArray("calendars").length())
+                assertFalse(cloud().toString().contains(secret))
+                assertEquals(2, cloud().getJSONArray("selected").length())
+                portal.expect(perform("icloud_selection", "icloud_selected" to ""), "success")
+                assertTrue(store.settings().selected.isEmpty())
+                val primary = cloud().getJSONArray("calendars").getJSONObject(0).getString("id")
+                portal.expect(perform("icloud_selection", "icloud_selected" to primary), "success")
+                portal.expect(perform("icloud_interval", "icloud_minutes" to 15), "success")
+                assertEquals(15, store.settings().refreshMinutes)
+                portal.expect(perform("icloud_refresh"), "success")
+                assertTrue(cloud().getInt("cachedWindows") > 0)
+                fixture.code = 401
+                val rejected = connect("other@example.invalid")
+                portal.click("确认")
+                assertTrue(portal.expect(portal.id(rejected), "failed").contains("认证失败"))
+                assertEquals(account, store.settings().account)
+                assertEquals(setOf(primary), store.settings().selected)
+                assertTrue(cloud().getInt("cachedWindows") > 0)
+                fixture.code = 0
+                portal.expect(perform("icloud_clear"), "success")
+
+                fixture.online = false
+                // Mark the native service offline while the HTTPS fixture is unavailable.
+                scenario.onActivity {
+                    val cloud = ViewModelProvider(it)[DashboardViewModel::class.java].cloudCalendar
+                    cloud.stop()
+                    cloud.start()
+                    val target = cloud.calendars.first { calendar -> calendar.privileges.bind }
+                    cloud.saveCreate(java.util.UUID.randomUUID(), account, target,
+                        com.dormpanel.app.icloud.CloudEventDraft("Pending fixture", "", "",
+                            day.atTime(10, 0), day.atTime(11, 0), false, zone)) {}
+                }
+                portal.await { cloud().getBoolean("pending") }
+                val writeIds = store.writes().map { it.id }
+                fixture.online = true
+                val switched = connect("other@example.invalid")
+                onView(withText(org.hamcrest.Matchers.containsString("待写记录保留在本机"))).check(matches(isDisplayed()))
+                portal.click("确认")
+                portal.expect(portal.id(switched), "success")
+                assertNotEquals(account, store.settings().account)
+                assertEquals(writeIds, store.writes().map { it.id })
+                assertTrue(cloud().getBoolean("retained"))
+                portal.expect(perform("icloud_disconnect"), "success")
+                assertFalse(cloud().getBoolean("connected"))
+                assertNull(store.login(store.settings()))
+                assertEquals(writeIds, store.writes().map { it.id })
+            }
+        } finally {
+            com.dormpanel.app.icloud.CloudCalendarService.overrideFactory = null
+            fixture.close()
+            store.disconnect()
+        }
+    }
+
+    private fun withSourcePortal(test: (ActivityScenario<MainActivity>, SourcePortal) -> Unit) {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var portal: SettingsPortal
+            scenario.onActivity {
+                val model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                portal = SettingsPortal(it, model.dataSource, model.webDav.settings, model.webDav,
+                    localAddress = { "127.0.0.1" }, cloudCalendar = model.cloudCalendar, importedCalendars = model.importedCalendars)
+                portal.showCalendar(java.time.LocalDate.now())
+            }
+            try { test(scenario, SourcePortal(qrUrl())) }
+            finally { scenario.onActivity { portal.close() } }
+        }
+    }
+
+    private inner class SourcePortal(private val url: String) {
+        private fun post(vararg fields: Pair<String, Any>): org.json.JSONObject {
+            val form = fields.joinToString("&") { (key, value) -> "$key=${encoded(value.toString())}" }
+            val raw = request(url, form)
+            return org.json.JSONObject(raw.substringAfter("\r\n\r\n"))
+        }
+
+        fun read() = post("_action" to "calendar_state").getJSONObject("calendar")
+        fun closeSession(): String = post("_action" to "cancel").getString("message")
+        fun submit(kind: String, current: org.json.JSONObject, vararg fields: Pair<String, Any>): org.json.JSONObject {
+            val operation = post("_action" to "status").getJSONObject("calendarOperation")
+            return post("_action" to "calendar_submit", "_revision" to operation.getInt("revision"),
+                "_operation" to java.util.UUID.randomUUID().toString().replace("-", ""),
+                "kind" to kind, "version" to current.getString("version"), *fields)
+        }
+
+        fun id(result: org.json.JSONObject): String = result.getJSONObject("calendarReceipt").getString("id")
+
+        fun click(text: String) =
+            onView(withText(text)).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+
+        fun await(ready: () -> Boolean) {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
+            while (!ready()) {
+                check(android.os.SystemClock.elapsedRealtime() < deadline) { "Portal did not reach the expected state" }
+                android.os.SystemClock.sleep(75)
+            }
+        }
+
+        fun untilReceipt(id: String, ready: (org.json.JSONObject) -> Boolean): org.json.JSONObject {
+            lateinit var data: org.json.JSONObject
+            await {
+                data = post("_action" to "calendar_status", "_operation" to id)
+                val state = data.getJSONObject("calendarReceipt").getString("state")
+                ready(data) || state !in setOf("pending", "running")
+            }
+            assertTrue(data.toString(), ready(data))
+            return data
+        }
+
+        fun expect(id: String, expected: String): String = untilReceipt(id) {
+            it.getJSONObject("calendarReceipt").getString("state") == expected
+        }.getJSONObject("calendarReceipt").getString("message")
+    }
+
     @Test fun webDavOriginChangeStillRequiresBindingConfirmation() {
         val dav = WebDavSettings(context)
         dav.saveAccount(WebDavAccount("https://old.invalid", "fixture", "old-fixture"))
