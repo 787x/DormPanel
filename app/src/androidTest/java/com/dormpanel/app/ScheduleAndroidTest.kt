@@ -221,6 +221,55 @@ class ScheduleAndroidTest {
     }
 
     @CalendarUiTest
+    @Test fun localCrudAndCourseAdjustmentsRemainIndependentOfOfficialMakeupDays() {
+        val context = instrumentation.targetContext
+        val day = LocalDate.parse("2027-01-31")
+        fun tap(label: String) = onView(withText(label)).perform(click())
+        fun event(title: String) = onView(withText(containsString(title)))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            scenario.onActivity {
+                val vm = model(it)
+                vm.scheduleSession.select(day)
+                vm.scheduleSession.weekStart = day.minusDays(6)
+                assertTrue(vm.schedule.saveEntry("Sunday fixture", DayOfWeek.SUNDAY.value, 600, 660, ""))
+                assertTrue(vm.schedule.saveEntry("Monday fixture", DayOfWeek.MONDAY.value, 600, 660, ""))
+            }
+            open()
+            tap(context.scheduleText("+ 添加日程", "+ Add event"))
+            onView(withHint("Event title")).perform(replaceText("Calendar CRUD fixture"))
+            tap(context.scheduleText("保存", "Save"))
+            lateinit var id: String
+            scenario.onActivity { id = model(it).schedule.state.events.single().id }
+            event("Calendar CRUD fixture").perform(click())
+            onView(withHint("Event title")).perform(replaceText("Calendar CRUD updated"))
+            tap(context.scheduleText("保存", "Save"))
+            scenario.onActivity { assertEquals(id, model(it).schedule.state.events.single().id) }
+            event("Calendar CRUD updated").perform(click())
+            tap(context.scheduleText("删除", "Delete"))
+            scenario.onActivity { assertTrue(model(it).schedule.state.events.isEmpty()) }
+
+            tap(context.scheduleText("叠加课表", "Show classes"))
+            event("Sunday fixture").check(matches(isDisplayed()))
+            event("Monday fixture").check(doesNotExist())
+            tap(context.scheduleText("课表", "Timetable"))
+            val adjustment = context.scheduleText("日期调整 $day", "Day adjustment $day")
+            onView(withContentDescription(adjustment)).perform(click())
+            val mode = context.scheduleText("日期调整方式", "Day adjustment mode")
+            onView(withContentDescription(mode)).perform(chooseSpinner(1))
+            tap(context.scheduleText("保存", "Save"))
+            tap(context.scheduleText("日历", "Calendar"))
+            event("Sunday fixture").check(doesNotExist())
+            onView(withContentDescription("Select $day")).check(matches(withText(containsString("班"))))
+            scenario.onActivity {
+                val vm = model(it)
+                assertEquals("none", vm.schedule.state.daysByDate.getValue(day.toString()).mode)
+                assertEquals(2, vm.schedule.state.entries.size)
+            }
+        }
+    }
+
+    @CalendarUiTest
     @Test fun calendarUntimedEntriesRemainAccessibleAtNormalAndLargeFont() {
         val context = instrumentation.targetContext
         val year = LocalDate.now().year
