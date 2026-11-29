@@ -237,6 +237,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        dashboardViewModel.importedCalendars.subscriptions?.schedule()
         dashboardViewModel.f1Calendar.refreshOnResume()
         dashboardViewModel.apps.refresh()
         if (::apkImports.isInitialized) apkImports.refreshPermission()

@@ -3,6 +3,7 @@ package com.dormpanel.app.calendar
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.dormpanel.app.icloud.CalDavFailure
 import com.dormpanel.app.icloud.ExpansionBudget
 import com.dormpanel.app.icloud.checkCalendarCapacity
@@ -28,10 +29,18 @@ internal fun CalendarFile.summary(zone: ZoneId): CalendarFileSummary =
 internal data class ImportedWindow(val events: List<CalendarAgendaItem.Imported>, val unavailable: List<String>)
 
 /** Owns durable file sources and a small, date-bounded projection cache shared by page and cards. */
-class ImportedCalendars internal constructor(private val db: ImportedCalendarDatabase) {
+class ImportedCalendars internal constructor(
+    private val db: ImportedCalendarDatabase,
+    context: Context? = null,
+    private val webcalDb: WebcalDatabase? = context?.let { WebcalDatabase.open(it) },
+    http: WebcalHttp = WebcalHttp(),
+    private val now: () -> Long = System::currentTimeMillis,
+    connectedOverride: (() -> Boolean)? = null,
+    elapsed: () -> Long = SystemClock::elapsedRealtime,
+) {
     companion object {
         internal var overrideFactory: ((Context) -> ImportedCalendars)? = null
-        fun create(context: Context) = overrideFactory?.invoke(context) ?: ImportedCalendars(ImportedCalendarDatabase.open(context))
+        fun create(context: Context) = overrideFactory?.invoke(context) ?: ImportedCalendars(ImportedCalendarDatabase.open(context), context.applicationContext)
     }
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -39,16 +48,19 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
     private val windows = LinkedHashMap<Window, ImportedWindow>(8, 0.75f, true)
     private val pending = hashSetOf<Window>()
     private var generation = 0
-    private var closed = false
+    @Volatile private var closed = false
+    internal val subscriptions = if (context != null && webcalDb != null) WebcalSubscriptions(context, this, webcalDb, http, now, connectedOverride, elapsed) else null
     internal var pendingExport: PreparedExport? = null
     internal var pendingImportTarget: CalendarSourceInfo? = null
     // Only accessed on the serial worker.
     private var documents = emptyList<Document>()
+    internal var webcalLoadError = false
+        private set
     internal var sources: List<CalendarSourceInfo> = emptyList()
         private set
     internal var loadError: String? = null
         private set
-    internal var loading = true
+    internal var loading = false
         private set
 
     private data class Document(val info: CalendarSourceInfo, val file: CalendarFile?)
@@ -60,32 +72,68 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
     internal fun removeListener(listener: () -> Unit) { listeners -= listener }
     private fun changed() = listeners.toList().forEach { it() }
 
-    private fun readDocuments(): List<CalendarSourceInfo> {
-        val previous = documents.associateBy { it.info.fingerprint }
+    private data class ReadSources(val sources: List<CalendarSourceInfo>, val webcalLoadError: Boolean)
+
+    private fun readDocuments(): ReadSources {
+        val previous = documents.associateBy { it.info.id }
         val zone = ZoneId.systemDefault()
-        documents = db.calendars().sources().map { row ->
-            val file = if (row.formatVersion == 1) previous[row.fingerprint]?.file ?: runCatching {
+        val files = db.calendars().sources().map { row ->
+            val file = if (row.formatVersion == 1) previous[row.id]?.file?.takeIf { it.fingerprint == row.fingerprint } ?: runCatching {
                 CalendarFile.read(row.payload, zone).also { check(it.fingerprint == row.fingerprint) }
             }.getOrNull() else null
             Document(CalendarSourceInfo(row.id, row.name, row.color, row.visible, row.filename,
                 row.fingerprint, row.importedAt, file?.summary(zone)), file)
         }
-        return documents.map { it.info }
+        val subscriptions = runCatching { webcalDb?.subscriptions()?.sources().orEmpty() }
+        val remote = subscriptions.getOrDefault(emptyList()).map { row ->
+            val file = previous[row.id]?.file?.takeIf { it.fingerprint == row.digest } ?: runCatching {
+                CalendarFile.read(row.payload, zone).also { check(it.fingerprint == row.digest) }
+            }.getOrNull()
+            val info = WebcalInfo(row.revision, row.automatic, row.minutes, row.https, row.checkedAt,
+                row.successAt, row.updatedAt, row.cooldown, row.failures, row.error)
+            Document(CalendarSourceInfo(row.id, row.name, row.color, row.visible, "", row.digest,
+                row.updatedAt, file?.summary(zone), info), file)
+        }
+        documents = files + if (subscriptions.isSuccess) remote else documents.filter { it.info.webcal != null }
+        return ReadSources(documents.map { it.info }, subscriptions.isFailure)
     }
 
-    private fun publish(result: Result<List<CalendarSourceInfo>>) {
+    private fun publish(result: Result<ReadSources>) {
         result.onSuccess {
-            generation++
-            windows.clear()
-            pending.clear()
-            sources = it
+            // Status and validator updates don't change the projected agenda.
+            if (sources.map { it.copy(webcal = null) } != it.sources.map { info -> info.copy(webcal = null) }) {
+                generation++
+                windows.clear()
+                pending.clear()
+            }
+            sources = it.sources
+            webcalLoadError = it.webcalLoadError
         }
-        loading = false
         loadError = if (result.isFailure) "无法读取 ICS 来源，可在来源管理中重试。" else null
         changed()
+        subscriptions?.schedule()
     }
 
-    internal fun reload() = run(::readDocuments, ::publish)
+    internal fun reload() {
+        if (closed || loading) return
+        loading = true
+        changed()
+        run(::readDocuments) {
+            loading = false
+            publish(it)
+        }
+    }
+
+    internal fun subscriptionNotice(): WebcalCacheNotice? = webcalCacheNotice(sources, now())
+
+    internal fun subscriptionExpiry(): Instant? {
+        val wall = now()
+        return sources.asSequence().filter { it.visible && it.summary != null }.mapNotNull { source ->
+            source.webcal?.takeIf { it.automatic && it.error == null && it.successAt <= wall }
+                ?.let { it.successAt + it.minutes * 60_000L }
+                ?.takeIf { it > wall }
+        }.minOrNull()?.let(Instant::ofEpochMilli)
+    }
 
     internal fun save(file: CalendarFile, filename: String, target: CalendarSourceInfo?, done: (Result<Boolean>) -> Unit) =
         mutate({ db.calendars().save(file, filename, target, System.currentTimeMillis()) }, done)
@@ -98,7 +146,7 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
 
     private fun checkChanged(count: Int): Int = count.also { require(it == 1) { "该来源已被移除。" } }
 
-    private fun <T> mutate(action: () -> T, done: (Result<T>) -> Unit) {
+    internal fun <T> mutate(action: () -> T, done: (Result<T>) -> Unit) {
         run({
             val value = action()
             value to runCatching(::readDocuments)
@@ -109,7 +157,7 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
     }
 
     internal fun window(first: LocalDate, last: LocalDate, zone: ZoneId): ImportedWindow? {
-        if (closed || loading || sources.none { it.visible }) return null
+        if (closed || sources.none { it.visible }) return null
         val key = Window(first, last, zone)
         windows[key]?.let { return it }
         if (pending.size < 4 && pending.add(key)) {
@@ -138,8 +186,10 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
             }
         }
         visible.zip(projections).forEach { (document, projected) ->
-            if (projected == null) unavailable += document.info.name
-            else projected.mapTo(events) { CalendarAgendaItem.Imported(document.info, it, window.zone) }
+            if (projected == null) {
+                // A missing remote snapshot already has a dedicated subscription notice.
+                if (document.info.webcal == null || document.file != null) unavailable += document.info.name
+            } else projected.mapTo(events) { CalendarAgendaItem.Imported(document.info, it, window.zone) }
         }
         return ImportedWindow(events, unavailable)
     }
@@ -176,6 +226,7 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
     internal fun <T> run(action: () -> T, done: (Result<T>) -> Unit) {
         if (closed) return
         worker.execute {
+            if (closed) return@execute
             val result = runCatching(action)
             main.post { if (!closed) done(result) }
         }
@@ -183,8 +234,9 @@ class ImportedCalendars internal constructor(private val db: ImportedCalendarDat
 
     fun close() {
         closed = true
+        subscriptions?.close()
         listeners.clear()
-        worker.execute(db::close)
+        worker.execute { webcalDb?.close(); db.close() }
         worker.shutdown()
     }
 }
