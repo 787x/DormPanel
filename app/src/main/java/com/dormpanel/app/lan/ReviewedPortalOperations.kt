@@ -18,7 +18,7 @@ internal class ReviewedPortalOperations(
     class Operation(
         val title: String,
         val impact: String,
-        val execute: ((Boolean, String) -> Unit) -> (() -> Unit)?,
+        val execute: ((Boolean?, String) -> Unit) -> (() -> Unit)?,
     )
 
     fun status() = slot.current.json()
@@ -49,7 +49,7 @@ internal class ReviewedPortalOperations(
                     if (active() && slot.run(ticket.revision)) {
                         try {
                             val cleanup = operation.execute { success, message ->
-                                finish("running", if (success) "success" else "failed", message)
+                                finish("running", when (success) { true -> "success"; false -> "failed"; null -> "cancelled" }, message)
                             }
                             if (slot.current.revision == ticket.revision && slot.current.busy) stop = cleanup
                             else cleanup?.invoke()

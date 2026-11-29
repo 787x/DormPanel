@@ -36,6 +36,8 @@ internal class SettingsPortal(
     private val sync: WebDavSyncController,
     localAddress: () -> String? = LanAddress::deviceAddress,
     private val weather: WeatherServices = backend.weatherServices,
+    private val cloudCalendar: com.dormpanel.app.icloud.CloudCalendarService? = null,
+    private val importedCalendars: com.dormpanel.app.calendar.ImportedCalendars? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
 ) {
     private val main = Handler(Looper.getMainLooper())
@@ -104,7 +106,8 @@ internal class SettingsPortal(
     private val credentialFields = setOf("qw_host", "qw_auth", "qw_kid", "qw_iss", "qw_sub", "qw_key", "qw_api")
 
     private inner class Session(private val calendarDate: LocalDate?) {
-        private val calendar = CalendarPortal(context, f1Calendar, calendarDate ?: LocalDate.now())
+        private val sources = CalendarSourcesPortal(context, cloudCalendar, importedCalendars, ::active)
+        private val calendar = CalendarPortal(context, f1Calendar, calendarDate ?: LocalDate.now(), sources)
         private val operations = ReviewedPortalOperations(context, ::active)
         private val sessionGeneration = generation
         private var stepDialog: AlertDialog? = null
@@ -328,6 +331,7 @@ internal class SettingsPortal(
                 }
                 val state = stateJson()
                 if (id != null) state.put("calendarReceipt", operations.receipt(id))
+                state.put("webcalPreview", sources.previewState ?: JSONObject.NULL)
                 if (action == "calendar_state") state.put("calendar", calendar.read())
                 SettingsEntryReply(200, state.toString())
             }
