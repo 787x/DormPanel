@@ -31,7 +31,9 @@ internal fun webcalUrl(input: String): HttpUrl {
     return url
 }
 
-internal class WebcalFailure(val label: String, val retryAt: Long = 0) : Exception(label)
+internal class WebcalFailure(
+    val label: String, val retryAt: Long = 0, val retryDelay: Long = 0,
+) : Exception(label)
 
 // A null file means an existing verified snapshot was unchanged.
 internal data class WebcalDownload(val file: CalendarFile?, val etag: String?, val modified: String?)
@@ -112,8 +114,8 @@ internal class WebcalHttp(
                         }
                         429, 503 -> {
                             val current = now()
-                            val retry = retryAfter(response.header("Retry-After"), current)
-                            throw WebcalFailure("服务器暂时限制刷新（HTTP ${response.code}）。", retry)
+                            val retry = retryAfter(response.header("Retry-After"), current, response.header("Date"))
+                            throw WebcalFailure("服务器暂时限制刷新（HTTP ${response.code}）。", retry, retry - current)
                         }
                         else -> throw WebcalFailure("服务器返回 HTTP ${response.code}。")
                     }
@@ -148,15 +150,16 @@ internal class WebcalHttp(
         header(name)?.takeIf { hop == 0 && it.length in 1..1024 && it.all { char -> char in ' '..'~' } }
 }
 
-internal fun retryAfter(value: String?, now: Long): Long {
+internal fun retryAfter(value: String?, now: Long, serverDate: String? = null): Long {
     val delay = value?.trim().orEmpty()
     if (delay.isNotEmpty() && delay.all { it in '0'..'9' }) {
         val maxSeconds = (Long.MAX_VALUE - now) / 1000
         val seconds = delay.toLongOrNull()?.coerceAtMost(maxSeconds) ?: maxSeconds
         return now + seconds * 1000
     }
-    val date = runCatching {
-        ZonedDateTime.parse(value.orEmpty(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+    fun parseDate(text: String?) = runCatching {
+        ZonedDateTime.parse(text.orEmpty(), DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
     }.getOrNull()
-    return date?.coerceAtLeast(now) ?: Instant.ofEpochMilli(now).plusSeconds(60).toEpochMilli()
+    val deadline = parseDate(value) ?: return Instant.ofEpochMilli(now).plusSeconds(60).toEpochMilli()
+    return now + (deadline - (parseDate(serverDate) ?: now)).coerceIn(0, Long.MAX_VALUE - now)
 }

@@ -33,10 +33,11 @@ class WebcalSubscriptionsAndroidTest {
         val fileId = previousVersion.calendars().sources().single().id
         previousVersion.close()
         var now = System.currentTimeMillis()
+        var elapsed = 2_000_000L
         var online = true
         fun repo() = main {
             ImportedCalendars(ImportedCalendarDatabase.open(context, filesName), context,
-                WebcalDatabase.open(context, remoteName), WebcalHttp(now = { now }), { now }, { online })
+                WebcalDatabase.open(context, remoteName), WebcalHttp(now = { now }), { now }, { online }, { elapsed })
         }
         var calendars = repo()
         fun service() = checkNotNull(calendars.subscriptions)
@@ -79,6 +80,10 @@ class WebcalSubscriptionsAndroidTest {
                 enqueue("其他快照", "other")
                 save(preview(otherUrl).getOrThrow())
                 request("/other")
+                val firstSource = entry(id)
+                assertEquals("订阅链接未变化。", preview(firstUrl, firstSource).exceptionOrNull()?.message)
+                assertEquals("此链接已保存为订阅。", preview(otherUrl, firstSource).exceptionOrNull()?.message)
+                assertNull(server.takeRequest(250, TimeUnit.MILLISECONDS))
                 val other = entries().single { it.webcal != null && it.id != id }
                 val before = inspect(id)
                 assertEquals(4, before.size)
@@ -127,7 +132,7 @@ class WebcalSubscriptionsAndroidTest {
                 server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "180"))
                 assertTrue(refresh(id).isFailure)
                 request("/first?private=fixture-token")
-                assertEquals(now + 180_000, entry(id).webcal?.retryAt)
+                assertEquals(now + 180_000, entry(id).webcal?.cooldown?.wallUntil)
                 assertTrue(refresh(id).isFailure)
                 assertNull(server.takeRequest(250, TimeUnit.MILLISECONDS))
 
@@ -146,15 +151,39 @@ class WebcalSubscriptionsAndroidTest {
                 await<Unit>("enable") {
                     service().configure(hiddenAfterRestart, "自定义名称", 7, true, true, 30, it)
                 }.getOrThrow()
-                now += 120_000
+                val normalWall = now
+                // Pause the unrelated source so the fake jump only exercises the target.
+                val otherSource = entry(other.id)
+                await<Unit>("pause other") {
+                    service().configure(otherSource, otherSource.name, otherSource.color, true, false, 60, it)
+                }.getOrThrow()
+                now += 4 * 60 * 60_000
+                assertTrue(refresh(id).isFailure)
+                main { online = true; service().networkChanged() }
+                assertNull(server.takeRequest(250, TimeUnit.MILLISECONDS))
+                now = normalWall - 4 * 60 * 60_000
+                elapsed += 120_000
+                assertTrue(refresh(id).isFailure)
                 main { online = true; service().networkChanged() }
                 assertNull(server.takeRequest(250, TimeUnit.MILLISECONDS)) // Server cooldown still applies.
                 enqueue("恢复快照", "v3")
-                now += 61_000
+                elapsed += 61_000
                 main { service().schedule() }
                 request("/first?private=fixture-token")
                 eventually { entry(id).takeIf { it.webcal?.error == null } }
                 assertTrue(project().events.any { it.title == "恢复快照" })
+                // Wall-forward skips the old timer. Wall-backward cannot strand the saved check in the future.
+                enqueue("前跳刷新", "v4")
+                now += 30 * 60_000
+                main { service().schedule() }
+                request("/first?private=fixture-token")
+                eventually { project().takeIf { window -> window.events.any { it.title == "前跳刷新" } } }
+                enqueue("回拨刷新", "v5")
+                now -= 60 * 60_000
+                main { service().schedule() }
+                request("/first?private=fixture-token")
+                eventually { project().takeIf { window -> window.events.any { it.title == "回拨刷新" } } }
+
 
                 server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
                 main { service().refresh(entryOnMain(calendars, id)) }

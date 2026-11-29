@@ -43,7 +43,11 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     private var agendaPage = 0
     private val renderCloud = Runnable { if (visible && windowVisibility == VISIBLE && session.mode == ScheduleMode.CALENDAR) render() }
     private val cloudListener: () -> Unit = { removeCallbacks(renderCloud); postOnAnimation(renderCloud) }
-    private val display = ScheduleDisplay(this, source, ::render)
+    private val display = ScheduleDisplay(this, source, ::render) {
+        val local = ScheduleProjection.nextBoundary(source.state, source.clock)
+        val expiry = if (session.mode == ScheduleMode.CALENDAR) importedCalendars?.subscriptionExpiry() else null
+        expiry?.let { minOf(it, local) } ?: local
+    }
     private var visible = false
     private val accents = mutableListOf<() -> Unit>()
     private val preferences = X08eSchedulePreferences(context)
@@ -311,6 +315,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             else -> null
         }
         if (importStatus != null) events.addView(context.scheduleLabel(importStatus, 16f))
+        importedCalendars?.subscriptionNotice()?.let { events.addView(context.scheduleLabel(it.label, 16f)) }
         val pageSize = 40
         agendaPage = agendaPage.coerceAtMost((selected.size - 1).coerceAtLeast(0) / pageSize)
         val firstItem = agendaPage * pageSize

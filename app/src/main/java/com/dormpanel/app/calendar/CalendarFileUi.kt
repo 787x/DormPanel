@@ -289,12 +289,21 @@ class CalendarFileUi(
         val builder = alert("网络日历订阅")
             .setNegativeButton("返回") { _, _ -> sources(date) }
             .setPositiveButton("添加订阅") { _, _ -> webcalLink(date, null) }
-        if (calendars.webcalLoadError) {
+        if (calendars.loading) {
+            val progress = show(builder.setMessage("正在重新读取网络日历订阅…").setPositiveButton(null, null))
+            val listener: () -> Unit = {
+                if (dialog === progress && progress.isShowing && !closed && !calendars.loading) webcalSources(date)
+            }
+            calendars.addListener(listener)
+            progress.setOnDismissListener { calendars.removeListener(listener) }
+            return
+        }
+        if (calendars.webcalLoadError || calendars.loadError != null) {
             builder.setMessage("无法读取网络日历订阅。").setPositiveButton("重试") { _, _ ->
                 calendars.reload()
                 webcalSources(date)
             }
-        } else if (entries.isEmpty()) builder.setMessage(if (calendars.loading) "正在读取…" else "尚无网络订阅。")
+        } else if (entries.isEmpty()) builder.setMessage("尚无网络订阅。")
         else builder.setItems(entries.map {
             val display = if (it.visible) "显示" else "隐藏"
             val automatic = if (it.webcal?.automatic == true) "自动刷新" else "仅手动刷新"
@@ -395,7 +404,8 @@ class CalendarFileUi(
         val now = System.currentTimeMillis()
         fun time(at: Long) = if (at == 0L) "无" else Instant.ofEpochMilli(at).atZone(source.clock.zone())
             .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
-        val intervalEnded = now >= info.successAt + info.minutes * 60_000L
+        val intervalEnded = info.cacheIsStale(now)
+        val cooldown = calendars.subscriptions?.cooldownRemaining(info.cooldown) ?: 0
         val cache = when {
             entry.summary == null -> "无可用缓存"
             info.error != null -> "刷新失败 · 保留上次有效缓存"
@@ -407,7 +417,7 @@ class CalendarFileUi(
             if (info.automatic) "自动刷新已启用" else "自动刷新已停用（仍保留日程）",
             cache, "最后检查 ${time(info.checkedAt)} · 最近成功 ${time(info.successAt)}",
             "缓存更新 ${time(info.updatedAt)}", info.error,
-            if (info.retryAt > now) "服务器冷却至 ${time(info.retryAt)}" else null,
+            if (cooldown > 0) "服务器冷却至 ${time(now + cooldown)}" else null,
         ).joinToString("\n")
     }
 

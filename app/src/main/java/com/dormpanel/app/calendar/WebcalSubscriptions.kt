@@ -1,10 +1,16 @@
 package com.dormpanel.app.calendar
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import okhttp3.HttpUrl
 import java.time.ZoneId
 import java.util.UUID
@@ -18,15 +24,17 @@ internal class WebcalPreview(
 
 /** Main thread owns scheduling and request lifetimes. Room writes share the projection worker. */
 internal class WebcalSubscriptions(
-    context: Context,
+    private val context: Context,
     private val calendars: ImportedCalendars,
     private val db: WebcalDatabase,
     private val http: WebcalHttp = WebcalHttp(),
     private val now: () -> Long = System::currentTimeMillis,
     private val connectedOverride: (() -> Boolean)? = null,
+    private val elapsed: () -> Long = SystemClock::elapsedRealtime,
 ) {
     private val dao = db.subscriptions()
     private val cipher = webcalCipher()
+    private val boot = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
     private val main = Handler(Looper.getMainLooper())
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val downloads = Executors.newFixedThreadPool(2)
@@ -37,9 +45,18 @@ internal class WebcalSubscriptions(
     // Temporary cooldowns also cover URLs which have yet to be saved.
     private val previewCooldowns = linkedMapOf<HttpUrl, Long>()
     private var online = isOnline()
-    private var resumedAt = 0L
+    private val retryOnRecovery = mutableSetOf<String>()
     private var closed = false
     private val timer = Runnable { schedule() }
+    private val timeChange = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = schedule()
+    }
+
+    init {
+        ContextCompat.registerReceiver(context, timeChange, IntentFilter(Intent.ACTION_TIME_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
     private val network = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { main.post { networkChanged() } }
         override fun onLost(network: Network) { main.post { networkChanged() } }
@@ -48,32 +65,30 @@ internal class WebcalSubscriptions(
 
     private fun isOnline() = connectedOverride?.invoke() ?: runCatching { connectivity.activeNetwork != null }.getOrDefault(false)
 
-    internal fun networkChanged() {
-        if (closed) return
-        val connected = isOnline()
-        if (connected && !online) resumedAt = now()
-        online = connected
-        schedule()
-    }
+    internal fun networkChanged() = schedule()
 
     fun schedule() {
         main.removeCallbacks(timer)
         if (closed || calendars.loading || calendars.webcalLoadError) return
-        online = isOnline()
+        val connected = isOnline()
+        if (connected && !online) {
+            calendars.sources.filter { (it.webcal?.failures ?: 0) > 0 }.mapTo(retryOnRecovery) { it.id }
+        }
+        online = connected
         if (!online && registered) return
         val current = now()
-        var wakeAt = Long.MAX_VALUE
+        val uptime = elapsed()
+        var wakeIn = Long.MAX_VALUE
         for (source in calendars.sources) {
             val info = source.webcal ?: continue
             if (!info.automatic || source.id in active) continue
-            val due = maxOf(localRetry[source.id] ?: 0, if (info.failures > 0 && resumedAt > info.checkedAt) {
-                minOf(info.nextAt, maxOf(info.retryAt, info.checkedAt + 60_000))
-            } else info.nextAt)
-            if (due <= current) {
+            val delay = maxOf((localRetry[source.id] ?: 0) - uptime,
+                webcalRefreshDelay(info, current, source.id in retryOnRecovery), info.cooldown.remaining(uptime, boot))
+            if (delay == 0L) {
                 if (active.size < 2) refresh(source, manual = false)
-            } else wakeAt = minOf(wakeAt, due)
+            } else wakeIn = minOf(wakeIn, delay)
         }
-        if (wakeAt != Long.MAX_VALUE) main.postDelayed(timer, (wakeAt - current).coerceIn(1, 86_400_000))
+        if (wakeIn != Long.MAX_VALUE) main.postDelayed(timer, wakeIn.coerceIn(1, 86_400_000))
     }
 
     fun refreshing(id: String) = id in active
@@ -94,7 +109,7 @@ internal class WebcalSubscriptions(
         calendars.run({
             val row = current(source)
             require(manual || row.automatic)
-            if (row.retryAt > now()) throw WebcalFailure("服务器冷却中，请稍后刷新。")
+            if (cooldownRemaining(row.cooldown) > 0) throw WebcalFailure("服务器冷却中，请稍后刷新。")
             row
         }) { prepared ->
             prepared.onSuccess { row ->
@@ -107,6 +122,10 @@ internal class WebcalSubscriptions(
                         http.fetch(url, ZoneId.systemDefault(), request,
                             row.etag.takeIf { hasCache }, row.modified.takeIf { hasCache }, row.digest.takeIf { hasCache })
                     }
+                    val rateLimit = result.exceptionOrNull() as? WebcalFailure
+                    val cooldown = if (rateLimit != null && rateLimit.retryDelay > 0)
+                        WebcalCooldown.after(now(), elapsed(), boot, rateLimit.retryDelay)
+                    else WebcalCooldown(0, 0, 0, -1)
                     main.post {
                         if (!closed && !request.cancelled) {
                             calendars.mutate({
@@ -120,12 +139,13 @@ internal class WebcalSubscriptions(
                                         dao.update(latest.refreshed(download, checked))
                                     }
                                 }.onFailure { error ->
-                                    dao.failed(latest.id, checked, (error as? WebcalFailure)?.retryAt ?: 0,
-                                        (latest.failures + 1).coerceAtMost(9), error.webcalMessage())
+                                    dao.failed(latest.id, checked, cooldown.wallUntil, cooldown.delay, cooldown.elapsedUntil,
+                                        cooldown.boot, (latest.failures + 1).coerceAtMost(9), error.webcalMessage())
                                 }
                             }) { stored ->
                                 if (active[source.id] === request) {
-                                    if (stored.isFailure) localRetry[source.id] = now() + 60_000
+                                    retryOnRecovery.remove(source.id)
+                                    if (stored.isFailure) localRetry[source.id] = elapsed() + 60_000
                                     else localRetry.remove(source.id)
                                 }
                                 finish(stored.mapCatching { result.getOrThrow(); Unit })
@@ -134,7 +154,7 @@ internal class WebcalSubscriptions(
                     }
                 }
             }.onFailure {
-                if (!manual) localRetry[source.id] = now() + 60_000
+                if (!manual) localRetry[source.id] = elapsed() + 60_000
                 finish(Result.failure(it))
             }
         }
@@ -142,7 +162,7 @@ internal class WebcalSubscriptions(
 
     fun preview(url: HttpUrl, target: CalendarSourceInfo?, zone: ZoneId, done: (Result<WebcalPreview>) -> Unit): WebcalRequest {
         val request = WebcalRequest()
-        val current = now()
+        val current = elapsed()
         previewCooldowns.entries.removeAll { it.value <= current }
         if (previewCooldowns.containsKey(url)) {
             main.post { if (!request.cancelled) done(Result.failure(WebcalFailure("服务器冷却中，请稍后重试。"))) }
@@ -166,9 +186,9 @@ internal class WebcalSubscriptions(
                     }
                     main.post {
                         if (!closed) {
-                            val until = (result.exceptionOrNull() as? WebcalFailure)?.retryAt ?: 0
-                            if (until > now()) {
-                                previewCooldowns[url] = until
+                            val delay = (result.exceptionOrNull() as? WebcalFailure)?.retryDelay ?: 0
+                            if (delay > 0) {
+                                previewCooldowns[url] = WebcalCooldown.after(now(), elapsed(), boot, delay).elapsedUntil
                                 if (previewCooldowns.size > 32) previewCooldowns.remove(previewCooldowns.keys.first())
                             }
                             finish(result)
@@ -216,6 +236,7 @@ internal class WebcalSubscriptions(
 
     private fun cancel(id: String) {
         automaticRequests.remove(id)
+        retryOnRecovery.remove(id)
         localRetry.remove(id)
         active.remove(id)?.cancel()
     }
@@ -234,17 +255,24 @@ internal class WebcalSubscriptions(
 
     private fun validateTarget(url: HttpUrl, target: CalendarSourceInfo?): StoredWebcal? {
         val old = target?.let(::current)
-        val links = dao.links()
-        if (links.any { cipher.decrypt(it) == url.toString() }) {
+        val canonical = url.toString()
+        if (old != null && cipher.decrypt(old.encryptedUrl) == canonical) {
+            throw WebcalFailure("订阅链接未变化。")
+        }
+        val links = dao.links(old?.id)
+        if (links.any { cipher.decrypt(it) == canonical }) {
             throw WebcalFailure("此链接已保存为订阅。")
         }
         if (old == null && links.size >= 16) throw WebcalFailure("最多保存 16 个网络日历订阅。")
         return old
     }
 
+    fun cooldownRemaining(cooldown: WebcalCooldown): Long = cooldown.remaining(elapsed(), boot)
+
     fun close() {
         closed = true
         main.removeCallbacks(timer)
+        context.unregisterReceiver(timeChange)
         if (registered) connectivity.unregisterNetworkCallback(network)
         (active.values + previews).forEach(WebcalRequest::cancel)
         downloads.shutdownNow()

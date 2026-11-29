@@ -1,8 +1,11 @@
 package com.dormpanel.app.calendar
 
 import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -12,6 +15,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dormpanel.app.ha.TokenCipher
 import java.security.KeyStore
 import javax.crypto.KeyGenerator
@@ -41,12 +46,15 @@ internal data class StoredWebcal(
     val retryAt: Long,
     val failures: Int,
     val error: String?,
+    @ColumnInfo(defaultValue = "0") val retryDelay: Long = 0,
+    @ColumnInfo(defaultValue = "0") val retryElapsedAt: Long = 0,
+    @ColumnInfo(defaultValue = "-1") val retryBoot: Int = -1,
 )
 
-internal val StoredWebcal.nextAt: Long get() {
+internal fun webcalCheckDelay(minutes: Int, failures: Int): Long {
     val delay = if (failures == 0) minutes * 60_000L
         else minOf(minutes * 60_000L, 60_000L shl (failures - 1).coerceIn(0, 8))
-    return maxOf(retryAt, checkedAt + delay)
+    return delay
 }
 
 internal fun StoredWebcal.refreshed(download: WebcalDownload, now: Long): StoredWebcal {
@@ -55,7 +63,7 @@ internal fun StoredWebcal.refreshed(download: WebcalDownload, now: Long): Stored
         digest = file.fingerprint, payload = file.bytes,
         etag = download.etag, modified = download.modified,
         checkedAt = now, successAt = now, updatedAt = now,
-        retryAt = 0, failures = 0, error = null,
+        retryAt = 0, failures = 0, error = null, retryDelay = 0, retryElapsedAt = 0, retryBoot = -1,
     )
 }
 
@@ -67,9 +75,7 @@ internal data class WebcalInfo(
     val checkedAt: Long,
     val successAt: Long,
     val updatedAt: Long,
-    val retryAt: Long,
-    @get:androidx.room.Ignore
-    val nextAt: Long,
+    val cooldown: WebcalCooldown,
     val failures: Int,
     val error: String?,
 )
@@ -79,8 +85,8 @@ internal interface WebcalDao {
     @Query("SELECT * FROM webcal_sources ORDER BY id")
     fun sources(): List<StoredWebcal>
 
-    @Query("SELECT encryptedUrl FROM webcal_sources")
-    fun links(): List<String>
+    @Query("SELECT encryptedUrl FROM webcal_sources WHERE :excludedId IS NULL OR id != :excludedId")
+    fun links(excludedId: String? = null): List<String>
 
     @Query("SELECT * FROM webcal_sources WHERE id = :id")
     fun source(id: String): StoredWebcal?
@@ -91,11 +97,12 @@ internal interface WebcalDao {
     @Update
     fun update(row: StoredWebcal): Int
 
-    @Query("UPDATE webcal_sources SET etag = :etag, modified = :modified, checkedAt = :now, successAt = :now, retryAt = 0, failures = 0, error = NULL WHERE id = :id")
+    @Query("UPDATE webcal_sources SET etag = :etag, modified = :modified, checkedAt = :now, successAt = :now, retryAt = 0, failures = 0, error = NULL, retryDelay = 0, retryElapsedAt = 0, retryBoot = -1 WHERE id = :id")
     fun checked(id: String, etag: String?, modified: String?, now: Long): Int
 
-    @Query("UPDATE webcal_sources SET checkedAt = :now, retryAt = :retryAt, failures = :failures, error = :error WHERE id = :id")
-    fun failed(id: String, now: Long, retryAt: Long, failures: Int, error: String): Int
+    @Query("UPDATE webcal_sources SET checkedAt = :now, retryAt = :retryAt, retryDelay = :retryDelay, retryElapsedAt = :retryElapsedAt, retryBoot = :retryBoot, failures = :failures, error = :error WHERE id = :id")
+    fun failed(id: String, now: Long, retryAt: Long, retryDelay: Long, retryElapsedAt: Long,
+        retryBoot: Int, failures: Int, error: String): Int
 
     @Query("UPDATE webcal_sources SET name = :name, color = :color, visible = :visible, automatic = :automatic, minutes = :minutes WHERE id = :id")
     fun configure(id: String, name: String, color: Int, visible: Boolean, automatic: Boolean, minutes: Int): Int
@@ -104,13 +111,32 @@ internal interface WebcalDao {
     fun delete(id: String): Int
 }
 
-@Database(entities = [StoredWebcal::class], version = 1, exportSchema = false)
+@Database(entities = [StoredWebcal::class], version = 2, exportSchema = false)
 internal abstract class WebcalDatabase : RoomDatabase() {
     abstract fun subscriptions(): WebcalDao
 
     companion object {
+        private fun addCooldownClock(context: Context) = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE webcal_sources ADD COLUMN retryDelay INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE webcal_sources ADD COLUMN retryElapsedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE webcal_sources ADD COLUMN retryBoot INTEGER NOT NULL DEFAULT -1")
+                val boot = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+                val wall = System.currentTimeMillis()
+                val elapsed = SystemClock.elapsedRealtime()
+                db.execSQL("""
+                    UPDATE webcal_sources SET retryDelay = MAX(0, MIN(retryAt - ?, retryAt - checkedAt, ?))
+                    WHERE retryAt > 0
+                """.trimIndent(), arrayOf(wall, MAX_COOLDOWN_MS))
+                db.execSQL("""
+                    UPDATE webcal_sources SET retryAt = ? + retryDelay, retryElapsedAt = ? + retryDelay, retryBoot = ?
+                    WHERE retryDelay > 0
+                """.trimIndent(), arrayOf(wall, elapsed, boot))
+            }
+        }
+
         fun open(context: Context, name: String = WEBCAL_DB): WebcalDatabase =
-            Room.databaseBuilder(context.applicationContext, WebcalDatabase::class.java, name).build()
+            Room.databaseBuilder(context.applicationContext, WebcalDatabase::class.java, name).addMigrations(addCooldownClock(context.applicationContext)).build()
     }
 }
 

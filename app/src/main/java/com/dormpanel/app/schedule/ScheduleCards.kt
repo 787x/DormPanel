@@ -51,7 +51,8 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
     private var cloudBoundary: Instant? = null
     private val display = ScheduleDisplay(this, source, ::refresh) {
         val local = ScheduleProjection.nextBoundary(source.state, source.clock)
-        cloudBoundary?.let { minOf(it, local) } ?: local
+        val expiry = if (kind == "calendar") importedCalendars?.subscriptionExpiry() else null
+        listOfNotNull(local, cloudBoundary, expiry).minOrNull() ?: local
     }
     private val renderCloud = Runnable { if (visible && windowVisibility == VISIBLE) display.refresh() }
     private val cloudListener: () -> Unit = { removeCallbacks(renderCloud); postOnAnimation(renderCloud) }
@@ -127,7 +128,7 @@ class ScheduleCardView(context: Context, appearance: AppearanceController, priva
             val notice = if (cloudCalendar?.selectionNeedsReview(settings.selected) == true) "iCloud 请重新选择日历"
                 else if (stale) staleLabel
                 else if (!imported?.unavailable.isNullOrEmpty() || importedCalendars?.loadError != null) "部分 ICS 暂不可用"
-                else null
+                else importedCalendars?.subscriptionNotice()?.let { if (large) it.label else it.compact }
             if (notice != null) {
                 if (large) status.append(" · $notice")
                 else heading.text = "$calendarTitle · $notice"
