@@ -102,6 +102,15 @@ internal data class ExportEvent(val sourceId: String, val item: CloudEvent) {
     }
 }
 
+internal const val BIRTHDAY_SOURCE_ID = "birthdays"
+
+internal fun birthdayExport(occurrence: BirthdayOccurrence): ExportEvent {
+    val date = occurrence.date
+    return ExportEvent(BIRTHDAY_SOURCE_ID, CloudEvent(occurrence.uid, null, occurrence.title, "", occurrence.note,
+        date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+        date.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(), date, date.plusDays(1)))
+}
+
 internal data class PreparedExport(val bytes: ByteArray, val count: Int)
 
 internal object CalendarExport {
@@ -197,6 +206,14 @@ internal object CalendarExport {
             event.uid == legacySnapshotUid(uid, original, event)
     }
 
+    fun matchesBirthdayCopy(event: CloudEvent, birthday: ExportEvent): Boolean {
+        val original = event.originalIdentity ?: return false
+        val expected = exchangeInstance(birthday)
+        return original.uid == expected.original.uid && original.recurrenceId == null && event.recurrence == null &&
+            original.exchangeUid == expected.exchangeUid && event.uid == (original.forkUid ?: expected.uid) &&
+            original.contentFingerprint == expected.fingerprint && fingerprint(event) == expected.fingerprint
+    }
+
     private data class VariantKey(val exchangeUid: String, val originalUid: String, val recurrenceId: String?, val fingerprint: String)
 
     private data class ExchangeInstance(
@@ -204,7 +221,7 @@ internal object CalendarExport {
         val event: CloudEvent, val fingerprint: String, val sourceId: String,
     )
 
-    private val exportPriority = compareByDescending<ExchangeInstance> { it.sourceId == "local" }
+    private val exportPriority = compareByDescending<ExchangeInstance> { it.sourceId == "local" || it.sourceId == BIRTHDAY_SOURCE_ID }
         .thenBy { it.uid }.thenBy { it.sourceId }
 
     private fun exchangeInstance(entry: ExportEvent): ExchangeInstance {
@@ -216,7 +233,7 @@ internal object CalendarExport {
         val scopedUid = qualifiedUid(entry.sourceId, original.uid, original.recurrenceId)
         val exchangeUid = inherited?.let { it.exchangeUid ?: event.uid } ?: scopedUid
         val uid = when {
-            entry.sourceId == "local" -> scopedUid
+            entry.sourceId == "local" || entry.sourceId == BIRTHDAY_SOURCE_ID -> scopedUid
             inherited?.forkUid != null -> inherited.forkUid
             // Bind every unassigned file event to its own source. An older file may
             // contain several historical wire UIDs for the same exchange identity.

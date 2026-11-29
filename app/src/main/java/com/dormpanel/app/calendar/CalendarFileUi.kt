@@ -211,7 +211,9 @@ class CalendarFileUi(
     fun export(date: LocalDate) {
         val zone = source.clock.zone()
         val localReady = source.ready && !source.error
+        val birthdays = BirthdayStore(context)
         val options = (if (localReady) listOf("local" to "本机日程") else emptyList()) +
+            (if (birthdays.records().isNotEmpty()) listOf(BIRTHDAY_SOURCE_ID to "本机生日") else emptyList()) +
             calendars.sources.filter { it.summary != null }.map { it.id to if (it.webcal == null) it.name else "${it.name} · 网络订阅" }
         if (options.isEmpty()) {
             message("导出 ICS", "目前没有可导出的来源。")
@@ -251,7 +253,7 @@ class CalendarFileUi(
             button.isEnabled = false
             val first = start
             val last = end
-            calendars.export(first, last, zone, selected, source.state.events) { result ->
+            calendars.export(first, last, zone, selected, source.state.events, birthdays.records()) { result ->
                 if (!closed && rangeDialog.isShowing) result.onSuccess { prepared ->
                     show(alert("导出 ICS 预览").setMessage(
                         "$first 至 $last（含）\n${prepared.count} 个日程 · ${prepared.bytes.size} 字节\n" +
@@ -582,11 +584,11 @@ internal fun importedDetails(
         .show().applyCalendarAppearance(appearance)
 }
 
-private fun calendarDialogContext(context: Context, mode: ThemeMode): Context =
+internal fun calendarDialogContext(context: Context, mode: ThemeMode): Context =
     ContextThemeWrapper(context, if (mode == ThemeMode.LIGHT) androidx.appcompat.R.style.Theme_AppCompat_Light
         else androidx.appcompat.R.style.Theme_AppCompat)
 
-private fun AlertDialog.applyCalendarAppearance(appearance: AppearanceController) {
+internal fun AlertDialog.applyCalendarAppearance(appearance: AppearanceController) {
     matchActivityBrightness()
     window?.decorView?.let { view ->
         view.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)

@@ -152,7 +152,7 @@ class WebcalUiAndroidTest {
                         clickText("返回")
                         clickText("关闭")
                         awaitVisible(title)
-                        onView(withContentDescription("Select $date")).check(matches(withText("${date.dayOfMonth} •")))
+                        onView(withContentDescription("Select $date")).check(matches(withText(containsString("•"))))
                         val requestCount = server.requestCount
                         clickText(context.scheduleText("周视图", "Week view"))
                         onView(withContentDescription(endsWith(" · $title"))).perform(click())

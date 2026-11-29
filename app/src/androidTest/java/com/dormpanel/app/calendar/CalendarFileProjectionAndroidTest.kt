@@ -141,7 +141,7 @@ class CalendarFileProjectionAndroidTest {
                 onView(withId(R.id.page_container)).perform(swipeLeft())
                 assertVisible(title)
                 assertVisible("本机日程验收")
-                onView(withContentDescription("Select $today")).check(matches(withText("${today.dayOfMonth} •")))
+                onView(withContentDescription("Select $today")).check(matches(withText(allOf(startsWith("${today.dayOfMonth}"), containsString("•")))))
                 onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
                 onView(allOf(withText(endsWith("\n$title")),
                     withContentDescription(startsWith("${scheduleDate(today)} · ")))).check(matches(isDisplayed()))

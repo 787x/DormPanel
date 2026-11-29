@@ -1,7 +1,9 @@
 package com.dormpanel.app.schedule
 
 import android.content.Context
+import com.dormpanel.app.calendar.BirthdayOccurrence
 import com.dormpanel.app.calendar.CalendarExport
+import com.dormpanel.app.calendar.birthdayExport
 import com.dormpanel.app.calendar.CalendarSourceInfo
 import com.dormpanel.app.f1.F1Event
 import com.dormpanel.app.icloud.CalendarAccess
@@ -14,7 +16,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-internal enum class CalendarSourceType { LOCAL, ICLOUD, FORMULA_1, ICS, WEBCAL }
+internal enum class CalendarSourceType { LOCAL, ICLOUD, FORMULA_1, ICS, WEBCAL, BIRTHDAY }
 internal data class CalendarIdentity(val type: CalendarSourceType, val sourceId: String, val uid: String,
     val recurrenceId: String? = null)
 
@@ -73,6 +75,19 @@ internal sealed class CalendarAgendaItem(val start: Instant, val end: Instant?) 
         override val color = 0xffba535b.toInt()
     }
 
+    class Birthday(val occurrence: BirthdayOccurrence, zone: ZoneId) :
+        CalendarAgendaItem(occurrence.date.atStartOfDay(zone).toInstant(),
+            occurrence.date.plusDays(1).atStartOfDay(zone).toInstant()) {
+        override val identity = CalendarIdentity(CalendarSourceType.BIRTHDAY, "birthdays", occurrence.uid)
+        override val title get() = occurrence.title
+        override val source = "生日"
+        override val firstDay get() = occurrence.date
+        override val endDay get() = firstDay.plusDays(1)
+        override val description get() = occurrence.note
+        override val note get() = description
+        override val writable = true
+    }
+
     class Imported(val calendar: CalendarSourceInfo, val event: CloudEvent, zone: ZoneId) :
         CalendarAgendaItem(event.start(zone), event.end(zone)) {
         override val identity get() = CalendarIdentity(
@@ -126,12 +141,25 @@ internal fun withoutLocalExportCopies(
     }
 }
 
+internal fun withoutBirthdayExportCopies(
+    birthdays: List<CalendarAgendaItem.Birthday>, imported: List<CalendarAgendaItem.Imported>,
+): List<CalendarAgendaItem.Imported> {
+    if (birthdays.isEmpty()) return imported
+    val byUid = birthdays.associateBy { it.occurrence.uid }
+    return imported.filterNot { item ->
+        val birthday = byUid[item.event.originalIdentity?.uid]
+        item.calendar.webcal == null && birthday != null &&
+            CalendarExport.matchesBirthdayCopy(item.event, birthdayExport(birthday.occurrence))
+    }
+}
+
 internal fun recentCloudRange(clock: ScheduleClock, selection: Set<String>?) =
     CloudRange.between(clock.today(), clock.today().plusDays(13), clock.zone(), selection)
 
 internal fun recentAgenda(
     source: ScheduleSource, cloud: CloudCalendarService?, selection: Set<String>?, limit: Int,
     f1: List<F1Event> = emptyList(), imported: List<CalendarAgendaItem.Imported> = emptyList(),
+    birthdays: List<CalendarAgendaItem.Birthday> = emptyList(), showBirthdays: Boolean = true,
 ): List<CalendarAgendaItem> {
     val clock = source.clock
     val now = clock.instant()
@@ -144,7 +172,9 @@ internal fun recentAgenda(
         cloud?.events(CloudRange(setOf(window), selection)).orEmpty().filter { it.event.overlaps(from, end, zone) }
     }.distinctBy { Triple(it.calendar.id, it.event.uid, it.event.recurrence) }
     val existing = ScheduleProjection.upcomingEvents(source.state, clock, limit).map(CalendarAgendaItem::Local) +
-        remote.map { CalendarAgendaItem.Cloud(it, zone) } + withoutLocalExportCopies(source.state.events, imported.filter { it.overlaps(now, until) })
+        remote.map { CalendarAgendaItem.Cloud(it, zone) } +
+        withoutLocalExportCopies(source.state.events, withoutBirthdayExportCopies(birthdays, imported).filter { it.overlaps(now, until) }) +
+        birthdays.filter { showBirthdays && it.overlaps(now, until) }
     return mergeUpcomingCalendar(existing, f1, now, until, zone, limit)
 }
 

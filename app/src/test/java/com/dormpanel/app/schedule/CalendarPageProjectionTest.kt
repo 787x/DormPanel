@@ -1,5 +1,7 @@
 package com.dormpanel.app.schedule
 
+import com.dormpanel.app.calendar.Birthday
+import com.dormpanel.app.calendar.BirthdayCalendar
 import com.dormpanel.app.calendar.CalendarExport
 import com.dormpanel.app.calendar.CalendarFile
 import com.dormpanel.app.calendar.CalendarSourceInfo
@@ -37,7 +39,7 @@ class CalendarPageProjectionTest {
         assertTrue(feb in calendarDays(CalendarViewMode.MONTH, feb, Locale.UK))
     }
 
-    @Test fun fiveSourcesShareDayMembershipAndIdentityAcrossWindowBoundaries() {
+    @Test fun sixSourcesShareDayMembershipAndIdentityAcrossWindowBoundaries() {
         val date = LocalDate.parse("2026-12-31")
         val next = date.plusDays(1)
         val start = date.atTime(23, 0).toInstant(UTC)
@@ -63,15 +65,18 @@ class CalendarPageProjectionTest {
             CalendarAgendaItem.Imported(source, exception, UTC), CalendarAgendaItem.Imported(source, exception, UTC),
             CalendarAgendaItem.Imported(webcal, exception, UTC), CalendarAgendaItem.Imported(source, copy, UTC))
         val days = calendarDays(CalendarViewMode.WEEK, date, Locale.UK)
-        val projection = projectCalendarPage(days, UTC, ScheduleState(events = listOf(local)), windows, listOf(race), imported, false)
+        val record = Birthday("birthday", "Fixture", BirthdayCalendar.GREGORIAN, 1, 1)
+        val birthday = CalendarAgendaItem.Birthday(record.occurrences(date, next).single(), UTC)
+        val projection = projectCalendarPage(days, UTC, ScheduleState(events = listOf(local)), windows, listOf(race),
+            imported, false, birthdays = listOf(birthday))
         val january = projection.single { it.date == next }
         val items = january.entries.filterIsInstance<CalendarPageEntry.Event>().map { it.item }
         assertEquals(CalendarSourceType.entries.toSet(), items.map { it.identity.type }.toSet())
-        assertEquals(6, items.size)
+        assertEquals(7, items.size)
         assertEquals(2, items.count { it.title == "Moved exception" })
         assertEquals(1, items.count { it.title == local.title })
         assertEquals(calendar.color, items.single { it.identity.type == CalendarSourceType.ICLOUD }.color)
-        assertEquals(listOf("all-day", race.identity.uid),
+        assertEquals(listOf("all-day", birthday.identity.uid, race.identity.uid),
             january.entries.filter { january.timeSpan(it, UTC) == null }.map { (it as CalendarPageEntry.Event).item.identity.uid })
         assertTrue(projection.single { it.date == next.plusDays(1) }.entries.isEmpty())
         val dec = projection.single { it.date == date }

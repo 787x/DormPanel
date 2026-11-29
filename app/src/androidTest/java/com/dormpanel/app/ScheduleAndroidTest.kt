@@ -92,6 +92,135 @@ class ScheduleAndroidTest {
     }
 
     @CalendarUiTest
+    @Test fun birthdaysFromCalendarAndCardCanBeManagedWithThePanelKeyboard() {
+        val context = instrumentation.targetContext
+        val store = com.dormpanel.app.calendar.BirthdayStore(context)
+        val settings = com.dormpanel.app.calendar.CalendarDisplaySettings(context)
+        val showBirthdays = com.dormpanel.app.calendar.CalendarDisplaySettings.Option.BIRTHDAYS
+        val previousShow = settings.shows(showBirthdays)
+        val birthdayName = "Birthday109Fixture"
+        var id: String? = null
+        fun shown(text: String) = onView(withText(containsString(text))).check(matches(isDisplayed()))
+        fun tap(text: String) = onView(withText(text)).perform(click())
+        assertTrue(settings.set(showBirthdays, true))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity {
+                    val vm = model(it)
+                    vm.stateHolder.state.cards.toList().forEach { card -> vm.stateHolder.delete(card.id) }
+                    vm.stateHolder.add(vm.catalog.candidates.first { candidate -> candidate.providerType == "calendar" })
+                    vm.stateHolder.resize(vm.stateHolder.state.cards.single().id, CardSize(3, 2))
+                    vm.appearance.setTheme(ThemeMode.LIGHT)
+                }
+                open()
+                withFontScale(scenario, 1.35f) {
+                    tap("日历显示")
+                    tap("生日管理")
+                    tap("添加生日")
+                    val name = onView(withContentDescription("姓名")).inRoot(isDialog())
+                    name.perform(click())
+                    val imeDeadline = android.os.SystemClock.uptimeMillis() + 3500
+                    var imeShown = false
+                    do {
+                        android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                            instrumentation.uiAutomation.executeShellCommand("dumpsys input_method")
+                        ).bufferedReader().use { imeShown = it.readText().contains("mInputShown=true") }
+                        if (!imeShown) Thread.sleep(80)
+                    } while (!imeShown && android.os.SystemClock.uptimeMillis() < imeDeadline)
+                    assertTrue("Birthday name editor must show the panel IME", imeShown)
+                    name.perform(typeText(birthdayName), closeSoftKeyboard())
+                    screenshot("birthday-editor-light-large")
+                    tap("保存")
+                    id = store.records().single { it.name == birthdayName }.id
+                    tap("关闭")
+                    val today = LocalDate.now()
+                    onView(withContentDescription("Select $today")).check(matches(withText(containsString(" 生"))))
+                    shown("${birthdayName}的生日")
+                    screenshot("birthday-month-light-large")
+                    tap("导出 ICS")
+                    onView(withText("本机生日")).check(matches(isNotChecked())).perform(click())
+                    tap("本机日程")
+                    tap("预览")
+                    shown("1 个日程")
+                    tap("取消")
+                    tap(context.scheduleText("周视图", "Week view"))
+                    onView(withContentDescription(endsWith(" · ${birthdayName}的生日"))).check(matches(isDisplayed()))
+                    scenario.onActivity { model(it).appearance.setTheme(ThemeMode.DARK) }
+                    screenshot("birthday-week-black-large")
+                    tap("日历显示")
+                    tap("生日")
+                    tap("关闭")
+                    onView(withText(containsString(birthdayName))).check(doesNotExist())
+                    assertEquals(id, store.records().single { it.name == birthdayName }.id)
+                    tap("日历显示")
+                    tap("生日")
+                    tap("关闭")
+                }
+                androidx.test.espresso.Espresso.pressBack()
+                onView(withId(R.id.dashboard_edit)).check(matches(isDisplayed()))
+                shown("${birthdayName}的生日")
+                onView(withText(containsString("${birthdayName}的生日"))).perform(click())
+                tap("编辑")
+                onView(withContentDescription("备注（可选）")).inRoot(isDialog()).perform(replaceText("编辑备注"))
+                tap("保存")
+                assertEquals("编辑备注", store.records().single { it.id == id }.notes)
+                onView(withText(containsString("${birthdayName}的生日"))).perform(click())
+                shown("编辑备注")
+                tap("删除")
+                tap("取消")
+                tap("删除")
+                tap("确认删除")
+                assertTrue(store.records().none { it.id == id })
+            }
+        } finally {
+            (id ?: store.records().firstOrNull { it.name == birthdayName }?.id)?.let { store.delete(it) }
+            settings.set(showBirthdays, previousShow)
+        }
+    }
+
+
+    @CalendarUiTest
+    @Test fun officialDatesAndLunarFestivalsHaveIndependentDisplayFlags() {
+        val context = instrumentation.targetContext
+        val settings = com.dormpanel.app.calendar.CalendarDisplaySettings(context)
+        val holidays = com.dormpanel.app.calendar.CalendarDisplaySettings.Option.HOLIDAYS
+        val lunar = com.dormpanel.app.calendar.CalendarDisplaySettings.Option.LUNAR
+        val original = listOf(holidays, lunar).associateWith(settings::shows)
+        assertTrue(settings.set(holidays, true))
+        assertTrue(settings.set(lunar, true))
+        val eve = LocalDate.parse("2027-02-05")
+        val newYear = eve.plusDays(1)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity { model(it).scheduleSession.select(eve) }
+                open()
+                onView(withContentDescription("Select $eve")).check(matches(withText(containsString("5 休"))))
+                onView(withContentDescription("Select ${eve.minusDays(5)}")).check(matches(withText(containsString("31 班"))))
+                onView(withText(containsString("春节 · 放假 · 农历 腊月廿九 · 除夕"))).check(matches(isDisplayed()))
+                onView(withText("日历显示")).perform(click())
+                onView(withText(holidays.label)).perform(click())
+                onView(withText("关闭")).perform(click())
+                onView(withContentDescription("Select $eve")).check(matches(withText(not(containsString("休")))))
+                onView(withText("农历 腊月廿九 · 除夕")).check(matches(isDisplayed()))
+                scenario.onActivity { assertTrue(model(it).schedule.state.events.isEmpty()) }
+                onView(withText("日历显示")).perform(click())
+                onView(withText(holidays.label)).perform(click())
+                onView(withText(lunar.label)).perform(click())
+                onView(withText("关闭")).perform(click())
+                onView(withContentDescription("Select $newYear")).perform(click())
+                onView(withText("春节 · 放假")).check(matches(isDisplayed()))
+                onView(withText(containsString("农历"))).check(doesNotExist())
+                onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
+                onView(withContentDescription(scheduleDate(newYear))).check(matches(withText(containsString("休"))))
+            }
+        } finally {
+            original.forEach { (option, show) -> settings.set(option, show) }
+        }
+    }
+
+    @CalendarUiTest
     @Test fun calendarUntimedEntriesRemainAccessibleAtNormalAndLargeFont() {
         val context = instrumentation.targetContext
         val year = LocalDate.now().year
