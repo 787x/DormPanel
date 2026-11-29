@@ -5,7 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.*
+import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.appearance.*
@@ -46,12 +48,105 @@ class ScheduleAndroidTest {
             androidx.test.espresso.action.Swipe.FAST,
             { v -> val p = IntArray(2); v.getLocationOnScreen(p); floatArrayOf(p[0] + v.width * .8f, p[1] + v.height * .85f) },
             { v -> val p = IntArray(2); v.getLocationOnScreen(p); floatArrayOf(p[0] + v.width * .2f, p[1] + v.height * .85f) }, androidx.test.espresso.action.Press.FINGER))
-        onView(withText("+ Add event")).check(matches(isDisplayed()))
+        onView(withText(instrumentation.targetContext.scheduleText("+ 添加日程", "+ Add event"))).check(matches(isDisplayed()))
     }
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync(); Thread.sleep(220)
         val bitmap = instrumentation.uiAutomation.takeScreenshot()
         java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "schedule-$name.png").outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }; bitmap.recycle()
+    }
+
+    @Test fun calendarWeekNavigationOverlapAndCourseDisplayPreferences() {
+        val context = instrumentation.targetContext
+        val prefs = context.getSharedPreferences("x08e_calendar_display", android.content.Context.MODE_PRIVATE)
+        val month = context.scheduleText("月视图", "Month view")
+        val week = context.scheduleText("周视图", "Week view")
+        val overlay = context.scheduleText("叠加课表", "Show classes")
+        val courseTile = context.scheduleText("课程 · Physics overlay", "Class · Physics overlay")
+        val phase = InstrumentationRegistry.getArguments().getString("calendarDisplayPhase")
+        if (phase == "verify") {
+            try {
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    ready(scenario); open()
+                    onView(withText(week)).check(matches(isSelected()))
+                    onView(withText(overlay)).check(matches(isChecked()))
+                }
+            } finally {
+                prefs.edit().remove("week").remove("courses").commit()
+            }
+            return
+        }
+        val previous = prefs.all.filterKeys { it == "week" || it == "courses" }
+        prefs.edit().remove("week").remove("courses").commit()
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity { activity ->
+                    val model = model(activity)
+                    model.appearance.setTheme(ThemeMode.LIGHT)
+                    val source = model.schedule
+                    val today = source.clock.today()
+                    val start = today.atTime(9, 0).atZone(source.clock.zone()).toInstant().toEpochMilli()
+                    (1..3).forEach { assertTrue(source.saveEvent("Overlap $it", start, start + 3600000)) }
+                    assertTrue(source.saveEntry("Physics overlay", today.dayOfWeek.value, 660, 720))
+                }
+                open()
+                onView(withText(month)).check(matches(isSelected()))
+                onView(withText(overlay)).check(matches(isNotChecked()))
+                onView(withText(containsString("Physics overlay"))).check(doesNotExist())
+                onView(withText(overlay)).perform(click())
+                onView(withText(containsString("Physics overlay"))).check(matches(isDisplayed()))
+                screenshot("calendar-overlay-month")
+                onView(withText(week)).perform(click())
+                onView(withText(week)).check(matches(isSelected()))
+                screenshot("calendar-week-light")
+                onView(withText(endsWith(context.scheduleText("\n3 项", "\n3 items")))).perform(click())
+                onView(withText(endsWith("\nOverlap 2"))).inRoot(isDialog()).perform(click())
+                onView(withText("Edit event")).check(matches(isDisplayed()))
+                onView(withText(context.scheduleText("取消", "Cancel"))).perform(click())
+                onView(withText(startsWith(courseTile))).perform(click())
+                onView(withText("Physics overlay")).inRoot(isDialog()).check(matches(isDisplayed()))
+                onView(withText(context.scheduleText("关闭", "Close"))).perform(click())
+                var today: LocalDate? = null
+                scenario.onActivity { today = model(it).schedule.clock.today() }
+                onView(withContentDescription(context.scheduleText("下一周", "Next week"))).perform(click())
+                scenario.onActivity { assertEquals(today!!.plusWeeks(1), model(it).scheduleSession.selectedDate) }
+                var otherDay: LocalDate? = null
+                scenario.onActivity {
+                    val vm = model(it)
+                    val selected = vm.scheduleSession.selectedDate
+                    otherDay = calendarDays(CalendarViewMode.WEEK, selected, vm.schedule.clock.locale()).first { it != selected }
+                }
+                onView(withContentDescription(scheduleDate(otherDay!!))).perform(click()).check(matches(isSelected()))
+                scenario.onActivity { assertEquals(otherDay, model(it).scheduleSession.selectedDate) }
+                onView(withText(containsString("Overlap 1"))).check(doesNotExist())
+                onView(withText(context.scheduleText("今天", "Today"))).perform(click())
+                scenario.onActivity {
+                    assertEquals(today, model(it).scheduleSession.selectedDate)
+                    val resources = it.resources
+                    val config = android.content.res.Configuration(resources.configuration).apply { fontScale = 1.3f }
+                    @Suppress("DEPRECATION")
+                    resources.updateConfiguration(config, resources.displayMetrics)
+                    model(it).appearance.setTheme(ThemeMode.DARK)
+                }
+                onView(withText(month)).perform(click())
+                onView(withText(week)).perform(click())
+                onView(withText(startsWith(courseTile))).check(matches(isDisplayed()))
+                screenshot("calendar-week-dark-large-font")
+                onView(withText(overlay)).perform(click())
+                onView(withText(containsString("Physics overlay"))).check(doesNotExist())
+                onView(withText(overlay)).perform(click())
+            }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario); open()
+                onView(withText(week)).check(matches(isSelected()))
+                onView(withText(overlay)).check(matches(isChecked()))
+            }
+        } finally {
+            if (phase != "seed") prefs.edit().remove("week").remove("courses").apply {
+                previous.forEach { (key, value) -> putBoolean(key, value as Boolean) }
+            }.commit()
+        }
     }
     private fun setTime(hour: Int, minute: Int) = object : androidx.test.espresso.ViewAction {
         override fun getConstraints() = isAssignableFrom(android.widget.TimePicker::class.java)

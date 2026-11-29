@@ -11,7 +11,6 @@ import com.dormpanel.app.icloud.CloudEvent
 import com.dormpanel.app.icloud.CloudRange
 import java.time.Instant
 import java.time.LocalDate
-import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
@@ -27,6 +26,7 @@ internal sealed class CalendarAgendaItem(val start: Instant, val end: Instant?) 
     open val firstDay: LocalDate? = null
     open val endDay: LocalDate? = null
     val allDay get() = firstDay != null
+    open val hasStartTime = true
     open val writable = false
     open val timezoneId: String? = null
     open val location = ""
@@ -68,6 +68,7 @@ internal sealed class CalendarAgendaItem(val start: Instant, val end: Instant?) 
     class Formula1(val event: F1Event, zone: ZoneId) : CalendarAgendaItem(event.session.sortTime(zone), null) {
         override val title get() = event.title
         override val source = "F1"
+        override val hasStartTime get() = event.session.start != null
         override val identity get() = CalendarIdentity(CalendarSourceType.FORMULA_1, "f1", event.id)
         override val color = 0xffba535b.toInt()
     }
@@ -125,22 +126,6 @@ internal fun withoutLocalExportCopies(
     }
 }
 
-internal fun calendarAgenda(
-    source: ScheduleSource, cloud: CloudCalendarService?, date: LocalDate, f1: List<F1Event> = emptyList(),
-    imported: List<CalendarAgendaItem.Imported> = emptyList(),
-): List<CalendarAgendaItem> {
-    val zone = source.clock.zone()
-    return sortCalendarDay(
-        ScheduleProjection.eventsOn(source.state, date, zone).map(CalendarAgendaItem::Local) +
-            cloud?.eventsOn(date, zone).orEmpty().map { CalendarAgendaItem.Cloud(it, zone) } +
-            f1.filter { it.session.day(zone) == date }.map { CalendarAgendaItem.Formula1(it, zone) } +
-            withoutLocalExportCopies(source.state.events, imported.filter { it.overlaps(date, zone) })
-    )
-}
-
-internal fun sortCalendarDay(items: List<CalendarAgendaItem>): List<CalendarAgendaItem> =
-    items.sortedWith(compareByDescending<CalendarAgendaItem> { it.allDay }.thenBy { it.start })
-
 internal fun recentCloudRange(clock: ScheduleClock, selection: Set<String>?) =
     CloudRange.between(clock.today(), clock.today().plusDays(13), clock.zone(), selection)
 
@@ -170,21 +155,4 @@ internal fun mergeUpcomingCalendar(
     val nearby = upcoming.filter { it.start < until }
     val races = nearby.ifEmpty { listOfNotNull(upcoming.minByOrNull { it.start }) }
     return (existing + races).sortedBy { it.start }.take(limit)
-}
-
-internal fun markedCalendarDays(
-    source: ScheduleSource, cloud: CloudCalendarService?, days: List<LocalDate>, f1: List<F1Event> = emptyList(),
-    imported: List<CalendarAgendaItem.Imported> = emptyList(),
-): Set<LocalDate> {
-    val zone = source.clock.zone()
-    val raceDays = f1.mapTo(HashSet()) { it.session.day(zone) }
-    return days.groupBy(YearMonth::from).flatMap { (_, dates) ->
-        val events = cloud?.events(CloudRange.between(dates.first(), dates.last(), zone)).orEmpty()
-        dates.filter { day ->
-            val from = day.atStartOfDay(zone).toInstant()
-            val until = day.plusDays(1).atStartOfDay(zone).toInstant()
-            day in raceDays || ScheduleProjection.eventsOn(source.state, day, zone).isNotEmpty() ||
-                events.any { it.event.overlaps(from, until, zone) } || imported.any { it.overlaps(from, until) }
-        }
-    }.toSet()
 }

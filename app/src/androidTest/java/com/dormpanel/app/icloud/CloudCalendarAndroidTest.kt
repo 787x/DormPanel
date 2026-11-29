@@ -89,6 +89,10 @@ class CloudCalendarAndroidTest {
                 onView(withContentDescription("Select $day")).check(matches(withText(containsString("•"))))
                 screenshot("calendar")
 
+                onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
+                onView(withText(allOf(containsString(dayLabel), containsString("Family"), containsString("Shared fixture"))))
+                    .check(matches(isDisplayed()))
+                onView(withText(context.scheduleText("月视图", "Month view"))).perform(click())
                 onView(withText(allOf(containsString("Family"), containsString("Shared fixture")))).perform(click())
                 onView(withText("iCloud · Family · 账户只读")).check(matches(isDisplayed()))
                 onView(withText("Remote description")).check(matches(isDisplayed()))

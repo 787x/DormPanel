@@ -21,6 +21,7 @@ import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.schedule.PreferencesScheduleModeStore
 import com.dormpanel.app.schedule.ScheduleMode
+import com.dormpanel.app.schedule.scheduleText
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -147,10 +148,14 @@ class WebcalUiAndroidTest {
                         clickText("关闭")
                         awaitVisible(title)
                         onView(withContentDescription("Select $date")).check(matches(withText("${date.dayOfMonth} •")))
-                        onView(withText(containsString(title))).perform(click())
+                        val requestCount = server.requestCount
+                        clickText(context.scheduleText("周视图", "Week view"))
+                        onView(withText(startsWith("$title\n"))).perform(click())
                         awaitVisible("网络订阅 · 扫码测试订阅 · 只读")
                         awaitVisible("测试地点")
                         clickText("关闭")
+                        clickText(context.scheduleText("月视图", "Month view"))
+                        assertEquals(requestCount, server.requestCount)
                         onView(withId(R.id.page_container)).perform(swipeRight())
                         awaitVisible(title)
 

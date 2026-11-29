@@ -21,7 +21,11 @@ import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.schedule.PreferencesScheduleModeStore
 import com.dormpanel.app.schedule.ScheduleMode
+import com.dormpanel.app.schedule.scheduleDate
+import com.dormpanel.app.schedule.scheduleText
+import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -133,6 +137,10 @@ class CalendarFileProjectionAndroidTest {
                 assertVisible(title)
                 assertVisible("本机日程验收")
                 onView(withContentDescription("Select $today")).check(matches(withText("${today.dayOfMonth} •")))
+                onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
+                onView(allOf(withText(startsWith("$title\n")),
+                    withContentDescription(startsWith("${scheduleDate(today)} · ")))).check(matches(isDisplayed()))
+                onView(withText(context.scheduleText("月视图", "Month view"))).perform(click())
                 onView(withText(containsString(title))).perform(click())
                 assertVisible("ICS · 独立测试来源 · 只读")
                 onView(withText("关闭")).perform(click())

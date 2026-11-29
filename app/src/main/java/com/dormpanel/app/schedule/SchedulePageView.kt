@@ -19,7 +19,6 @@ import com.dormpanel.app.calendar.importedDetails
 import com.dormpanel.app.icloud.CloudCalendarDialogs
 import com.dormpanel.app.icloud.CloudCalendarService
 import com.dormpanel.app.icloud.CloudRange
-import com.dormpanel.app.icloud.stripe
 import com.dormpanel.app.ui.PageInteraction
 import java.time.*
 import java.time.format.DateTimeFormatter
@@ -38,16 +37,24 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     private val editors = ScheduleEditors(context, source, appearance)
     private val cloudDialogs = CloudCalendarDialogs(context, appearance)
     private val f1Dialogs = F1CalendarDialogs(context, appearance)
+    private val calendarPreferences = context.getSharedPreferences("x08e_calendar_display", Context.MODE_PRIVATE)
+    private var calendarMode = if (calendarPreferences.getBoolean("week", false)) CalendarViewMode.WEEK else CalendarViewMode.MONTH
+    private var overlayCourses = calendarPreferences.getBoolean("courses", false)
+    private var weekView: CalendarWeekView? = null
+    private var calendarOffset: Int? = null
+    private var overlapDialog: androidx.appcompat.app.AlertDialog? = null
+    private var calendarObserving = false
     private var agendaScroll: ScrollView? = null
     private var agendaDate: LocalDate? = null
     private var agendaPage = 0
-    private val renderCloud = Runnable { if (visible && windowVisibility == VISIBLE && session.mode == ScheduleMode.CALENDAR) render() }
-    private val cloudListener: () -> Unit = { removeCallbacks(renderCloud); postOnAnimation(renderCloud) }
     private val display = ScheduleDisplay(this, source, ::render) {
-        val local = ScheduleProjection.nextBoundary(source.state, source.clock)
-        val expiry = if (session.mode == ScheduleMode.CALENDAR) importedCalendars?.subscriptionExpiry() else null
-        expiry?.let { minOf(it, local) } ?: local
+        if (session.mode == ScheduleMode.CALENDAR) {
+            val midnight = source.clock.today().plusDays(1).atStartOfDay(source.clock.zone()).toInstant()
+            importedCalendars?.subscriptionExpiry()?.let { minOf(it, midnight) } ?: midnight
+        } else ScheduleProjection.nextBoundary(source.state, source.clock)
     }
+    private val renderCloud = Runnable { if (calendarObserving) display.refresh() }
+    private val cloudListener: () -> Unit = { removeCallbacks(renderCloud); postOnAnimation(renderCloud) }
     private var visible = false
     private val accents = mutableListOf<() -> Unit>()
     private val preferences = X08eSchedulePreferences(context)
@@ -99,20 +106,13 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         super.onAttachedToWindow()
         latestSync = sharedSchedule?.latestSyncId ?: 0L
         sharedSchedule?.addSyncListener(syncListener)
-        cloudCalendar?.addListener(cloudListener)
-        f1Calendar?.addListener(cloudListener)
-        importedCalendars?.addListener(cloudListener)
         sharedSchedule?.refreshPresentation()
         display.visibility(isShown)
     }
     override fun onDetachedFromWindow() {
         sharedSchedule?.removeSyncListener(syncListener)
-        cloudCalendar?.removeListener(cloudListener)
-        f1Calendar?.removeListener(cloudListener)
-        importedCalendars?.removeListener(cloudListener)
+        observeCalendar(false)
         f1Dialogs.close()
-        cloudCalendar?.watch(this, null)
-        removeCallbacks(renderCloud)
         cloudDialogs.close()
         resetSyncFeedback()
         displayCache.clear(); swipeContent?.cancelMotion(); display.visibility(false); settingsDialog?.dismiss(); editors.close()
@@ -121,13 +121,35 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
         visible = isVisible
-        if (!isVisible) { displayCache.clear(); cloudCalendar?.watch(this, null) }
+        if (!isVisible) {
+            displayCache.clear()
+            observeCalendar(false)
+        }
         display.visibility(isVisible)
     }
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        if (visibility != VISIBLE) { displayCache.clear(); cloudCalendar?.watch(this, null) }
+        if (visibility != VISIBLE) {
+            displayCache.clear()
+            observeCalendar(false)
+        }
         display.visibility(visible && visibility == VISIBLE)
+    }
+    private fun observeCalendar(active: Boolean) {
+        if (active == calendarObserving) return
+        calendarObserving = active
+        if (active) {
+            cloudCalendar?.addListener(cloudListener)
+            f1Calendar?.addListener(cloudListener)
+            importedCalendars?.addListener(cloudListener)
+        } else {
+            cloudCalendar?.removeListener(cloudListener)
+            f1Calendar?.removeListener(cloudListener)
+            importedCalendars?.removeListener(cloudListener)
+            cloudCalendar?.watch(this, null)
+            removeCallbacks(renderCloud)
+            overlapDialog?.dismiss()
+        }
     }
     private fun button(text: String, action: () -> Unit) = context.scheduleButton(text, action)
     private fun resetSyncFeedback() {
@@ -175,13 +197,16 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         currentBody?.active = false; currentBody = null
         swipeContent?.cancelMotion(); swipeContent = null
         grid?.setClockActive(false); grid = null
+        weekView?.takeIf { it.isLaidOut }?.let { calendarOffset = it.scrollOffset }
+        weekView = null
         removeAllViews(); accents.clear()
         val header = LinearLayout(context)
         header.addView(context.scheduleLabel(tr("日历与课表", "Schedule"), 26f), LayoutParams(0, context.dp(56), 1f))
         ScheduleMode.entries.forEach { mode ->
             val button = button(if (mode == ScheduleMode.CALENDAR) tr("日历", "Calendar") else tr("课表", "Timetable")) {
                 if (mode == ScheduleMode.CALENDAR) resetSyncFeedback()
-                session.mode = mode; render()
+                session.mode = mode
+                display.refresh()
             }
             header.addView(button)
             accents += { if (session.mode == mode) button.setTextColor(PanelPalette.forMode(appearance.state.themeMode).accent) }
@@ -191,7 +216,12 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                 if (preferences.write(next)) { style = next; render(); true } else false
             }
         })
-        header.addView(button(tr("今天", "Today")) { session.today(source.clock); render() })
+        header.addView(button(tr("今天", "Today")) {
+            session.today(source.clock)
+            weekView = null
+            calendarOffset = null
+            render()
+        })
         header.addView(button(tr("返回首页", "Home"), returnHome).apply {
             minWidth = context.dp(112); minimumWidth = context.dp(112)
             minHeight = context.dp(56); minimumHeight = context.dp(56)
@@ -206,96 +236,102 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             isEnabled = !source.applyingSnapshot
         })
         if (session.mode == ScheduleMode.CALENDAR) calendar() else {
-            cloudCalendar?.watch(this, null)
+            observeCalendar(false)
             agendaScroll = null
             timetable(promoted)
         }
         paintAppearance(appearance.state, includeContent = false)
     }
     private fun calendar() {
-        val days = ScheduleProjection.monthCells(session.month, source.clock.locale())
-        val cloudRange = CloudRange.between(days.first(), days.last(), source.clock.zone()).let {
-            it.copy(months = it.months + CloudRange.between(session.selectedDate, session.selectedDate, source.clock.zone()).months)
+        val zone = source.clock.zone()
+        val locale = source.clock.locale()
+        val date = session.selectedDate
+        val days = calendarDays(calendarMode, date, locale)
+        // Keep the same iCloud demand when toggling views around the same date.
+        val monthDays = if (calendarMode == CalendarViewMode.MONTH) days else calendarDays(CalendarViewMode.MONTH, date, locale)
+        val cloudRange = CloudRange.between(monthDays.first(), monthDays.last(), zone)
+        val observing = visible && windowVisibility == VISIBLE && isAttachedToWindow
+        observeCalendar(observing)
+        if (observing) cloudCalendar?.watch(this, cloudRange)
+        val imported = if (observing) importedCalendars?.window(days.first(), days.last(), zone, reuseCovering = true) else null
+        val cloudByMonth = CloudRange.between(days.first(), days.last(), zone).months.associate { month ->
+            month.month to cloudCalendar?.events(CloudRange(setOf(month))).orEmpty().map { CalendarAgendaItem.Cloud(it, zone) }
         }
-        if (visible && windowVisibility == VISIBLE && isAttachedToWindow) cloudCalendar?.watch(this, cloudRange)
-        val queryFiles = visible && windowVisibility == VISIBLE && isAttachedToWindow
-        val imported = if (queryFiles) importedCalendars?.window(days.first(), days.last(), source.clock.zone()) else null
-        val selectedImported = if (session.selectedDate in days || !queryFiles) imported
-            else importedCalendars?.window(session.selectedDate, session.selectedDate, source.clock.zone())
-        val monthImports = withoutLocalExportCopies(source.state.events, imported?.events.orEmpty())
-        val marked = markedCalendarDays(source, cloudCalendar, days, f1Calendar?.events.orEmpty(), monthImports)
-        val resetAgenda = agendaDate != session.selectedDate
+        val projection = projectCalendarPage(days, zone, source.state, cloudByMonth,
+            f1Calendar?.events.orEmpty().map { CalendarAgendaItem.Formula1(it, zone) }, imported?.events.orEmpty(), overlayCourses)
+        val resetAgenda = agendaDate != date
         val offset = if (resetAgenda) 0 else agendaScroll?.scrollY ?: 0
         if (resetAgenda) agendaPage = 0
-        agendaDate = session.selectedDate
+        agendaDate = date
         val body = LinearLayout(context)
-        val month = context.scheduleColumn()
+        val calendar = context.scheduleColumn()
         val navigation = LinearLayout(context)
-        navigation.addView(button("‹") { session.moveMonth(-1); render() }.apply { contentDescription = tr("上个月", "Previous month") })
-        navigation.addView(context.scheduleLabel(session.month.format(DateTimeFormatter.ofPattern("LLLL yyyy", source.clock.locale())), 24f), LayoutParams(0, context.dp(56), 1f))
-        navigation.addView(button("›") { session.moveMonth(1); render() }.apply { contentDescription = tr("下个月", "Next month") })
-        month.addView(navigation)
-        val weekdays = LinearLayout(context)
-        ScheduleProjection.weekDays(source.clock.locale()).forEach { weekdays.addView(context.scheduleLabel(it.getDisplayName(TextStyle.SHORT, source.clock.locale()), 16f), LayoutParams(0, context.dp(40), 1f)) }
-        month.addView(weekdays)
-        val zone = source.clock.zone()
-        days.chunked(7).forEach { week ->
-            val row = LinearLayout(context)
-            week.forEach { date ->
-                val day = button(date.dayOfMonth.toString() + if (date in marked) " •" else "") { session.select(date); render() }.apply {
-                    minWidth = 0; minimumWidth = 0; setPadding(0, 0, 0, 0)
-                    contentDescription = "Select $date"
-                    if (date in marked) {
-                        val from = date.atStartOfDay(zone).toInstant()
-                        val until = date.plusDays(1).atStartOfDay(zone).toInstant()
-                        val imports = monthImports.asSequence().filter { it.overlaps(from, until) }
-                            .distinctBy { it.calendar.id }.take(3).toList()
-                        if (imports.isNotEmpty()) {
-                            val number = date.dayOfMonth.toString()
-                            text = SpannableString(number + " " + "•".repeat(imports.size)).apply {
-                                imports.forEachIndexed { index, item ->
-                                    val start = number.length + 1 + index
-                                    setSpan(ForegroundColorSpan(item.color), start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                }
-                            }
-                        }
-                        val names = imports.joinToString { it.source }
-                        val state = tr("有日程", "Has events") + if (names.isBlank()) "" else " · $names"
-                        androidx.core.view.ViewCompat.setStateDescription(this, state)
-                    }
+        val weekly = calendarMode == CalendarViewMode.WEEK
+        navigation.addView(button("‹") { moveCalendar(-1) }.apply {
+            contentDescription = if (weekly) tr("上一周", "Previous week") else tr("上个月", "Previous month")
+        })
+        val rangeLabel = if (weekly) "${scheduleDate(days.first())} – ${scheduleDate(days.last())}"
+            else YearMonth.from(date).format(DateTimeFormatter.ofPattern("LLLL yyyy", locale))
+        navigation.addView(context.scheduleLabel(rangeLabel, if (weekly) 18f else 22f),
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        navigation.addView(button("›") { moveCalendar(1) }.apply {
+            contentDescription = if (weekly) tr("下一周", "Next week") else tr("下个月", "Next month")
+        })
+        calendar.addView(navigation)
+        val controls = LinearLayout(context)
+        CalendarViewMode.entries.forEach { mode ->
+            val label = if (mode == CalendarViewMode.MONTH) tr("月视图", "Month view") else tr("周视图", "Week view")
+            val toggle = button(label) {
+                if (calendarMode != mode) {
+                    calendarMode = mode
+                    calendarPreferences.edit().putBoolean("week", mode == CalendarViewMode.WEEK).apply()
+                    render()
                 }
-                row.addView(day, LayoutParams(0, 0, 1f).apply { height = context.dp(48) })
-                accents += {
-                    val palette = PanelPalette.forMode(appearance.state.themeMode)
-                    day.alpha = if (YearMonth.from(date) == session.month) 1f else .5f
-                    day.backgroundTintList = null
-                    day.background = GradientDrawable().apply {
-                        cornerRadius = context.dp(8).toFloat()
-                        setColor(if (date == session.selectedDate) android.graphics.Color.argb(45, android.graphics.Color.red(palette.accent), android.graphics.Color.green(palette.accent), android.graphics.Color.blue(palette.accent)) else android.graphics.Color.TRANSPARENT)
-                        if (date == source.clock.today()) setStroke(context.dp(1), palette.accent)
-                    }
-                }
+            }.apply { isSelected = mode == calendarMode }
+            controls.addView(toggle)
+            accents += {
+                if (toggle.isSelected) toggle.setTextColor(PanelPalette.forMode(appearance.state.themeMode).accent)
             }
-            month.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         }
-        body.addView(month, LayoutParams(0, LayoutParams.MATCH_PARENT, 1.05f))
+        controls.addView(CheckBox(context).apply {
+            text = tr("叠加课表", "Show classes")
+            textSize = 16f
+            minHeight = context.dp(48)
+            isChecked = overlayCourses
+            setOnCheckedChangeListener { _, checked ->
+                overlayCourses = checked
+                calendarPreferences.edit().putBoolean("courses", checked).apply()
+                agendaPage = 0
+                agendaScroll = null
+                render()
+            }
+        })
+        calendar.addView(controls)
+        if (weekly) {
+            val week = CalendarWeekView(context, projection, date, source.clock.today(), locale, zone, calendarOffset,
+                { session.select(it); render() },
+                { day, entry -> openCalendarEntry(day, entry, selectDate = true) }, ::chooseCalendarEntry)
+            calendar.addView(week, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+            weekView = week
+        } else calendar.addView(calendarMonth(projection, locale), LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        body.addView(calendar, LayoutParams(0, LayoutParams.MATCH_PARENT, if (weekly) 2.2f else 1.05f))
         val agenda = context.scheduleColumn().apply { setPadding(context.dp(20), 0, 0, 0) }
         agenda.addView(context.scheduleLabel(scheduleDate(session.selectedDate), 24f))
         val actions = LinearLayout(context)
-        actions.addView(button(tr("+ 添加日程", "+ Add event")) {
+        actions.addView(calendarAction(tr("+ 添加日程", "+ Add event")) {
             if (cloudCalendar == null) editors.event(session.selectedDate)
             else cloudDialogs.create(cloudCalendar, session.selectedDate, source.clock.zone(), source.editable) {
                 editors.event(session.selectedDate)
             }
-        }.apply { isEnabled = source.editable || cloudCalendar?.createCalendars?.isNotEmpty() == true })
-        if (cloudCalendar != null) actions.addView(button("iCloud 日历") { cloudDialogs.settings(cloudCalendar, cloudRange) })
-        if (f1Calendar != null) actions.addView(button("F1 赛程") { f1Dialogs.settings(f1Calendar, source.clock.zone()) })
+        }.apply { isEnabled = source.editable || cloudCalendar?.createCalendars?.isNotEmpty() == true }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        if (cloudCalendar != null) actions.addView(calendarAction("iCloud 日历") { cloudDialogs.settings(cloudCalendar, cloudRange) }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        if (f1Calendar != null) actions.addView(calendarAction("F1 赛程") { f1Dialogs.settings(f1Calendar, zone) }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         agenda.addView(actions)
         calendarFiles?.let { files ->
             val fileActions = LinearLayout(context)
-            fileActions.addView(button("导入 ICS") { files.choose() }, LayoutParams(0, context.dp(48), 1f))
-            fileActions.addView(button("导出 ICS") { files.export(session.selectedDate) }, LayoutParams(0, context.dp(48), 1f))
-            fileActions.addView(button("ICS 来源") { files.sources(session.selectedDate) }, LayoutParams(0, context.dp(48), 1f))
+            fileActions.addView(calendarAction("导入 ICS") { files.choose() }, LayoutParams(0, context.dp(48), 1f))
+            fileActions.addView(calendarAction("导出 ICS") { files.export(session.selectedDate) }, LayoutParams(0, context.dp(48), 1f))
+            fileActions.addView(calendarAction("ICS 来源") { files.sources(session.selectedDate) }, LayoutParams(0, context.dp(48), 1f))
             agenda.addView(fileActions)
         }
         if (cloudCalendar != null) agenda.addView(context.scheduleLabel(cloudCalendar.connectionLabel(cloudRange), 15f).apply {
@@ -306,12 +342,12 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                 .apply { maxLines = 2 })
         }
         val events = context.scheduleColumn()
-        val selected = calendarAgenda(source, cloudCalendar, session.selectedDate, f1Calendar?.events.orEmpty(), selectedImported?.events.orEmpty())
-        val unavailable = (imported?.unavailable.orEmpty() + selectedImported?.unavailable.orEmpty()).distinct()
+        val selected = projection.first { it.date == date }.entries
+        val unavailable = imported?.unavailable.orEmpty()
         val importStatus = importedCalendars?.loadError ?: when {
             unavailable.isNotEmpty() -> "部分 ICS 无法显示：${unavailable.joinToString()}"
             importedCalendars?.loading == true ||
-                (imported == null || selectedImported == null) && importedCalendars?.sources?.any { it.visible } == true -> "正在读取 ICS 日程…"
+                imported == null && importedCalendars?.sources?.any { it.visible } == true -> "正在读取 ICS 日程…"
             else -> null
         }
         if (importStatus != null) events.addView(context.scheduleLabel(importStatus, 16f))
@@ -321,26 +357,12 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         val firstItem = agendaPage * pageSize
         if (selected.isEmpty()) events.addView(context.scheduleLabel(tr("当天没有日程", "No events on this day"), 18f))
         if (agendaPage > 0) events.addView(button(tr("上一页日程", "Previous events")) { agendaPage--; agendaScroll = null; render() })
-        selected.drop(firstItem).take(pageSize).forEach { event ->
-            val range = event.label(context, session.selectedDate, source.clock.zone())
-            val note = event.note.takeUnless(String::isBlank)?.let { "\n$it" }.orEmpty()
-            events.addView(button("$range · ${event.source}\n${event.title}$note") {
-                when (event) {
-                    is CalendarAgendaItem.Imported -> importedDetails(context, appearance, event, session.selectedDate, source.clock.zone())
-                    is CalendarAgendaItem.Local -> editors.event(session.selectedDate, event.event)
-                    is CalendarAgendaItem.Cloud -> cloudCalendar?.let { cloudDialogs.details(it, event.event, range, source.clock.zone()) }
-                    is CalendarAgendaItem.Formula1 -> f1Calendar?.let { service ->
-                        service.events.firstOrNull { it.id == event.event.id }?.let {
-                            f1Dialogs.details(it, source.clock.zone(), service.stale(it.gp.season))
-                        }
-                    }
-                }
-            }.apply {
-                gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL; maxLines = 4; textSize = 18f
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                val color = event.color ?: PanelPalette.forMode(appearance.state.themeMode).accent
-                foreground = stripe(color, context.dp(3))
-            }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        selected.drop(firstItem).take(pageSize).forEach { entry ->
+            val note = (entry as? CalendarPageEntry.Event)?.item?.note.orEmpty()
+            val label = "${entry.timeLabel(context, date, zone)} · ${entry.sourceLabel(context)}\n${entry.title}" +
+                if (note.isBlank()) "" else "\n$note"
+            events.addView(CalendarEntryButton(context, entry, label, false) { openCalendarEntry(date, entry) },
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
         if (selected.size > firstItem + pageSize) events.addView(button(tr("下一页日程", "More events")) {
             agendaPage++; agendaScroll = null; render()
@@ -351,6 +373,121 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         body.addView(agenda, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(body, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
     }
+    private fun moveCalendar(amount: Long) {
+        session.select(moveCalendarDate(session.selectedDate, calendarMode, amount))
+        render()
+    }
+
+    private fun calendarAction(label: String, click: () -> Unit) = button(label, click).apply {
+        minWidth = 0
+        minimumWidth = 0
+        setPadding(context.dp(3), paddingTop, context.dp(3), paddingBottom)
+    }
+
+    private fun calendarMonth(days: List<CalendarPageDay>, locale: java.util.Locale) = context.scheduleColumn().apply {
+        val weekdays = LinearLayout(context)
+        ScheduleProjection.weekDays(locale).forEach {
+            weekdays.addView(context.scheduleLabel(it.getDisplayName(TextStyle.SHORT, locale), 16f),
+                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        }
+        addView(weekdays)
+        days.chunked(7).forEach { week ->
+            val row = LinearLayout(context)
+            week.forEach { (date, entries) ->
+                val events = entries.filterIsInstance<CalendarPageEntry.Event>().map { it.item }
+                val courses = entries.filterIsInstance<CalendarPageEntry.Course>()
+                val day = button(date.dayOfMonth.toString()) { session.select(date); render() }.apply {
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(0, 0, 0, 0)
+                    contentDescription = "Select $date"
+                    val status = listOfNotNull(
+                        if (events.isNotEmpty()) tr("${events.size} 项日程", "${events.size} events") else null,
+                        if (courses.isNotEmpty()) tr("${courses.size} 门课程", "${courses.size} classes") else null,
+                    )
+                    androidx.core.view.ViewCompat.setStateDescription(this, status.joinToString(" · "))
+                }
+                row.addView(day, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                val colors = events.filterIsInstance<CalendarAgendaItem.Imported>()
+                    .distinctBy { it.identity.sourceId }.take(3).map { it.color }
+                    .ifEmpty { listOfNotNull(events.firstOrNull()?.color) }
+                accents += {
+                    val palette = PanelPalette.forMode(appearance.state.themeMode)
+                    val number = date.dayOfMonth.toString()
+                    val dots = colors.take(if (courses.isEmpty()) 3 else 2)
+                        .ifEmpty { if (events.isEmpty()) emptyList() else listOf(palette.accent) }
+                    val courseMark = if (courses.isEmpty()) "" else tr(" 课", " C")
+                    day.text = SpannableString(number + (if (dots.isEmpty()) "" else " " + "•".repeat(dots.size)) + courseMark).apply {
+                        dots.forEachIndexed { index, color ->
+                            val start = number.length + 1 + index
+                            setSpan(ForegroundColorSpan(color), start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
+                        if (courseMark.isNotEmpty()) setSpan(ForegroundColorSpan(palette.accent), length - 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                    day.isSelected = date == session.selectedDate
+                    day.alpha = if (YearMonth.from(date) == YearMonth.from(session.selectedDate)) 1f else .5f
+                    day.backgroundTintList = null
+                    day.background = GradientDrawable().apply {
+                        cornerRadius = context.dp(8).toFloat()
+                        setColor(if (day.isSelected) (palette.accent and 0xffffff) or 0x33000000 else android.graphics.Color.TRANSPARENT)
+                        if (date == source.clock.today()) setStroke(context.dp(1), palette.accent)
+                    }
+                }
+            }
+            addView(row, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+    }
+
+    private fun openCalendarEntry(date: LocalDate, entry: CalendarPageEntry, selectDate: Boolean = false) {
+        if (selectDate && session.selectedDate != date) {
+            session.select(date)
+            render()
+        }
+        val zone = source.clock.zone()
+        when (entry) {
+            is CalendarPageEntry.Course -> editors.classDetail(entry.item)
+            is CalendarPageEntry.Event -> when (val event = entry.item) {
+                is CalendarAgendaItem.Imported -> importedDetails(context, appearance, event, date, zone)
+                is CalendarAgendaItem.Local -> editors.event(date, event.event)
+                is CalendarAgendaItem.Cloud -> cloudCalendar?.let { cloudDialogs.details(it, event.event, event.label(context, date, zone), zone) }
+                is CalendarAgendaItem.Formula1 -> f1Calendar?.let { service ->
+                    service.events.firstOrNull { it.id == event.event.id }?.let {
+                        f1Dialogs.details(it, zone, service.stale(it.gp.season))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun chooseCalendarEntry(date: LocalDate, entries: List<CalendarPageEntry>) {
+        if (date != session.selectedDate) {
+            session.select(date)
+            render()
+        }
+        val zone = source.clock.zone()
+        val labels = entries.map { "${it.timeLabel(context, date, zone)} · ${it.sourceLabel(context)}\n${it.title}" }
+        val adapter = object : ArrayAdapter<String>(context, android.R.layout.simple_list_item_1, labels) {
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
+                (super.getView(position, convertView, parent) as TextView).apply {
+                    minHeight = context.dp(56)
+                    setTextColor(PanelPalette.forMode(appearance.state.themeMode).text)
+                }
+        }
+        overlapDialog?.dismiss()
+        overlapDialog = androidx.appcompat.app.AlertDialog.Builder(context)
+            .setTitle(scheduleDate(date))
+            .setAdapter(adapter) { _, i -> openCalendarEntry(date, entries[i], selectDate = true) }
+            .setNegativeButton(tr("关闭", "Close"), null)
+            .show().also { dialog ->
+                dialog.setOnDismissListener { if (overlapDialog == dialog) overlapDialog = null }
+                dialog.matchActivityBrightness()
+                dialog.window?.decorView?.let {
+                    it.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)
+                    applyAppearanceTree(it, appearance.state)
+                }
+            }
+    }
+
     private fun timetable(promoted: TimetableBody?) {
         warmDisplayData()
         val actions = LinearLayout(context)
