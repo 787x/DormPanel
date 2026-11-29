@@ -39,6 +39,7 @@ internal class SettingsPortal(
     private val cloudCalendar: com.dormpanel.app.icloud.CloudCalendarService? = null,
     private val importedCalendars: com.dormpanel.app.calendar.ImportedCalendars? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
+    private val localCalendar: com.dormpanel.app.schedule.ScheduleSource? = null,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val phone = PhoneEntryUi(context, localAddress)
@@ -69,7 +70,7 @@ internal class SettingsPortal(
         phone.start({ nonce, remaining ->
             template.replace("{{NONCE}}", nonce).replace("{{REMAINING}}", remaining.toString())
                 .replace("{{MODEL}}", session.model.toString().replace("<", "\\u003c"))
-        }, session::post, onClosed = session::close) { values ->
+        }, session::post, onClosed = session::close, files = session.files) { values ->
             if (values["_action"] == "cancel") toast("已关闭扫码会话，已确认的保存仍然有效")
             else session.plan?.let { review(it, onSaved) }
         }
@@ -106,6 +107,8 @@ internal class SettingsPortal(
     private val credentialFields = setOf("qw_host", "qw_auth", "qw_kid", "qw_iss", "qw_sub", "qw_key", "qw_api")
 
     private inner class Session(private val calendarDate: LocalDate?) {
+        val files = importedCalendars?.let { CalendarFilePortal(context, it, localCalendar,
+            calendarDate ?: LocalDate.now(), main) }
         private val sources = CalendarSourcesPortal(context, cloudCalendar, importedCalendars, ::active)
         private val calendar = CalendarPortal(context, f1Calendar, calendarDate ?: LocalDate.now(), sources)
         private val operations = ReviewedPortalOperations(context, ::active)
@@ -117,6 +120,7 @@ internal class SettingsPortal(
 
         fun close() {
             operations.close()
+            files?.close()
             stepDialog?.dismiss()
             stepDialog = null
             stopTest?.invoke()
@@ -324,15 +328,25 @@ internal class SettingsPortal(
                     val fingerprint = values.toSortedMap().entries.joinToString("\u0000") {
                         "${it.key}\u0000${it.value}"
                     }.toByteArray(Charsets.UTF_8).sha256()
-                    operations.submit(checkNotNull(id), fingerprint, values["_revision"]) {
+                    fun checkWeather() =
                         expect(step.state !in setOf("pending", "testing"), "", "请先完成 X08E 上正在处理的天气请求")
+                    if (values["kind"]?.startsWith("ics_") == true) {
+                        operations.submitChecked(checkNotNull(id), fingerprint, values["_revision"]) {
+                            checkWeather()
+                            (files ?: throw SettingsEntryError("", "设备暂不支持 ICS 文件")).prepare(values, id)
+                        }
+                    } else operations.submit(checkNotNull(id), fingerprint, values["_revision"]) {
+                        checkWeather()
                         calendar.prepare(values)
                     }
                 }
                 val state = stateJson()
                 if (id != null) state.put("calendarReceipt", operations.receipt(id))
                 state.put("webcalPreview", sources.previewState ?: JSONObject.NULL)
-                if (action == "calendar_state") state.put("calendar", calendar.read())
+                if (action == "calendar_state") {
+                    files?.reloadIfFailed()
+                    state.put("calendar", calendar.read().put("ics", files?.state() ?: JSONObject.NULL))
+                }
                 SettingsEntryReply(200, state.toString())
             }
             main.post(task)

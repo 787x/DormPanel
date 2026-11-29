@@ -30,14 +30,36 @@ internal class ReviewedPortalOperations(
         JSONObject().put("revision", revision).put("state", state).put("message", message).put("id", id)
 
     fun submit(id: String, fingerprint: String, revision: String?, prepare: () -> Operation) {
-        val ticket = slot.accept(id, fingerprint, revision) {
+        val ticket = accept(id, fingerprint, revision, false, prepare) ?: return
+        review(ticket.revision, ticket.payload)
+    }
+
+    fun submitChecked(id: String, fingerprint: String, revision: String?,
+        prepare: () -> (((Result<Operation>) -> Unit) -> Unit),
+    ) {
+        val ticket = accept(id, fingerprint, revision, true, prepare) ?: return
+        fun checked(result: Result<Operation>) {
+            if (!active()) return
+            result.onSuccess {
+                if (slot.readyForReview(ticket.revision)) review(ticket.revision, it)
+            }.onFailure {
+                slot.finish(ticket.revision, "checking", "failed",
+                    (it as? SettingsEntryError)?.message ?: "设备无法检查日历，请读取设备状态后重试")
+            }
+        }
+        try { ticket.payload(::checked) } catch (error: Exception) { checked(Result.failure(error)) }
+    }
+
+    private fun <T> accept(id: String, fingerprint: String, revision: String?, checking: Boolean, prepare: () -> T) =
+        slot.accept(id, fingerprint, revision, checking) {
             prepare().also {
                 if (!active()) throw SettingsEntryError("", "扫码会话已结束")
             }
-        } ?: return
-        val operation = ticket.payload
+        }
+
+    private fun review(revision: Int, operation: Operation) {
         fun finish(expected: String, state: String, message: String) {
-            if (!active() || !slot.finish(ticket.revision, expected, state, message)) return
+            if (!active() || !slot.finish(revision, expected, state, message)) return
             stop?.invoke()
             stop = null
         }
@@ -46,12 +68,12 @@ internal class ReviewedPortalOperations(
                 .setNegativeButton("取消") { _, _ -> finish("pending", "cancelled", "已在 X08E 取消") }
                 .setOnCancelListener { finish("pending", "cancelled", "已在 X08E 取消") }
                 .setPositiveButton("确认") { _, _ ->
-                    if (active() && slot.run(ticket.revision)) {
+                    if (active() && slot.run(revision)) {
                         try {
                             val cleanup = operation.execute { success, message ->
                                 finish("running", when (success) { true -> "success"; false -> "failed"; null -> "cancelled" }, message)
                             }
-                            if (slot.current.revision == ticket.revision && slot.current.busy) stop = cleanup
+                            if (slot.current.revision == revision && slot.current.busy) stop = cleanup
                             else cleanup?.invoke()
                         } catch (error: SettingsEntryError) {
                             finish("running", "failed", error.message.orEmpty())
@@ -82,7 +104,7 @@ internal class ReviewedPortalOperations(
 
 internal class PortalOperationSlot {
     data class Status(val revision: Int, val state: String, val message: String, val id: String = "") {
-        val busy get() = state == "pending" || state == "running"
+        val busy get() = state in setOf("checking", "pending", "running")
     }
     data class Ticket<T>(val revision: Int, val payload: T)
     private data class Receipt(val fingerprint: String, val status: Status)
@@ -107,7 +129,7 @@ internal class PortalOperationSlot {
         }
     }
 
-    fun <T> accept(id: String, fingerprint: String, revision: String?, prepare: () -> T): Ticket<T>? {
+    fun <T> accept(id: String, fingerprint: String, revision: String?, checking: Boolean = false, prepare: () -> T): Ticket<T>? {
         if (current.state == "closed") throw SettingsEntryError("", "扫码会话已结束")
         receipts[id]?.let {
             if (it.fingerprint != fingerprint) throw SettingsEntryError("", "操作标识已用于其他请求")
@@ -118,13 +140,15 @@ internal class PortalOperationSlot {
         if (current.revision.toString() != revision) throw SettingsEntryError("", "操作状态已变化，请读取设备状态")
         requireCapacity()
         val payload = prepare()
-        val next = Status(current.revision + 1, "pending", "请在 X08E 上核对并确认", id)
+        val next = if (checking) Status(current.revision + 1, "checking", "X08E 正在检查 ICS 文件", id)
+            else Status(current.revision + 1, "pending", "请在 X08E 上核对并确认", id)
         receipts[id] = Receipt(fingerprint, next)
         current = next
         return Ticket(next.revision, payload)
     }
 
     fun run(ticket: Int) = transition(ticket, "pending", "running", "X08E 正在处理")
+    fun readyForReview(ticket: Int) = transition(ticket, "checking", "pending", "请在 X08E 上核对并确认")
     fun finish(ticket: Int, expected: String, state: String, message: String) =
         transition(ticket, expected, state, message)
 
@@ -137,6 +161,7 @@ internal class PortalOperationSlot {
     }
 
     fun close() {
+        if (current.state == "checking") transition(current.revision, "checking", "cancelled", "扫码会话已结束")
         if (current.state == "pending") transition(current.revision, "pending", "cancelled", "扫码会话已结束")
         current = Status(current.revision, "closed", "")
     }

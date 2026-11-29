@@ -22,6 +22,81 @@ class TemporarySettingsEntryServerTest {
     private fun closed(server: TemporarySettingsEntryServer) =
         runCatching { Socket("127.0.0.1", server.port).use {} }.isFailure
 
+    @Test fun fileRouteChecksCompletenessIntegritySizeAndOrigin() {
+        val id = "1".repeat(32)
+        val bytes = ByteArray(256 * 1024) { it.toByte() }
+        val crc = java.util.zip.CRC32().apply { update(bytes) }.value.toString(16).padStart(8, '0')
+        val stored = java.util.concurrent.atomic.AtomicReference<ByteArray>()
+        val approved = java.util.concurrent.atomic.AtomicBoolean(false)
+        val now = java.util.concurrent.atomic.AtomicLong(0)
+        val files = object : SettingsEntryFiles {
+            override fun upload(id: String, bytes: ByteArray): Boolean {
+                stored.set(bytes)
+                return true
+            }
+            override fun download(id: String) =
+                if (approved.get()) stored.get()?.let { SettingsEntryDownload(id, "fixture.ics", it) } else null
+        }
+        TemporarySettingsEntryServer.start("127.0.0.1", { _, _ -> "" },
+            { SettingsEntryReply(200, "form") }, {}, now = now::get, files = files).use { server ->
+            val upload = server.url + "ics-upload/$id"
+            val download = server.url + "ics-download/$id"
+            fun send(url: String, data: ByteArray) =
+                client.newCall(Request.Builder().url(url).header("Origin", "http://127.0.0.1:${server.port}")
+                    .header("X-DormPanel-CRC32", crc)
+                    .post(data.toRequestBody("application/octet-stream".toMediaType())).build()).execute()
+            fun uploadHeader(length: Int, origin: String? = null) =
+                ("POST /${server.token}/ics-upload/$id HTTP/1.1\r\n" +
+                    "Content-Length: $length\r\nContent-Type: application/octet-stream\r\n" +
+                    (origin?.let { "Origin: $it\r\n" } ?: "") + "X-DormPanel-CRC32: $crc\r\n\r\n").toByteArray()
+            fun rejectBeforeBody(length: Int, code: Int, origin: String? = null) {
+                Socket("127.0.0.1", server.port).use { socket ->
+                    socket.soTimeout = 3000
+                    socket.getOutputStream().write(uploadHeader(length, origin))
+                    assertTrue(socket.getInputStream().readBytes().decodeToString().startsWith("HTTP/1.1 $code"))
+                }
+            }
+            get(download).use { assertEquals(404, it.code) }
+            rejectBeforeBody(bytes.size, 403, "https://other.invalid")
+            rejectBeforeBody(bytes.size + 1, 413)
+            val reordered = bytes.copyOf().apply { this[0] = 1; this[1] = 0 }
+            send(upload, reordered).use { assertEquals(422, it.code) }
+            send(upload, bytes.copyOf(20_000)).use { assertEquals(422, it.code) }
+            Socket("127.0.0.1", server.port).use { socket ->
+                socket.soTimeout = 3000
+                socket.getOutputStream().write(uploadHeader(bytes.size))
+                socket.getOutputStream().write(bytes, 0, 20_000)
+                socket.shutdownOutput()
+                assertEquals(-1, socket.getInputStream().read())
+            }
+            assertNull(stored.get())
+            post(server.url, "key=" + "x".repeat(17 * 1024)).use { assertEquals(413, it.code) }
+            repeat(2) { send(upload, bytes).use { assertEquals(200, it.code) } }
+            assertArrayEquals(bytes, stored.get())
+            approved.set(true)
+            client.newCall(Request.Builder().url(download).header("Sec-Fetch-Site", "cross-site").build()).execute().use {
+                assertEquals(403, it.code)
+            }
+            client.newCall(Request.Builder().url(download).build()).execute().use {
+                assertEquals(200, it.code)
+                assertTrue(it.body!!.byteStream().read() >= 0) // Interrupt this download.
+            }
+            repeat(2) {
+                get(download).use {
+                    assertEquals("attachment; filename=\"fixture.ics\"", it.header("Content-Disposition"))
+                    assertEquals("no-store", it.header("Cache-Control"))
+                    assertArrayEquals(bytes, it.body!!.bytes())
+                }
+            }
+            now.set(server.expiresAt)
+            get(download).use { assertEquals(404, it.code) }
+            rejectBeforeBody(bytes.size, 404)
+            server.close()
+            assertTrue(runCatching { get(download).close() }.isFailure)
+            assertTrue(runCatching { send(upload, bytes).close() }.isFailure)
+        }
+    }
+
     @Test fun capabilityAndOriginChecksAndOneShotDelivery() {
         val latch = CountDownLatch(1)
         val count = AtomicInteger()

@@ -41,7 +41,8 @@ class PanelPageViewFactory(
 ) {
     private val portal = if (webDavSettings != null && webDavSync != null)
         com.dormpanel.app.lan.SettingsPortal(inflater.context, backend, webDavSettings, webDavSync,
-            cloudCalendar = cloudCalendar, importedCalendars = importedCalendars, f1Calendar = f1Calendar) else null
+            cloudCalendar = cloudCalendar, importedCalendars = importedCalendars, f1Calendar = f1Calendar,
+            localCalendar = schedule) else null
     private val openPortal: (() -> Unit)? = portal?.let { shared -> { shared.show() } }
     private val closePortal: () -> Unit = { portal?.close() }
 

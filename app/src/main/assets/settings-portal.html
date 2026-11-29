@@ -42,13 +42,16 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 .birthday-list article{border:1px solid var(--line);border-radius:.55rem;padding:.75rem}
 .birthday-note{white-space:pre-wrap}
 .source-detail{white-space:pre-wrap;overflow-wrap:anywhere}
+#ics_file_info,#ics_download,#ics_choices .choice{overflow-wrap:anywhere}
+#ics_transfer{width:100%;accent-color:var(--accent)}
+#ics_download_link{display:inline-flex;align-items:center;min-height:44px;max-width:100%}
 .swatch{width:1rem;height:1rem;flex:0 0 auto;border:1px solid var(--line);border-radius:50%}
 #calendar form{border-top:1px solid var(--line);margin-top:1rem}
 </style>
 </head>
 <body><main>
 <header><h1>DormPanel 配置门户</h1><span id="state" role="status">已连接 X08E</span></header>
-<p class="notice">仅在可信局域网使用。此网页通过 HTTP 明文传输填写的凭据。</p>
+<p class="notice">仅在可信局域网使用。此网页通过 HTTP 明文传输凭据和日历文件。</p>
 <noscript><p class="notice">请启用浏览器 JavaScript 后重新打开配置门户。</p></noscript>
 <nav aria-label="配置分区" id="nav">
 <button type="button" data-tab="ha" aria-pressed="true">智能家居</button>
@@ -152,6 +155,7 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 <button type="button" data-calendar="birthdays">生日管理</button>
 <button type="button" data-calendar="icloud">iCloud</button>
 <button type="button" data-calendar="webcal">网络订阅</button>
+<button type="button" data-calendar="ics">ICS 文件</button>
 </nav>
 <p id="calendar_progress" role="status">正在读取 X08E 日历设置…</p>
 <button type="button" id="calendar_read">读取设备状态</button>
@@ -293,6 +297,55 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 </form>
 </fieldset>
 </div>
+<div id="calendar_ics" hidden>
+<p id="ics_status" role="status"></p>
+<label id="ics_source_label">已导入的文件来源<select id="ics_source"></select></label>
+<div id="ics_current" hidden>
+<p id="ics_details" class="source-detail"></p>
+<fieldset id="ics_edit_fields" class="calendar-fields">
+<form id="ics_edit">
+<div class="grid">
+<label>名称<input id="ics_name" maxlength="120" required></label>
+<label>颜色<input id="ics_color" type="color"></label>
+<label class="choice"><input id="ics_visible" type="checkbox">显示在日历中</label>
+</div>
+<p id="ics_edit_draft" role="status"></p>
+<div class="actions"><button class="primary" id="ics_save">保存来源设置</button>
+<button type="button" id="ics_edit_reset">放弃更改</button>
+<button type="button" id="ics_delete">申请删除来源</button></div>
+</form>
+</fieldset>
+</div>
+<fieldset id="ics_upload_fields" class="calendar-fields">
+<form id="ics_upload">
+<h3>导入手机文件</h3>
+<label>导入方式<select id="ics_target"></select></label>
+<label>ICS 文件<input id="ics_file" type="file" accept=".ics,text/calendar" required></label>
+<small>单个文件最大 256 KiB。替换会更新所选来源的日程，并保留名称、颜色和显示状态。</small>
+<p id="ics_file_info" role="status"></p>
+<progress id="ics_transfer" aria-label="ICS 文件上传进度" hidden max="100" value="0"></progress>
+<p id="ics_upload_status" role="status"></p>
+<div class="actions"><button class="primary" id="ics_send">上传并在 X08E 预览</button>
+<button type="button" id="ics_upload_rebase" hidden>采用最新来源版本</button>
+<button type="button" id="ics_upload_reset">清空文件选择</button></div>
+</form>
+</fieldset>
+<fieldset id="ics_export_fields" class="calendar-fields">
+<form id="ics_export">
+<h3>导出到手机</h3>
+<div class="grid">
+<label>开始日期<input id="ics_first" type="date" required></label>
+<label>结束日期（含）<input id="ics_last" type="date" required></label>
+</div>
+<div id="ics_choices" class="calendar-options"></div>
+<p id="ics_export_status" role="status"></p>
+<div class="actions"><button class="primary" id="ics_export_preview">在 X08E 预览导出</button>
+<button type="button" id="ics_export_rebase" hidden>采用最新来源列表</button></div>
+</form>
+</fieldset>
+<p id="ics_download" class="notice" hidden><a id="ics_download_link" download></a><br>
+可在本次会话内重复下载。下一次确认导出后，下载链接将更新。</p>
+</div>
 </div>
 </section>
 <footer>
@@ -326,6 +379,8 @@ const groups = {
 let calendarState;
 let cloudAccountDraft, cloudSelectionDraft, cloudIntervalDraft, webcalLinkDraft;
 const webcalDrafts = new Map();
+const icsDrafts = new Map();
+let icsUpload, icsExport, icsUploadMessage = "", icsTransfer;
 let calendarOperation = model.calendarOperation;
 let calendarPage = "display";
 let calendarTab = model.initialTab;
@@ -557,6 +612,9 @@ function renderState() {
 function end(title,message) {
   ended = true;
   clearWebcalLink();
+  icsTransfer?.abort();
+  clearIcsUpload();
+  $("ics_download").hidden = true;
   rememberSubmission(null);
   clearTimeout(stepPoll);
   clearTimeout(calendarPoll);
@@ -753,9 +811,9 @@ $("cancel").onclick = async () => {
   if (data) end("已取消",data.message);
 };
 
-function calendarWaiting() { return ["pending", "running"].includes(calendarOperation.state); }
+function calendarWaiting() { return ["checking", "pending", "running"].includes(calendarOperation.state); }
 function openCalendarPage(page) {
-  const enteringSource = calendarPage !== page && ["f1", "icloud", "webcal"].includes(page);
+  const enteringSource = calendarPage !== page && ["f1", "icloud", "webcal", "ics"].includes(page);
   calendarPage = page;
   if (calendarTab === "calendar" && enteringSource) requestCalendarRead();
   scheduleCalendarRead();
@@ -988,7 +1046,8 @@ function renderCalendarControls() {
   $("round_dirty").textContent = staleRounds ? "设备上的分站或筛选已变化，草稿已保留。请取消更改后重新核对。" :
     (roundChanged ? "有未保存的分站筛选" : "分站筛选已保存") +
     (noRounds ? " · 不显示任何分站" : "");
-  const marked = {...renderSourceControls(ended || awaitingDevice() || busy && !quietCalendarRead), display:displayChanged, f1:f1Changed || [...roundDrafts.values()].some(roundsDirty), birthdays:birthdayDraft?.dirty};
+  const marked = {...renderSourceControls(ended || awaitingDevice() || busy && !quietCalendarRead), display:displayChanged, f1:f1Changed || [...roundDrafts.values()].some(roundsDirty), birthdays:birthdayDraft?.dirty,
+    ics:renderIcsControls(locked)};
   for (const button of document.querySelectorAll("[data-calendar]")) {
     button.textContent = button.dataset.label + (marked[button.dataset.calendar] ? " · 草稿" : "");
   }
@@ -1013,6 +1072,8 @@ function acceptCalendar(data) {
       if (submitted.kind === "icloud_selection") cloudSelectionDraft = null;
       if (submitted.kind === "icloud_interval") cloudIntervalDraft = null;
       if (["webcal_configure", "webcal_delete"].includes(submitted.kind)) webcalDrafts.delete(submitted.source);
+      if (["ics_configure", "ics_delete"].includes(submitted.kind)) icsDrafts.delete(submitted.source);
+      if (submitted.kind === "ics_import") clearIcsUpload();
       if (submitted.kind === "display") displayDraft = null;
       if (submitted.kind === "f1_settings") f1Draft = null;
       if (submitted.kind === "f1_rounds") roundDrafts.delete(submitted.year);
@@ -1031,6 +1092,7 @@ function acceptCalendar(data) {
   showBirthdays();
   showCloudSources();
   showWebcalSources();
+  showIcsSources();
   $("calendar_content").hidden = false;
   renderCalendarControls();
   scheduleCalendarRead();
@@ -1041,7 +1103,11 @@ async function acceptReceipt(data) {
   showWebcalPreview(data.webcalPreview);
   const receipt = data.calendarReceipt;
   receiptMessage = data.webcalPreview ? "订阅检查完成，请在 X08E 核对预览并确认保存。" : receipt.message || "设备未接受上次提交，可以重新发送。";
-  if (!["pending", "running"].includes(receipt.state)) {
+  if (submitted.kind === "ics_import" && icsUpload) {
+    icsUploadMessage = receiptMessage;
+    renderCalendarControls();
+  }
+  if (!["checking", "pending", "running"].includes(receipt.state)) {
     submitted.receipt = receipt;
     if (receipt.state === "success" && submitted.kind === "webcal_link") clearWebcalLink();
     await readCalendar();
@@ -1116,11 +1182,14 @@ async function readCalendar(quiet = false) {
     scheduleCalendarRead();
   }
 }
+function portalId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+}
 async function submitCalendar(kind, version, values) {
   if (ended || busy || awaitingDevice()) return;
   clearTimeout(calendarPoll);
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
-  rememberSubmission({id, kind, year:Number(values.f1_year), source:values.webcal_id});
+  const id = portalId();
+  rememberSubmission({id, kind, year:Number(values.f1_year), source:values.webcal_id ?? values.ics_id});
   receiptMessage = "正在发送操作…";
   renderCalendarProgress();
   let rejection;
@@ -1134,7 +1203,7 @@ async function submitCalendar(kind, version, values) {
     const field = document.querySelector("[aria-invalid=true]");
     if (field) field.focus();
     renderCalendarProgress();
-    if (kind === "webcal_link") await readCalendar(true); else scheduleCalendarRead();
+    if (kind === "webcal_link" || kind.startsWith("ics_")) await readCalendar(true); else scheduleCalendarRead();
   } else {
     receiptMessage = "提交结果暂不确定，正在核对设备状态。请保留当前页面。";
     renderCalendarProgress();
@@ -1429,6 +1498,209 @@ $("webcal_link").onsubmit = event => {
   if ($("webcal_check").disabled || !webcalLinkDraft) return;
   const {id, version} = webcalLinkDraft;
   submitCalendar("webcal_link", version, {webcal_id:id, webcal_url:$("webcal_url").value});
+};
+function icsRow(id = $("ics_source").value) {
+  return calendarState?.ics?.sources.find(source => source.id === id);
+}
+function icsVersion(id) { return id ? icsRow(id)?.version : calendarState?.ics?.version; }
+function showIcsSources() {
+  const saved = calendarState.ics;
+  $("ics_status").textContent = !saved ? "此设备暂未启用 ICS 文件交换。" : saved.loading ? "正在读取 ICS 来源…" :
+    saved.error || (saved.sources.length ? "" : "尚未导入 ICS 文件。");
+  const choices = (saved?.sources ?? []).map(row => [row.id, row.name + " · " + row.filename]);
+  const edits = [...choices];
+  for (const [id, draft] of icsDrafts) {
+    if (!icsRow(id)) edits.push([id, draft.base.name + "（已移除 · 草稿）"]);
+  }
+  sourceOptions("ics_source", edits, $("ics_source").value);
+  $("ics_source_label").hidden = !edits.length;
+  const targets = [["", "新建来源"], ...choices.map(([id, name]) => [id, "替换 " + name])];
+  if (icsUpload?.id && !icsRow(icsUpload.id)) targets.push([icsUpload.id, "替换目标已移除"]);
+  sourceOptions("ics_target", targets, icsUpload?.id ?? $("ics_target").value);
+  showIcsEditor();
+  showIcsExport();
+  const download = saved?.download;
+  $("ics_download").hidden = ended || !download;
+  const link = $("ics_download_link");
+  if (download) {
+    link.href = location.pathname + "ics-download/" + download.id;
+    link.download = download.filename;
+    link.textContent = "下载 " + download.filename;
+  } else link.removeAttribute("href");
+}
+function showIcsEditor() {
+  const row = icsRow(), draft = icsDrafts.get($("ics_source").value);
+  const fields = draft?.values ?? row;
+  $("ics_current").hidden = !fields;
+  if (!fields) return;
+  $("ics_details").textContent = row ? [
+    row.filename, "导入于 " + sourceTime(row.importedAt), row.summary || "内容摘要暂不可用"
+  ].join("\n") : "设备已移除此来源。";
+  $("ics_name").value = fields.name;
+  $("ics_color").value = draft ? fields.color : colorHex(fields.color);
+  $("ics_visible").checked = fields.visible;
+}
+function showIcsExport() {
+  const saved = calendarState.ics;
+  if (!saved) return;
+  if (!icsExport?.dirty) {
+    icsExport = {version:saved.exportVersion, first:saved.first, last:saved.last,
+      selected:new Set(saved.exportOptions.some(row => row.id === "local") ? ["local"] : []), dirty:false};
+  }
+  $("ics_first").value = icsExport.first;
+  $("ics_last").value = icsExport.last;
+  const choices = $("ics_choices");
+  choices.replaceChildren();
+  for (const source of saved.exportOptions) {
+    choice(choices, source.name, source.id, icsExport.selected.has(source.id), checked => {
+      if (checked) icsExport.selected.add(source.id); else icsExport.selected.delete(source.id);
+      icsExport.dirty = true;
+      renderCalendarControls();
+    });
+  }
+}
+function renderIcsControls(locked) {
+  const saved = calendarState.ics, row = icsRow();
+  const edit = icsDrafts.get($("ics_source").value);
+  const ready = saved && !saved.loading && !saved.error;
+  const editStale = sourceStale(edit, row);
+  $("ics_source").disabled = locked;
+  $("ics_edit_fields").disabled = locked || !saved;
+  $("ics_upload_fields").disabled = locked || !ready;
+  $("ics_export_fields").disabled = locked || !saved;
+  $("ics_save").disabled = !ready || !edit || editStale;
+  $("ics_delete").disabled = !ready || !row || editStale;
+  $("ics_edit_reset").disabled = !edit;
+  $("ics_edit_draft").textContent = editStale ? staleSourceText : edit ? "有未保存的来源设置" : "";
+  const latest = icsUpload && icsVersion(icsUpload.id);
+  const uploadStale = icsUpload && latest !== icsUpload.version;
+  const file = $("ics_file").files[0];
+  const invalidSize = file && (file.size === 0 || file.size > saved?.maxBytes);
+  $("ics_send").disabled = !file || !latest || uploadStale || invalidSize;
+  $("ics_upload_rebase").hidden = !uploadStale || !latest;
+  $("ics_upload_reset").disabled = !file;
+  $("ics_file_info").textContent = file ? file.name + " · " + file.size.toLocaleString() + " 字节" : "";
+  $("ics_upload_status").textContent = invalidSize ? "文件须介于 1 字节和 256 KiB 之间。" : uploadStale ?
+    latest ? "设备来源已变化。请重新核对后采用最新版本。" : "原替换目标已移除，请选择导入方式。" : icsUploadMessage;
+  const exportStale = icsExport && icsExport.version !== saved?.exportVersion;
+  $("ics_export_preview").disabled = !icsExport?.selected.size || exportStale;
+  $("ics_export_rebase").hidden = !exportStale;
+  $("ics_export_status").textContent = exportStale ? "可导出的来源已变化。请核对列表后继续。" : saved?.exportWarning ?? "";
+  return Boolean(edit || icsDrafts.size || icsUpload || icsExport?.dirty);
+}
+$("ics_source").onchange = () => { showIcsEditor(); renderCalendarControls(); };
+$("ics_edit").oninput = () => {
+  const row = icsRow();
+  if (!row) return;
+  const base = icsDrafts.get(row.id)?.base ?? row;
+  icsDrafts.set(row.id, {base, version:base.version, values:{
+    name:$("ics_name").value, color:$("ics_color").value, visible:$("ics_visible").checked
+  }});
+  renderCalendarControls();
+};
+$("ics_edit").onsubmit = event => {
+  event.preventDefault();
+  const row = icsRow(), draft = icsDrafts.get(row?.id);
+  if (!draft || $("ics_save").disabled) return;
+  submitCalendar("ics_configure", draft.version, {ics_id:row.id, ics_name:draft.values.name,
+    ics_color:draft.values.color, ics_visible:draft.values.visible});
+};
+$("ics_edit_reset").onclick = () => {
+  icsDrafts.delete($("ics_source").value);
+  showIcsSources();
+  renderCalendarControls();
+};
+$("ics_delete").onclick = () => {
+  const row = icsRow();
+  if (row) submitCalendar("ics_delete", row.version, {ics_id:row.id});
+};
+function setIcsUploadTarget() {
+  const id = $("ics_target").value;
+  icsUpload = $("ics_file").files.length ? {id, version:icsVersion(id)} : null;
+  icsUploadMessage = "";
+  renderCalendarControls();
+}
+$("ics_file").onchange = setIcsUploadTarget;
+$("ics_target").onchange = setIcsUploadTarget;
+$("ics_upload_rebase").onclick = setIcsUploadTarget;
+function clearIcsUpload() {
+  icsUpload = null;
+  icsUploadMessage = "";
+  $("ics_file").value = "";
+  $("ics_transfer").hidden = true;
+}
+$("ics_upload_reset").onclick = () => { clearIcsUpload(); showIcsSources(); renderCalendarControls(); };
+function icsChecksum(bytes) {
+  let crc = -1;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return ((~crc) >>> 0).toString(16).padStart(8, "0");
+}
+function transferIcs(id, bytes) {
+  return new Promise((resolve, reject) => {
+    const xhr = icsTransfer = new XMLHttpRequest();
+    xhr.open("POST", location.pathname + "ics-upload/" + id);
+    xhr.timeout = 25000;
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-DormPanel-CRC32", icsChecksum(bytes));
+    xhr.upload.onprogress = event => { if (event.lengthComputable) $("ics_transfer").value = 100 * event.loaded / event.total; };
+    xhr.onload = () => {
+      if (xhr.status === 200) resolve();
+      else if (xhr.status === 404) { end("会话已结束", "请在 X08E 重新打开扫码配置。"); reject(); }
+      else reject({message:xhr.status === 413 ? "文件超过 256 KiB。" :
+        xhr.status === 422 ? "传输校验失败，请重新上传。" : "设备未接收文件，请检查设备状态后重试。"});
+    };
+    xhr.onerror = xhr.ontimeout = xhr.onabort = () => reject();
+    xhr.send(bytes);
+  });
+}
+$("ics_upload").onsubmit = async event => {
+  event.preventDefault();
+  if (ended || busy || awaitingDevice() || $("ics_send").disabled) return;
+  const file = $("ics_file").files[0], {id, version} = icsUpload;
+  const uploadId = portalId();
+  busy = true;
+  clearTimeout(calendarPoll);
+  $("ics_transfer").value = 0;
+  $("ics_transfer").hidden = false;
+  icsUploadMessage = "正在上传文件…";
+  renderControls();
+  let received = false;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (!ended) { await transferIcs(uploadId, bytes); received = true; }
+  } catch (error) {
+    if (!ended) icsUploadMessage = error?.message || "文件传输已中断，请重新上传。";
+  } finally {
+    icsTransfer = null;
+    busy = false;
+    $("ics_transfer").hidden = true;
+    if (!ended) renderControls();
+  }
+  if (received && !ended) {
+    icsUploadMessage = "文件已接收，设备检查进度显示在上方。";
+    await submitCalendar("ics_import", version, {ics_id:id, ics_file:file.name.slice(0, 180), upload_id:uploadId});
+  } else if (!ended) scheduleCalendarRead();
+};
+for (const key of ["first", "last"]) $("ics_" + key).onchange = () => {
+  icsExport[key] = $("ics_" + key).value;
+  icsExport.dirty = true;
+  renderCalendarControls();
+};
+$("ics_export_rebase").onclick = () => {
+  const saved = calendarState.ics;
+  icsExport.version = saved.exportVersion;
+  icsExport.selected = new Set(saved.exportOptions.filter(row => icsExport.selected.has(row.id)).map(row => row.id));
+  showIcsExport();
+  renderCalendarControls();
+};
+$("ics_export").onsubmit = event => {
+  event.preventDefault();
+  if ($("ics_export_preview").disabled) return;
+  submitCalendar("ics_export", icsExport.version, {ics_first:icsExport.first, ics_last:icsExport.last,
+    ics_selected:[...icsExport.selected].join(",")});
 };
 openCalendarPage("display");
 openTab(model.initialTab || "ha");

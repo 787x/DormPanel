@@ -19,6 +19,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class SettingsEntryReply(val code: Int, val text: String, val terminal: Boolean = false)
 internal class SettingsEntryError(val field: String, message: String) : IllegalArgumentException(message)
+internal data class SettingsEntryDownload(val id: String, val filename: String, val bytes: ByteArray)
+internal interface SettingsEntryFiles {
+    fun upload(id: String, bytes: ByteArray): Boolean
+    fun download(id: String): SettingsEntryDownload?
+}
 
 /** Bounded capability URL. Only a successfully staged submission or cancellation consumes it. */
 internal class TemporarySettingsEntryServer private constructor(
@@ -26,7 +31,7 @@ internal class TemporarySettingsEntryServer private constructor(
     val expiresAt: Long, private val page: (String, Long) -> String,
     private val onPost: (Map<String, String>) -> SettingsEntryReply,
     private val onFinished: (Map<String, String>) -> Unit, private val onExpired: () -> Unit,
-    private val now: () -> Long
+    private val now: () -> Long, private val files: SettingsEntryFiles?
 ) : AutoCloseable {
     val url = "http://$address:${listener.localPort}/$token/"
     val port: Int get() = listener.localPort
@@ -80,13 +85,20 @@ internal class TemporarySettingsEntryServer private constructor(
                     reply(it, 400, "Invalid request."); return
                 }
                 val expected = "/$token/".toByteArray(StandardCharsets.US_ASCII)
-                val path = request[1].toByteArray(StandardCharsets.US_ASCII)
-                if (closed.get() || now() >= expiresAt || !MessageDigest.isEqual(path, expected)) {
+                val path = request[1]
+                val capability = path.split('/', limit = 5)
+                val fileId = capability.getOrNull(3)?.takeIf { it.matches(FILE_ID) && capability.size == 4 }
+                val fileRoute = capability.getOrNull(2)
+                val fileRequest = files != null && fileId != null && capability.first().isEmpty() &&
+                    (fileRoute == "ics-upload" && request[0] == "POST" || fileRoute == "ics-download" && request[0] == "GET")
+                val supplied = if (fileRequest) "/${capability[1]}/" else path
+                if (!isActive() || !MessageDigest.isEqual(supplied.toByteArray(StandardCharsets.US_ASCII), expected)) {
                     reply(it, 404, "Not found."); return
                 }
-                if (request[0] == "GET") { reply(it, 200, page(token, expiresAt - now()), html = true, nonce = token); return }
-                if (request[0] != "POST") { reply(it, 405, "Method not allowed."); return }
-                if (!submitting.compareAndSet(false, true)) { reply(it, 409, "Submission in progress."); return }
+                if (!fileRequest && request[0] == "GET") { reply(it, 200, page(token, expiresAt - now()), html = true, nonce = token); return }
+                if (!fileRequest && request[0] != "POST") { reply(it, 405, "Method not allowed."); return }
+                val post = request[0] == "POST"
+                if (post && !submitting.compareAndSet(false, true)) { reply(it, 409, "Submission in progress."); return }
                 try {
                     val pairs = lines.drop(1).filter { line -> line.isNotEmpty() }.map { line ->
                         val colon = line.indexOf(':')
@@ -97,25 +109,52 @@ internal class TemporarySettingsEntryServer private constructor(
                     val origin = "http://$address:$port"
                     if (pairs.count { entry -> entry.first == "origin" } > 1 ||
                         headers["origin"]?.let { value -> value != origin } == true ||
-                        headers["sec-fetch-site"] == "cross-site") {
+                        headers["sec-fetch-site"] == "cross-site" ||
+                        fileRequest && headers["sec-fetch-site"]?.let { value -> value != "same-origin" } == true) {
                         reply(it, 403, "请求来源无效"); return
+                    }
+                    if (fileRoute == "ics-download" && fileRequest) {
+                        val download = files?.download(checkNotNull(fileId))
+                        if (download == null || !isActive()) reply(it, 404, "没有可下载的已确认文件")
+                        else send(it, 200, download.bytes, "text/calendar; charset=utf-8",
+                            attachment = download.filename)
+                        return
                     }
                     if (pairs.count { entry -> entry.first == "content-length" } != 1 ||
                         headers.containsKey("transfer-encoding")) { reply(it, 411, "Content length required."); return }
                     val length = headers["content-length"]?.toIntOrNull()
                     if (length == null || length < 0) { reply(it, 411, "Content length required."); return }
-                    if (length > BODY_LIMIT) { reply(it, 413, "Form too large."); return }
+                    val limit = if (fileRequest) com.dormpanel.app.calendar.MAX_ICS_BYTES else BODY_LIMIT
+                    if (length > limit) { reply(it, 413, "请求超过容量上限"); return }
                     val type = headers["content-type"].orEmpty().lowercase()
-                    if (type.substringBefore(';').trim() != "application/x-www-form-urlencoded" ||
-                        (type.contains(';') && type.substringAfter(';').trim() != "charset=utf-8")) {
+                    if (fileRequest && type != "application/octet-stream" ||
+                        !fileRequest && (type.substringBefore(';').trim() != "application/x-www-form-urlencoded" ||
+                            type.contains(';') && type.substringAfter(';').trim() != "charset=utf-8")) {
                         reply(it, 415, "Unsupported form type."); return
                     }
+                    val checksum = headers["x-dormpanel-crc32"]
+                    if (fileRequest && (length == 0 || checksum?.matches(CRC32_HEX) != true ||
+                            pairs.count { entry -> entry.first == "x-dormpanel-crc32" } != 1)) {
+                        reply(it, 400, "缺少有效的文件校验值或文件为空"); return
+                    }
                     val bytes = ByteArray(length)
+                    val started = now()
                     var read = 0
                     while (read < length) {
                         val count = input.read(bytes, read, length - read)
                         if (count < 0) throw IOException("Incomplete form")
                         read += count
+                        if (fileRequest && now() - started > 20_000) throw IOException("Upload timed out")
+                    }
+                    if (fileRequest) {
+                        val crc = java.util.zip.CRC32().apply { update(bytes) }.value
+                        when {
+                            !isActive() -> reply(it, 404, "会话已结束")
+                            crc != checksum?.toLongOrNull(16) -> reply(it, 422, "文件传输校验失败，请重新上传")
+                            files?.upload(checkNotNull(fileId), bytes) == true -> reply(it, 200, "文件已接收")
+                            else -> reply(it, 409, "设备暂不能接收此文件，请检查操作状态后重试")
+                        }
+                        return
                     }
                     val values = parse(bytes) ?: run { reply(it, 400, "表单格式无效"); return }
                     if (closed.get() || now() >= expiresAt) {
@@ -133,7 +172,7 @@ internal class TemporarySettingsEntryServer private constructor(
                     }
                     try { reply(it, response.code, response.text) }
                     finally { onFinished(values) }
-                } finally { submitting.set(false) }
+                } finally { if (post) submitting.set(false) }
             }
         } catch (_: IOException) { /* Closed or disconnected browser. */ }
         finally { clients.remove(socket) }
@@ -193,23 +232,31 @@ internal class TemporarySettingsEntryServer private constructor(
         const val LIFETIME_MS = 10 * 60 * 1000L
         private const val HEADER_LIMIT = 8192
         private const val BODY_LIMIT = 16 * 1024
+        private val FILE_ID = Regex("[a-f0-9]{32}")
+        private val CRC32_HEX = Regex("[a-f0-9]{8}")
 
         fun start(address: String, page: (String, Long) -> String,
             onPost: (Map<String, String>) -> SettingsEntryReply,
             onFinished: (Map<String, String>) -> Unit, onExpired: () -> Unit = {},
-            now: () -> Long = { System.nanoTime() / 1_000_000 }, lifetimeMs: Long = LIFETIME_MS): TemporarySettingsEntryServer {
+            now: () -> Long = { System.nanoTime() / 1_000_000 }, lifetimeMs: Long = LIFETIME_MS,
+            files: SettingsEntryFiles? = null): TemporarySettingsEntryServer {
             require(lifetimeMs > 0)
             val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
             val token = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
             val listener = ServerSocket(0, 8, InetAddress.getByName(address))
             return TemporarySettingsEntryServer(listener, address, token, now() + lifetimeMs, page,
-                onPost, onFinished, onExpired, now)
+                onPost, onFinished, onExpired, now, files)
         }
 
         private fun reply(socket: Socket, code: Int, message: String, html: Boolean = false, nonce: String = "") {
-            val bytes = message.toByteArray(StandardCharsets.UTF_8)
+            send(socket, code, message.toByteArray(StandardCharsets.UTF_8),
+                "${if (html) "text/html" else "text/plain"}; charset=utf-8", nonce)
+        }
+
+        private fun send(socket: Socket, code: Int, bytes: ByteArray, type: String, nonce: String = "", attachment: String? = null) {
             val headers = "HTTP/1.1 $code ${if (code == 200) "OK" else "Error"}\r\n" +
-                "Content-Type: ${if (html) "text/html" else "text/plain"}; charset=utf-8\r\nContent-Length: ${bytes.size}\r\n" +
+                "Content-Type: $type\r\nContent-Length: ${bytes.size}\r\n" +
+                (attachment?.let { "Content-Disposition: attachment; filename=\"$it\"\r\n" } ?: "") +
                 "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n" +
                 "Content-Security-Policy: default-src 'none'; script-src 'nonce-$nonce'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n" +
                 "X-Frame-Options: DENY\r\nConnection: close\r\n\r\n"
