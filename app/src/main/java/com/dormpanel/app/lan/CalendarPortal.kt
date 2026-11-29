@@ -228,7 +228,7 @@ internal class CalendarPortal(
 
     private class Form(private val values: Map<String, String>) {
         fun fields(vararg names: String) = requireField(
-            values.keys == names.toSet() + setOf("_action", "_revision", "kind", "version"), "", "提交字段不完整或无效")
+            values.keys == names.toSet() + setOf("_action", "_revision", "_operation", "kind", "version"), "", "提交字段不完整或无效")
         fun version(current: JSONObject?) = requireField(
             values["version"] == (current?.getString("version") ?: ""), "", "设备配置已变化，请放弃相应草稿并读取设备状态")
         fun text(key: String, max: Int) = values.getValue(key).also {

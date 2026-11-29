@@ -45,7 +45,7 @@ class F1CalendarServiceAndroidTest {
             F1Payload(F1Feed.JOLPICA, fixture(season))
         }, FakeNetwork(F1NetworkState.VALIDATED))
         val portal = com.dormpanel.app.lan.CalendarPortal(context, service, LocalDate.now())
-        val header = mapOf("_action" to "calendar_submit", "_revision" to "0")
+        val header = mapOf("_action" to "calendar_submit", "_revision" to "0", "_operation" to "1".repeat(32))
         fun f1() = portal.read().getJSONObject("f1")
         fun season(year: Int): JSONObject {
             val seasons = f1().getJSONArray("seasons")

@@ -21,43 +21,51 @@ internal class ReviewedPortalOperations(
         val execute: ((Boolean, String) -> Unit) -> (() -> Unit)?,
     )
 
-    fun status(): JSONObject = slot.current.let {
-        JSONObject().put("revision", it.revision).put("state", it.state).put("message", it.message)
-    }
+    fun status() = slot.current.json()
 
-    fun submit(revision: String?, prepare: () -> Operation) {
-        slot.validate(revision)
-        val operation = prepare()
-        val ticket = slot.begin()
+    fun receipt(id: String) = slot.resolve(id)?.json()
+        ?: JSONObject().put("id", id).put("state", "missing")
+
+    private fun PortalOperationSlot.Status.json() =
+        JSONObject().put("revision", revision).put("state", state).put("message", message).put("id", id)
+
+    fun submit(id: String, fingerprint: String, revision: String?, prepare: () -> Operation) {
+        val ticket = slot.accept(id, fingerprint, revision) {
+            prepare().also {
+                if (!active()) throw SettingsEntryError("", "扫码会话已结束")
+            }
+        } ?: return
+        val operation = ticket.payload
         fun finish(expected: String, state: String, message: String) {
-            if (!active() || !slot.finish(ticket, expected, state, message)) return
+            if (!active() || !slot.finish(ticket.revision, expected, state, message)) return
             stop?.invoke()
             stop = null
         }
-        val review = AlertDialog.Builder(context).setTitle(operation.title).setMessage(operation.impact)
-            .setNegativeButton("取消") { _, _ -> finish("pending", "cancelled", "已在 X08E 取消") }
-            .setOnCancelListener { finish("pending", "cancelled", "已在 X08E 取消") }
-            .setPositiveButton("确认") { _, _ ->
-                if (active() && slot.run(ticket)) {
-                    try {
-                        val cleanup = operation.execute { success, message ->
-                            finish("running", if (success) "success" else "failed", message)
-                        }
-                        if (slot.current.revision == ticket && slot.current.busy) stop = cleanup
-                        else cleanup?.invoke()
-                    } catch (error: SettingsEntryError) {
-                        finish("running", "failed", error.message.orEmpty())
-                    } catch (_: Exception) {
-                        finish("running", "failed", "设备无法完成此操作，请读取设备状态后重试")
-                    }
-                }
-            }.create()
-        dialog = review
-        review.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        review.setOnDismissListener { if (dialog === review) dialog = null }
         try {
+            val review = AlertDialog.Builder(context).setTitle(operation.title).setMessage(operation.impact)
+                .setNegativeButton("取消") { _, _ -> finish("pending", "cancelled", "已在 X08E 取消") }
+                .setOnCancelListener { finish("pending", "cancelled", "已在 X08E 取消") }
+                .setPositiveButton("确认") { _, _ ->
+                    if (active() && slot.run(ticket.revision)) {
+                        try {
+                            val cleanup = operation.execute { success, message ->
+                                finish("running", if (success) "success" else "failed", message)
+                            }
+                            if (slot.current.revision == ticket.revision && slot.current.busy) stop = cleanup
+                            else cleanup?.invoke()
+                        } catch (error: SettingsEntryError) {
+                            finish("running", "failed", error.message.orEmpty())
+                        } catch (_: Exception) {
+                            finish("running", "failed", "设备无法完成此操作，请读取设备状态后重试")
+                        }
+                    }
+                }.create()
+            dialog = review
+            review.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            review.setOnDismissListener { if (dialog === review) dialog = null }
             review.show()
         } catch (_: RuntimeException) {
+            dialog?.dismiss()
             dialog = null
             finish("pending", "failed", "无法打开设备确认窗口，请重试")
         }
@@ -73,23 +81,47 @@ internal class ReviewedPortalOperations(
 }
 
 internal class PortalOperationSlot {
-    data class Status(val revision: Int, val state: String, val message: String) {
+    data class Status(val revision: Int, val state: String, val message: String, val id: String = "") {
         val busy get() = state == "pending" || state == "running"
     }
+    data class Ticket<T>(val revision: Int, val payload: T)
+    private data class Receipt(val fingerprint: String, val status: Status)
 
+    // Keep accepted receipts for the entire capability session, including after later operations.
+    private val receipts = mutableMapOf<String, Receipt>()
+    private val retired = mutableSetOf<String>()
     @Volatile var current = Status(0, "ready", "")
         private set
 
-    fun validate(revision: String?) {
-        if (current.busy) throw SettingsEntryError("", "请先完成 X08E 上正在处理的请求")
-        if (current.state == "closed" || current.revision.toString() != revision) {
-            throw SettingsEntryError("", "操作状态已变化，请读取设备状态")
+    fun resolve(id: String): Status? {
+        receipts[id]?.let { return it.status }
+        // Fence an unaccepted ID before telling the browser it can start a new operation.
+        // A delayed HTTP request for this ID may still arrive on another connection.
+        if (receipts.size + retired.size < 256) retired.add(id)
+        return null
+    }
+
+    private fun requireCapacity() {
+        if (receipts.size + retired.size >= 256) {
+            throw SettingsEntryError("", "本次会话的操作次数已用完，请重新扫码")
         }
     }
 
-    fun begin(): Int {
-        current = Status(current.revision + 1, "pending", "请在 X08E 上核对并确认")
-        return current.revision
+    fun <T> accept(id: String, fingerprint: String, revision: String?, prepare: () -> T): Ticket<T>? {
+        if (current.state == "closed") throw SettingsEntryError("", "扫码会话已结束")
+        receipts[id]?.let {
+            if (it.fingerprint != fingerprint) throw SettingsEntryError("", "操作标识已用于其他请求")
+            return null
+        }
+        if (id in retired) throw SettingsEntryError("", "此请求已结束，请重新提交")
+        if (current.busy) throw SettingsEntryError("", "请先完成 X08E 上正在处理的请求")
+        if (current.revision.toString() != revision) throw SettingsEntryError("", "操作状态已变化，请读取设备状态")
+        requireCapacity()
+        val payload = prepare()
+        val next = Status(current.revision + 1, "pending", "请在 X08E 上核对并确认", id)
+        receipts[id] = Receipt(fingerprint, next)
+        current = next
+        return Ticket(next.revision, payload)
     }
 
     fun run(ticket: Int) = transition(ticket, "pending", "running", "X08E 正在处理")
@@ -98,9 +130,14 @@ internal class PortalOperationSlot {
 
     private fun transition(ticket: Int, expected: String, state: String, message: String): Boolean {
         if (current.revision != ticket || current.state != expected) return false
-        current = Status(ticket, state, message)
+        val next = current.copy(state = state, message = message)
+        receipts[next.id] = receipts.getValue(next.id).copy(status = next)
+        current = next
         return true
     }
 
-    fun close() { current = Status(current.revision, "closed", "") }
+    fun close() {
+        if (current.state == "pending") transition(current.revision, "pending", "cancelled", "扫码会话已结束")
+        current = Status(current.revision, "closed", "")
+    }
 }

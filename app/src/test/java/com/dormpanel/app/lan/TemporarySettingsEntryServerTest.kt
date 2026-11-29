@@ -93,21 +93,69 @@ class TemporarySettingsEntryServerTest {
         }
     }
 
-    @Test fun reviewSlotRejectsReplayAndIgnoresLateCompletion() {
+    @Test fun acceptedOperationRetainsItsResultAcrossReplaysAndLaterOperations() {
         val slot = PortalOperationSlot()
-        slot.validate("0")
-        val first = slot.begin()
-        assertThrows(SettingsEntryError::class.java) { slot.validate(first.toString()) }
-        assertTrue(slot.finish(first, "pending", "cancelled", "取消"))
-        assertFalse(slot.run(first))
-        assertThrows(SettingsEntryError::class.java) { slot.validate("0") }
-        slot.validate(first.toString())
-        val second = slot.begin()
-        assertTrue(slot.run(second))
-        assertFalse(slot.finish(first, "running", "success", "旧回调"))
+        val first = checkNotNull(slot.accept("first", "create", "0") { "birthday id" }).revision
+        assertNull(slot.accept("first", "create", "0") { error("Replay prepared another birthday") })
+        assertThrows(SettingsEntryError::class.java) { slot.accept("first", "edited", "0") {} }
+        assertThrows(SettingsEntryError::class.java) { slot.accept("other", "create", "1") {} }
+        assertTrue(slot.run(first))
+        assertTrue(slot.finish(first, "running", "success", "已保存"))
+        val second = checkNotNull(slot.accept("other", "create", "1") { "different id" }).revision
+        assertTrue(slot.finish(second, "pending", "cancelled", "取消"))
+        assertEquals("success", slot.resolve("first")?.state)
+        assertEquals("cancelled", slot.resolve("other")?.state)
+        assertNull(slot.accept("first", "create", "0") { error("Completed request ran again") })
+        val third = checkNotNull(slot.accept("third", "create", "2") {}).revision
+        assertTrue(slot.run(third))
+        assertFalse(slot.finish(first, "running", "failed", "旧回调"))
+        assertTrue(slot.finish(third, "running", "failed", "存储失败"))
+        assertEquals("存储失败", slot.resolve("third")?.message)
+        val fourth = checkNotNull(slot.accept("fourth", "create", "3") {}).revision
         slot.close()
-        assertFalse(slot.finish(second, "running", "success", "已过期"))
-        assertThrows(SettingsEntryError::class.java) { slot.validate(second.toString()) }
+        assertFalse(slot.run(fourth))
+        assertEquals("cancelled", slot.resolve("fourth")?.state)
+        assertThrows(SettingsEntryError::class.java) { slot.accept("new", "create", "4") {} }
+    }
+
+    @Test fun resolvingUnacceptedRequestFencesDelayedDelivery() {
+        val slot = PortalOperationSlot()
+        assertNull(slot.resolve("delayed"))
+        assertThrows(SettingsEntryError::class.java) {
+            slot.accept("delayed", "create", "0") { error("Delayed request reached preparation") }
+        }
+        assertNotNull(slot.accept("retry", "create", "0") { "new attempt" })
+    }
+
+    @Test fun queuedMainTaskCannotRunAfterTimeout() {
+        val calls = AtomicInteger()
+        val task = CalendarMainTask { calls.incrementAndGet() }
+        assertEquals(CalendarMainTask.Result.NotStarted, task.await(0, TimeUnit.MILLISECONDS))
+        task.run()
+        assertEquals(0, calls.get())
+    }
+
+    @Test fun runningMainTaskRemainsUncertainUntilItsReceiptExists() {
+        val entered = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val slot = PortalOperationSlot()
+        val task = CalendarMainTask {
+            entered.countDown()
+            check(finish.await(3, TimeUnit.SECONDS))
+            slot.accept("request", "create", "0") { "prepared" }
+        }
+        val worker = Thread(task).apply { start() }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertEquals(CalendarMainTask.Result.InProgress, task.await(0, TimeUnit.MILLISECONDS))
+            assertFalse(task.preventStart())
+        } finally {
+            finish.countDown()
+            worker.join(3000)
+        }
+        assertTrue(task.await(1, TimeUnit.SECONDS) is CalendarMainTask.Result.Done)
+        assertEquals("pending", slot.resolve("request")?.state)
+        assertNull(slot.accept("request", "create", "0") { error("Request already accepted") })
     }
 
     @Test fun concurrentSubmissionIsRejectedAndExpiryClosesActiveSockets() {

@@ -8,6 +8,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import com.dormpanel.app.calendar.sha256
 import com.dormpanel.app.ha.BackendMode
 import com.dormpanel.app.ha.DashboardBackend
 import com.dormpanel.app.ha.HaEndpoint
@@ -23,11 +24,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
-import java.util.concurrent.FutureTask
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.TimeoutException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 
 internal class SettingsPortal(
@@ -288,7 +287,7 @@ internal class SettingsPortal(
                     expect(values.keys == setOf("_action"), "", "状态请求格式无效")
                     status()
                 }
-                "calendar_state", "calendar_submit" -> calendarRequest(values)
+                "calendar_state", "calendar_status", "calendar_submit" -> calendarRequest(values)
                 "generate_key", "save_weather" -> beginStep(values, values.getValue("_action"))
                 "search" -> search(values)
                 "submit" -> {
@@ -303,26 +302,48 @@ internal class SettingsPortal(
             SettingsEntryReply(422, details.put("field", error.field).put("message", error.message).toString())
         }
 
-        // The HTTP worker never reads the live calendar or F1 state directly.
+        // Main-queue ordering lets a receipt query observe an in-flight submission before
+        // it fences the ID of an unaccepted request.
         private fun calendarRequest(values: Map<String, String>): SettingsEntryReply {
-            val task = FutureTask {
-                if (!active()) return@FutureTask response("会话已结束", code = 404)
-                if (values["_action"] == "calendar_submit") {
-                    expect(step.state !in setOf("pending", "testing"), "", "请先完成 X08E 上正在处理的天气请求")
-                    operations.submit(values["_revision"]) { calendar.prepare(values) }
-                } else {
-                    expect(values.keys == setOf("_action"), "", "状态请求格式无效")
+            val action = values.getValue("_action")
+            val id = values["_operation"]
+            if (action == "calendar_state") {
+                expect(values.keys == setOf("_action"), "", "状态请求格式无效")
+            } else {
+                expect(id?.matches(Regex("[a-f0-9]{32}")) == true, "", "日历操作标识无效")
+                if (action == "calendar_status") {
+                    expect(values.keys == setOf("_action", "_operation"), "", "状态请求格式无效")
                 }
-                SettingsEntryReply(200, stateJson().put("calendar", calendar.read()).toString())
+            }
+            val task = CalendarMainTask {
+                if (!active()) return@CalendarMainTask response("会话已结束", code = 404)
+                if (action == "calendar_submit") {
+                    val fingerprint = values.toSortedMap().entries.joinToString("\u0000") {
+                        "${it.key}\u0000${it.value}"
+                    }.toByteArray(Charsets.UTF_8).sha256()
+                    operations.submit(checkNotNull(id), fingerprint, values["_revision"]) {
+                        expect(step.state !in setOf("pending", "testing"), "", "请先完成 X08E 上正在处理的天气请求")
+                        calendar.prepare(values)
+                    }
+                }
+                val state = stateJson()
+                if (id != null) state.put("calendarReceipt", operations.receipt(id))
+                if (action == "calendar_state") state.put("calendar", calendar.read())
+                SettingsEntryReply(200, state.toString())
             }
             main.post(task)
             return try {
-                task.get(8, TimeUnit.SECONDS)
+                when (val result = task.await(8, TimeUnit.SECONDS)) {
+                    is CalendarMainTask.Result.Done -> result.value
+                    CalendarMainTask.Result.NotStarted -> SettingsEntryReply(504,
+                        JSONObject().put("delivery", "not_started").put("message", "设备忙，请检查操作状态后重试").toString())
+                    CalendarMainTask.Result.InProgress -> SettingsEntryReply(504,
+                        JSONObject().put("delivery", "unknown").put("message", "设备仍在处理请求，正在核对操作状态").toString())
+                }
             } catch (error: ExecutionException) {
                 throw (error.cause as? SettingsEntryError ?: error)
-            } catch (_: TimeoutException) {
-                response("设备响应超时，请检查 X08E 上的操作进度", code = 504)
             } finally {
+                task.preventStart()
                 main.removeCallbacks(task)
             }
         }
