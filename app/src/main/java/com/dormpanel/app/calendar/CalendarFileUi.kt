@@ -5,12 +5,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.view.ContextThemeWrapper
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
-import com.dormpanel.app.lan.PhoneEntryUi
-import com.dormpanel.app.lan.SettingsEntryReply
-import okhttp3.HttpUrl
-import android.view.ContextThemeWrapper
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -24,6 +21,8 @@ import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.appearance.ThemeMode
 import com.dormpanel.app.appearance.applyAppearanceTree
 import com.dormpanel.app.appearance.matchActivityBrightness
+import com.dormpanel.app.lan.PhoneEntryUi
+import com.dormpanel.app.lan.SettingsEntryReply
 import com.dormpanel.app.schedule.CalendarAgendaItem
 import com.dormpanel.app.schedule.ScheduleSource
 import com.dormpanel.app.schedule.dp
@@ -35,6 +34,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
+import okhttp3.HttpUrl
 
 class CalendarFileUi(
     private val context: Context,

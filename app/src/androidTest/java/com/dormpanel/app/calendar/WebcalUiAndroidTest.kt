@@ -1,16 +1,14 @@
 package com.dormpanel.app.calendar
 
 import android.content.res.Configuration
+import android.graphics.drawable.BitmapDrawable
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.view.View
-import android.widget.TextView
+import android.widget.ImageView
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.NoMatchingViewException
-import androidx.test.espresso.UiController
-import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.*
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
@@ -23,12 +21,15 @@ import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.schedule.PreferencesScheduleModeStore
 import com.dormpanel.app.schedule.ScheduleMode
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import org.hamcrest.Matcher
 import org.hamcrest.Matchers.containsString
 import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
@@ -185,13 +186,21 @@ class WebcalUiAndroidTest {
     }
 
     private fun portalUrl(): String {
-        lateinit var result: String
-        onView(withText(startsWith("http://"))).perform(object : ViewAction {
-            override fun getConstraints(): Matcher<View> = isAssignableFrom(TextView::class.java)
-            override fun getDescription() = "Read the temporary QR session address"
-            override fun perform(uiController: UiController, view: View) { result = (view as TextView).text.toString() }
-        })
-        return result
+        val deadline = SystemClock.uptimeMillis() + 5_000
+        while (SystemClock.uptimeMillis() < deadline) {
+            var decoded: String? = null
+            onView(withContentDescription("配置门户二维码")).check { view, missing ->
+                if (missing != null) throw missing
+                val bitmap = ((view as ImageView).drawable as? BitmapDrawable)?.bitmap ?: return@check
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                val luminance = RGBLuminanceSource(bitmap.width, bitmap.height, pixels)
+                decoded = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(luminance))).text
+            }
+            decoded?.let { return it }
+            Thread.sleep(40)
+        }
+        error("No QR image was rendered")
     }
 
     private fun clickText(text: String) = onView(withText(text)).perform(click())
