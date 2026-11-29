@@ -25,6 +25,7 @@ import com.dormpanel.app.schedule.scheduleDate
 import com.dormpanel.app.schedule.scheduleText
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.endsWith
 import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
 import org.junit.Rule
@@ -138,7 +139,7 @@ class CalendarFileProjectionAndroidTest {
                 assertVisible("本机日程验收")
                 onView(withContentDescription("Select $today")).check(matches(withText("${today.dayOfMonth} •")))
                 onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
-                onView(allOf(withText(startsWith("$title\n")),
+                onView(allOf(withText(endsWith("\n$title")),
                     withContentDescription(startsWith("${scheduleDate(today)} · ")))).check(matches(isDisplayed()))
                 onView(withText(context.scheduleText("月视图", "Month view"))).perform(click())
                 onView(withText(containsString(title))).perform(click())

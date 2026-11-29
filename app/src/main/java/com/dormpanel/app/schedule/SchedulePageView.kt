@@ -136,6 +136,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         display.visibility(visible && visibility == VISIBLE)
     }
     private fun observeCalendar(active: Boolean) {
+        if (!active) dismissCalendarChooser()
         if (active == calendarObserving) return
         calendarObserving = active
         if (active) {
@@ -148,7 +149,6 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             importedCalendars?.removeListener(cloudListener)
             cloudCalendar?.watch(this, null)
             removeCallbacks(renderCloud)
-            overlapDialog?.dismiss()
         }
     }
     private fun button(text: String, action: () -> Unit) = context.scheduleButton(text, action)
@@ -473,19 +473,30 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                     setTextColor(PanelPalette.forMode(appearance.state.themeMode).text)
                 }
         }
-        overlapDialog?.dismiss()
-        overlapDialog = androidx.appcompat.app.AlertDialog.Builder(context)
+        dismissCalendarChooser()
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(context)
             .setTitle(scheduleDate(date))
             .setAdapter(adapter) { _, i -> openCalendarEntry(date, entries[i], selectDate = true) }
             .setNegativeButton(tr("关闭", "Close"), null)
-            .show().also { dialog ->
-                dialog.setOnDismissListener { if (overlapDialog == dialog) overlapDialog = null }
-                dialog.matchActivityBrightness()
-                dialog.window?.decorView?.let {
-                    it.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)
-                    applyAppearanceTree(it, appearance.state)
-                }
-            }
+            .create()
+        overlapDialog = dialog
+        dialog.setOnDismissListener { if (overlapDialog === dialog) overlapDialog = null }
+        dialog.show()
+        dialog.matchActivityBrightness()
+        paintCalendarChooser(appearance.state)
+    }
+
+    private fun dismissCalendarChooser() {
+        val dialog = overlapDialog
+        overlapDialog = null
+        dialog?.dismiss()
+    }
+
+    private fun paintCalendarChooser(state: AppearanceState) {
+        overlapDialog?.window?.decorView?.let {
+            it.setBackgroundColor(PanelPalette.forMode(state.themeMode).surface)
+            applyAppearanceTree(it, state)
+        }
     }
 
     private fun timetable(promoted: TimetableBody?) {
@@ -726,6 +737,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         }
         accents.forEach { it() }
         updateSyncButton(state)
+        paintCalendarChooser(state)
         settingsDialog?.window?.decorView?.let { applyAppearanceTree(it, state) }
     }
 }

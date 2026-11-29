@@ -32,6 +32,7 @@ import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matchers.endsWith
 import org.hamcrest.Matchers.startsWith
 import org.junit.Assert.*
 import org.junit.Rule
@@ -150,7 +151,7 @@ class WebcalUiAndroidTest {
                         onView(withContentDescription("Select $date")).check(matches(withText("${date.dayOfMonth} •")))
                         val requestCount = server.requestCount
                         clickText(context.scheduleText("周视图", "Week view"))
-                        onView(withText(startsWith("$title\n"))).perform(click())
+                        onView(withContentDescription(endsWith(" · $title"))).perform(click())
                         awaitVisible("网络订阅 · 扫码测试订阅 · 只读")
                         awaitVisible("测试地点")
                         clickText("关闭")

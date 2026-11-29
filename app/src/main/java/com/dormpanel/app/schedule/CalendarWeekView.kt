@@ -85,7 +85,10 @@ internal class CalendarWeekView(
         val hourHeight = context.dp(88)
         val height = hourHeight * 24
         val headings = LinearLayout(context)
-        val untimed = LinearLayout(context)
+        val untimed = LinearLayout(context).apply {
+            isBaselineAligned = false
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val timeline = LinearLayout(context)
         headings.addView(View(context), LayoutParams(rulerWidth, 1))
         val spansByDay = days.map { day -> day.entries.map { it to day.timeSpan(it, zone) } }
@@ -111,10 +114,11 @@ internal class CalendarWeekView(
                 val withoutTime = entries.mapNotNull { (entry, span) -> entry.takeIf { span == null } }
                 val cell = when (withoutTime.size) {
                     0 -> View(context)
-                    1 -> entryButton(date, withoutTime.single(), zone, open, showTime = true)
+                    1 -> entryButton(date, withoutTime.single(), zone, open, showStatus = true)
                     else -> groupButton(date, withoutTime, null, choose)
                 }
-                untimed.addView(cell, LayoutParams(0, touchHeight, 1f).apply { marginEnd = context.dp(2) })
+                val cellHeight = if (withoutTime.isEmpty()) 1 else LayoutParams.WRAP_CONTENT
+                untimed.addView(cell, LayoutParams(0, cellHeight, 1f).apply { marginEnd = context.dp(2) })
             }
             val column = TimelineColumn(context, hourHeight)
             columns += column
@@ -162,14 +166,19 @@ internal class CalendarWeekView(
     }
 
     private fun entryButton(date: LocalDate, entry: CalendarPageEntry, zone: ZoneId,
-        open: (LocalDate, CalendarPageEntry) -> Unit, showTime: Boolean = false,
+        open: (LocalDate, CalendarPageEntry) -> Unit, showStatus: Boolean = false,
     ): Button {
         val time = entry.timeLabel(context, date, zone)
         val label = when (entry) {
             is CalendarPageEntry.Course -> "${entry.sourceLabel(context)} · ${entry.title}"
             is CalendarPageEntry.Event -> entry.title
         }
-        val caption = if (showTime) "$label\n$time" else label
+        val caption = if (showStatus) {
+            // Give the status its own line. The title may ellipsize and remains available in details.
+            val status = if ((entry as? CalendarPageEntry.Event)?.item?.allDay == true)
+                context.scheduleText("全天", "All day") else time
+            "$status\n$label"
+        } else label
         return CalendarEntryButton(context, entry, caption, true) { open(date, entry) }.apply {
             contentDescription = "${scheduleDate(date)} · $time · ${entry.sourceLabel(context)} · ${entry.title}"
         }
