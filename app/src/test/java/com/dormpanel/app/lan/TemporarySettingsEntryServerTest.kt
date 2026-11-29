@@ -77,6 +77,39 @@ class TemporarySettingsEntryServerTest {
         }
     }
 
+    @Test fun onlyBirthdayNotesAcceptMultilineControls() {
+        val prefix = "_action=calendar_submit&kind=birthday_save&"
+        TemporarySettingsEntryServer.start("127.0.0.1", { _, _ -> "" },
+            { values -> SettingsEntryReply(200, values.getValue("birthday_notes")) },
+            { fail("Calendar operation should keep the capability") }).use { server ->
+            post(server.url, prefix + "birthday_notes=one%0D%0Atwo%09three").use {
+                assertEquals(200, it.code)
+                assertEquals("one\r\ntwo\tthree", it.body!!.string())
+            }
+            for (body in listOf(prefix + "birthday_name=one%0Atwo", prefix + "birthday_notes=one%00two",
+                "_action=submit&birthday_notes=one%0Atwo")) {
+                post(server.url, body).use { assertEquals(400, it.code) }
+            }
+        }
+    }
+
+    @Test fun reviewSlotRejectsReplayAndIgnoresLateCompletion() {
+        val slot = PortalOperationSlot()
+        slot.validate("0")
+        val first = slot.begin()
+        assertThrows(SettingsEntryError::class.java) { slot.validate(first.toString()) }
+        assertTrue(slot.finish(first, "pending", "cancelled", "取消"))
+        assertFalse(slot.run(first))
+        assertThrows(SettingsEntryError::class.java) { slot.validate("0") }
+        slot.validate(first.toString())
+        val second = slot.begin()
+        assertTrue(slot.run(second))
+        assertFalse(slot.finish(first, "running", "success", "旧回调"))
+        slot.close()
+        assertFalse(slot.finish(second, "running", "success", "已过期"))
+        assertThrows(SettingsEntryError::class.java) { slot.validate(second.toString()) }
+    }
+
     @Test fun concurrentSubmissionIsRejectedAndExpiryClosesActiveSockets() {
         val entered = CountDownLatch(1)
         val expired = CountDownLatch(1)

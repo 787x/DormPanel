@@ -36,6 +36,74 @@ import java.util.concurrent.atomic.AtomicInteger
 class F1CalendarServiceAndroidTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
 
+    @Test fun portalPreservesAllEmptyAndUnavailableSeasonSelections() = withStorage { context ->
+        val year = LocalDate.now().year
+        val unavailable = year - 1
+        val fail = AtomicBoolean(false)
+        val service = F1CalendarService(context, F1Api { season, _ ->
+            if (fail.get()) throw java.io.IOException("fixture offline")
+            F1Payload(F1Feed.JOLPICA, fixture(season))
+        }, FakeNetwork(F1NetworkState.VALIDATED))
+        val portal = com.dormpanel.app.lan.CalendarPortal(context, service, LocalDate.now())
+        val header = mapOf("_action" to "calendar_submit", "_revision" to "0")
+        fun f1() = portal.read().getJSONObject("f1")
+        fun season(year: Int): JSONObject {
+            val seasons = f1().getJSONArray("seasons")
+            return (0 until seasons.length()).map(seasons::getJSONObject).single { it.getInt("year") == year }
+        }
+        fun selection(year: Int, mode: String, ids: String) = header + mapOf(
+            "kind" to "f1_rounds", "version" to season(year).getString("version"),
+            "f1_year" to year.toString(), "f1_mode" to mode, "f1_rounds" to ids)
+        fun apply(fields: Map<String, String>) {
+            var completed = false
+            portal.prepare(fields).execute { success, message -> assertTrue(message, success); completed = true }
+            assertTrue(completed)
+        }
+        try {
+            onMain {
+                service.update(service.settings.copy(selections = mapOf(unavailable to emptySet())))
+                service.start()
+                apply(header + mapOf("kind" to "f1_settings", "version" to f1().getString("version"),
+                    "f1_enabled" to "true", "f1_types" to F1SessionType.entries.joinToString(",") { it.name }))
+                assertEquals(F1SessionType.entries.toSet(), service.settings.types)
+            }
+            await { service.season(year) != null }
+            val completion = CountDownLatch(1)
+            var stop: (() -> Unit)? = null
+            try {
+                onMain {
+                    assertTrue(season(year).isNull("selected"))
+                    assertThrows(com.dormpanel.app.lan.SettingsEntryError::class.java) {
+                        portal.prepare(selection(unavailable, "all", ""))
+                    }
+                    assertEquals(emptySet<String>(), service.settings.selections[unavailable])
+                    apply(selection(year, "custom", "chinese"))
+                    assertEquals(setOf("chinese"), service.settings.selections[year])
+                    apply(selection(year, "custom", ""))
+                    assertEquals(0, season(year).getJSONArray("selected").length())
+                    assertTrue(service.events.none { it.gp.season == year })
+                    fail.set(true)
+                    stop = portal.prepare(header + mapOf("kind" to "f1_refresh", "version" to f1().getString("version"),
+                        "f1_year" to year.toString())).execute { success, message ->
+                        assertFalse(success)
+                        assertTrue(message.contains("已有缓存"))
+                        completion.countDown()
+                    }
+                }
+                assertTrue(completion.await(5, TimeUnit.SECONDS))
+                onMain {
+                    assertTrue(season(year).getBoolean("failed"))
+                    assertEquals(1, season(year).getJSONArray("rounds").length())
+                    assertEquals(emptySet<String>(), service.settings.selections[year])
+                    apply(selection(year, "all", ""))
+                    assertTrue(season(year).isNull("selected"))
+                    assertTrue(service.events.any { it.gp.season == year })
+                    assertEquals(emptySet<String>(), service.settings.selections[unavailable])
+                }
+            } finally { onMain { stop?.invoke() } }
+        } finally { onMain { service.close() } }
+    }
+
     @Test fun enableFetchFailureDisableAndNewServiceKeepUserStateAndCache() = withStorage { context ->
         val omitTime = AtomicBoolean(false)
         val count = AtomicInteger(0)

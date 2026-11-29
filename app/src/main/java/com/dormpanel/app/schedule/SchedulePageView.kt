@@ -37,19 +37,23 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     private val cloudCalendar: CloudCalendarService? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
     private val importedCalendars: ImportedCalendars? = null,
-    private val calendarFiles: CalendarFileUi? = null) : LinearLayout(context), PageInteraction, AppearanceAware {
+    private val calendarFiles: CalendarFileUi? = null,
+    private val openCalendarPortal: ((LocalDate) -> Unit)? = null) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val editors = ScheduleEditors(context, source, appearance)
     private val cloudDialogs = CloudCalendarDialogs(context, appearance)
     private val f1Dialogs = F1CalendarDialogs(context, appearance)
-    private val calendarPreferences = context.getSharedPreferences("x08e_calendar_display", Context.MODE_PRIVATE)
     private val birthdays = BirthdayStore(context)
     private val dateSettings = CalendarDisplaySettings(context)
     private val birthdayDialogs = BirthdayDialogs(context, appearance, birthdays)
     private val dateListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key != "week" && key != "courses") cloudListener()
+        if (key == "courses") {
+            agendaPage = 0
+            agendaScroll = null
+        }
+        cloudListener()
     }
-    private var calendarMode = if (calendarPreferences.getBoolean("week", false)) CalendarViewMode.WEEK else CalendarViewMode.MONTH
-    private var overlayCourses = calendarPreferences.getBoolean("courses", false)
+    private val calendarMode get() = if (dateSettings.week) CalendarViewMode.WEEK else CalendarViewMode.MONTH
+    private val overlayCourses get() = dateSettings.courses
     private var weekView: CalendarWeekView? = null
     private var calendarOffset: Int? = null
     private var overlapDialog: androidx.appcompat.app.AlertDialog? = null
@@ -301,9 +305,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             val label = if (mode == CalendarViewMode.MONTH) tr("月视图", "Month view") else tr("周视图", "Week view")
             val toggle = button(label) {
                 if (calendarMode != mode) {
-                    calendarMode = mode
-                    calendarPreferences.edit().putBoolean("week", mode == CalendarViewMode.WEEK).apply()
-                    render()
+                    dateSettings.setWeek(mode == CalendarViewMode.WEEK)
                 }
             }.apply { isSelected = mode == calendarMode }
             controls.addView(toggle)
@@ -317,11 +319,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             minHeight = context.dp(48)
             isChecked = overlayCourses
             setOnCheckedChangeListener { _, checked ->
-                overlayCourses = checked
-                calendarPreferences.edit().putBoolean("courses", checked).apply()
-                agendaPage = 0
-                agendaScroll = null
-                render()
+                dateSettings.setCourses(checked)
             }
         })
         controls.addView(calendarAction("日历显示") { birthdayDialogs.display(dateSettings, date) },
@@ -336,7 +334,13 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         } else calendar.addView(calendarMonth(projection, locale), LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         body.addView(calendar, LayoutParams(0, LayoutParams.MATCH_PARENT, if (weekly) 2.2f else 1.05f))
         val agenda = context.scheduleColumn().apply { setPadding(context.dp(20), 0, 0, 0) }
-        agenda.addView(context.scheduleLabel(scheduleDate(session.selectedDate), 24f))
+        agenda.addView(LinearLayout(context).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(context.scheduleLabel(scheduleDate(session.selectedDate), 24f), LayoutParams(0, -2, 1f))
+            openCalendarPortal?.let { open ->
+                addView(calendarAction("扫码管理日历") { open(session.selectedDate) })
+            }
+        })
         val actions = LinearLayout(context)
         actions.addView(calendarAction(tr("+ 添加日程", "+ Add event")) {
             if (cloudCalendar == null) editors.event(session.selectedDate)

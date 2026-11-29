@@ -149,7 +149,10 @@ internal class TemporarySettingsEntryServer private constructor(
             require(key.matches(Regex("[A-Za-z_][A-Za-z_0-9]{0,63}")) && key !in result && result.size < 64)
             result[key] = decode(part.substring(equals + 1))
         }
-        require(result.values.none { value -> value.any { it.isISOControl() } })
+        require(result.none { (key, value) -> value.any { char ->
+            char.isISOControl() && !(result["_action"] == "calendar_submit" &&
+                result["kind"] == "birthday_save" && key == "birthday_notes" && char in "\r\n\t")
+        } })
         result
     }.getOrNull()
 

@@ -87,21 +87,24 @@ class F1CalendarService internal constructor(
         worker.shutdownNow()
     }
 
-    internal fun update(settings: F1Settings) {
-        if (this.settings == settings) return
+    internal fun update(settings: F1Settings): Boolean {
+        if (this.settings == settings) return true
         val enabledChanged = this.settings.enabled != settings.enabled
-        storage.save(settings)
+        if (!storage.save(settings)) {
+            notifyStatus()
+            return false
+        }
         this.settings = settings
         if (!settings.enabled) requestScope = null
         publish()
         if (enabledChanged) refreshDue()
+        return true
     }
 
     internal fun setRoundSelection(year: Int, ids: Set<String>?): Boolean {
         if (seasons[year]?.rounds.isNullOrEmpty()) return false
         val selections = settings.selections
-        update(settings.copy(selections = if (ids == null) selections - year else selections + (year to ids)))
-        return true
+        return update(settings.copy(selections = if (ids == null) selections - year else selections + (year to ids)))
     }
 
     internal fun selectAllRounds(year: Int): Boolean {
@@ -114,8 +117,12 @@ class F1CalendarService internal constructor(
         if (year != null) refreshDue()
     }
 
-    internal fun refresh(year: Int) {
-        if (started && settings.enabled && year in loaded) request(year, force = true)
+    internal fun canRefresh(year: Int) = started && settings.enabled && year in loaded && refreshAllowed(year)
+
+    internal fun refresh(year: Int): Boolean {
+        if (!canRefresh(year)) return false
+        request(year, force = true)
+        return year in checking
     }
 
     private fun refreshDue() {

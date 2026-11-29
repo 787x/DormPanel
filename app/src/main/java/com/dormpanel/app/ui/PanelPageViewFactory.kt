@@ -40,7 +40,7 @@ class PanelPageViewFactory(
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
 ) {
     private val portal = if (webDavSettings != null && webDavSync != null)
-        com.dormpanel.app.lan.SettingsPortal(inflater.context, backend, webDavSettings, webDavSync) else null
+        com.dormpanel.app.lan.SettingsPortal(inflater.context, backend, webDavSettings, webDavSync, f1Calendar = f1Calendar) else null
     private val openPortal: (() -> Unit)? = portal?.let { shared -> { shared.show() } }
     private val closePortal: () -> Unit = { portal?.close() }
 
@@ -51,7 +51,8 @@ class PanelPageViewFactory(
     fun create(page: PanelPage, parent: ViewGroup): View {
         if (page == PanelPage.WEATHER) return com.dormpanel.app.weather.WeatherCenterView(inflater.context, backend, appearance,
             weatherSelection, backFromWeather, openPortal = openPortal, closePortal = closePortal)
-        if (page == PanelPage.CALENDAR) return com.dormpanel.app.schedule.SchedulePageView(inflater.context, schedule, scheduleSession, appearance, onReturnHome, importTimetable, receiveTimetable, manageTimetables, scheduleViewport, sharedSchedule, cloudCalendar, f1Calendar, importedCalendars, calendarFiles)
+        if (page == PanelPage.CALENDAR) return com.dormpanel.app.schedule.SchedulePageView(inflater.context, schedule, scheduleSession, appearance, onReturnHome, importTimetable, receiveTimetable, manageTimetables, scheduleViewport, sharedSchedule, cloudCalendar, f1Calendar, importedCalendars, calendarFiles,
+            portal?.let { it::showCalendar })
         if (page == PanelPage.APPS) return com.dormpanel.app.apps.AppsPageView(inflater.context, apps, apps.icons, appearance, onReturnHome, installApk)
         if (page == PanelPage.HOME_CONTROL) return com.dormpanel.app.home.HomeControlView(inflater.context, backend, appearance, onPageGestureClaimed, openPortal, closePortal)
         if (page == PanelPage.CONTROL_CENTER) return ControlCenterView(

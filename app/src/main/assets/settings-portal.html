@@ -32,6 +32,16 @@ details{padding-top:.65rem;margin-top:.8rem;border-top:1px solid var(--line)} su
 a{color:var(--accent)} .fingerprint,li,.error{overflow-wrap:anywhere} .field-error{display:block;font-weight:600;color:var(--warn)}
 [aria-invalid=true]{border:2px solid var(--warn)}
 footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.queue button{margin-left:.5rem}
+[hidden]{display:none!important}
+.calendar-fields{border:0;padding:0;margin:.75rem 0;min-inline-size:0}
+.choice{display:flex;align-items:center;gap:.45rem;min-height:44px;margin:.2rem 0;cursor:pointer}
+.choice input{flex:none;accent-color:var(--accent)}
+#f1_types{grid-template-columns:repeat(auto-fit,minmax(min(100%,8.25rem),1fr))}
+.calendar-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));column-gap:.8rem}
+.birthday-list{display:grid;gap:.65rem;margin:.8rem 0;overflow-wrap:anywhere}
+.birthday-list article{border:1px solid var(--line);border-radius:.55rem;padding:.75rem}
+.birthday-note{white-space:pre-wrap}
+#calendar form{border-top:1px solid var(--line);margin-top:1rem}
 </style>
 </head>
 <body><main>
@@ -39,10 +49,14 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 <p class="notice">仅在可信局域网使用。此网页通过 HTTP 明文传输填写的凭据。</p>
 <noscript><p class="notice">请启用浏览器 JavaScript 后重新打开配置门户。</p></noscript>
 <nav aria-label="配置分区" id="nav">
-<button type="button" data-tab="ha" aria-pressed="true">Home Assistant</button>
-<button type="button" data-tab="dav" aria-pressed="false">WebDAV</button>
-<button type="button" data-tab="qw" aria-pressed="false">和风天气</button>
-<button type="button" data-tab="places" aria-pressed="false">天气地点</button>
+<button type="button" data-tab="ha" aria-pressed="true">智能家居</button>
+<button type="button" data-tab="dav" aria-pressed="false">课表同步</button>
+<button type="button" data-tab="weather" aria-pressed="false">天气</button>
+<button type="button" data-tab="calendar" aria-pressed="false">日历</button>
+</nav>
+<nav id="weather_nav" aria-label="天气设置" hidden>
+<button type="button" data-weather="qw">和风天气</button>
+<button type="button" data-weather="places">天气地点</button>
 </nav>
 <section id="ha">
 <h2>Home Assistant</h2><p class="muted" id="ha_status"></p>
@@ -128,12 +142,90 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 <ul id="queue_list" class="queue"></ul>
 </fieldset>
 </section>
+<section id="calendar" hidden>
+<h2>日历</h2>
+<nav id="calendar_nav" aria-label="日历管理">
+<button type="button" data-calendar="display">日历显示</button>
+<button type="button" data-calendar="f1">F1 赛程</button>
+<button type="button" data-calendar="birthdays">生日管理</button>
+</nav>
+<p id="calendar_progress" role="status">正在读取 X08E 日历设置…</p>
+<button type="button" id="calendar_read">读取设备状态</button>
+<div id="calendar_content" hidden>
+<div id="calendar_display">
+<h3>日历显示</h3>
+<fieldset id="display_fields" class="calendar-fields">
+<label for="week">视图</label>
+<select id="week"><option value="false">月视图</option><option value="true">周视图</option></select>
+<label class="choice"><input type="checkbox" id="courses">叠加课表</label>
+<label class="choice"><input type="checkbox" id="chinaHolidays">中国节假日与调休</label>
+<small>在内置数据覆盖的年份显示节假日与调休。</small>
+<label class="choice"><input type="checkbox" id="chineseLunar">农历日期与传统节日</label>
+<label class="choice"><input type="checkbox" id="birthdays">生日</label>
+</fieldset>
+<p id="display_dirty" role="status"></p>
+<div class="actions"><button type="button" class="primary" id="display_save">保存日历显示</button>
+<button type="button" id="display_reset">取消更改</button></div>
+</div>
+<div id="calendar_f1" hidden>
+<h3>F1 赛程</h3>
+<p id="f1_missing" hidden>此设备暂未启用 F1 服务。</p>
+<div id="f1_content">
+<fieldset id="f1_fields" class="calendar-fields">
+<label class="choice"><input type="checkbox" id="f1_enabled">显示 F1 赛程</label>
+<div id="f1_types" class="calendar-options" role="group" aria-label="显示场次" tabindex="-1"></div>
+</fieldset>
+<p id="f1_dirty" role="status"></p>
+<div class="actions"><button type="button" class="primary" id="f1_save">保存 F1 显示</button>
+<button type="button" id="f1_reset">取消更改</button></div>
+<h3>赛季与分站</h3>
+<label>赛季<select id="f1_year"></select></label>
+<p id="f1_status" role="status"></p>
+<button type="button" id="f1_refresh">立即刷新赛程</button>
+<fieldset id="round_fields" class="calendar-fields">
+<label>分站范围<select id="f1_mode"><option value="all">全部分站</option><option value="custom">自定义分站</option></select></label>
+<div id="round_choices" hidden>
+<div class="actions"><button type="button" id="round_all">全选</button><button type="button" id="round_none">清空</button></div>
+<div id="f1_rounds" class="calendar-options" tabindex="-1"></div>
+</div>
+</fieldset>
+<p id="round_dirty" role="status"></p>
+<div class="actions"><button type="button" class="primary" id="round_save">保存分站</button>
+<button type="button" id="round_reset">取消更改</button></div>
+</div>
+</div>
+<div id="calendar_birthdays" hidden>
+<h3>本机生日</h3>
+<p id="birthday_warning" class="notice" hidden></p>
+<div id="birthday_list" class="birthday-list"></div>
+<button type="button" id="birthday_add">添加生日</button>
+<form id="birthday_form" hidden>
+<h3 id="birthday_title">添加生日</h3>
+<fieldset id="birthday_fields" class="calendar-fields">
+<label>姓名<input id="birthday_name" maxlength="80" required></label>
+<label>历法<select id="birthday_calendar"><option value="GREGORIAN">公历</option><option value="LUNAR">农历</option></select></label>
+<label class="choice" id="leap_label" hidden><input id="birthday_leap" type="checkbox">闰月</label>
+<div class="grid">
+<label>月份<input id="birthday_month" type="number" inputmode="numeric" min="1" max="12" required></label>
+<label>日期<input id="birthday_day" type="number" inputmode="numeric" min="1" max="31" required></label>
+</div>
+<label><span id="birthday_year_label">公历出生年（可选）</span><input id="birthday_year" type="number" inputmode="numeric" min="1" max="9999"></label>
+<label>备注（可选）<textarea id="birthday_notes" rows="3" maxlength="500"></textarea></label>
+<small>公历 2 月 29 日在平年按 2 月 28 日。农历小月的三十按廿九，没有同名闰月时按普通月。农历按东八区日期计算。</small>
+</fieldset>
+<p id="birthday_dirty" role="status"></p>
+<div class="actions"><button class="primary" id="birthday_save">保存生日</button>
+<button type="button" id="birthday_reset">取消编辑</button></div>
+</form>
+</div>
+</div>
+</section>
 <footer>
-<p id="weather_progress" role="status" hidden></p>
+<div id="legacy_progress"><p id="weather_progress" role="status" hidden></p>
 <button type="button" id="refresh_status">检查设备进度</button>
 <p id="draft_notice" class="muted" hidden>当前地点尚未加入待确认列表。
 <button type="button" data-open-tab="places">继续编辑地点</button></p>
-<p id="feedback" role="status" aria-live="polite">发送后请在 X08E 上核对并确认保存。</p>
+</div><p id="feedback" role="status" aria-live="polite">发送后请在 X08E 上核对并确认保存。</p>
 <div class="actions"><button type="button" class="primary" id="submit">发送待确认配置</button><button type="button" id="cancel">取消会话</button></div>
 <div id="draft_confirmation" class="notice" role="group" aria-labelledby="draft_question" hidden>
 <p id="draft_question">当前地点草稿尚未加入列表。可以返回编辑，或放弃这份草稿并发送已选配置和已入队地点。</p>
@@ -156,6 +248,19 @@ const groups = {
   include_qw:["qw_host","qw_auth","qw_kid","qw_iss","qw_sub","qw_key","qw_api"],
   include_refresh:["mode","budget"]
 };
+let calendarState;
+let calendarOperation = model.calendarOperation;
+let calendarPage = "display";
+let calendarTab = model.initialTab;
+let weatherPage = "qw";
+let calendarPoll;
+let calendarReadQueued = false;
+let submitted;
+let displayDraft;
+let f1Draft;
+const roundDrafts = new Map();
+let birthdayDraft;
+const displayKeys = ["week", "courses", "chinaHolidays", "chineseLunar", "birthdays"];
 let busy = false;
 let ended = false;
 let disconnected = false;
@@ -165,16 +270,30 @@ let weatherState = model.qw;
 let step = model.step || {revision:0,kind:"",state:"ready",message:""};
 let weatherSubmittedHere = false;
 let stepPoll;
-function awaitingDevice() { return ["pending","testing"].includes(step.state); }
+function awaitingDevice() { return ["pending","testing"].includes(step.state) || calendarWaiting(); }
 const pendingPlaces = [];
 const secrets = ["ha_token","dav_password","qw_api"];
 function openTab(id) {
+  if (id === "qw" || id === "places") { weatherPage = id; id = "weather"; }
+  calendarTab = id;
   document.querySelectorAll("[data-tab]").forEach(button => {
-    const selected = button.dataset.tab === id;
-    button.setAttribute("aria-pressed", selected);
-    $(button.dataset.tab).hidden = !selected;
+    button.setAttribute("aria-pressed", button.dataset.tab === id);
   });
+  for (const pane of ["ha","dav","calendar","qw","places"]) {
+    $(pane).hidden = pane !== (id === "weather" ? weatherPage : id);
+  }
+  $("weather_nav").hidden = id !== "weather";
+  document.querySelectorAll("[data-weather]").forEach(button => {
+    button.setAttribute("aria-pressed", button.dataset.weather === weatherPage);
+  });
+  $("legacy_progress").hidden = $("submit").hidden = id === "calendar";
+  if (id === "calendar" && !ended) {
+    if (busy) calendarReadQueued = true;
+    else readCalendar();
+  }
+  scheduleCalendarRead();
 }
+document.querySelectorAll("[data-weather]").forEach(button => button.onclick = () => openTab(button.dataset.weather));
 document.querySelectorAll("[data-tab]").forEach(button => button.onclick = () => openTab(button.dataset.tab));
 document.querySelectorAll("[data-open-tab]").forEach(button => button.onclick = () => openTab(button.dataset.openTab));
 for (const [scope, ids] of Object.entries(groups)) {
@@ -345,6 +464,8 @@ function renderState() {
 function end(title,message) {
   ended = true;
   clearTimeout(stepPoll);
+  clearTimeout(calendarPoll);
+  $("calendar_progress").textContent = message;
   $("draft_notice").hidden = true;
   $("draft_confirmation").hidden = true;
   $("state").textContent = title;
@@ -364,7 +485,9 @@ function showError(data) {
   const field = $(data.field || "");
   const section = field && field.closest("section");
   if (section) {
-    openTab(section.id);
+    if (section.id === "calendar") {
+      openCalendarPage(field.closest("#calendar_birthdays") ? "birthdays" : field.closest("#calendar_f1") ? "f1" : "display");
+    } else openTab(section.id);
     const details = field.closest("details");
     if (details) details.open = true;
     if (field.tagName !== "SECTION") {
@@ -382,8 +505,10 @@ function showError(data) {
 }
 async function request(fields) {
   if (busy || ended) return;
-  document.querySelectorAll(".server-error").forEach(el => el.remove());
-  document.querySelectorAll("[aria-invalid]").forEach(field => { field.removeAttribute("aria-invalid"); field.removeAttribute("aria-describedby"); });
+  if (!["status", "calendar_state"].includes(fields._action)) {
+    document.querySelectorAll(".server-error").forEach(el => el.remove());
+    document.querySelectorAll("[aria-invalid]").forEach(field => { field.removeAttribute("aria-invalid"); field.removeAttribute("aria-describedby"); });
+  }
   busy = true;
   renderControls();
   const timeout = new AbortController();
@@ -410,11 +535,18 @@ async function request(fields) {
   } finally {
     clearTimeout(deadline);
     busy = false;
-    if (!ended) renderControls();
+    if (!ended) {
+      renderControls();
+      if (calendarReadQueued) {
+        calendarReadQueued = false;
+        if (calendarTab === "calendar") setTimeout(readCalendar, 0);
+      }
+    }
   }
 }
 function renderControls() {
   const waiting = awaitingDevice();
+  renderCalendarControls();
   $("submit").disabled = busy || waiting;
   $("submit_without_draft").disabled = busy || waiting;
   $("search").disabled = busy || waiting || !weatherState.configured;
@@ -426,6 +558,8 @@ function renderControls() {
 }
 function applyStatus(data) {
   if (!data?.step || !data?.qw) return;
+  applyCalendarOperation(data.calendarOperation);
+  scheduleCalendarRead();
   const changed = data.step.revision !== step.revision;
   step = data.step;
   weatherState = data.qw;
@@ -449,7 +583,7 @@ function applyStatus(data) {
   renderWeatherStatus();
   renderControls();
   clearTimeout(stepPoll);
-  if (awaitingDevice() && !ended) stepPoll = setTimeout(refreshStatus, 2000);
+  if (["pending","testing"].includes(step.state) && !ended) stepPoll = setTimeout(refreshStatus, 2000);
 }
 async function refreshStatus() {
   if (ended) return;
@@ -472,8 +606,7 @@ $("save_weather").onclick = async () => {
   else if (!ended && disconnected) await refreshStatus();
   else weatherSubmittedHere = false;
 };
-renderControls();
-if (awaitingDevice()) stepPoll = setTimeout(refreshStatus, 1000);
+
 
 $("search").onclick = async () => {
   $("search_status").textContent = "正在搜索…";
@@ -501,6 +634,8 @@ async function submitFinal(discardDraft = false) {
     $("continue_place").focus();
     return;
   }
+  if ((displayDirty() || f1Dirty() || [...roundDrafts.values()].some(roundsDirty) || birthdayDraft?.dirty) &&
+      !window.confirm("发送后将结束本次扫码会话。要放弃未保存的日历草稿吗？")) return;
   if (placeDirty) loadPlace();
   $("feedback").textContent = "正在发送…";
   $("place_fields").disabled = true;
@@ -517,6 +652,324 @@ $("cancel").onclick = async () => {
   const data = await request({_action:"cancel"});
   if (data) end("已取消",data.message);
 };
+
+function calendarWaiting() { return ["pending", "running"].includes(calendarOperation.state); }
+function openCalendarPage(page) {
+  calendarPage = page;
+  scheduleCalendarRead();
+  document.querySelectorAll("[data-calendar]").forEach(button => {
+    const selected = button.dataset.calendar === page;
+    button.setAttribute("aria-pressed", selected);
+    $("calendar_" + button.dataset.calendar).hidden = !selected;
+  });
+}
+document.querySelectorAll("[data-calendar]").forEach(button => {
+  button.onclick = () => openCalendarPage(button.dataset.calendar);
+});
+function readDisplay() {
+  return Object.fromEntries(displayKeys.map(key => [key, key === "week" ? $(key).value === "true" : $(key).checked]));
+}
+function showDisplay() {
+  const saved = calendarState.display;
+  if (!displayDraft) displayDraft = {saved, values: saved};
+  for (const key of displayKeys) {
+    if (key === "week") $(key).value = String(displayDraft.values[key]);
+    else $(key).checked = displayDraft.values[key];
+  }
+}
+for (const key of displayKeys) $(key).onchange = () => {
+  displayDraft.values = readDisplay();
+  renderCalendarControls();
+};
+function displayDirty() {
+  return displayDraft && displayKeys.some(key => displayDraft.values[key] !== displayDraft.saved[key]);
+}
+function choice(parent, text, value, checked, change) {
+  const label = document.createElement("label");
+  label.className = "choice";
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.value = value;
+  input.checked = checked;
+  input.onchange = () => change(input.checked);
+  label.append(input, document.createTextNode(text));
+  parent.append(label);
+}
+function showF1() {
+  const saved = calendarState.f1;
+  $("f1_missing").hidden = Boolean(saved);
+  $("f1_content").hidden = !saved;
+  if (!saved) return;
+  if (!f1Draft) f1Draft = {saved, enabled:saved.enabled, types:new Set(saved.types)};
+  $("f1_enabled").checked = f1Draft.enabled;
+  $("f1_types").replaceChildren();
+  for (const [type, label] of Object.entries(saved.labels)) {
+    choice($("f1_types"), label, type, f1Draft.types.has(type), checked => {
+      if (checked) f1Draft.types.add(type); else f1Draft.types.delete(type);
+      renderCalendarControls();
+    });
+  }
+  const year = Number($("f1_year").value);
+  $("f1_year").replaceChildren(...saved.seasons.map(season => new Option(season.year + " 赛季", season.year)));
+  $("f1_year").value = saved.seasons.some(season => season.year === year) ? year : saved.currentYear;
+  showRounds();
+}
+function f1Dirty() {
+  return f1Draft && (f1Draft.enabled !== f1Draft.saved.enabled ||
+    f1Draft.types.size !== f1Draft.saved.types.length || f1Draft.saved.types.some(type => !f1Draft.types.has(type)));
+}
+$("f1_enabled").onchange = () => { f1Draft.enabled = $("f1_enabled").checked; renderCalendarControls(); };
+function season() { return calendarState?.f1?.seasons.find(row => row.year === Number($("f1_year").value)); }
+function roundDraft() { return roundDrafts.get(season()?.year); }
+function roundsDirty(draft) {
+  return draft && (draft.mode !== (draft.saved.selected === null ? "all" : "custom") ||
+    draft.mode === "custom" && (draft.picked.size !== draft.saved.selected?.length ||
+      draft.saved.selected.some(id => !draft.picked.has(id))));
+}
+function showRounds() {
+  const saved = season();
+  if (!saved) return;
+  if (!roundDrafts.has(saved.year)) roundDrafts.set(saved.year, {
+    saved, mode:saved.selected === null ? "all" : "custom", picked:new Set(saved.selected ?? saved.available)
+  });
+  const draft = roundDraft();
+  $("f1_status").textContent = [
+    saved.loading ? "正在加载或刷新" : "",
+    saved.unavailable ? "数据源暂未发布赛程" : saved.failed ? "刷新失败" : "",
+    saved.updated ? (saved.stale ? "正在使用可能过期的缓存" : "已有赛程缓存") + " · " + saved.updated : "暂无可用缓存",
+    saved.feed,
+    !saved.refresh && !saved.loading && calendarState.f1.enabled ? "暂不能手动刷新" : ""
+  ].filter(Boolean).join(" · ");
+  $("f1_mode").value = draft.mode;
+  $("round_choices").hidden = draft.mode !== "custom" || !saved.rounds.length;
+  $("f1_rounds").replaceChildren();
+  for (const row of saved.rounds) {
+    choice($("f1_rounds"), row.date + " · " + row.name + (row.provisional ? "（日期暂定）" : ""),
+      row.id, draft.picked.has(row.id), checked => {
+        if (checked) draft.picked.add(row.id); else draft.picked.delete(row.id);
+        renderCalendarControls();
+      });
+  }
+}
+$("f1_year").onchange = () => { showRounds(); renderCalendarControls(); scheduleCalendarRead(); };
+$("f1_mode").onchange = () => { roundDraft().mode = $("f1_mode").value; showRounds(); renderCalendarControls(); };
+$("round_all").onclick = () => {
+  roundDraft().picked = new Set([...roundDraft().picked, ...season().available]);
+  showRounds(); renderCalendarControls();
+};
+$("round_none").onclick = () => { roundDraft().picked.clear(); showRounds(); renderCalendarControls(); };
+function showBirthdays() {
+  const warning = $("birthday_warning");
+  warning.textContent = calendarState.warning;
+  warning.hidden = !calendarState.warning;
+  const list = $("birthday_list");
+  list.replaceChildren();
+  if (!calendarState.birthdays.length) list.textContent = "暂无可管理的生日。";
+  for (const record of calendarState.birthdays) {
+    const article = document.createElement("article");
+    const heading = document.createElement("strong");
+    heading.textContent = record.name;
+    const date = document.createElement("p");
+    date.textContent = record.label + (record.year ? " · 出生年 " + record.year : "") +
+      (record.next ? " · 下次 " + record.next : " · 暂无可计算的下次日期");
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    for (const action of ["编辑", "删除"]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.birthdayAction = "";
+      button.textContent = action;
+      button.setAttribute("aria-label", action + record.name + "的生日");
+      button.onclick = () => {
+        if (action === "编辑") editBirthday(record);
+        else if (window.confirm("删除「" + record.name + "」在本机的生日和日历提醒？还需要在 X08E 确认。")) {
+          submitCalendar("birthday_delete", record.version, {birthday_id:record.id});
+        }
+      };
+      actions.append(button);
+    }
+    article.append(heading, date);
+    if (record.notes) {
+      const notes = document.createElement("p");
+      notes.className = "birthday-note";
+      notes.textContent = record.notes;
+      article.append(notes);
+    }
+    article.append(actions);
+    list.append(article);
+  }
+}
+function calendarModeLabel() {
+  const lunar = $("birthday_calendar").value === "LUNAR";
+  $("leap_label").hidden = !lunar;
+  $("birthday_year_label").textContent = (lunar ? "农历" : "公历") + "出生年（可选）";
+  $("birthday_day").max = lunar ? 30 : 31;
+}
+function editBirthday(record) {
+  if (birthdayDraft?.dirty && !window.confirm("放弃当前生日草稿？")) return;
+  birthdayDraft = {record, dirty:false, initialDate:!record, calendar:record?.calendar ?? "GREGORIAN"};
+  $("birthday_title").textContent = record ? "编辑生日" : "添加生日";
+  $("birthday_name").value = record?.name ?? "";
+  $("birthday_calendar").value = birthdayDraft.calendar;
+  $("birthday_month").value = record?.month ?? calendarState.date.month;
+  $("birthday_day").value = record?.day ?? calendarState.date.day;
+  $("birthday_leap").checked = record?.leap ?? false;
+  $("birthday_year").value = record?.year ?? "";
+  $("birthday_notes").value = record?.notes ?? "";
+  calendarModeLabel();
+  $("birthday_form").hidden = false;
+  $("birthday_name").focus();
+  renderCalendarControls();
+}
+$("birthday_add").onclick = () => editBirthday(null);
+$("birthday_reset").onclick = () => {
+  birthdayDraft = null; $("birthday_form").hidden = true; $("birthday_add").focus();
+};
+for (const key of ["name", "month", "day", "leap", "year", "notes"]) $("birthday_" + key).oninput = () => {
+  birthdayDraft.dirty = true;
+  if (["month", "day", "leap", "year"].includes(key)) birthdayDraft.initialDate = false;
+  renderCalendarControls();
+};
+$("birthday_calendar").onchange = () => {
+  const next = $("birthday_calendar").value;
+  const converted = next === "LUNAR" ? calendarState.lunar : calendarState.date;
+  const inherited = birthdayDraft.initialDate && converted;
+  if (!inherited && !window.confirm("切换历法后，请重新填写月日、闰月和可选出生年份。继续切换？")) {
+    $("birthday_calendar").value = birthdayDraft.calendar;
+    return;
+  }
+  birthdayDraft.initialDate = Boolean(inherited);
+  birthdayDraft.calendar = next;
+  birthdayDraft.dirty = true;
+  $("birthday_month").value = inherited ? converted.month : "";
+  $("birthday_day").value = inherited ? converted.day : "";
+  $("birthday_leap").checked = Boolean(inherited && converted.leap);
+  $("birthday_year").value = "";
+  calendarModeLabel();
+  renderCalendarControls();
+  if (!inherited) $("birthday_month").focus();
+};
+function renderCalendarControls() {
+  const locked = ended || busy || awaitingDevice();
+  $("calendar_read").disabled = ended || busy;
+  if (!calendarState) return;
+  for (const id of ["display_fields","f1_fields","birthday_fields","birthday_add","birthday_save","birthday_reset"]) $(id).disabled = locked;
+  for (const button of document.querySelectorAll("[data-birthday-action]")) button.disabled = locked;
+  const displayChanged = displayDirty(), f1Changed = f1Dirty(), roundChanged = roundsDirty(roundDraft());
+  $("display_save").disabled = $("display_reset").disabled = locked || !displayChanged;
+  $("f1_save").disabled = $("f1_reset").disabled = locked || !f1Changed;
+  $("display_dirty").textContent = displayChanged ? "有未保存的显示设置" : "显示设置已保存";
+  $("f1_dirty").textContent = f1Changed ? "有未保存的 F1 显示设置" : "F1 显示设置已保存";
+  $("birthday_dirty").textContent = birthdayDraft?.dirty ? "有未保存的生日更改" : "";
+  $("round_fields").disabled = locked || !season()?.rounds.length;
+  $("round_save").disabled = $("round_fields").disabled || !roundChanged;
+  $("round_reset").disabled = locked || !roundChanged;
+  $("f1_refresh").disabled = locked || !season()?.refresh;
+  const noRounds = roundDraft()?.mode === "custom" && !roundDraft().picked.size;
+  $("round_dirty").textContent = (roundChanged ? "有未保存的分站筛选" : "分站筛选已保存") +
+    (noRounds ? " · 不显示任何分站" : "");
+  const marked = {display:displayChanged, f1:f1Changed || [...roundDrafts.values()].some(roundsDirty), birthdays:birthdayDraft?.dirty};
+  for (const button of document.querySelectorAll("[data-calendar]")) {
+    button.textContent = button.dataset.label + (marked[button.dataset.calendar] ? " · 草稿" : "");
+  }
+}
+for (const button of document.querySelectorAll("[data-calendar]")) button.dataset.label = button.textContent;
+function applyCalendarOperation(operation) {
+  if (!operation) return;
+  calendarOperation = operation;
+  $("calendar_progress").textContent = operation.message || "已连接 X08E，可查看和修改日历设置";
+}
+function acceptCalendar(data) {
+  if (!data?.calendar) return;
+  calendarState = data.calendar;
+  applyStatus(data);
+  if (submitted && submitted.ticket === calendarOperation.revision && !calendarWaiting()) {
+    if (calendarOperation.state === "success") {
+      if (submitted.kind === "display") displayDraft = null;
+      if (submitted.kind === "f1_settings") f1Draft = null;
+      if (submitted.kind === "f1_rounds") roundDrafts.delete(submitted.year);
+      if (submitted.kind === "birthday_save") {
+        birthdayDraft = null;
+        $("birthday_form").hidden = true;
+      }
+    }
+    submitted = null;
+  }
+  if (!displayDirty()) displayDraft = null;
+  if (!f1Dirty()) f1Draft = null;
+  for (const [year, draft] of roundDrafts) if (!roundsDirty(draft)) roundDrafts.delete(year);
+  showDisplay();
+  showF1();
+  showBirthdays();
+  $("calendar_content").hidden = false;
+  renderCalendarControls();
+  scheduleCalendarRead();
+}
+function scheduleCalendarRead() {
+  clearTimeout(calendarPoll);
+  if (!ended && !document.hidden && (calendarWaiting() || calendarTab === "calendar" && calendarPage === "f1" && season()?.loading))
+    calendarPoll = setTimeout(calendarWaiting() ? pollCalendarOperation : readCalendar, 4000);
+}
+async function pollCalendarOperation() {
+  if (busy) { scheduleCalendarRead(); return; }
+  const data = await request({_action:"status"});
+  if (data) {
+    applyStatus(data);
+    if (!calendarWaiting()) await readCalendar();
+  } else if (!ended) {
+    $("calendar_progress").textContent = $("feedback").textContent;
+    if (!disconnected) scheduleCalendarRead();
+  }
+}
+async function readCalendar() {
+  if (busy) { scheduleCalendarRead(); return; }
+  const data = await request({_action:"calendar_state"});
+  if (data) acceptCalendar(data);
+  else if (!ended) {
+    $("calendar_progress").textContent = $("feedback").textContent;
+    if (calendarWaiting() && !disconnected) scheduleCalendarRead();
+  }
+}
+async function submitCalendar(kind, version, values) {
+  if (ended || busy || awaitingDevice()) return;
+  const revision = calendarOperation.revision;
+  const data = await request({_action:"calendar_submit", _revision:revision, kind, version, ...values});
+  if (data) {
+    submitted = {ticket:revision + 1, kind, year:Number(values.f1_year)};
+    acceptCalendar(data);
+  } else if (!ended) {
+    $("calendar_progress").textContent = $("feedback").textContent;
+    if (disconnected) await readCalendar();
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !ended && (calendarWaiting() || calendarTab === "calendar")) readCalendar();
+});
+$("calendar_read").onclick = readCalendar;
+$("display_save").onclick = () => submitCalendar("display", displayDraft.saved.version, readDisplay());
+$("display_reset").onclick = () => { displayDraft = null; showDisplay(); renderCalendarControls(); };
+$("f1_save").onclick = () => submitCalendar("f1_settings", f1Draft.saved.version,
+  {f1_enabled:f1Draft.enabled, f1_types:[...f1Draft.types].join(",")});
+$("f1_reset").onclick = () => { f1Draft = null; showF1(); renderCalendarControls(); };
+$("round_save").onclick = () => submitCalendar("f1_rounds", roundDraft().saved.version, {
+  f1_year:season().year, f1_mode:roundDraft().mode,
+  f1_rounds:roundDraft().mode === "custom" ? [...roundDraft().picked].join(",") : ""
+});
+$("round_reset").onclick = () => { roundDrafts.delete(season().year); showRounds(); renderCalendarControls(); };
+$("f1_refresh").onclick = () => submitCalendar("f1_refresh", calendarState.f1.version, {f1_year:season().year});
+$("birthday_form").onsubmit = event => {
+  event.preventDefault();
+  if (!birthdayDraft) return;
+  const record = birthdayDraft.record;
+  const fields = {birthday_id:record?.id ?? "", birthday_leap:$("birthday_leap").checked};
+  for (const key of ["name","calendar","month","day","year","notes"]) fields["birthday_" + key] = $("birthday_" + key).value;
+  if (record && fields.birthday_notes === record.notes.replace(/\r\n?/g, "\n")) fields.birthday_notes = record.notes;
+  submitCalendar("birthday_save", record?.version ?? "", fields);
+};
+openCalendarPage("display");
+openTab(model.initialTab || "ha");
+renderControls();
+if (["pending","testing"].includes(step.state)) stepPoll = setTimeout(refreshStatus, 1000);
 </script>
 </body>
 </html>
