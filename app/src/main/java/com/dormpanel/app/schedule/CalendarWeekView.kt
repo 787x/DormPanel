@@ -97,16 +97,24 @@ internal class CalendarWeekView(
             LayoutParams(rulerWidth, LayoutParams.WRAP_CONTENT))
         val ruler = FrameLayout(context)
         repeat(24) { hour ->
-            ruler.addView(context.scheduleLabel(context.scheduleTime(hour * 60), 13f),
-                FrameLayout.LayoutParams(-1, -2).apply { topMargin = hour * hourHeight })
+            ruler.addView(context.scheduleLabel(context.scheduleTime(hour * 60), 13f).apply {
+                maxLines = 1
+                setPadding(context.dp(4), paddingTop, context.dp(4), paddingBottom)
+            }, FrameLayout.LayoutParams(-1, -2).apply { topMargin = hour * hourHeight })
         }
         timeline.addView(ruler, LayoutParams(rulerWidth, height))
         days.zip(spansByDay).forEach { (day, entries) ->
             val date = day.date
             val weekday = date.dayOfWeek.getDisplayName(TextStyle.SHORT, locale)
-            val heading = context.scheduleButton("$weekday\n${date.monthValue}/${date.dayOfMonth}") { select(date) }.apply {
+            val info = day.info
+            val mark = info?.mark.orEmpty().let { if (it.isEmpty()) "" else " $it" }
+            val caption = listOf(weekday, info?.compact.orEmpty()).filter { it.isNotEmpty() }.joinToString(" ")
+            val heading = context.scheduleButton("${date.monthValue}/${date.dayOfMonth}$mark\n$caption") { select(date) }.apply {
                 narrow()
+                ellipsize = TextUtils.TruncateAt.END
+                textSize = 15f
                 contentDescription = scheduleDate(date)
+                androidx.core.view.ViewCompat.setStateDescription(this, listOfNotNull(weekday, info?.details).joinToString(" · "))
             }
             dateButtons += date to heading
             headings.addView(heading, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
@@ -187,7 +195,8 @@ internal class CalendarWeekView(
     private fun groupButton(date: LocalDate, items: List<CalendarPageEntry>, start: String?,
         choose: (LocalDate, List<CalendarPageEntry>) -> Unit): Button {
         val count = context.scheduleText("${items.size} 项", "${items.size} items")
-        return context.scheduleButton(if (start == null) count else "$start\n$count") {
+        val birthday = if (start == null && items.any { (it as? CalendarPageEntry.Event)?.item is CalendarAgendaItem.Birthday }) " · 生" else ""
+        return context.scheduleButton(if (start == null) count + birthday else "$start\n$count") {
             choose(date, items)
         }.apply { narrow(); contentDescription = "${scheduleDate(date)} · $count" }
     }

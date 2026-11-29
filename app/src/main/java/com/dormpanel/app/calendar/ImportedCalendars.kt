@@ -209,6 +209,11 @@ class ImportedCalendars internal constructor(
     internal fun export(
         first: LocalDate, last: LocalDate, zone: ZoneId, selected: Set<String>,
         local: List<CalendarEvent>, done: (Result<PreparedExport>) -> Unit,
+    ) = export(first, last, zone, selected, local, emptyList(), done)
+
+    internal fun export(
+        first: LocalDate, last: LocalDate, zone: ZoneId, selected: Set<String>,
+        local: List<CalendarEvent>, birthdays: List<Birthday>, done: (Result<PreparedExport>) -> Unit,
     ) = run({
         checkRange(first, last)
         val from = first.atStartOfDay(zone).toInstant()
@@ -217,8 +222,9 @@ class ImportedCalendars internal constructor(
             if ("local" in selected) yieldAll(local.asSequence().filter {
                 it.start < until.toEpochMilli() && it.end > from.toEpochMilli()
             }.map(ExportEvent::local))
+            if (BIRTHDAY_SOURCE_ID in selected) yieldAll(birthdayWindow(birthdays, first, last).map(::birthdayExport))
             val budget = ExpansionBudget()
-            (selected - "local").forEach { id ->
+            (selected - "local" - BIRTHDAY_SOURCE_ID).forEach { id ->
                 val document = documents.singleOrNull { it.info.id == id }
                 val file = requireNotNull(document?.file) { "所选来源已移除或无法读取，请重新选择。" }
                 yieldAll(file.events(first, last, zone, budget).asSequence().map { ExportEvent.from(id, it) })

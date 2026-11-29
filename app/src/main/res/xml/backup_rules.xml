@@ -7,6 +7,7 @@
     <exclude domain="database" path="x08e-calendar-webcal.db-wal" />
     <exclude domain="database" path="x08e-calendar-webcal.db-shm" />
     <exclude domain="database" path="x08e-calendar-webcal.db-journal" />
+    <exclude domain="sharedpref" path="x08e_birthdays_v1.xml" />
     <exclude domain="sharedpref" path="webdav_credentials.xml" />
     <!-- Pending PackageInstaller session metadata is meaningless after restore. -->
     <exclude domain="sharedpref" path="pending_install.xml" />

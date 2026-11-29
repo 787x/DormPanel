@@ -15,6 +15,9 @@ import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.appearance.*
+import com.dormpanel.app.calendar.Birthday
+import com.dormpanel.app.calendar.BirthdayCalendar
+import com.dormpanel.app.calendar.BirthdayStore
 import com.dormpanel.app.calendar.CalendarFile
 import com.dormpanel.app.calendar.ImportedCalendarDatabase
 import com.dormpanel.app.calendar.ImportedCalendars
@@ -87,6 +90,292 @@ class ScheduleAndroidTest {
             scenario.onActivity {
                 @Suppress("DEPRECATION")
                 it.resources.updateConfiguration(original, it.resources.displayMetrics)
+            }
+        }
+    }
+
+    @CalendarUiTest
+    @Test fun birthdaysFromCalendarAndCardCanBeManagedWithThePanelKeyboard() {
+        val context = instrumentation.targetContext
+        val store = com.dormpanel.app.calendar.BirthdayStore(context)
+        val settings = com.dormpanel.app.calendar.CalendarDisplaySettings(context)
+        val showBirthdays = com.dormpanel.app.calendar.CalendarDisplaySettings.Option.BIRTHDAYS
+        val previousShow = settings.shows(showBirthdays)
+        val birthdayName = "Birthday109Fixture"
+        var id: String? = null
+        fun shown(text: String) = onView(withText(containsString(text))).check(matches(isDisplayed()))
+        fun tap(text: String) = onView(withText(text)).perform(click())
+        assertTrue(settings.set(showBirthdays, true))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity {
+                    val vm = model(it)
+                    vm.stateHolder.state.cards.toList().forEach { card -> vm.stateHolder.delete(card.id) }
+                    vm.stateHolder.add(vm.catalog.candidates.first { candidate -> candidate.providerType == "calendar" })
+                    vm.stateHolder.resize(vm.stateHolder.state.cards.single().id, CardSize(3, 2))
+                    vm.appearance.setTheme(ThemeMode.LIGHT)
+                }
+                open()
+                withFontScale(scenario, 1.35f) {
+                    tap("日历显示")
+                    tap("生日管理")
+                    tap("添加生日")
+                    val name = onView(withContentDescription("姓名")).inRoot(isDialog())
+                    name.perform(click())
+                    val imeDeadline = android.os.SystemClock.uptimeMillis() + 3500
+                    var imeShown = false
+                    do {
+                        android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                            instrumentation.uiAutomation.executeShellCommand("dumpsys input_method")
+                        ).bufferedReader().use { imeShown = it.readText().contains("mInputShown=true") }
+                        if (!imeShown) Thread.sleep(80)
+                    } while (!imeShown && android.os.SystemClock.uptimeMillis() < imeDeadline)
+                    assertTrue("Birthday name editor must show the panel IME", imeShown)
+                    name.perform(typeText(birthdayName), closeSoftKeyboard())
+                    screenshot("birthday-editor-light-large")
+                    tap("保存")
+                    id = store.load().records.single { it.name == birthdayName }.id
+                    tap("关闭")
+                    val today = LocalDate.now()
+                    onView(withContentDescription("Select $today")).check(matches(withText(containsString(" 生"))))
+                    shown("${birthdayName}的生日")
+                    screenshot("birthday-month-light-large")
+                    tap("导出 ICS")
+                    onView(withText("本机生日")).check(matches(isNotChecked())).perform(click())
+                    tap("本机日程")
+                    tap("预览")
+                    shown("1 个日程")
+                    tap("取消")
+                    tap(context.scheduleText("周视图", "Week view"))
+                    onView(withContentDescription(endsWith(" · ${birthdayName}的生日"))).check(matches(isDisplayed()))
+                    scenario.onActivity { model(it).appearance.setTheme(ThemeMode.DARK) }
+                    screenshot("birthday-week-black-large")
+                    tap("日历显示")
+                    tap("生日")
+                    tap("关闭")
+                    onView(withText(containsString(birthdayName))).check(doesNotExist())
+                    assertEquals(id, store.load().records.single { it.name == birthdayName }.id)
+                    tap("日历显示")
+                    tap("生日")
+                    tap("关闭")
+                }
+                androidx.test.espresso.Espresso.pressBack()
+                onView(withId(R.id.dashboard_edit)).check(matches(isDisplayed()))
+                shown("${birthdayName}的生日")
+                onView(withText(containsString("${birthdayName}的生日"))).perform(click())
+                tap("编辑")
+                onView(withContentDescription("备注（可选）")).inRoot(isDialog()).perform(replaceText("编辑备注"))
+                tap("保存")
+                assertEquals("编辑备注", store.load().records.single { it.id == id }.notes)
+                onView(withText(containsString("${birthdayName}的生日"))).perform(click())
+                shown("编辑备注")
+                tap("删除")
+                tap("取消")
+                tap("删除")
+                tap("确认删除")
+                assertTrue(store.load().records.none { it.id == id })
+            }
+        } finally {
+            (id ?: store.load().records.firstOrNull { it.name == birthdayName }?.id)?.let { store.delete(it) }
+            settings.set(showBirthdays, previousShow)
+        }
+    }
+
+
+    @CalendarUiTest
+    @Test fun birthdayCalendarSwitchConvertsDefaultsAndProtectsEditedDates() {
+        val store = BirthdayStore(instrumentation.targetContext)
+        val initial = Birthday("birthday-switch-test", "CalendarSwitchFixture", BirthdayCalendar.GREGORIAN, 2, 5, birthYear = 2027)
+        val eve = LocalDate.parse("2027-02-05")
+        val lunar = "采用农历（取消勾选为公历）"
+        fun tap(text: String) = onView(withText(text)).perform(click())
+        fun input(key: String) = onView(withContentDescription(key))
+        fun verify(month: String, day: String, year: String) {
+            input("月份").check(matches(withText(month)))
+            input("日期").check(matches(withText(day)))
+            input("出生年份（可选）").check(matches(withText(year)))
+        }
+        fun manager() {
+            tap("日历显示")
+            tap("生日管理")
+        }
+        val addedName = "LunarDefaultFixture"
+        try {
+            assertTrue(store.save(initial))
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity {
+                    model(it).scheduleSession.select(eve)
+                    model(it).appearance.setTheme(ThemeMode.LIGHT)
+                }
+                open()
+                withFontScale(scenario, 1.35f) {
+                    manager()
+                    tap("添加生日")
+                    verify("2", "5", "")
+                    tap(lunar)
+                    verify("12", "29", "")
+                    onView(withHint("农历出生年（可选）")).check(matches(isDisplayed()))
+                    onView(withText("闰月")).check(matches(isNotChecked()))
+                    tap(lunar)
+                    verify("2", "5", "")
+                    input("月份").perform(replaceText("3"))
+                    tap(lunar)
+                    tap("取消")
+                    verify("3", "5", "")
+                    tap(lunar)
+                    tap("切换并重填")
+                    verify("", "", "")
+                    onView(withText("闰月")).check(matches(isNotChecked()))
+                    tap("取消")
+                    tap("添加生日")
+                    tap(lunar)
+                    verify("12", "29", "")
+                    input("姓名").perform(replaceText(addedName))
+                    screenshot("birthday-switch-light-large")
+                    tap("保存")
+                    val added = store.load().records.single { it.name == addedName }
+                    assertEquals(Triple(BirthdayCalendar.LUNAR, 12, 29), Triple(added.calendar, added.month, added.day))
+                    assertNull(added.birthYear)
+                    tap("${initial.name} · ${initial.dateLabel}")
+                    tap("编辑")
+                    verify("2", "5", "2027")
+                    tap(lunar)
+                    tap("切换并重填")
+                    verify("", "", "")
+                    input("月份").perform(replaceText("12"))
+                    input("日期").perform(replaceText("29"))
+                    input("出生年份（可选）").perform(replaceText("2026"))
+                    tap("保存")
+                    val updated = initial.copy(calendar = BirthdayCalendar.LUNAR, month = 12, day = 29, birthYear = 2026)
+                    assertEquals(updated, store.load().records.single { it.id == updated.id })
+                    assertEquals(eve, updated.occurrences(eve, eve).single().date)
+                    tap("关闭")
+
+                    onView(withContentDescription("Select $eve")).check(matches(isDisplayed()))
+                    scenario.onActivity { model(it).appearance.setTheme(ThemeMode.DARK) }
+                    val leap = updated.copy(month = 6, day = 1, leapMonth = true, birthYear = 2025)
+                    assertTrue(store.save(leap))
+                    manager()
+                    tap("${leap.name} · ${leap.dateLabel}")
+                    tap("编辑")
+                    verify("6", "1", "2025")
+                    onView(withText("闰月")).check(matches(isChecked()))
+                    screenshot("birthday-switch-black-large")
+                    tap(lunar)
+                    tap("切换并重填")
+                    verify("", "", "")
+                    onView(withText("闰月")).check(matches(withEffectiveVisibility(Visibility.GONE)))
+                    tap("取消")
+                    tap("${leap.name} · ${leap.dateLabel}")
+                    tap("编辑")
+                    verify("6", "1", "2025")
+                    onView(withText("闰月")).check(matches(isChecked()))
+                    assertEquals(leap, store.load().records.single { it.id == leap.id })
+                    tap(lunar)
+                    tap("切换并重填")
+                    tap("保存")
+                    onView(withText("请填写有效的姓名、月份和日期。")).check(matches(isDisplayed()))
+                    assertEquals(leap, store.load().records.single { it.id == leap.id })
+                    input("月份").perform(replaceText("7"))
+                    input("日期").perform(replaceText("25"))
+                    tap("保存")
+                    assertEquals(initial.copy(month = 7, day = 25, birthYear = null),
+                        store.load().records.single { it.id == initial.id })
+                }
+            }
+        } finally {
+            store.delete(initial.id)
+            store.load().records.firstOrNull { it.name == addedName }?.let { store.delete(it.id) }
+        }
+    }
+
+    @CalendarUiTest
+    @Test fun officialDatesAndLunarFestivalsHaveIndependentDisplayFlags() {
+        val context = instrumentation.targetContext
+        val settings = com.dormpanel.app.calendar.CalendarDisplaySettings(context)
+        val holidays = com.dormpanel.app.calendar.CalendarDisplaySettings.Option.HOLIDAYS
+        val lunar = com.dormpanel.app.calendar.CalendarDisplaySettings.Option.LUNAR
+        val original = listOf(holidays, lunar).associateWith(settings::shows)
+        assertTrue(settings.set(holidays, true))
+        assertTrue(settings.set(lunar, true))
+        val eve = LocalDate.parse("2027-02-05")
+        val newYear = eve.plusDays(1)
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ready(scenario)
+                scenario.onActivity { model(it).scheduleSession.select(eve) }
+                open()
+                onView(withContentDescription("Select $eve")).check(matches(withText(containsString("5 休"))))
+                onView(withContentDescription("Select ${eve.minusDays(5)}")).check(matches(withText(containsString("31 班"))))
+                onView(withText(containsString("春节 · 放假 · 农历 腊月廿九 · 除夕"))).check(matches(isDisplayed()))
+                onView(withText("日历显示")).perform(click())
+                onView(withText(holidays.label)).perform(click())
+                onView(withText("关闭")).perform(click())
+                onView(withContentDescription("Select $eve")).check(matches(withText(not(containsString("休")))))
+                onView(withText("农历 腊月廿九 · 除夕")).check(matches(isDisplayed()))
+                scenario.onActivity { assertTrue(model(it).schedule.state.events.isEmpty()) }
+                onView(withText("日历显示")).perform(click())
+                onView(withText(holidays.label)).perform(click())
+                onView(withText(lunar.label)).perform(click())
+                onView(withText("关闭")).perform(click())
+                onView(withContentDescription("Select $newYear")).perform(click())
+                onView(withText("春节 · 放假")).check(matches(isDisplayed()))
+                onView(withText(containsString("农历"))).check(doesNotExist())
+                onView(withText(context.scheduleText("周视图", "Week view"))).perform(click())
+                onView(withContentDescription(scheduleDate(newYear))).check(matches(withText(containsString("休"))))
+            }
+        } finally {
+            original.forEach { (option, show) -> settings.set(option, show) }
+        }
+    }
+
+    @CalendarUiTest
+    @Test fun localCrudAndCourseAdjustmentsRemainIndependentOfOfficialMakeupDays() {
+        val context = instrumentation.targetContext
+        val day = LocalDate.parse("2027-01-31")
+        fun tap(label: String) = onView(withText(label)).perform(click())
+        fun event(title: String) = onView(withText(containsString(title)))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            scenario.onActivity {
+                val vm = model(it)
+                vm.scheduleSession.select(day)
+                vm.scheduleSession.weekStart = day.minusDays(6)
+                assertTrue(vm.schedule.saveEntry("Sunday fixture", DayOfWeek.SUNDAY.value, 600, 660, ""))
+                assertTrue(vm.schedule.saveEntry("Monday fixture", DayOfWeek.MONDAY.value, 600, 660, ""))
+            }
+            open()
+            tap(context.scheduleText("+ 添加日程", "+ Add event"))
+            onView(withHint("Event title")).perform(replaceText("Calendar CRUD fixture"))
+            tap(context.scheduleText("保存", "Save"))
+            lateinit var id: String
+            scenario.onActivity { id = model(it).schedule.state.events.single().id }
+            event("Calendar CRUD fixture").perform(click())
+            onView(withHint("Event title")).perform(replaceText("Calendar CRUD updated"))
+            tap(context.scheduleText("保存", "Save"))
+            scenario.onActivity { assertEquals(id, model(it).schedule.state.events.single().id) }
+            event("Calendar CRUD updated").perform(click())
+            tap(context.scheduleText("删除", "Delete"))
+            scenario.onActivity { assertTrue(model(it).schedule.state.events.isEmpty()) }
+
+            tap(context.scheduleText("叠加课表", "Show classes"))
+            event("Sunday fixture").check(matches(isDisplayed()))
+            event("Monday fixture").check(doesNotExist())
+            tap(context.scheduleText("课表", "Timetable"))
+            val adjustment = context.scheduleText("日期调整 $day", "Day adjustment $day")
+            onView(withContentDescription(adjustment)).perform(click())
+            val mode = context.scheduleText("日期调整方式", "Day adjustment mode")
+            onView(withContentDescription(mode)).perform(chooseSpinner(1))
+            tap(context.scheduleText("保存", "Save"))
+            tap(context.scheduleText("日历", "Calendar"))
+            event("Sunday fixture").check(doesNotExist())
+            onView(withContentDescription("Select $day")).check(matches(withText(containsString("班"))))
+            scenario.onActivity {
+                val vm = model(it)
+                assertEquals("none", vm.schedule.state.daysByDate.getValue(day.toString()).mode)
+                assertEquals(2, vm.schedule.state.entries.size)
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.dormpanel.app.schedule
 
+import com.dormpanel.app.calendar.CalendarDateInfo
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -42,7 +43,7 @@ internal sealed interface CalendarPageEntry {
 }
 
 // Date-level decoration belongs on CalendarPageDay independently of its agenda entries.
-internal data class CalendarPageDay(val date: LocalDate, val entries: List<CalendarPageEntry>)
+internal data class CalendarPageDay(val date: LocalDate, val entries: List<CalendarPageEntry>, val info: CalendarDateInfo? = null)
 
 private data class CourseInstance(
     val sourceId: String?, val seriesId: String, val entryId: String, val anchorDate: LocalDate,
@@ -53,15 +54,21 @@ internal fun projectCalendarPage(
     cloudByMonth: Map<YearMonth, List<CalendarAgendaItem.Cloud>>,
     races: List<CalendarAgendaItem.Formula1>, imports: List<CalendarAgendaItem.Imported>,
     overlay: Boolean,
+    birthdays: List<CalendarAgendaItem.Birthday> = emptyList(), showBirthdays: Boolean = true,
+    dateInfo: (LocalDate) -> CalendarDateInfo? = { null },
 ): List<CalendarPageDay> {
-    val events = state.events.map(CalendarAgendaItem::Local) + races + withoutLocalExportCopies(state.events, imports)
+    val visibleBirthdays = if (showBirthdays) birthdays else emptyList()
+    val events = state.events.map(CalendarAgendaItem::Local) + races +
+        withoutLocalExportCopies(state.events, withoutBirthdayExportCopies(visibleBirthdays, imports))
+    val birthdaysByDay = visibleBirthdays.groupBy { it.firstDay }
     val courses = if (overlay) days.chunked(7).flatMap { ScheduleProjection.week(state, it.first(), zone) }
         .distinctBy { CourseInstance(it.sourceId, it.seriesId, it.entry.id, it.anchorDate) }
         .map(CalendarPageEntry::Course) else emptyList()
     return days.map { date ->
         val from = date.atStartOfDay(zone).toInstant()
         val until = date.plusDays(1).atStartOfDay(zone).toInstant()
-        val dayEvents = (events.asSequence() + cloudByMonth[YearMonth.from(date)].orEmpty().asSequence())
+        val dayEvents = (events.asSequence() + cloudByMonth[YearMonth.from(date)].orEmpty().asSequence() +
+            birthdaysByDay[date].orEmpty().asSequence())
             .filter {
                 when {
                     it.firstDay != null -> date >= it.firstDay!! && date < it.endDay!!
@@ -76,7 +83,7 @@ internal fun projectCalendarPage(
         CalendarPageDay(date, (dayEvents + dayCourses).sortedWith(
             compareByDescending<CalendarPageEntry> { (it as? CalendarPageEntry.Event)?.item?.allDay == true }
                 .thenBy { it.start },
-        ))
+        ), dateInfo(date))
     }
 }
 
