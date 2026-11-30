@@ -28,6 +28,7 @@ internal class PhoneEntryUi(private val context: Context, private val localAddre
 
     fun start(page: (String, Long) -> String, onPost: (Map<String, String>) -> SettingsEntryReply,
               onClosed: () -> Unit = {},
+              files: SettingsEntryFiles? = null,
               onFinished: (Map<String, String>) -> Unit) {
         close()
         val address = localAddress()
@@ -49,7 +50,7 @@ internal class PhoneEntryUi(private val context: Context, private val localAddre
                         close()
                         toast("扫码会话已过期，请重新打开。")
                     }
-                } })
+                } }, files = files)
         }.getOrElse {
             toast("无法打开扫码配置，请检查局域网后重试。")
             return
@@ -70,7 +71,8 @@ internal class PhoneEntryUi(private val context: Context, private val localAddre
             addView(TextView(context).apply { text = "用手机扫码或在浏览器打开"; textSize = 22f })
             addView(TextView(context).apply { text = started.url; textSize = 17f; setTextIsSelectable(true) })
             addView(TextView(context).apply {
-                text = "仅在可信局域网使用。HTTP 会明文传输凭据。\n\n会话 10 分钟后关闭。手机发起密钥生成或配置时，请在 X08E 上核对并确认。"
+                text = "仅在可信局域网使用。HTTP 会明文传输凭据${if (files == null) "" else "和日历文件"}。" +
+                    "\n\n会话 10 分钟后关闭。请在 X08E 上核对并确认手机发起的操作。"
                 textSize = 17f
             })
         }

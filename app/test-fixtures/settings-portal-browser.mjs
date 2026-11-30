@@ -4,6 +4,7 @@ import {readFileSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import http from 'node:http';
+import {crc32} from 'node:zlib';
 
 const raw = readFileSync(new URL('../src/main/assets/settings-portal.html', import.meta.url),'utf8');
 const cloud = {connected:true, status:'iCloud · 已连接', pending:true, retained:false, minutes:30, intervals:[15,30,60],
@@ -13,17 +14,40 @@ const source = {id:'webcal-id', version:'source-1', name:'校园日程', color:-
   https:false, checkedAt:Date.now(),successAt:Date.now(),updatedAt:Date.now(),failures:0,remaining:0,
   summary:'4 个事件 · 2 个重复系列 · 1 个例外', error:'', stale:false};
 const calendar = {icloud:cloud, webcal:{version:'catalog-1', intervals:[30,60,180],colors:[source.color], busy:true, sources:[]},
-  display:{version:'display-1', courses:true}, f1:null, date:{month:4,day:1}, birthdays:[], warning:''};
+  display:{version:'display-1', courses:true},
+  f1:{version:'f1-1', enabled:true, types:['RACE'], labels:{RACE:'正赛'}, currentYear:2026, seasons:[
+    {year:2026, version:'season-1', selected:null, available:['one'],
+      rounds:[{id:'one',name:'测试站',date:'2026-04-11'}], loading:true}
+  ]}, date:{month:4,day:1}, birthdays:[], warning:'',
+  ics:{version:'ics-1', loading:false, first:'2026-04-01', last:'2026-04-30', maxBytes:262144,
+    sources:[{id:'ics-source', version:'file-1', name:'文件来源', filename:'first.ics', color:source.color, visible:true,
+      importedAt:Date.now(), summary:'160 个事件'}], exportVersion:'export-1',
+    exportOptions:[{id:'local',name:'本机日程'},{id:'ics-source',name:'文件来源'}]}};
+const fixtureIcs = Buffer.from('BEGIN:VCALENDAR\r\nVERSION:2.0\r\n' +
+  Array.from({length:160}, (_, index) => 'BEGIN:VEVENT\r\nUID:fixture-' + index + '\r\n' +
+    'DTSTART;VALUE=DATE:20260401\r\nSUMMARY:private-file-fixture\r\n' +
+    'DESCRIPTION:Browser transmission fixture for files over 16 KiB.\r\nEND:VEVENT\r\n').join('') + 'END:VCALENDAR\r\n');
+let uploaded, uploadedId, dropUpload = false;
 let operation = {revision:0,state:'ready',id:'',message:''};
 let webcalPreview = null;
 let lastPost;
 let dropNext = false, rejectCode = 0, closed = false;
 let stateReads = 0, activeReads = 0, overlap = false;
-const operations = [], receipts = [], responses = [];
+const operations = [], receipts = [], responses = [], finalPosts = [];
+let downloads = 0;
+let rejectFinal = false;
 const step = {revision:0,state:'ready',message:''};
 const qw = {budget:20, keys:[], modes:{AUTO:'自动'}, mode:'AUTO', status:'未配置', host:'', auth:'KEY', keyId:'', kid:'', iss:'', sub:'', guide:'https://example.invalid', configured:false};
 const model = {ha:{url:'',mode:'',weather:''}, dav:{url:'',username:''}, places:[], qw, step, calendarOperation:operation, initialTab:'calendar'};
 const app = http.createServer(async (req,res) => {
+  if (req.url.includes('/ics-download/')) {
+    const file = calendar.ics.download;
+    if (closed || !file || !req.url.endsWith(file.id)) { res.writeHead(404).end(); return; }
+    downloads++;
+    res.writeHead(200, {'content-type':'text/calendar','content-disposition':'attachment; filename="' + file.filename + '"'});
+    res.end(fixtureIcs);
+    return;
+  }
   if (req.method === 'GET') {
     res.writeHead(200, {'content-type':'text/html;charset=utf-8',
       'content-security-policy':"default-src 'none'; script-src 'nonce-fixture'; style-src 'unsafe-inline'; connect-src 'self';"});
@@ -32,9 +56,31 @@ const app = http.createServer(async (req,res) => {
   }
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
+  if (req.url.includes('/ics-upload/')) {
+    uploaded = Buffer.concat(chunks);
+    uploadedId = req.url.split('/').at(-1);
+    if (dropUpload) {
+      dropUpload = false;
+      res.writeHead(200, {'content-type':'text/plain','content-length':200});
+      res.write('partial');
+      setTimeout(() => req.socket.destroy(), 50);
+      return;
+    }
+    const valid = crc32(uploaded).toString(16).padStart(8,'0') === req.headers['x-dormpanel-crc32'];
+    res.writeHead(valid ? 200 : 422).end();
+    return;
+  }
   const fields = Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString()));
   const action = fields._action;
   if (action === 'cancel') closed = true;
+  if (action === 'submit') {
+    finalPosts.push(fields);
+    if (rejectFinal) {
+      res.writeHead(422, {'content-type':'application/json'}).end(JSON.stringify({message:'配置需要修正'}));
+      return;
+    }
+    closed = true;
+  }
   if (action === 'calendar_submit') {
     lastPost = fields;
     operations.push(fields._operation);
@@ -44,7 +90,9 @@ const app = http.createServer(async (req,res) => {
       res.end(JSON.stringify({field:'webcal_url',message:'链接或版本无效'}));
       return;
     }
-    operation = {revision:operation.revision+1,state:'pending',id:fields._operation,message:'请在 X08E 上核对并确认'};
+    const checking = fields.kind.startsWith('ics_');
+    operation = {revision:operation.revision+1,state:checking ? 'checking' : 'pending',id:fields._operation,
+      message:checking ? 'X08E 正在检查 ICS 文件' : '请在 X08E 上核对并确认'};
     if (dropNext) {
       dropNext = false;
       // Commit the operation but truncate the response after headers so delivery is ambiguous.
@@ -55,8 +103,8 @@ const app = http.createServer(async (req,res) => {
     }
   }
   if (action === 'calendar_status') receipts.push(fields._operation);
-  if (action === 'calendar_state') {
-    stateReads++;
+  if (['calendar_state','calendar_status'].includes(action)) {
+    if (action === 'calendar_state') stateReads++;
     if (++activeReads > 1) overlap = true;
     await new Promise(resolve => setTimeout(resolve, 35));
     activeReads--;
@@ -108,8 +156,14 @@ try {
     if (data.exceptionDetails) throw Error(JSON.stringify(data.exceptionDetails));
     return data.result.value;
   };
-  const click = id => evalJs('document.getElementById('+JSON.stringify(id)+').click()');
+  const click = id => until(() => evalJs(`(() => {
+    const button = document.getElementById(${JSON.stringify(id)});
+    if (button.matches(':disabled')) return false;
+    button.click();
+    return true;
+  })()`)).catch(error => { throw new Error('Unable to click #' + id, {cause:error}); });
   const tab = name => evalJs('document.querySelector("[data-calendar='+name+']").click()');
+  const category = name => evalJs('document.querySelector("[data-tab='+name+']").click()');
   const type = (id,value) => evalJs('(()=>{const e=document.getElementById('+JSON.stringify(id)+');e.value='+JSON.stringify(value)+';e.dispatchEvent(new Event("input",{bubbles:true}));})()');
   const waitFor = expression => until(() => evalJs(expression)).catch(error => {
     throw new Error(expression, {cause:error});
@@ -128,20 +182,34 @@ try {
     await pause(1700);
     assert.equal(stateReads,before);
   }
+  async function cancelDiscard(checkIdle = false) {
+    const before = await evalJs('window.confirmations.length');
+    await category('ha');
+    await waitFor("!$('submit').disabled");
+    await click('submit');
+    assert.equal(await evalJs('window.confirmations.length'),before + 1);
+    assert.match(await evalJs('window.confirmations.at(-1)'), /尚未完成的日历草稿/);
+    assert.equal(finalPosts.length,0);
+    if (checkIdle) await stopsReading();
+    await category('calendar');
+    await waitFor('!busy');
+  }
   await call('Runtime.enable');
   await call('Page.enable');
   await call('Page.addScriptToEvaluateOnNewDocument',{source:`
     const realSetTimeout = window.setTimeout;
     window.setTimeout = (fn, delay, ...args) => realSetTimeout(fn,
-      [3000, 15000, 30000].includes(delay) ? delay / 10 : delay, ...args);
+      [3000, 4000, 15000, 25000, 30000].includes(delay) ? delay / 10 : delay, ...args);
     window.testHidden = false;
     window.testOnline = true;
+    window.confirmations = [];
+    window.confirm = message => { window.confirmations.push(message); return Boolean(window.allowDiscard); };
     Object.defineProperty(document,"hidden",{get:() => window.testHidden});
     Object.defineProperty(navigator,"onLine",{get:() => window.testOnline});
   `});
   await call('Emulation.setDeviceMetricsOverride',{width:360,height:800,deviceScaleFactor:1,mobile:true});
   await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]});
-  await call('Page.navigate',{url:'http://127.0.0.1:'+app.address().port+'/fixture'});
+  await call('Page.navigate',{url:'http://127.0.0.1:'+app.address().port+'/fixture/'});
   await until(()=>evalJs("document.getElementById('calendar_content')?.hidden === false"));
   await tab('icloud');
   await until(()=>evalJs("document.querySelectorAll('#icloud_choices input').length === 2"));
@@ -239,13 +307,174 @@ try {
   await type('webcal_url',link);
   await click('webcal_link_reset');
   assert.equal(await evalJs("$('webcal_url').value"),'');
+  await type('ha_url','http://fixture.invalid:8123');
+  await waitFor("!busy");
+  await click('webcal_edit_reset');
+  await cancelDiscard(); // iCloud draft alone.
+  await tab('icloud');
+  await waitFor("!busy");
+  for (const id of ['icloud_account_reset','icloud_selection_reset','icloud_interval_reset']) await click(id);
+  await tab('webcal');
+  await waitFor("!busy");
   await type('webcal_url',link);
-  await waitFor("!$('cancel').disabled");
-  await click('cancel');
+  await cancelDiscard(); // Webcal draft alone.
+  assert.equal(await evalJs("$('webcal_url').value"),link);
+  await click('webcal_link_reset');
+  await tab('f1');
+  await waitFor("!busy && $('f1_status').textContent.includes('正在加载')");
+  await click('f1_enabled');
+  calendar.f1.seasons[0].loading = false;
+  calendar.f1.seasons[0].updated = '2026-04-01';
+  await waitFor("!busy && $('f1_status').textContent.includes('已有赛程缓存')");
+  assert.ok(await evalJs("!$('f1_enabled').checked && !$('f1_save').disabled"));
+  await click('f1_reset');
+  await tab('ics');
+  await waitFor("!busy && $('ics_target').options.length === 2");
+  assert.equal(await evalJs('document.documentElement.scrollWidth'),320);
+  assert.equal(await evalJs("$('ics_first').value + '/' + $('ics_last').value"),'2026-04-01/2026-04-30');
+  assert.equal(await evalJs("$('ics_choices').querySelector(':checked').value"),'local');
+  await evalJs("$('ics_name').focus()");
+  await type('ics_name','文件草稿');
+  await cancelDiscard();
+  assert.equal(await evalJs("$('ics_name').value"),'文件草稿');
+  await click('ics_edit_reset');
+  await evalJs(`(() => {
+    const selection = new DataTransfer();
+    selection.items.add(new File([${JSON.stringify(fixtureIcs.toString())}], "fixture.ics", {type:"text/calendar"}));
+    $("ics_target").value = "ics-source";
+    $("ics_file").files = selection.files;
+    $("ics_file").dispatchEvent(new Event("change"));
+  })()`);
+  assert.ok(await evalJs("$('ics_file').files[0].size > 16384"));
+  await cancelDiscard(true);
+  assert.equal(await evalJs("$('ics_file').files[0].name"),'fixture.ics');
+  await evalJs("$('ics_name').focus()");
+  await type('ics_name','文件草稿');
+  calendar.ics.sources[0].visible = false;
+  calendar.ics.sources[0].filename = 'latest.ics';
+  calendar.ics.sources[0].version = 'file-2';
+  await waitFor("!busy && $('ics_edit_draft').textContent.includes('已变化') && !$('ics_upload_rebase').hidden");
+  assert.equal(await evalJs("$('ics_save').disabled"),true);
+  assert.equal(await evalJs("$('ics_visible').checked"),false);
+  assert.equal(await evalJs("document.activeElement.id"),'ics_name');
+  assert.equal(await evalJs("$('ics_name').value"),'文件草稿');
+  assert.equal(await evalJs("$('ics_file').files[0].name"),'fixture.ics');
+  assert.match(await evalJs("$('ics_details').textContent"), /latest\.ics/);
+  await click('ics_edit_reset');
+  assert.equal(await evalJs("$('ics_name').value"),'文件来源');
+  await tab('birthdays');
+  await stopsReading();
+  await tab('ics');
+  await evalJs("window.testHidden=true; document.dispatchEvent(new Event('visibilitychange'))");
+  await stopsReading();
+  const icsHidden = stateReads;
+  await evalJs("window.testHidden=false; document.dispatchEvent(new Event('visibilitychange'))");
+  await until(() => stateReads > icsHidden);
+  await evalJs("window.testOnline=false; window.dispatchEvent(new Event('offline'))");
+  await stopsReading();
+  const icsOffline = stateReads;
+  await evalJs("window.testOnline=true; window.dispatchEvent(new Event('online'))");
+  await until(() => stateReads > icsOffline);
+  await waitFor('!busy');
+  await click('ics_upload_rebase');
+  await waitFor("!$('ics_send').matches(':disabled')");
+  dropUpload = true;
+  const beforeUpload = operations.length;
+  await click('ics_send');
+  await waitFor("!busy && $('ics_upload_status').textContent.includes('中断')");
+  assert.equal(operations.length,beforeUpload);
+  dropNext = true;
+  await click('ics_send');
+  await until(() => operations.length === beforeUpload + 1 && receipts.includes(operation.id));
+  assert.equal(lastPost.version,'file-2');
+  assert.equal(lastPost.upload_id,uploadedId);
+  assert.deepEqual(uploaded,fixtureIcs);
+  await waitFor("calendarOperation.state === 'checking'");
+  assert.ok(!(await evalJs("JSON.stringify(sessionStorage) + JSON.stringify(localStorage)")).includes('private-file-fixture'));
+  operation = {...operation,state:'cancelled',message:'已在 X08E 取消'};
+  await read();
+  await waitFor("!submitted && $('ics_file').files.length === 1");
+  await click('ics_upload_reset');
+  await type('ics_first','2026-04-03');
+  await evalJs("$('ics_choices').querySelector('input[value=ics-source]').click()");
+  await cancelDiscard();
+  assert.equal(await evalJs("$('ics_first').value"),'2026-04-03');
+  const icsDraft = "document.querySelector('[data-calendar=ics]').textContent.includes('草稿')";
+  const checkExportDraft = async () => {
+    assert.ok(await evalJs(icsDraft));
+    assert.deepEqual(await evalJs("[...$('ics_choices').querySelectorAll(':checked')].map(input => input.value)"),['local','ics-source']);
+    assert.equal(await evalJs("$('ics_first').value"),'2026-04-03');
+  };
+  calendar.ics.exportVersion = 'export-2';
+  await waitFor("!busy && !$('ics_export_rebase').hidden && $('ics_export_preview').disabled");
+  await checkExportDraft();
+  await click('ics_export_rebase');
+  for (const state of ['cancelled','failed']) {
+    await waitFor("!$('ics_export_preview').matches(':disabled')");
+    await click('ics_export_preview');
+    await waitFor("calendarOperation.state === 'checking'");
+    operation = {...operation,state,message:state === 'failed' ? '导出失败' : '已在 X08E 取消'};
+    await read();
+    await waitFor("!submitted");
+    await checkExportDraft();
+    assert.ok(await evalJs("$('ics_download').hidden"));
+  }
+  dropNext = true;
+  const beforeExport = operations.length;
+  await waitFor("!$('ics_export_preview').matches(':disabled')");
+  await click('ics_export_preview');
+  await until(() => operations.length === beforeExport + 1 && receipts.includes(operation.id));
+  await waitFor("calendarOperation.state === 'checking'");
+  await checkExportDraft();
+  assert.equal(lastPost.ics_selected,'local,ics-source');
+  assert.equal(lastPost.version,'export-2');
+  assert.ok(await evalJs("$('ics_download').hidden"));
+  calendar.ics.download = {id:operation.id,filename:'DormPanel-2026-04-01-2026-04-30.ics'};
+  operation = {...operation,state:'success',message:'ICS 已确认，可在手机下载'};
+  await read();
+  await waitFor("!submitted && !$('ics_download').hidden && !(" + icsDraft + ")");
+  const completedReads = stateReads;
+  await until(() => stateReads > completedReads);
+  await waitFor('!busy');
+  assert.equal(await evalJs("$('ics_first').value"),'2026-04-03');
+  assert.equal(await evalJs("$('ics_choices').querySelectorAll(':checked').length"),2);
+  await call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
+  await click('ics_download_link');
+  await until(() => readFileSync(join(profile,calendar.ics.download.filename)).equals(fixtureIcs));
+  await click('ics_download_link');
+  await until(() => downloads === 2);
+  assert.equal(operations.length,beforeExport + 1);
+  await type('ics_last','2026-04-29');
+  assert.ok(await evalJs(icsDraft));
+  await click('ics_export_reset');
+  assert.equal(await evalJs("$('ics_first').value + '/' + $('ics_last').value"),'2026-04-01/2026-04-30');
+  assert.deepEqual(await evalJs("[...$('ics_choices').querySelectorAll(':checked')].map(input => input.value)"),['local']);
+  assert.ok(await evalJs("!$('ics_download').hidden && !(" + icsDraft + ")"));
+  await category('ha');
+  await waitFor("!busy");
+  const beforeFinal = await evalJs('window.confirmations.length');
+  // A retained download is not a draft. The fixture rejects this request so the session stays open.
+  rejectFinal = true;
+  await click('submit');
+  await waitFor("!busy && $('feedback').textContent === '配置需要修正'");
+  assert.equal(await evalJs('window.confirmations.length'),beforeFinal);
+  assert.equal(finalPosts.length,1);
+  await category('calendar');
+  await waitFor('!busy');
+  await type('ics_last','2026-04-25');
+  await category('ha');
+  await evalJs('window.allowDiscard = true');
+  rejectFinal = false;
+  await click('submit');
   await waitFor("ended && !$('webcal_url').value");
+  assert.equal(await evalJs('window.confirmations.length'),beforeFinal + 1);
+  assert.equal(finalPosts.length,2);
+  assert.equal(finalPosts[1].ha_url,'http://fixture.invalid:8123');
+  assert.ok(await evalJs("$('ics_download').hidden && !$('ics_file').files.length"));
   await stopsReading();
   assert.equal(overlap,false);
   assert.ok(responses.every(response => !response.includes(token)));
+  assert.ok(responses.every(response => !response.includes('private-file-fixture')));
   assert.deepEqual(errors,[]);
   console.log('Calendar portal browser regression passed');
 } finally {

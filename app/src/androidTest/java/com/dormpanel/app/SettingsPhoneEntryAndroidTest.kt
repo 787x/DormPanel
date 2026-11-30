@@ -19,6 +19,9 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.dashboard.DashboardViewModel
+import com.dormpanel.app.calendar.CalendarFile
+import com.dormpanel.app.calendar.ImportedCalendarDatabase
+import com.dormpanel.app.calendar.ImportedCalendars
 import com.dormpanel.app.ha.*
 import com.dormpanel.app.lan.SettingsPortal
 import com.dormpanel.app.schedule.PreferencesScheduleModeStore
@@ -692,6 +695,10 @@ class SettingsPhoneEntryAndroidTest {
                 portal.expect(portal.id(replaced), "success")
                 assertEquals(sourceId, row().getString("id"))
                 assertEquals(configured.getString("name"), row().getString("name"))
+                val exportSource = portal.read().getJSONObject("ics").getJSONArray("exportOptions")
+                assertTrue((0 until exportSource.length()).map { exportSource.getJSONObject(it) }.any {
+                    it.getString("id") == sourceId && it.getString("name").endsWith("网络订阅")
+                })
                 server.enqueue(feed("Refresh OK"))
                 val refreshed = portal.submit("webcal_refresh", row(), "webcal_id" to sourceId)
                 portal.click("确认")
@@ -826,13 +833,159 @@ class SettingsPhoneEntryAndroidTest {
         }
     }
 
+    @Test fun calendarPortalImportsManagesAndDownloadsIcs() {
+        val database = "portal-ics-${java.util.UUID.randomUUID()}.db"
+        ImportedCalendars.overrideFactory = { ImportedCalendars(ImportedCalendarDatabase.open(it, database)) }
+        val original = buildString {
+            append("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//DormPanel//Fixture//EN\r\nX-WR-CALNAME:Fixture\r\n")
+            repeat(160) { index ->
+                append("BEGIN:VEVENT\r\nUID:fixture-$index\r\nDTSTAMP:20260101T000000Z\r\n" +
+                    "DTSTART;VALUE=DATE:20261130\r\nSUMMARY:Private fixture event $index\r\n" +
+                    "DESCRIPTION:Fixture description for testing the file transport.\r\n")
+                if (index == 0) append("RRULE:FREQ=DAILY;COUNT=2\r\n")
+                append("END:VEVENT\r\n")
+            }
+            append("END:VCALENDAR\r\n")
+        }.toByteArray()
+        assertTrue(original.size > 16 * 1024)
+        val replacement = original.decodeToString().replace("Private fixture event", "Replaced fixture event").toByteArray()
+        lateinit var sourceId: String
+        try {
+            withSourcePortal { scenario, portal ->
+                fun state() = portal.read().getJSONObject("ics")
+                fun count() = state().getJSONArray("sources").length()
+                fun row() = state().getJSONArray("sources").getJSONObject(0)
+                fun upload(bytes: ByteArray, filename: String, target: org.json.JSONObject? = null): String {
+                    val uploadId = portal.upload(bytes)
+                    return portal.id(portal.submit("ics_import", target ?: state(),
+                        "ics_id" to target?.getString("id").orEmpty(), "ics_file" to filename, "upload_id" to uploadId))
+                }
+                portal.await { !state().getBoolean("loading") }
+                val cancelled = upload(original, "cancelled.ics")
+                portal.expect(cancelled, "pending")
+                assertEquals(0, count())
+                portal.click("取消")
+                portal.expect(cancelled, "cancelled")
+                assertEquals(0, count())
+
+                val added = upload(original, "first.ics")
+                portal.expect(added, "pending")
+                onView(withText(org.hamcrest.Matchers.containsString("160 个事件"))).check(matches(isDisplayed()))
+                portal.click("确认")
+                portal.expect(added, "success")
+                sourceId = row().getString("id")
+                assertFalse(state().toString().contains("Private fixture event"))
+                val duplicate = upload(original, "duplicate.ics")
+                portal.expect(duplicate, "pending")
+                portal.click("确认")
+                assertTrue(portal.expect(duplicate, "success").contains("相同文件"))
+                assertEquals(1, count())
+                val damaged = upload("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n".toByteArray(), "bad.ics", row())
+                portal.expect(damaged, "failed")
+                assertEquals("first.ics", row().getString("filename"))
+
+                val edit = portal.submit("ics_configure", row(), "ics_id" to sourceId, "ics_name" to "门户测试",
+                    "ics_color" to "#409060", "ics_visible" to false)
+                portal.expect(portal.id(edit), "pending")
+                portal.click("确认")
+                portal.expect(portal.id(edit), "success")
+                val replace = upload(replacement, "replacement.ics", row())
+                portal.expect(replace, "pending")
+                scenario.onActivity {
+                    val imported = ViewModelProvider(it)[DashboardViewModel::class.java].importedCalendars
+                    val current = imported.sources.single()
+                    imported.configure(current, "设备改名", current.color, current.visible) {}
+                }
+                // Confirm while the portal is holding the old preview.
+                portal.click("确认")
+                assertTrue(portal.expect(replace, "failed").contains("已变化"))
+                assertEquals("first.ics", row().getString("filename"))
+                val retry = upload(replacement, "replacement.ics", row())
+                portal.expect(retry, "pending")
+                portal.click("确认")
+                portal.expect(retry, "success")
+                assertEquals(sourceId, row().getString("id"))
+                assertEquals("设备改名", row().getString("name"))
+                assertEquals(0xff409060.toInt(), row().getInt("color"))
+                assertFalse(row().getBoolean("visible"))
+
+                val exportVersion = org.json.JSONObject().put("version", state().getString("exportVersion"))
+                val export = portal.id(portal.submit("ics_export", exportVersion,
+                    "ics_first" to "2026-11-30", "ics_last" to "2026-12-01", "ics_selected" to sourceId))
+                portal.expect(export, "pending")
+                assertTrue(portal.download(export).startsWith("HTTP/1.1 404"))
+                assertTrue(state().isNull("download"))
+                portal.click("确认")
+                portal.expect(export, "success")
+                val downloaded = portal.download(export)
+                assertTrue(downloaded.contains("Content-Disposition: attachment; filename=\"DormPanel-2026-11-30-2026-12-01.ics\""))
+                assertEquals(downloaded, portal.download(export))
+                val body = downloaded.substringAfter("\r\n\r\n")
+                val independent = biweekly.Biweekly.parse(body).all().single()
+                assertEquals(161, independent.events.size)
+                assertEquals(161, independent.events.map { it.uid.value }.toSet().size)
+                val zone = java.time.ZoneOffset.UTC
+                val parsed = CalendarFile.read(body.toByteArray(), zone)
+                assertEquals(161, parsed.calendar.uniqueEvents)
+
+                val abandoned = upload(original, "abandoned.ics", row())
+                portal.expect(abandoned, "pending")
+                portal.closeSession()
+                assertTrue(runCatching { portal.download(export) }.isFailure)
+            }
+            withSourcePortal { scenario, portal ->
+                fun files() = portal.read().getJSONObject("ics")
+                portal.await { !files().getBoolean("loading") }
+                val restored = files().getJSONArray("sources").getJSONObject(0)
+                assertEquals("replacement.ics", restored.getString("filename"))
+                assertEquals("设备改名", restored.getString("name"))
+                assertEquals(0xff409060.toInt(), restored.getInt("color"))
+                assertFalse(restored.getBoolean("visible"))
+                assertTrue(files().isNull("download"))
+                val configure = portal.id(portal.submit("ics_configure", restored, "ics_id" to sourceId,
+                    "ics_name" to "确认后关闭", "ics_color" to "#409060", "ics_visible" to false))
+                portal.expect(configure, "pending")
+                val unblock = java.util.concurrent.CountDownLatch(1)
+                val committed = java.util.concurrent.CountDownLatch(1)
+                lateinit var imported: ImportedCalendars
+                scenario.onActivity {
+                    imported = ViewModelProvider(it)[DashboardViewModel::class.java].importedCalendars
+                    imported.run({ check(unblock.await(10, java.util.concurrent.TimeUnit.SECONDS)) }) {}
+                }
+                try {
+                    portal.click("确认")
+                    portal.expect(configure, "running")
+                    portal.closeSession()
+                    scenario.onActivity { imported.run({ Unit }) { committed.countDown() } }
+                } finally { unblock.countDown() }
+                assertTrue(committed.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                scenario.onActivity { assertEquals("确认后关闭", imported.sources.single().name) }
+            }
+            withSourcePortal { _, portal ->
+                fun files() = portal.read().getJSONObject("ics")
+                portal.await { !files().getBoolean("loading") }
+                val restored = files().getJSONArray("sources").getJSONObject(0)
+                assertEquals("确认后关闭", restored.getString("name"))
+                val delete = portal.id(portal.submit("ics_delete", restored, "ics_id" to sourceId))
+                portal.expect(delete, "pending")
+                portal.click("确认")
+                portal.expect(delete, "success")
+                assertEquals(0, files().getJSONArray("sources").length())
+            }
+        } finally {
+            ImportedCalendars.overrideFactory = null
+            context.deleteDatabase(database)
+        }
+    }
+
     private fun withSourcePortal(test: (ActivityScenario<MainActivity>, SourcePortal) -> Unit) {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var portal: SettingsPortal
             scenario.onActivity {
                 val model = ViewModelProvider(it)[DashboardViewModel::class.java]
                 portal = SettingsPortal(it, model.dataSource, model.webDav.settings, model.webDav,
-                    localAddress = { "127.0.0.1" }, cloudCalendar = model.cloudCalendar, importedCalendars = model.importedCalendars)
+                    localAddress = { "127.0.0.1" }, cloudCalendar = model.cloudCalendar, importedCalendars = model.importedCalendars,
+                    localCalendar = model.schedule)
                 portal.showCalendar(java.time.LocalDate.now())
             }
             try { test(scenario, SourcePortal(qrUrl())) }
@@ -848,6 +1001,22 @@ class SettingsPhoneEntryAndroidTest {
         }
 
         fun read() = post("_action" to "calendar_state").getJSONObject("calendar")
+        fun download(id: String) = request(url + "ics-download/$id")
+        fun upload(bytes: ByteArray): String {
+            val id = java.util.UUID.randomUUID().toString().replace("-", "")
+            val uri = URI(url + "ics-upload/$id")
+            val crc = java.util.zip.CRC32().apply { update(bytes) }.value.toString(16).padStart(8, '0')
+            Socket(uri.host, uri.port).use { socket ->
+                socket.soTimeout = 5000
+                socket.getOutputStream().write(("POST ${uri.rawPath} HTTP/1.1\r\nHost: ${uri.host}\r\n" +
+                    "Content-Type: application/octet-stream\r\nContent-Length: ${bytes.size}\r\n" +
+                    "X-DormPanel-CRC32: $crc\r\n\r\n").toByteArray())
+                socket.getOutputStream().write(bytes)
+                val reply = socket.getInputStream().readBytes().decodeToString()
+                assertTrue(reply, reply.startsWith("HTTP/1.1 200"))
+            }
+            return id
+        }
         fun closeSession(): String = post("_action" to "cancel").getString("message")
         fun submit(kind: String, current: org.json.JSONObject, vararg fields: Pair<String, Any>): org.json.JSONObject {
             val operation = post("_action" to "status").getJSONObject("calendarOperation")
@@ -874,7 +1043,7 @@ class SettingsPhoneEntryAndroidTest {
             await {
                 data = post("_action" to "calendar_status", "_operation" to id)
                 val state = data.getJSONObject("calendarReceipt").getString("state")
-                ready(data) || state !in setOf("pending", "running")
+                ready(data) || state !in setOf("checking", "pending", "running")
             }
             assertTrue(data.toString(), ready(data))
             return data

@@ -139,14 +139,32 @@ class ImportedCalendars internal constructor(
         }.minOrNull()?.let(Instant::ofEpochMilli)
     }
 
-    internal fun save(file: CalendarFile, filename: String, target: CalendarSourceInfo?, done: (Result<Boolean>) -> Unit) =
-        mutate({ db.calendars().save(file, filename, target, System.currentTimeMillis()) }, done)
+    internal fun save(file: CalendarFile, filename: String, target: CalendarSourceInfo?, reviewed: Boolean = false,
+        done: (Result<Boolean>) -> Unit,
+    ) = mutate({ db.calendars().save(file, filename, target, System.currentTimeMillis(), reviewed) }, done)
 
-    internal fun configure(source: CalendarSourceInfo, name: String, color: Int, visible: Boolean, done: (Result<Int>) -> Unit) =
-        mutate({ checkChanged(db.calendars().configure(source.id, name, color, visible)) }, done)
+    internal fun checkImport(bytes: ByteArray, zone: ZoneId, target: CalendarSourceInfo?,
+        done: (Result<Triple<CalendarFile, CalendarFileSummary, Boolean>>) -> Unit,
+    ) = run({
+        val file = CalendarFile.read(bytes, zone)
+        Triple(file, file.summary(zone), db.calendars().checkImport(file, target))
+    }, done)
 
-    internal fun delete(source: CalendarSourceInfo, done: (Result<Int>) -> Unit) =
-        mutate({ checkChanged(db.calendars().delete(source.id)) }, done)
+    internal fun checkSource(source: CalendarSourceInfo, done: (Result<Unit>) -> Unit) =
+        run({ db.calendars().requireCurrent(source); Unit }, done)
+
+    internal fun configure(source: CalendarSourceInfo, name: String, color: Int, visible: Boolean, reviewed: Boolean = false,
+        done: (Result<Int>) -> Unit,
+    ) = mutate({
+        val dao = db.calendars()
+        checkChanged(if (reviewed) dao.configureReviewed(source, name, color, visible) else dao.configure(source.id, name, color, visible))
+    }, done)
+
+    internal fun delete(source: CalendarSourceInfo, reviewed: Boolean = false, done: (Result<Int>) -> Unit) =
+        mutate({
+            val dao = db.calendars()
+            checkChanged(if (reviewed) dao.deleteReviewed(source) else dao.delete(source.id))
+        }, done)
 
     private fun checkChanged(count: Int): Int = count.also { require(it == 1) { "该来源已被移除。" } }
 
@@ -213,11 +231,12 @@ class ImportedCalendars internal constructor(
     internal fun export(
         first: LocalDate, last: LocalDate, zone: ZoneId, selected: Set<String>,
         local: List<CalendarEvent>, done: (Result<PreparedExport>) -> Unit,
-    ) = export(first, last, zone, selected, local, emptyList(), done)
+    ) = export(first, last, zone, selected, local, emptyList(), done = done)
 
     internal fun export(
         first: LocalDate, last: LocalDate, zone: ZoneId, selected: Set<String>,
-        local: List<CalendarEvent>, birthdays: List<Birthday>, done: (Result<PreparedExport>) -> Unit,
+        local: List<CalendarEvent>, birthdays: List<Birthday>,
+        expectedSources: Map<String, CalendarSourceInfo>? = null, done: (Result<PreparedExport>) -> Unit,
     ) = run({
         checkRange(first, last)
         val from = first.atStartOfDay(zone).toInstant()
@@ -231,6 +250,12 @@ class ImportedCalendars internal constructor(
             (selected - "local" - BIRTHDAY_SOURCE_ID).forEach { id ->
                 val document = documents.singleOrNull { it.info.id == id }
                 val file = requireNotNull(document?.file) { "所选来源已移除或无法读取，请重新选择。" }
+                if (expectedSources != null) {
+                    val expected = expectedSources[id]
+                    check(expected?.fingerprint == document.info.fingerprint && expected.name == document.info.name) {
+                        "所选来源已变化，请读取设备状态并重新核对。"
+                    }
+                }
                 yieldAll(file.events(first, last, zone, budget).asSequence().map { ExportEvent.from(id, it) })
             }
         }

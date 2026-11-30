@@ -37,11 +37,16 @@ class ImportedCalendarAndroidTest {
                     row.fingerprint, row.importedAt, original.summary(zone))
                 val color = 0xffaa4652.toInt()
                 assertEquals(1, dao.configure(row.id, "保留设置", color, false))
+                assertTrue(runCatching { dao.save(replacement, "stale.ics", target, 4, reviewed = true) }.isFailure)
+                assertTrue(runCatching { dao.configureReviewed(target, "过期", 0, true) }.isFailure)
+                assertTrue(runCatching { dao.deleteReviewed(target) }.isFailure)
+                val reviewed = target.copy(name = "保留设置", color = color, visible = false)
+                assertTrue(dao.checkImport(replacement, reviewed))
                 assertTrue(runCatching { dao.save(unrelated, "wrong.ics", target, 4) }.isFailure)
                 db.openHelper.writableDatabase.execSQL(
                     "CREATE TRIGGER reject_fixture AFTER UPDATE ON ics_sources BEGIN SELECT RAISE(ABORT, 'fixture'); END"
                 )
-                assertTrue(runCatching { dao.save(replacement, "blocked.ics", target, 5) }.isFailure)
+                assertTrue(runCatching { dao.save(replacement, "blocked.ics", reviewed, 5, reviewed = true) }.isFailure)
                 assertArrayEquals(original.bytes, dao.source(row.id)?.payload)
                 db.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_fixture")
                 assertTrue(dao.save(replacement, "replacement.ics", target, 6))
@@ -55,7 +60,10 @@ class ImportedCalendarAndroidTest {
             withDatabase(context, name) { db ->
                 val dao = db.calendars()
                 assertArrayEquals(replacement.bytes, dao.source(retainedId)?.payload)
-                assertEquals(1, dao.delete(retainedId))
+                val row = checkNotNull(dao.source(retainedId))
+                val reviewed = CalendarSourceInfo(row.id, row.name, row.color, row.visible, row.filename,
+                    row.fingerprint, row.importedAt, replacement.summary(zone))
+                assertEquals(1, dao.deleteReviewed(reviewed))
                 assertArrayEquals(unrelated.bytes, dao.sources().single().payload)
             }
         } finally {
