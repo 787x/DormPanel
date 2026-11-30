@@ -2,6 +2,7 @@ package com.dormpanel.app.dashboard.card
 
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.data.FakeDashboardDataSource
+import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.model.CardSize
 import org.junit.Assert.*
 import org.junit.Test
@@ -13,7 +14,8 @@ class CoreCardPresentationTest {
             override fun write(state: AppearanceState) = Unit
         })
         val registry = coreCardRegistry(FakeDashboardDataSource(), appearance)
-        assertEquals(listOf("clock", WEATHER_CARD, COMPACT_WEATHER_CARD, CLASSIC_WEATHER_CARD, "sensor", "light", SWITCH_CARD, SWITCH_GROUP_CARD),
+        val original = listOf("clock", WEATHER_CARD, COMPACT_WEATHER_CARD, CLASSIC_WEATHER_CARD, "sensor", "light", SWITCH_CARD, SWITCH_GROUP_CARD)
+        assertEquals(original + HaCardKind.entries.map { it.type },
             registry.providers.map { it.typeKey })
         val compact = registry.provider(COMPACT_WEATHER_CARD)!!
         assertEquals(CardSize(2, 3), compact.defaultSize)
@@ -26,7 +28,7 @@ class CoreCardPresentationTest {
         val classic = registry.provider("weather_classic")!!
         assertEquals(CardSize(4, 3), classic.defaultSize)
         for (rows in 1..3) for (columns in 2..4) assertTrue(classic.sizePolicy.allows(CardSize(columns, rows)))
-        registry.providers.forEach {
+        registry.providers.filter { it.typeKey in original }.forEach {
             assertTrue(it.sizePolicy.allows(it.defaultSize))
             assertTrue(it.sizePolicy.allows(CardSize(2, 1)))
             assertTrue(it.sizePolicy.allows(CardSize(2, 2)))
@@ -39,6 +41,14 @@ class CoreCardPresentationTest {
         assertEquals(CardSize(2, 1), grouped.defaultSize)
         assertTrue(grouped.sizePolicy.allows(CardSize(1, 2)))
         assertEquals(CardSize(1, 2), grouped.sizePolicy.snap(CardSize(1, 1), CardSize(1, 3)))
+        for (kind in HaCardKind.entries) {
+            val provider = registry.provider(kind.type)!!
+            val history = kind == HaCardKind.HISTORY
+            assertEquals(if (history) CardSize(3, 2) else CardSize(2, 1), provider.defaultSize)
+            val sizes = if (history) setOf(CardSize(2, 2), CardSize(3, 2), CardSize(4, 2), CardSize(4, 3))
+                else setOf(CardSize(1, 1), CardSize(2, 1), CardSize(2, 2))
+            assertEquals(sizes, provider.sizePolicy.legalSizes(grid).toSet())
+        }
     }
     @Test fun `clock layout uses both width and height`() {
         assertFalse(clockPresentation(CardSize(2, 1)).date)

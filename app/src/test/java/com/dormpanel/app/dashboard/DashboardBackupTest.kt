@@ -8,6 +8,8 @@ import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.dashboard.model.PlacedCard
 import com.dormpanel.app.dashboard.persistence.*
 import com.dormpanel.app.data.FakeDashboardDataSource
+import com.dormpanel.app.data.HaCardKind
+import com.dormpanel.app.data.HistoryRange
 import com.dormpanel.app.data.SwitchIdentity
 import com.dormpanel.app.weather.WeatherSourceRef
 import com.dormpanel.app.productivity.ProductivityLayoutSource
@@ -41,6 +43,26 @@ class DashboardBackupTest {
         assertEquals(listOf(clock, weather, switch), layout.cards)
         assertTrue(layout.warnings.isEmpty())
         assertTrue(decode(json()).cards.isEmpty())
+    }
+
+    @Test fun haBindingsPreserveLayoutAndRejectUnlistedOrMistypedConfiguration() {
+        val source = "a".repeat(64)
+        val kinds = HaCardKind.entries
+        val cards = kinds.mapIndexed { index, kind ->
+            val binding = HaCardConfiguration(source, "${kind.domain}.example", "My shortcut",
+                HaCardIcon.MOON, confirm = false, range = HistoryRange.WEEK)
+            PlacedCard(kind.type, kind.type, index * 2, 0, CardSize(2, if (kind == HaCardKind.HISTORY) 2 else 1),
+                binding.encode(kind))
+        }
+        assertEquals(cards, decode(json(*cards.toTypedArray())).cards)
+        val invalid = json(clock.copy(row = 3), *cards.toTypedArray())
+        invalid.cards().getJSONObject(1).getJSONObject("configuration").put("token", "fixture")
+        invalid.cards().getJSONObject(2).getJSONObject("configuration").put("confirm", "false")
+        invalid.cards().getJSONObject(3).getJSONObject("configuration").put("entity", "script.example")
+        val layout = decode(invalid)
+        assertEquals(listOf(clock.copy(row = 3)), layout.cards)
+        assertEquals(cards.map { it.id }, layout.isolated.map { it.raw.id })
+        assertTrue(layout.isolated.all { it.raw.configurationJson == "{}" })
     }
 
     @Test fun malformedUnsupportedDuplicateOverlappingAndOversizedAreRejected() {

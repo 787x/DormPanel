@@ -1,5 +1,9 @@
 package com.dormpanel.app.home
 
+import com.dormpanel.app.dashboard.card.label
+import com.dormpanel.app.data.HaCardKind
+import com.dormpanel.app.data.HaActionState
+
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -227,7 +231,17 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
                 }
                 return
             }
-            val state = renderer.value(context, e)
+            val actionKind = when (e.kind) {
+                HomeKind.SCENE -> HaCardKind.SCENE
+                HomeKind.SCRIPT -> HaCardKind.SCRIPT
+                else -> null
+            }
+            val actionState = e.actionState
+            val state = if (actionKind != null && actionState != null) {
+                val feedback = context.getString(actionState.label(actionKind))
+                if (e.kind == HomeKind.SCRIPT && e.isOn && actionState != HaActionState.RUNNING && e.availability == Availability.AVAILABLE)
+                    "$feedback · ${context.getString(R.string.home_running)}" else feedback
+            } else renderer.value(context, e)
             value.text = when (e.availability) {
                 Availability.AVAILABLE -> state
                 Availability.STALE -> context.getString(R.string.home_value_stale, state)
@@ -235,10 +249,10 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
             }
             renderer.action(e)?.let { label ->
                 action.visibility = VISIBLE; action.setText(label)
-                action.isEnabled = e.availability == Availability.AVAILABLE && e.actionable
+                action.isEnabled = e.availability == Availability.AVAILABLE && e.actionable && actionState?.canRun != false
                 action.setOnClickListener {
                     val accepted = backend.activateEntity(e.id)
-                    if (e.kind in listOf(HomeKind.SCENE, HomeKind.SCRIPT) || !accepted)
+                    if (actionState == null && (actionKind != null || !accepted))
                         Toast.makeText(context, if (accepted) R.string.home_action_sent else R.string.home_action_failed, Toast.LENGTH_SHORT).show()
                 }
             }

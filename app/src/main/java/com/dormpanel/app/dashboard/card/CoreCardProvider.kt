@@ -6,6 +6,7 @@ import com.dormpanel.app.R
 import com.dormpanel.app.appearance.AppearanceController
 import com.dormpanel.app.dashboard.model.*
 import com.dormpanel.app.data.DashboardDataSource
+import com.dormpanel.app.data.HaCardKind
 
 abstract class ProductionCardProvider(
     override val typeKey: String,
@@ -82,4 +83,4 @@ fun coreCardRegistry(
     ClassicWeatherCardProvider(source, appearance, weather),
     SensorCardProvider(source, appearance), LightCardProvider(source, appearance),
     SwitchCardProvider(source, appearance, grouped = false), SwitchCardProvider(source, appearance, grouped = true),
-))
+) + HaCardKind.entries.map { HaEntityCardProvider(it, source, appearance) })

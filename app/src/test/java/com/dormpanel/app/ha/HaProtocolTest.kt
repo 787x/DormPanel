@@ -2,6 +2,7 @@ package com.dormpanel.app.ha
 
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.data.Availability
+import com.dormpanel.app.data.HaActionState
 import com.dormpanel.app.home.*
 import com.dormpanel.app.weather.HaWeatherProvider
 import com.dormpanel.app.weather.WeatherBlock
@@ -47,6 +48,7 @@ class HaProtocolTest {
         val source = HaDashboardDataSource(scheduler, http, appearance, projector)
         var subscription = 0
         @Volatile var holdServices = false
+        @Volatile var rejectShortcuts = false
         @Volatile var rejectDeviceServices = false
         @Volatile var switchEntryId = "outlet-entry"
         @Volatile var failFullRegistry = false
@@ -86,7 +88,8 @@ class HaProtocolTest {
                         return
                     }
                     if (holdServices && message.optString("type") == "call_service") return
-                    if (rejectDeviceServices && message.optString("domain") == "fan") {
+                    if (rejectDeviceServices && message.optString("domain") == "fan" ||
+                        rejectShortcuts && message.optString("domain") in setOf("scene", "script")) {
                         webSocket.send(JSONObject().put("id", message.getInt("id")).put("type", "result")
                             .put("success", false).put("error", JSONObject().put("code", "unauthorized")).toString())
                         return
@@ -164,6 +167,69 @@ class HaProtocolTest {
         fun state(value: String) { peer.send(JSONObject().put("type", "event").put("id", subscription).put("event", JSONObject().put("event_type", "state_changed")
             .put("data", JSONObject().put("entity_id", "light.a").put("new_state", JSONObject("""{"entity_id":"light.a","state":"$value","attributes":{"supported_color_modes":["color_temp"],"brightness":255,"min_color_temp_kelvin":2700,"max_color_temp_kelvin":6500}}""")))).toString()) }
         override fun close() { source.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); server.close(); http.dispatcher.executorService.shutdown() }
+    }
+
+    @Test fun shortcutsUseAuthoritativeAdmissionAndWireAcknowledgements() {
+        Fixture().use { f ->
+            f.start()
+            f.until { f.source.connected }
+            val cards = f.source.haCards
+            val scene = "scene.night"
+            val script = "script.simple"
+            fun state(id: String) = cards.entity(id)?.action
+            f.entity(scene, "unknown")
+            f.entity(script, "off")
+            f.entity("script.required", "off")
+            f.entity("script.unknown", "off")
+            assertEquals(HaActionState.READY, state(scene))
+            assertEquals(HaActionState.NEEDS_INPUT, state("script.required"))
+            assertEquals(HaActionState.INPUT_UNKNOWN, state("script.unknown"))
+            assertFalse(cards.execute("script.required"))
+            assertFalse(cards.execute("script.unknown"))
+            assertTrue(cards.execute(scene))
+            assertEquals(HaActionState.SENDING, state(scene))
+            assertFalse(f.source.activateEntity("ha:$scene"))
+            f.until { state(scene) == HaActionState.ACCEPTED }
+            val request = f.services("turn_on").single { it.optString("domain") == "scene" }
+            assertEquals(scene, request.getJSONObject("target").getString("entity_id"))
+            assertFalse(cards.execute(scene))
+            f.entity(scene, "unavailable")
+            assertEquals(HaActionState.UNAVAILABLE, state(scene))
+            assertFalse(cards.execute(scene))
+
+            f.rejectShortcuts = true
+            assertTrue(cards.execute(script))
+            f.until { state(script) == HaActionState.FAILED }
+            f.scheduler.advance(4500)
+            f.rejectShortcuts = false
+            assertTrue(cards.execute(script))
+            f.until { state(script) == HaActionState.ACCEPTED }
+            assertFalse(cards.entity(script)!!.running)
+            f.entity(script, "on")
+            assertTrue(cards.entity(script)!!.running)
+            f.scheduler.advance(2500)
+            assertEquals(HaActionState.RUNNING, state(script))
+
+            f.holdServices = true
+            assertTrue(cards.execute(script))
+            f.scheduler.advance(15000)
+            assertEquals(HaActionState.TIMED_OUT, state(script))
+            f.scheduler.advance(4500)
+            val callsBeforeReconnect = f.services("turn_on").size
+            assertTrue(cards.execute(script))
+            f.until { f.services("turn_on").size > callsBeforeReconnect }
+            val obsoleteId = f.services("turn_on").last().getInt("id")
+            f.enqueueSocket()
+            f.peer.close(1000, null)
+            f.until { !f.source.connected }
+            assertEquals(HaActionState.OFFLINE, state(script))
+            f.scheduler.advance(1000)
+            f.until { f.source.connected }
+            f.entity(script, "off")
+            f.peer.send(JSONObject().put("type", "result").put("id", obsoleteId).put("success", true).toString())
+            f.entity(scene, "unknown") // Wait for a later event on the same socket.
+            assertEquals(HaActionState.READY, state(script))
+        }
     }
 
     @Test fun fanZeroSpeedUsesTurnOffAndWaitsForTheStateEvent() {

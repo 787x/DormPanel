@@ -15,6 +15,8 @@ import com.dormpanel.app.dashboard.card.WeatherCardConfiguration
 import com.dormpanel.app.dashboard.card.canSave
 import com.dormpanel.app.dashboard.card.isWeatherCard
 import com.dormpanel.app.dashboard.card.isSwitchCard
+import com.dormpanel.app.dashboard.card.HaCardConfiguration
+import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.card.SwitchCardConfiguration
 import java.util.UUID
 import com.dormpanel.app.dashboard.catalog.CardAddCandidate
@@ -182,6 +184,7 @@ class DashboardStateHolder(
     }
 
     private fun validConfiguration(type: String, json: String, editing: Boolean) = when {
+        HaCardKind.forType(type) != null -> HaCardConfiguration.decode(checkNotNull(HaCardKind.forType(type)), json) != null
         type.isWeatherCard() -> WeatherCardConfiguration.decode(json).canSave(weatherPlaces)
         type.isSwitchCard() -> SwitchCardConfiguration.decode(json)?.canSave(type) == true
         type == "calendar" && editing -> com.dormpanel.app.icloud.CardCalendars.decodeOrNull(json) != null

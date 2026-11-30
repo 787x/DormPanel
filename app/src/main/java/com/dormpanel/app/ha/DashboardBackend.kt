@@ -27,7 +27,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     var relayStatus: String = "Waiting for Home Assistant"
     val ha = HaDashboardDataSource(scheduler, http, appearance, memory = LightControlMemory(PreferencesLightMemoryStore(context)),
         weatherCards = labels.weatherCandidates())
-    private val demo = FakeDashboardDataSource()
+    private val demo = FakeDashboardDataSource(DemoHaCards(scheduler))
     private val demoHome = DemoHomeSource(demo)
     val homeSelection = HomeSelection()
     private val home = DemandHomeSource(demoHome, homeSelection::reconcile)
@@ -44,6 +44,25 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
         { weatherHaAccount })
     val weatherRepository get() = weatherServices.repository
     private var active: DashboardDataSource = demo
+    private val cardListeners = linkedSetOf<() -> Unit>()
+    private var unsubscribeCards: (() -> Unit)? = null
+    override val haCards: HaCardData = object : HaCardData {
+        private val current get() = checkNotNull(active.haCards)
+        override val scope get() = current.scope
+        override val connected get() = current.connected
+        override fun discover(kind: HaCardKind) = current.discover(kind)
+        override fun entity(id: String) = current.entity(id)
+        override fun measurements(sensorId: String) = current.measurements(sensorId)
+        override fun execute(id: String) = current.execute(id)
+        override fun history(id: String, range: HistoryRange, listener: (HistoryResult) -> Unit) =
+            current.history(id, range, listener)
+        override fun refreshHistory(id: String, range: HistoryRange) = current.refreshHistory(id, range)
+        override fun observe(listener: () -> Unit): () -> Unit {
+            cardListeners += listener
+            listener()
+            return { cardListeners -= listener }
+        }
+    }
     private var activeCatalog: CardCatalog = demoCatalog
     private val listeners = linkedSetOf<(DashboardData) -> Unit>()
     private val catalogListeners = linkedSetOf<(List<CardAddCandidate>) -> Unit>()
@@ -81,6 +100,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     internal fun reconnect() = activate()
     fun clearCredentials() { tokens.clear(); activate() }
     private fun activate() {
+        unsubscribeCards?.invoke()
         active.removeListener(relay); activeCatalog.removeListener(catalogRelay)
         active = if (settings.mode == BackendMode.DEMO) demo else ha
         activeCatalog = if (settings.mode == BackendMode.DEMO) demoCatalog else ha.catalog
@@ -92,6 +112,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
             weatherRepository.onConfigurationChanged()
         }
         active.addListener(relay); activeCatalog.addListener(catalogRelay)
+        unsubscribeCards = active.haCards?.observe { cardListeners.toList().forEach { it() } }
     }
     override fun addListener(listener: (DashboardData) -> Unit) { listeners += listener; listener(state) }
     override fun removeListener(listener: (DashboardData) -> Unit) { listeners -= listener }
@@ -100,5 +121,5 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     override fun setLightPower(id: String, on: Boolean) = active.setLightPower(id, on)
     override fun setBrightness(id: String, percent: Int) = active.setBrightness(id, percent)
     override fun setColorTemperature(id: String, kelvin: Int) = active.setColorTemperature(id, kelvin)
-    fun close() { weatherServices.close(); home.close(); ha.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown() }
+    fun close() { unsubscribeCards?.invoke(); cardListeners.clear(); weatherServices.close(); home.close(); ha.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown() }
 }
