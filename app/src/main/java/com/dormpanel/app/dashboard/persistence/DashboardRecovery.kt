@@ -14,5 +14,9 @@ data class RawDashboardCard(
     }
 }
 
-enum class RecoveryReason { UNKNOWN_PROVIDER, NO_VALID_SIZE, NO_SPACE, DUPLICATE_ID, MALFORMED }
+enum class RecoveryReason {
+    UNKNOWN_PROVIDER, NO_VALID_SIZE, NO_SPACE, DUPLICATE_ID, MALFORMED, BACKUP_ISOLATED, SUPERSEDED_BY_RESTORE;
+
+    val retainedOnly get() = this == BACKUP_ISOLATED || this == SUPERSEDED_BY_RESTORE
+}
 data class QuarantinedCard(val raw: RawDashboardCard, val reason: RecoveryReason)

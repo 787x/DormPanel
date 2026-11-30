@@ -978,6 +978,162 @@ class SettingsPhoneEntryAndroidTest {
         }
     }
 
+
+    @Test fun layoutPortalRequiresReviewAndReportsSanitizedState() {
+        val savedHa = HaSettingsStore(context).read()
+        val tokenPrefs = context.getSharedPreferences("ha_credentials", android.content.Context.MODE_PRIVATE)
+        val savedToken = tokenPrefs.getString("payload", null)
+        val savedEndpoint = tokenPrefs.getString("endpoint", null)
+        try {
+            checkLayoutPortal()
+        } finally {
+            HaSettingsStore(context).write(savedHa)
+            tokenPrefs.edit().putString("payload", savedToken).putString("endpoint", savedEndpoint).commit()
+        }
+    }
+
+    private fun checkLayoutPortal() {
+        withSourcePortal { scenario, portal ->
+            lateinit var model: DashboardViewModel
+            portal.await {
+                var ready = false
+                scenario.onActivity {
+                    model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    ready = runCatching { model.layoutBackup.export() }.isSuccess
+                }
+                ready
+            }
+            val id = portal.operationId()
+            assertTrue(portal.layoutDownload(id).startsWith("HTTP/1.1 404"))
+            val revision = portal.layoutRevision()
+            assertEquals("pending", portal.layoutSubmit("export", id, revision).getString("state"))
+            assertTrue(portal.layoutDownload(id).startsWith("HTTP/1.1 404"))
+            portal.click("确认")
+            assertEquals("success", portal.layoutReceipt(id).getString("state"))
+            val response = portal.layoutDownload(id)
+            assertTrue(response.contains("Content-Type: application/json"))
+            val exported = response.substringAfter("\r\n\r\n").toByteArray()
+            assertTrue(portal.layoutDownload(id).startsWith("HTTP/1.1 404"))
+            val original = com.dormpanel.app.dashboard.DashboardBackup.decode(exported, model.registry).cards
+            val replacement = original.first().copy(row = 1)
+            val bytes = com.dormpanel.app.dashboard.DashboardBackup.encode(listOf(replacement))
+
+            val cancelled = portal.upload(bytes, layout = true)
+            assertEquals("pending", portal.layoutSubmit("restore", cancelled).getString("state"))
+            portal.click("取消")
+            assertEquals("cancelled", portal.layoutReceipt(cancelled).getString("state"))
+            scenario.onActivity { assertEquals(original, model.stateHolder.state.cards) }
+
+            val restore = portal.upload(bytes, layout = true)
+            val restoreRevision = portal.layoutRevision()
+            assertEquals("pending", portal.layoutSubmit("restore", restore, restoreRevision).getString("state"))
+            scenario.onActivity { assertEquals(original, model.stateHolder.state.cards) }
+            portal.click("确认")
+            portal.await { portal.layoutReceipt(restore).getString("state") == "success" }
+            assertEquals("success", portal.layoutSubmit("restore", restore, restoreRevision).getString("state"))
+            scenario.onActivity {
+                assertEquals(listOf(replacement), model.stateHolder.state.cards)
+                model.webDav.settings.saveAccount(WebDavAccount("https://fixture-dav.invalid/", "fixture-user", "fixture-dav-password"))
+                model.dataSource.save(HaConnectionSettings(baseUrl = "https://fixture-ha.invalid"), "fixture-ha-token")
+            }
+            val report = portal.diagnosticReport()
+            assertTrue(report.contains("DormPanel 脱敏诊断报告"))
+            assertTrue(report.contains("扫码会话进行中"))
+            assertTrue(report.contains("共享课表同步"))
+            for (secret in listOf("fixture-dav.invalid", "fixture-user", "fixture-dav-password", "fixture-ha-token", "fixture-ha.invalid")) {
+                assertFalse(report.contains(secret))
+            }
+            val pending = portal.upload(exported, layout = true)
+            assertEquals("pending", portal.layoutSubmit("restore", pending).getString("state"))
+            portal.closeSession()
+            scenario.onActivity { assertEquals(listOf(replacement), model.stateHolder.state.cards) }
+        }
+    }
+
+    @Test fun controlCenterOpensLayoutAndDiagnosticDialogsOnDevice() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            onView(withId(R.id.page_container)).perform(swipeDown())
+            onView(withText("桌面备份与恢复")).check(matches(isDisplayed())).perform(click())
+            onView(withText("选择备份文件")).check(matches(isDisplayed()))
+            onView(withText("导出备份")).check(matches(isDisplayed()))
+            onView(withText("关闭")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+            onView(withText("设备诊断")).check(matches(isDisplayed())).perform(click())
+            onView(withText("设备状态与故障诊断")).check(matches(isDisplayed()))
+            onView(withText("刷新")).perform(click())
+            onView(withText("复制脱敏报告")).perform(click())
+            onView(withText("关闭")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+        }
+    }
+
+    @Test fun localBackupWritesFileAndRestoresOnlyAfterConfirmation() {
+        val file = java.io.File.createTempFile("dashboard-backup-", ".json", context.cacheDir)
+        val uri = android.net.Uri.fromFile(file)
+        val expected = AtomicReference<com.dormpanel.app.dashboard.model.PlacedCard>()
+        fun awaitPreview() {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+            while (true) {
+                try {
+                    onView(withText("确认替换桌面布局")).check(matches(isDisplayed()))
+                    return
+                } catch (missing: androidx.test.espresso.NoMatchingViewException) {
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline) throw missing
+                    android.os.SystemClock.sleep(50)
+                }
+            }
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var ui: com.dormpanel.app.dashboard.DashboardBackupUi
+                lateinit var model: DashboardViewModel
+                val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+                while (expected.get() == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+                    scenario.onActivity { activity ->
+                        model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                        runCatching { model.layoutBackup.export() }.onSuccess { bytes ->
+                            expected.set(model.stateHolder.state.cards.first())
+                            ui = com.dormpanel.app.dashboard.DashboardBackupUi(activity, model.layoutBackup, {}, {})
+                            model.layoutBackup.pendingExport = bytes
+                            ui.save(uri)
+                        }
+                    }
+                    android.os.SystemClock.sleep(50)
+                }
+                assertNotNull(expected.get())
+                while (file.length() == 0L && android.os.SystemClock.elapsedRealtime() < deadline) android.os.SystemClock.sleep(50)
+                val backup = file.readBytes()
+                val layout = model.layoutBackup.decode(backup)
+                assertTrue(layout.cards.contains(expected.get()))
+
+                scenario.onActivity {
+                    model.stateHolder.delete(expected.get().id)
+                }
+                val saveDeadline = android.os.SystemClock.elapsedRealtime() + 10_000
+                var persisted = false
+                while (!persisted && android.os.SystemClock.elapsedRealtime() < saveDeadline) {
+                    scenario.onActivity { persisted = runCatching { model.layoutBackup.export() }.isSuccess }
+                    if (!persisted) android.os.SystemClock.sleep(50)
+                }
+                assertTrue(persisted)
+                scenario.onActivity { ui.selected(uri) }
+                awaitPreview()
+                onView(withText("取消")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+                scenario.onActivity {
+                    assertFalse(model.stateHolder.state.cards.any { it.id == expected.get().id })
+                    ui.selected(uri)
+                }
+                awaitPreview()
+                onView(withText("确认恢复")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+                val restoreDeadline = android.os.SystemClock.elapsedRealtime() + 10_000
+                var restored = false
+                while (!restored && android.os.SystemClock.elapsedRealtime() < restoreDeadline) {
+                    scenario.onActivity { restored = model.stateHolder.state.cards == layout.cards }
+                    if (!restored) android.os.SystemClock.sleep(50)
+                }
+                assertTrue(restored)
+            }
+        } finally { file.delete() }
+    }
+
     private fun withSourcePortal(test: (ActivityScenario<MainActivity>, SourcePortal) -> Unit) {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var portal: SettingsPortal
@@ -985,7 +1141,7 @@ class SettingsPhoneEntryAndroidTest {
                 val model = ViewModelProvider(it)[DashboardViewModel::class.java]
                 portal = SettingsPortal(it, model.dataSource, model.webDav.settings, model.webDav,
                     localAddress = { "127.0.0.1" }, cloudCalendar = model.cloudCalendar, importedCalendars = model.importedCalendars,
-                    localCalendar = model.schedule)
+                    localCalendar = model.schedule, backup = model.layoutBackup, diagnostics = model.diagnostics::report)
                 portal.showCalendar(java.time.LocalDate.now())
             }
             try { test(scenario, SourcePortal(qrUrl())) }
@@ -1002,14 +1158,23 @@ class SettingsPhoneEntryAndroidTest {
 
         fun read() = post("_action" to "calendar_state").getJSONObject("calendar")
         fun download(id: String) = request(url + "ics-download/$id")
-        fun upload(bytes: ByteArray): String {
-            val id = java.util.UUID.randomUUID().toString().replace("-", "")
-            val uri = URI(url + "ics-upload/$id")
+        fun operationId() = java.util.UUID.randomUUID().toString().replace("-", "")
+        fun layoutRevision() = post("_action" to "layout_state").getJSONObject("operation").getInt("revision")
+        fun layoutSubmit(kind: String, id: String, revision: Int = layoutRevision()) =
+            post("_action" to "layout_submit", "_operation" to id, "_revision" to revision, "kind" to kind).getJSONObject("receipt")
+        fun layoutReceipt(id: String) = post("_action" to "layout_status", "_operation" to id).getJSONObject("receipt")
+        fun layoutDownload(id: String) = request(url + "layout-download/$id")
+        fun diagnosticReport() = post("_action" to "diagnostics").getString("report")
+
+        fun upload(bytes: ByteArray, layout: Boolean = false): String {
+            val id = operationId()
+            val uri = URI(url + (if (layout) "layout-upload/" else "ics-upload/") + id)
+            val mime = if (layout) "application/json" else "application/octet-stream"
             val crc = java.util.zip.CRC32().apply { update(bytes) }.value.toString(16).padStart(8, '0')
             Socket(uri.host, uri.port).use { socket ->
                 socket.soTimeout = 5000
                 socket.getOutputStream().write(("POST ${uri.rawPath} HTTP/1.1\r\nHost: ${uri.host}\r\n" +
-                    "Content-Type: application/octet-stream\r\nContent-Length: ${bytes.size}\r\n" +
+                    "Content-Type: $mime\r\nContent-Length: ${bytes.size}\r\n" +
                     "X-DormPanel-CRC32: $crc\r\n\r\n").toByteArray())
                 socket.getOutputStream().write(bytes)
                 val reply = socket.getInputStream().readBytes().decodeToString()

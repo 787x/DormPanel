@@ -40,6 +40,8 @@ internal class SettingsPortal(
     private val importedCalendars: com.dormpanel.app.calendar.ImportedCalendars? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
     private val localCalendar: com.dormpanel.app.schedule.ScheduleSource? = null,
+    private val backup: com.dormpanel.app.dashboard.DashboardBackupService? = null,
+    private val diagnostics: ((Boolean) -> String)? = null,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val phone = PhoneEntryUi(context, localAddress)
@@ -47,6 +49,8 @@ internal class SettingsPortal(
     private var davConfirmation: AlertDialog? = null
     private var result: AlertDialog? = null
     private var generation = 0
+
+    fun isActive() = phone.isActive()
 
     fun close() {
         generation++
@@ -70,7 +74,7 @@ internal class SettingsPortal(
         phone.start({ nonce, remaining ->
             template.replace("{{NONCE}}", nonce).replace("{{REMAINING}}", remaining.toString())
                 .replace("{{MODEL}}", session.model.toString().replace("<", "\\u003c"))
-        }, session::post, onClosed = session::close, files = session.files) { values ->
+        }, session::post, onClosed = session::close, files = session.files, layouts = session.layouts) { values ->
             if (values["_action"] == "cancel") toast("已关闭扫码会话，已确认的保存仍然有效")
             else session.plan?.let { review(it, onSaved) }
         }
@@ -111,6 +115,8 @@ internal class SettingsPortal(
             calendarDate ?: LocalDate.now(), main) }
         private val sources = CalendarSourcesPortal(context, cloudCalendar, importedCalendars, ::active)
         private val calendar = CalendarPortal(context, f1Calendar, calendarDate ?: LocalDate.now(), sources)
+        val layouts = backup?.let(::LayoutFilePortal)
+        private val layoutOperations = ReviewedPortalOperations(context, ::active)
         private val operations = ReviewedPortalOperations(context, ::active)
         private val sessionGeneration = generation
         private var stepDialog: AlertDialog? = null
@@ -120,6 +126,8 @@ internal class SettingsPortal(
 
         fun close() {
             operations.close()
+            layoutOperations.close()
+            layouts?.close()
             files?.close()
             stepDialog?.dismiss()
             stepDialog = null
@@ -276,7 +284,7 @@ internal class SettingsPortal(
         }
 
         private fun validateRevision(values: Map<String, String>) {
-            expect(!operations.busy, "", "请先完成 X08E 上正在处理的日历请求")
+            expect(!operations.busy && !layoutOperations.busy, "", "请先完成 X08E 上正在处理的操作")
             expect(step.state !in setOf("pending", "testing"), "", "请先完成 X08E 上正在处理的请求")
             expect(values["_revision"] == step.revision.toString(), "", "配置状态已变化，请先检查设备进度")
         }
@@ -295,6 +303,7 @@ internal class SettingsPortal(
                     status()
                 }
                 "calendar_state", "calendar_status", "calendar_submit" -> calendarRequest(values)
+                "layout_state", "layout_status", "layout_submit", "diagnostics" -> deviceRequest(values)
                 "generate_key", "save_weather" -> beginStep(values, values.getValue("_action"))
                 "search" -> search(values)
                 "submit" -> {
@@ -307,6 +316,34 @@ internal class SettingsPortal(
         } catch (error: SettingsEntryError) {
             val details = if (values["_action"] == "search") stateJson() else JSONObject()
             SettingsEntryReply(422, details.put("field", error.field).put("message", error.message).toString())
+        }
+
+        private fun deviceRequest(values: Map<String, String>): SettingsEntryReply {
+            val action = values.getValue("_action")
+            val id = values["_operation"]
+            val keys = when (action) {
+                "layout_submit" -> setOf("_action", "_operation", "_revision", "kind")
+                "layout_status" -> setOf("_action", "_operation")
+                else -> setOf("_action")
+            }
+            expect(values.keys == keys && (id == null || id.matches(Regex("[a-f0-9]{32}"))), "", "布局操作标识无效")
+            return onMain {
+                if (!active()) return@onMain response("会话已结束", code = 404)
+                if (action == "diagnostics") {
+                    val report = diagnostics?.invoke(true) ?: throw SettingsEntryError("", "设备诊断不可用")
+                    return@onMain SettingsEntryReply(200, JSONObject().put("report", report).toString())
+                }
+                val files = layouts ?: throw SettingsEntryError("", "设备暂不支持布局备份")
+                if (action == "layout_submit") {
+                    expect(!operations.busy && step.state !in setOf("pending", "testing"), "", "请先完成设备上的待确认操作")
+                    layoutOperations.submit(checkNotNull(id), values["kind"].orEmpty(), values["_revision"]) {
+                        files.prepare(values["kind"], id)
+                    }
+                }
+                val state = JSONObject().put("operation", layoutOperations.status())
+                if (id != null) state.put("receipt", layoutOperations.receipt(id))
+                SettingsEntryReply(200, state.toString())
+            }
         }
 
         // Main-queue ordering lets a receipt query observe an in-flight submission before
@@ -322,9 +359,10 @@ internal class SettingsPortal(
                     expect(values.keys == setOf("_action", "_operation"), "", "状态请求格式无效")
                 }
             }
-            val task = CalendarMainTask {
-                if (!active()) return@CalendarMainTask response("会话已结束", code = 404)
+            return onMain {
+                if (!active()) return@onMain response("会话已结束", code = 404)
                 if (action == "calendar_submit") {
+                    expect(!layoutOperations.busy, "", "请先完成设备上的桌面布局操作")
                     val fingerprint = values.toSortedMap().entries.joinToString("\u0000") {
                         "${it.key}\u0000${it.value}"
                     }.toByteArray(Charsets.UTF_8).sha256()
@@ -349,6 +387,10 @@ internal class SettingsPortal(
                 }
                 SettingsEntryReply(200, state.toString())
             }
+        }
+
+        private fun onMain(action: () -> SettingsEntryReply): SettingsEntryReply {
+            val task = CalendarMainTask(action)
             main.post(task)
             return try {
                 when (val result = task.await(8, TimeUnit.SECONDS)) {

@@ -81,6 +81,53 @@ class DashboardDaoTest {
         } finally { context.deleteDatabase(name) }
     }
 
+    @Test fun restoreRollsBackOnRevisionConflictOrTransactionFailureAndSurvivesReopen() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "dashboard-restore-" + UUID.randomUUID() + ".db"
+        val original = PlacedCard("clock", "clock", 0, 0, CardSize(3, 3))
+        val restored = PlacedCard("sensor", "sensor", 3, 2, CardSize(2, 1), """{"sensorId":"ha:sensor.room"}""")
+        val isolated = QuarantinedCard(RawDashboardCard("future", "future.card", 0, 0, 1, 1, "{}"),
+            RecoveryReason.BACKUP_ISOLATED)
+        val earlier = QuarantinedCard(RawDashboardCard("earlier", "clock", 0, 0, 2, 1, "{}"), RecoveryReason.NO_SPACE)
+        fun <T> await(operation: ((Result<T>) -> Unit) -> Unit): Result<T> {
+            val future = CompletableFuture<Result<T>>()
+            operation { future.complete(it) }
+            return future.get(10, TimeUnit.SECONDS)
+        }
+        fun withDatabase(action: (DashboardDatabase) -> Unit) {
+            val db = Room.databaseBuilder(context, DashboardDatabase::class.java, name).build()
+            try { action(db) } finally { db.close() }
+        }
+        try {
+            withDatabase { db ->
+                val store = RoomDashboardStore(db)
+                try {
+                    await<Unit> { store.saveRepair(listOf(original), listOf(earlier), it) }.getOrThrow()
+                    assertTrue(await<Unit> { store.restore(0, listOf(restored), listOf(isolated), it) }.isFailure)
+                    db.openHelper.writableDatabase.execSQL(
+                        "CREATE TRIGGER injected_failure BEFORE INSERT ON dashboard_quarantine " +
+                            "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+                    assertTrue(await<Unit> { store.restore(1, listOf(restored), listOf(isolated), it) }.isFailure)
+                    val intact = await<StoredDashboard>(store::load).getOrThrow()
+                    assertEquals(listOf(original), intact.cards)
+                    assertEquals(1L, intact.revision)
+                    assertEquals(listOf(earlier), intact.quarantine)
+                    db.openHelper.writableDatabase.execSQL("DROP TRIGGER injected_failure")
+                    await<Unit> { store.restore(1, listOf(restored), listOf(isolated), it) }.getOrThrow()
+                } finally { store.close() }
+            }
+            withDatabase { db ->
+                val store = RoomDashboardStore(db)
+                try {
+                    val saved = await<StoredDashboard>(store::load).getOrThrow()
+                    assertEquals(listOf(restored), saved.cards)
+                    assertEquals(listOf(earlier.copy(reason = RecoveryReason.SUPERSEDED_BY_RESTORE), isolated), saved.quarantine)
+                    assertEquals(2L, saved.revision)
+                } finally { store.close() }
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun repairQuarantineSurvivesOrdinarySaveAndRawMalformedLoad() {
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
         val store = RoomDashboardStore(database, executor)

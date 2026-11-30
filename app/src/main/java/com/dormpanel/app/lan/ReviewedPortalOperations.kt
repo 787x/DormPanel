@@ -44,7 +44,7 @@ internal class ReviewedPortalOperations(
                 if (slot.readyForReview(ticket.revision)) review(ticket.revision, it)
             }.onFailure {
                 slot.finish(ticket.revision, "checking", "failed",
-                    (it as? SettingsEntryError)?.message ?: "设备无法检查日历，请读取设备状态后重试")
+                    (it as? SettingsEntryError)?.message ?: "设备无法检查文件，请读取设备状态后重试")
             }
         }
         try { ticket.payload(::checked) } catch (error: Exception) { checked(Result.failure(error)) }
@@ -140,7 +140,7 @@ internal class PortalOperationSlot {
         if (current.revision.toString() != revision) throw SettingsEntryError("", "操作状态已变化，请读取设备状态")
         requireCapacity()
         val payload = prepare()
-        val next = if (checking) Status(current.revision + 1, "checking", "X08E 正在检查 ICS 文件", id)
+        val next = if (checking) Status(current.revision + 1, "checking", "X08E 正在检查文件", id)
             else Status(current.revision + 1, "pending", "请在 X08E 上核对并确认", id)
         receipts[id] = Receipt(fingerprint, next)
         current = next

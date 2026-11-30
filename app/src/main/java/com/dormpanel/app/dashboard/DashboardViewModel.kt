@@ -72,6 +72,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         weatherPlaces = dataSource.weatherRepository.places,
     )
 
+    internal val layoutBackup = DashboardBackupService(this)
+    internal val diagnostics = com.dormpanel.app.diagnostics.DeviceDiagnostics(application, this)
+
     init {
         dataSource.ha.onNativeProtocolSupported = nativeControls::protocolSupported
         termProfiles.editable = { schedule.editable }

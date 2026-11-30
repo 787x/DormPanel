@@ -31,7 +31,8 @@ internal class TemporarySettingsEntryServer private constructor(
     val expiresAt: Long, private val page: (String, Long) -> String,
     private val onPost: (Map<String, String>) -> SettingsEntryReply,
     private val onFinished: (Map<String, String>) -> Unit, private val onExpired: () -> Unit,
-    private val now: () -> Long, private val files: SettingsEntryFiles?
+    private val now: () -> Long, private val files: SettingsEntryFiles?,
+    private val layouts: SettingsEntryFiles?,
 ) : AutoCloseable {
     val url = "http://$address:${listener.localPort}/$token/"
     val port: Int get() = listener.localPort
@@ -89,8 +90,15 @@ internal class TemporarySettingsEntryServer private constructor(
                 val capability = path.split('/', limit = 5)
                 val fileId = capability.getOrNull(3)?.takeIf { it.matches(FILE_ID) && capability.size == 4 }
                 val fileRoute = capability.getOrNull(2)
-                val fileRequest = files != null && fileId != null && capability.first().isEmpty() &&
-                    (fileRoute == "ics-upload" && request[0] == "POST" || fileRoute == "ics-download" && request[0] == "GET")
+                val layout = fileRoute == "layout-upload" || fileRoute == "layout-download"
+                val transfer = when (fileRoute) {
+                    "ics-upload", "ics-download" -> files
+                    "layout-upload", "layout-download" -> layouts
+                    else -> null
+                }
+                val fileRequest = transfer != null && fileId != null && capability.first().isEmpty() &&
+                    (fileRoute?.endsWith("-upload") == true && request[0] == "POST" ||
+                        fileRoute?.endsWith("-download") == true && request[0] == "GET")
                 val supplied = if (fileRequest) "/${capability[1]}/" else path
                 if (!isActive() || !MessageDigest.isEqual(supplied.toByteArray(StandardCharsets.US_ASCII), expected)) {
                     reply(it, 404, "Not found."); return
@@ -113,10 +121,10 @@ internal class TemporarySettingsEntryServer private constructor(
                         fileRequest && headers["sec-fetch-site"]?.let { value -> value != "same-origin" } == true) {
                         reply(it, 403, "请求来源无效"); return
                     }
-                    if (fileRoute == "ics-download" && fileRequest) {
-                        val download = files?.download(checkNotNull(fileId))
+                    if (fileRequest && !post) {
+                        val download = transfer?.download(checkNotNull(fileId))
                         if (download == null || !isActive()) reply(it, 404, "没有可下载的已确认文件")
-                        else send(it, 200, download.bytes, "text/calendar; charset=utf-8",
+                        else send(it, 200, download.bytes, if (layout) "application/json; charset=utf-8" else "text/calendar; charset=utf-8",
                             attachment = download.filename)
                         return
                     }
@@ -124,10 +132,14 @@ internal class TemporarySettingsEntryServer private constructor(
                         headers.containsKey("transfer-encoding")) { reply(it, 411, "Content length required."); return }
                     val length = headers["content-length"]?.toIntOrNull()
                     if (length == null || length < 0) { reply(it, 411, "Content length required."); return }
-                    val limit = if (fileRequest) com.dormpanel.app.calendar.MAX_ICS_BYTES else BODY_LIMIT
+                    val limit = when {
+                        fileRequest && layout -> com.dormpanel.app.dashboard.DashboardBackup.MAX_BYTES
+                        fileRequest -> com.dormpanel.app.calendar.MAX_ICS_BYTES
+                        else -> BODY_LIMIT
+                    }
                     if (length > limit) { reply(it, 413, "请求超过容量上限"); return }
                     val type = headers["content-type"].orEmpty().lowercase()
-                    if (fileRequest && type != "application/octet-stream" ||
+                    if (fileRequest && type != (if (layout) "application/json" else "application/octet-stream") ||
                         !fileRequest && (type.substringBefore(';').trim() != "application/x-www-form-urlencoded" ||
                             type.contains(';') && type.substringAfter(';').trim() != "charset=utf-8")) {
                         reply(it, 415, "Unsupported form type."); return
@@ -151,7 +163,7 @@ internal class TemporarySettingsEntryServer private constructor(
                         when {
                             !isActive() -> reply(it, 404, "会话已结束")
                             crc != checksum?.toLongOrNull(16) -> reply(it, 422, "文件传输校验失败，请重新上传")
-                            files?.upload(checkNotNull(fileId), bytes) == true -> reply(it, 200, "文件已接收")
+                            transfer?.upload(checkNotNull(fileId), bytes) == true -> reply(it, 200, "文件已接收")
                             else -> reply(it, 409, "设备暂不能接收此文件，请检查操作状态后重试")
                         }
                         return
@@ -239,13 +251,13 @@ internal class TemporarySettingsEntryServer private constructor(
             onPost: (Map<String, String>) -> SettingsEntryReply,
             onFinished: (Map<String, String>) -> Unit, onExpired: () -> Unit = {},
             now: () -> Long = { System.nanoTime() / 1_000_000 }, lifetimeMs: Long = LIFETIME_MS,
-            files: SettingsEntryFiles? = null): TemporarySettingsEntryServer {
+            files: SettingsEntryFiles? = null, layouts: SettingsEntryFiles? = null): TemporarySettingsEntryServer {
             require(lifetimeMs > 0)
             val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
             val token = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
             val listener = ServerSocket(0, 8, InetAddress.getByName(address))
             return TemporarySettingsEntryServer(listener, address, token, now() + lifetimeMs, page,
-                onPost, onFinished, onExpired, now, files)
+                onPost, onFinished, onExpired, now, files, layouts)
         }
 
         private fun reply(socket: Socket, code: Int, message: String, html: Boolean = false, nonce: String = "") {

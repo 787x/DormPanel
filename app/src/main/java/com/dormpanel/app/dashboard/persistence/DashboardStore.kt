@@ -21,6 +21,10 @@ interface DashboardStore {
     fun save(cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit = {})
     /** Atomically replaces active and recovery snapshots after compatibility repair. */
     fun saveRepair(cards: List<PlacedCard>, quarantine: List<QuarantinedCard>, callback: (Result<Unit>) -> Unit)
+    fun restore(expectedRevision: Long, cards: List<PlacedCard>, isolated: List<QuarantinedCard>,
+        callback: (Result<Unit>) -> Unit) {
+        callback(Result.failure(IllegalStateException("此存储不支持原子恢复")))
+    }
     fun close()
 }
 
@@ -62,22 +66,40 @@ class RoomDashboardStore(
         write(cards, quarantine, callback)
     }
 
+    override fun restore(expectedRevision: Long, cards: List<PlacedCard>, isolated: List<QuarantinedCard>,
+        callback: (Result<Unit>) -> Unit) {
+        write(cards, isolated, callback, expectedRevision)
+    }
+
     @Synchronized
-    private fun write(cards: List<PlacedCard>, quarantine: List<QuarantinedCard>?, callback: (Result<Unit>) -> Unit) {
+    private fun write(cards: List<PlacedCard>, quarantine: List<QuarantinedCard>?,
+        callback: (Result<Unit>) -> Unit, expectedRevision: Long? = null) {
         check(!closed) { "Dashboard store is closed" }
         val recoverySnapshot = quarantine?.toList()
         val immutableSnapshot = cards.toList()
         executor.execute {
             val result = runCatching {
                 database.runInTransaction {
-                    val nextRevision = (dao.getState()?.revision ?: 0L) + 1L
+                    val revision = dao.getState()?.revision ?: 0L
+                    if (expectedRevision != null) check(revision == expectedRevision) { "桌面已修改，请重新预览" }
+                    val nextRevision = revision + 1L
                     dao.deleteCards()
                     if (immutableSnapshot.isNotEmpty()) {
                         dao.insertCards(immutableSnapshot.map { it.toEntity() })
                     }
                     if (recoverySnapshot != null) {
-                        dao.deleteQuarantine()
-                        dao.insertQuarantine(recoverySnapshot.map { DashboardQuarantineEntity.from(it) })
+                        if (expectedRevision == null) {
+                            dao.deleteQuarantine()
+                            dao.insertQuarantine(recoverySnapshot.map(DashboardQuarantineEntity::from))
+                        } else {
+                            val existing = dao.getQuarantine().map { it.toModel() }.toSet()
+                            val added = recoverySnapshot.filterNot { it in existing }
+                            check(added.isEmpty() || existing.count { it.reason == RecoveryReason.BACKUP_ISOLATED } +
+                                added.size <= 256) { "隔离区已满，请使用兼容的备份" }
+                            // Earlier repair candidates would otherwise reappear on the next startup.
+                            dao.markQuarantineSuperseded()
+                            dao.insertQuarantine(added.map(DashboardQuarantineEntity::from))
+                        }
                     }
                     dao.putState(DashboardStateEntity(STATE_ID, nextRevision))
                 }

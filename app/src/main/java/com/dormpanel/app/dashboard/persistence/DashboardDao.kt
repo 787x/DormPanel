@@ -10,6 +10,9 @@ interface DashboardDao {
     @Query("SELECT * FROM dashboard_quarantine ORDER BY recoveryId")
     fun getQuarantine(): List<DashboardQuarantineEntity>
 
+    @Query("UPDATE dashboard_quarantine SET reason = 'SUPERSEDED_BY_RESTORE' WHERE reason NOT IN ('BACKUP_ISOLATED', 'SUPERSEDED_BY_RESTORE')")
+    fun markQuarantineSuperseded()
+
     @Insert
     fun insertQuarantine(cards: List<DashboardQuarantineEntity>)
 

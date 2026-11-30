@@ -85,6 +85,7 @@ class CloudCalendarService internal constructor(
         !settingsBusy && issue !in setOf(CalDavProblem.AUTH, CalDavProblem.ACCESS) }
     internal val accountId get() = configured.account
     internal val isOffline get() = offline
+    internal val diagnosticIssue get() = issue ?: visible.values.firstNotNullOfOrNull { it.issue }
     internal val writes get() = savedWrites.filter { it.ref.account == accountId || it.state != CalendarWriteState.CONFIRMED }
         .map { if (it.id == writingId) it.copy(state = CalendarWriteState.WRITING) else it }
     internal val hasRetainedWrites get() = savedWrites.any { it.ref.account != accountId && it.state != CalendarWriteState.CONFIRMED }

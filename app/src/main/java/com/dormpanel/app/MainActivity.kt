@@ -30,6 +30,16 @@ import com.dormpanel.app.appearance.applyAppearanceTree
 class MainActivity : AppCompatActivity() {
     private val router = NavigationRouter.default()
     private val dashboardViewModel: DashboardViewModel by viewModels()
+    private val backupUi: com.dormpanel.app.dashboard.DashboardBackupUi by lazy {
+        com.dormpanel.app.dashboard.DashboardBackupUi(this, dashboardViewModel.layoutBackup,
+            { layoutImport.launch(arrayOf("application/json", "text/plain", "*/*")) }, layoutExport::launch)
+    }
+    private val layoutImport = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) backupUi.selected(uri)
+    }
+    private val layoutExport = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        backupUi.save(uri)
+    }
     private lateinit var calendarFiles: com.dormpanel.app.calendar.CalendarFileUi
     private val calendarImportPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
         val replace = calendarReplacing
@@ -188,6 +198,10 @@ class MainActivity : AppCompatActivity() {
             importedCalendars = dashboardViewModel.importedCalendars,
             calendarFiles = calendarFiles,
             sharedSchedule = dashboardViewModel.sharedSchedule,
+            layoutBackup = dashboardViewModel.layoutBackup,
+            openLayoutBackup = { backupUi.show() },
+            diagnostics = dashboardViewModel.diagnostics::report,
+            openCalendarSettings = { showPage(PanelPage.CALENDAR, null, false) },
             onReturnHome = ::returnHome,
             onPageGestureClaimed = {
                 swipeGestureDetector.cancel()

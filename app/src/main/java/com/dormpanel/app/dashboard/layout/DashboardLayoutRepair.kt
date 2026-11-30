@@ -12,7 +12,8 @@ class DashboardLayoutRepair(private val grid: GridDefinition, private val catalo
         var accepted = emptyList<PlacedCard>()
         val rejected = mutableListOf<QuarantinedCard>()
         val seen = mutableSetOf<String>()
-        for (raw in rawCards + quarantine.map { it.raw }) {
+        val (isolated, candidates) = quarantine.partition { it.reason.retainedOnly }
+        for (raw in rawCards + candidates.map { it.raw }) {
             fun reject(reason: RecoveryReason) { rejected += QuarantinedCard(raw, reason) }
             if (!seen.add(raw.id)) { reject(RecoveryReason.DUPLICATE_ID); continue }
             if (raw.id.isBlank() || raw.columnSpan <= 0 || raw.rowSpan <= 0) {
@@ -36,6 +37,6 @@ class DashboardLayoutRepair(private val grid: GridDefinition, private val catalo
             }
         }
         check(engine.validate(accepted) == null)
-        return DashboardRepairResult(accepted, rejected)
+        return DashboardRepairResult(accepted, rejected + isolated)
     }
 }

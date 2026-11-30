@@ -97,6 +97,51 @@ class TemporarySettingsEntryServerTest {
         }
     }
 
+    @Test fun layoutTransfersHaveSeparateTypeLimitCapabilityAndAttachment() {
+        val id = "a".repeat(32)
+        val json = """{"format":"DormPanel.dashboard","version":1,"cards":[]}""".toByteArray()
+        val clock = java.util.concurrent.atomic.AtomicLong(0)
+        var accepted = 0
+        val layouts = object : SettingsEntryFiles {
+            override fun upload(id: String, bytes: ByteArray): Boolean {
+                accepted++
+                return bytes.contentEquals(json)
+            }
+            override fun download(id: String) = SettingsEntryDownload(id, "DormPanel-layout.json", json)
+        }
+        TemporarySettingsEntryServer.start("127.0.0.1", { _, _ -> "" }, { SettingsEntryReply(200, "") },
+            {}, now = clock::get, layouts = layouts).use { server ->
+            fun send(url: String, body: ByteArray, mime: String) =
+                client.newCall(Request.Builder().url(url)
+                    .header("X-DormPanel-CRC32", java.util.zip.CRC32().apply { update(body) }.value.toString(16).padStart(8, '0'))
+                    .post(body.toRequestBody(mime.toMediaType())).build()).execute().use { it.code }
+            val upload = server.url + "layout-upload/$id"
+            val download = server.url + "layout-download/$id"
+            val wrongToken = server.token.map { if (it == '0') '1' else '0' }.joinToString("")
+            assertEquals(404, send(upload.replace(server.token, wrongToken), json, "application/json"))
+            get(download.replace(server.token, wrongToken)).use { assertEquals(404, it.code) }
+            assertEquals(404, send(server.url + "layout-upload/invalid", json, "application/json"))
+            assertEquals(415, send(upload, json, "application/octet-stream"))
+            Socket("127.0.0.1", server.port).use { socket ->
+                socket.soTimeout = 3000
+                socket.getOutputStream().write(
+                    ("POST /%s/layout-upload/%s HTTP/1.1\r\nContent-Length: 131073\r\n" +
+                        "Content-Type: application/json\r\n\r\n").format(server.token, id).toByteArray())
+                assertTrue(socket.getInputStream().readBytes().decodeToString().startsWith("HTTP/1.1 413"))
+            }
+            assertEquals(200, send(upload, json, "application/json"))
+            get(download).use {
+                assertEquals(200, it.code)
+                assertEquals("application/json; charset=utf-8", it.header("Content-Type"))
+                assertArrayEquals(json, it.body!!.bytes())
+            }
+            clock.set(server.expiresAt)
+            assertEquals(404, send(upload, json, "application/json"))
+            get(download).use { assertEquals(404, it.code) }
+            assertEquals(1, accepted)
+        }
+    }
+
     @Test fun capabilityAndOriginChecksAndOneShotDelivery() {
         val latch = CountDownLatch(1)
         val count = AtomicInteger()
