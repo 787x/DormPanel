@@ -28,22 +28,28 @@ internal object ProductivityLayoutSource {
         listOf(it.datasetId, it.recordId).all { id -> identity.matches(id) && id != ZERO_ID }
     }
 
-    fun portable(value: String?) = JSONObject().put(SOURCE,
-        if (value == null) LOCAL else target(value)?.encode() ?: REBIND)
+    fun portable(value: String?): JSONObject {
+        val source = value ?: LOCAL
+        require(source == LOCAL || source == REBIND || target(source) != null)
+        return JSONObject().put(SOURCE, source)
+    }
 
     fun restored(card: PlacedCard, value: String): PlacedCard = card.copy(configurationJson =
         JSONObject().put(SOURCE, value).put(SCOPE, UUID.randomUUID().toString()).toString())
 
-    fun binding(card: PlacedCard): Binding {
-        val config = JSONObject(card.configurationJson)
+    fun binding(card: PlacedCard, config: JSONObject = JSONObject(card.configurationJson)): Binding {
         if (config.length() == 0) return Binding(card.id, null, false)
-        val scope = config.getString(SCOPE)
+        require(config.has(SOURCE))
+        val scope = config.get(SCOPE) as? String ?: error("Missing binding scope")
         require(UUID.fromString(scope).toString() == scope)
         config.remove(SCOPE)
         return Binding("restore:$scope", readPortable(config).takeUnless { it == LOCAL }, true)
     }
 
     data class Binding(private val key: String, private val initial: String?, private val restored: Boolean) {
+        fun readPersisted(snapshot: JSONObject): String? =
+            if (snapshot.has(key)) snapshot.get(key) as? String ?: error("Invalid stored binding") else initial
+
         fun read(bindings: ProductivityBindings): String? {
             val value = bindings.get(key) ?: return initial
             return value.takeUnless { restored && it == LOCAL }

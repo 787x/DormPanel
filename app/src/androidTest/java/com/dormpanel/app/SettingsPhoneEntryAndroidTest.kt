@@ -1066,6 +1066,76 @@ class SettingsPhoneEntryAndroidTest {
         }
     }
 
+    @Test fun corruptProductivityBindingBlocksEntireExportAtBothEntryPoints() {
+        org.junit.Assume.assumeTrue("test requires an isolated applicationId", context.packageName.endsWith(".testbed"))
+        val file = context.getFileStreamPath("dashboard-productivity-bindings")
+        val original = if (file.exists()) file.readBytes() else null
+        try {
+            withSourcePortal { scenario, portal ->
+                lateinit var model: DashboardViewModel
+                portal.await {
+                    var ready = false
+                    scenario.onActivity {
+                        model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                        ready = runCatching { model.layoutBackup.export() }.isSuccess
+                    }
+                    ready
+                }
+                lateinit var memoId: String
+                scenario.onActivity {
+                    model.stateHolder.state.cards.forEach { model.stateHolder.delete(it.id) }
+                    listOf("todo", "memo").forEach { kind ->
+                        model.stateHolder.add(model.catalog.candidates.first { it.providerType == kind })
+                    }
+                    memoId = model.stateHolder.state.cards.last().id
+                    model.productivityBindings.set(memoId, "local")
+                    assertEquals("local", model.productivityBindings.get(memoId))
+                }
+                portal.await {
+                    var ready = false
+                    scenario.onActivity { ready = runCatching { model.layoutBackup.export() }.isSuccess }
+                    ready
+                }
+                val invalid = listOf("", "private-fixture", org.json.JSONObject.NULL, 123)
+                    .map { org.json.JSONObject().put(memoId, it).toString() } + "{} unexpected-trailer"
+                for ((index, malformed) in invalid.withIndex()) {
+                    file.writeText(malformed)
+                    scenario.onActivity {
+                        val failure = runCatching { model.layoutBackup.export() }.exceptionOrNull()
+                        val card = if (index == invalid.lastIndex) "Todo" else "备忘"
+                        assertEquals("$card 卡片的来源配置无法读取或格式无效，请检查卡片绑定后重新导出。", failure?.message)
+                    }
+                }
+                file.writeText(org.json.JSONObject().put(memoId, "private-fixture").toString())
+                val id = portal.operationId()
+                assertEquals("pending", portal.layoutSubmit("export", id).getString("state"))
+                portal.click("确认")
+                val receipt = portal.layoutReceipt(id)
+                assertEquals("failed", receipt.getString("state"))
+                assertTrue(receipt.getString("message").contains("请检查卡片绑定后重新导出"))
+                assertTrue(portal.layoutDownload(id).startsWith("HTTP/1.1 404"))
+
+                assertTrue(file.delete())
+                assertTrue(file.mkdir())
+                var created = false
+                scenario.onActivity { activity ->
+                    val backup = model.layoutBackup
+                    val failure = runCatching { backup.export() }.exceptionOrNull()
+                    assertTrue(failure?.message.orEmpty().contains("Todo 卡片的来源配置无法读取或格式无效"))
+                    com.dormpanel.app.dashboard.DashboardBackupUi(activity, backup, {}, { created = true }).show()
+                }
+                portal.click("导出备份")
+                scenario.onActivity {
+                    assertFalse(created)
+                    assertNull(model.layoutBackup.pendingExport)
+                }
+            }
+        } finally {
+            if (file.isDirectory) check(file.delete())
+            if (original == null) file.delete() else file.writeBytes(original)
+        }
+    }
+
     @Test fun controlCenterOpensLayoutAndDiagnosticDialogsOnDevice() {
         ActivityScenario.launch(MainActivity::class.java).use {
             onView(withId(R.id.page_container)).perform(swipeDown())

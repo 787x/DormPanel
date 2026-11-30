@@ -222,6 +222,15 @@ class ProductivityBindings(context: Context, name: String) {
 
     @Synchronized fun get(key: String): String? = load().optString(key).ifEmpty { null }
 
+    /** Returns the durable snapshot so backup can validate it before applying any defaults. */
+    @Synchronized fun readPersisted(): ByteArray? = try {
+        file.readFully()
+    } catch (error: java.io.FileNotFoundException) {
+        val path = file.baseFile.toPath()
+        if (listOf(path, path.resolveSibling("${path.fileName}.bak"), path.resolveSibling("${path.fileName}.new"))
+                .all { java.nio.file.Files.notExists(it) }) null else throw error
+    }
+
     @Synchronized fun setIf(key: String, expected: String?, value: String?) {
         check(get(key) == expected) { "数据来源已变化，请重新选择" }
         set(key, value)

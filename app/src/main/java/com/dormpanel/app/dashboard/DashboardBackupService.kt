@@ -13,18 +13,30 @@ import com.dormpanel.app.productivity.ProductivityLayoutSource
 import com.dormpanel.app.schedule.ProductivityKind
 import com.dormpanel.app.schedule.ProductivityView
 import org.json.JSONObject
+import java.nio.ByteBuffer
 
 internal class DashboardBackupService(private val model: DashboardViewModel) {
     var pendingExport: ByteArray? = null
 
-    fun export() = DashboardBackup.encode(model.stateHolder.backupCards().map { card ->
-        if (!ProductivityLayoutSource.supports(card.providerType)) card
-        else {
-            val source = runCatching { ProductivityLayoutSource.binding(card).read(model.productivityBindings) }
-                .getOrElse { ProductivityLayoutSource.REBIND }
-            card.copy(configurationJson = ProductivityLayoutSource.portable(source).toString())
+    fun export(): ByteArray {
+        val cards = model.stateHolder.backupCards()
+        val sources by lazy {
+            val bytes = model.productivityBindings.readPersisted()
+            if (bytes == null) JSONObject()
+            else BackupJson(Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()).read()
         }
-    })
+        return DashboardBackup.encode(cards.map { card ->
+            if (!ProductivityLayoutSource.supports(card.providerType)) card
+            else try {
+                val binding = ProductivityLayoutSource.binding(card, BackupJson(card.configurationJson).read())
+                val source = ProductivityLayoutSource.portable(binding.readPersisted(sources))
+                card.copy(configurationJson = source.toString())
+            } catch (_: Exception) {
+                val name = if (card.providerType == "todo") "Todo" else "备忘"
+                throw IllegalArgumentException("$name 卡片的来源配置无法读取或格式无效，请检查卡片绑定后重新导出。")
+            }
+        })
+    }
 
     fun decode(bytes: ByteArray) = DashboardBackup.decode(bytes, model.registry)
 

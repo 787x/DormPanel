@@ -120,6 +120,17 @@ class DashboardBackupTest {
         }
     }
 
+    @Test fun portableProductivitySourcePreservesExplicitStatesAndRejectsInvalidValues() {
+        val shared = "11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222"
+        for ((source, expected) in listOf(null to "local", "local" to "local", "rebind" to "rebind", shared to shared)) {
+            assertEquals(expected, ProductivityLayoutSource.readPortable(ProductivityLayoutSource.portable(source)))
+        }
+        for (source in listOf("", " ", "invalid", "$shared/extra",
+            "00000000-0000-0000-0000-000000000000/22222222-2222-2222-2222-222222222222")) {
+            assertThrows(IllegalArgumentException::class.java) { ProductivityLayoutSource.portable(source) }
+        }
+    }
+
     @Test fun restoreRequiresMatchingPreviewAndOnlyPublishesAfterSuccessfulWrite() {
         val store = RestoreStore(clock)
         val holder = DashboardStateHolder(registry, store)

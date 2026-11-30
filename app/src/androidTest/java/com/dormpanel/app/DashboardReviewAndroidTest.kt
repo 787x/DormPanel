@@ -95,6 +95,58 @@ class DashboardReviewAndroidTest {
         }
     }
 
+    @Test fun layoutExportPreservesLocalRebindAndOfflineSharedReferences() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val vm = model(scenario)
+            waitFor(scenario) { canExport(vm.layoutBackup) }
+            val shared = ProductivityTarget(UUID.randomUUID().toString(), UUID.randomUUID().toString()).encode()
+            val sources = listOf(null, "local", "rebind", shared)
+            lateinit var ids: List<String>
+            lateinit var bytes: ByteArray
+            scenario.onActivity {
+                vm.stateHolder.state.cards.forEach { card -> vm.stateHolder.delete(card.id) }
+                ids = sources.mapIndexed { index, source ->
+                    val kind = if (index % 2 == 0) "todo" else "memo"
+                    vm.stateHolder.add(vm.catalog.candidates.first { it.providerType == kind })
+                    vm.stateHolder.state.cards.last().id.also { vm.productivityBindings.set(it, source) }
+                }
+            }
+            waitFor(scenario) { canExport(vm.layoutBackup) }
+            assertNull(await(requireNotNull(vm.schedule.syncStore)::loadProductivity).version)
+            scenario.onActivity { bytes = vm.layoutBackup.export() }
+            val portable = vm.layoutBackup.decode(bytes).cards.associate { it.id to
+                JSONObject(it.configurationJson).getString("productivitySource")
+            }
+            assertEquals(listOf("local", "local", "rebind", shared), ids.map { portable[it] })
+            val preview = preview(scenario, vm.layoutBackup, bytes)
+            assertEquals(2, preview.bindingWarnings.count { it.contains("需要重新绑定") })
+            await<Unit> { done -> scenario.onActivity { vm.layoutBackup.restore(preview, done) } }
+            scenario.onActivity {
+                val binding = com.dormpanel.app.productivity.ProductivityLayoutSource
+                val restored = vm.stateHolder.state.cards.associate { it.id to binding.binding(it).read(vm.productivityBindings) }
+                assertEquals(listOf(null, null, "rebind", shared), ids.map { restored[it] })
+                assertEquals(portable, vm.layoutBackup.decode(vm.layoutBackup.export()).cards.associate { card ->
+                    card.id to JSONObject(card.configurationJson).getString("productivitySource")
+                })
+            }
+            await<Unit> { done ->
+                scenario.onActivity {
+                    val corrupted = vm.stateHolder.state.cards.map { card ->
+                        if (card.id == ids.last()) card.copy(configurationJson = "{} unexpected-trailer") else card
+                    }
+                    val layout = com.dormpanel.app.dashboard.DashboardBackup.Layout(corrupted, emptyList(), emptyList())
+                    val restored = vm.stateHolder.previewRestore(layout, emptyList())
+                    vm.stateHolder.restore(restored, done)
+                }
+            }
+            scenario.onActivity {
+                val failure = runCatching { vm.layoutBackup.export() }.exceptionOrNull()
+                assertTrue(failure?.message.orEmpty().contains("备忘 卡片的来源配置无法读取或格式无效"))
+                assertFalse(failure?.message.orEmpty().contains("unexpected-trailer"))
+            }
+        }
+    }
+
     @Test fun qWeatherBudgetKeepsHistoryButReportsTheLatestRequestAndQuota() {
         val name = "layout-review-weather-" + UUID.randomUUID()
         val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
