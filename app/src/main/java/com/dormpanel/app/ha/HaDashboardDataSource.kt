@@ -43,12 +43,8 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         }
         if (entity.kind == HomeKind.LIGHT) return powerLight(id, !entity.isOn)
         if (entity.kind == HomeKind.SWITCH) return sendSwitch(id.removePrefix("ha:"))
-        val domain = when(entity.kind) {
-            HomeKind.SCENE -> "scene"
-            HomeKind.SCRIPT -> "script"
-            else -> return false
-        }
-        return socket.service(domain, "turn_on", id.removePrefix("ha:"))
+        if (entity.kind !in setOf(HomeKind.SCENE, HomeKind.SCRIPT)) return false
+        return cardControls.execute(id.removePrefix("ha:"))
     }
     private class DeviceRequest(val stopping: Boolean) {
         var state = DeviceRequestState.SENDING
@@ -96,9 +92,11 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
 
     private fun projectHome(lights: Map<String, LightState>): HomeControlState {
         val home = projector.home(store, connected, lights)
-        if (deviceRequests.isEmpty()) return home
         return home.copy(entities = home.entities.map { entity ->
-            deviceRequests[entity.target]?.let { entity.copy(request = it.state) } ?: entity
+            when (entity.kind) {
+                HomeKind.SCENE, HomeKind.SCRIPT -> entity.copy(actionState = cardControls.entity(entity.id.removePrefix("ha:"))?.action)
+                else -> deviceRequests[entity.target]?.let { entity.copy(request = it.state) } ?: entity
+            }
         })
     }
 
@@ -182,6 +180,11 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
             JSONObject().put("value", value))
     }
     private val socket = HaWebSocketClient(http, scheduler, ::statusChanged, ::initialize, ::event)
+    private val sensorHistory = HaSensorHistory(http, scheduler)
+    private val cardControls = HaCardControls(store, scheduler, sensorHistory,
+        { id, callback -> socket.service(id.substringBefore('.'), "turn_on", id, callback = callback) },
+        { publish(cardChanged = true) })
+    override val haCards: HaCardData get() = cardControls
     internal val forecasts = HaForecastSubscriptions(socket, scheduler)
     val connected get() = status.state == HaConnectionState.CONNECTED
     val relayChannel: HaRelayChannel = object : HaRelayChannel {
@@ -220,21 +223,52 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
             initialized = false; registryPending.clear(); registryDirty.clear(); commands.clear(); deviceCommands.clear(); pendingLights.clear(); legacyForecast?.invoke(); legacyForecast = null
         } else scheduleRegistryRetry()
         forecasts.connection(connected)
+        cardControls.connection(connected, value.state == HaConnectionState.AUTH_ERROR)
         publish(rebuild = true); statusListeners.toList().forEach { it(value) }
     }
     fun configure(value: HaConnectionSettings, token: String?) {
         val changedServer = settings.baseUrl != value.baseUrl
-        stop(); settings = value; memory.scope(value.baseUrl)
+        stopConnection(); settings = value; memory.scope(value.baseUrl)
         switchSourceId = com.dormpanel.app.weather.weatherDigest(value.baseUrl)
         store.homeSourceId = switchSourceId
         if (changedServer) { store.temperatureUnit = ""; store.snapshot(org.json.JSONArray()); store.metadata.clear(); store.areas.clear(); store.devices.clear(); store.scriptServices(null); store.registryKnown = false; store.forecast = emptyList(); weatherId = "" }
-        if (value.mode != BackendMode.HOME_ASSISTANT || token.isNullOrBlank() || value.baseUrl.isBlank()) {
-            statusChanged(HaStatus(HaConnectionState.NOT_CONFIGURED, if (value.mode == BackendMode.HOME_ASSISTANT) "Enter HA URL and access token." else "Demo backend")); return
+        val credential = token?.takeIf { value.mode == BackendMode.HOME_ASSISTANT && value.baseUrl.isNotBlank() && it.isNotBlank() }
+        val endpoint = credential?.let { runCatching { HaEndpoint.parse(value.baseUrl) }.getOrNull() }
+        // Apply the replacement configuration directly so a reconnect can retain the
+        // deadline for the same endpoint and token. An absent configuration clears it.
+        sensorHistory.configure(endpoint, credential.takeIf { endpoint != null })
+        when {
+            endpoint != null -> socket.start(endpoint, credential)
+            credential == null -> statusChanged(HaStatus(HaConnectionState.NOT_CONFIGURED,
+                if (value.mode == BackendMode.HOME_ASSISTANT) "Enter HA URL and access token." else "Demo backend"))
+            else -> statusChanged(HaStatus(HaConnectionState.ERROR, "Invalid HA base URL."))
         }
-        runCatching { HaEndpoint.parse(value.baseUrl) }.onSuccess { socket.start(it, token) }
-            .onFailure { statusChanged(HaStatus(HaConnectionState.ERROR, "Invalid HA base URL.")) }
     }
-    fun stop() { socket.stop(); resetRegistryRetry(); switchRegistryReady = false; resetControlConnection(); forecasts.connection(false); commands.clear(); deviceCommands.clear(); pendingLights.clear(); clearPendingSwitches(); clearDeviceRequests(); legacyForecast?.invoke(); legacyForecast = null; initialized = false; bufferedEvents.clear(); registryPending.clear(); registryDirty.clear() }
+
+    fun stop() {
+        stopConnection()
+        sensorHistory.configure(null, null)
+    }
+
+    private fun stopConnection() {
+        socket.stop()
+        cardControls.connection(false)
+        resetRegistryRetry()
+        switchRegistryReady = false
+        resetControlConnection()
+        forecasts.connection(false)
+        commands.clear()
+        deviceCommands.clear()
+        pendingLights.clear()
+        clearPendingSwitches()
+        clearDeviceRequests()
+        legacyForecast?.invoke()
+        legacyForecast = null
+        initialized = false
+        bufferedEvents.clear()
+        registryPending.clear()
+        registryDirty.clear()
+    }
     private fun initialize() {
         bufferedEvents.clear()
         socket.request(JSONObject().put("type", "get_config")) { result ->
@@ -361,10 +395,12 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
             if (!socket.request(JSONObject().put("type", "config/${kind}_registry/list"), accept)) accept(JSONObject())
         }
         if (kind == "service") {
-            socket.request(JSONObject().put("type", "get_services")) { result ->
-                store.scriptServices(result.optJSONObject("result"))
+            store.scriptServices(null)
+            if (initialized) cardControls.notifyChanged()
+            if (!socket.request(JSONObject().put("type", "get_services")) { result ->
+                if (result.optBoolean("success")) store.scriptServices(result.optJSONObject("result"))
                 complete()
-            }
+            }) complete()
         } else if (kind == "entity" && !retryFullOnly) {
             if (!socket.request(JSONObject().put("type", "config/entity_registry/list_for_display")) { result ->
                 if (result.optBoolean("success")) {
@@ -401,10 +437,15 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
                 if (id.startsWith("weather.")) weatherListeners.toList().forEach { it(id) }
                 if (id.startsWith("light.")) store.lightStates(true)["ha:$id"]?.let(memory::observe)
                 fun topology(entity: HaEntity?) = entity?.let { listOf(it.attributes.text("friendly_name"), it.attributes.text("device_class"), it.attributes.optJSONArray("supported_color_modes")?.toString(), it.attributes.text("min_color_temp_kelvin"), it.attributes.text("max_color_temp_kelvin")) }
-                val topologyChanged = topology(old) != topology(next)
+                val numericClassChanged = id.startsWith("sensor.") &&
+                    ((old?.value?.toDoubleOrNull()?.isFinite() == true) != (next?.value?.toDoubleOrNull()?.isFinite() == true) ||
+                        old?.attributes?.text("state_class") != next?.attributes?.text("state_class"))
+                val topologyChanged = topology(old) != topology(next) || numericClassChanged
                 val previous = weatherId
                 if (topologyChanged) selectWeather()
-                publish(rebuild = topologyChanged, homeRelevant = id.substringBefore('.') in HOME_DOMAINS,
+                val domain = id.substringBefore('.')
+                publish(rebuild = topologyChanged, homeRelevant = domain in HOME_DOMAINS,
+                    cardChanged = domain in CARD_DOMAINS,
                     switchChanged = (id.startsWith("switch.") || id.startsWith("input_boolean.")) && old?.value != next?.value)
                 if (weatherId != previous) fetchForecast()
                 applyAppearance(id)
@@ -432,7 +473,9 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
             }
         }
     }
-    private fun publish(rebuild: Boolean = false, homeRelevant: Boolean = true, switchChanged: Boolean = false) {
+    private fun publish(rebuild: Boolean = false, homeRelevant: Boolean = true, switchChanged: Boolean = false,
+        cardChanged: Boolean = false,
+    ) {
         val raw = projector.dashboard(store, connected, weatherId)
         val switches = when {
             connected && switchRegistryReady -> if (rebuild || switchChanged) store.switches(switchSourceId).let { switches ->
@@ -451,6 +494,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         val dashboardChanged = next != state
         state = next // Synchronous catalog listeners must also see fresh light projections.
         if (rebuild) rebuildCatalog(next)
+        if (cardChanged || rebuild) cardControls.notifyChanged()
         if (dashboardChanged) listeners.toList().forEach { it(next) }
         if (homeRelevant && homeListeners.isNotEmpty()) {
             val home = projectHome(next.lights)
@@ -467,6 +511,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
             data.lights.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "light", it.name, "Home Assistant light", entityConfiguration("lightId", it.id))) }
             data.sensors.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "sensor", it.name, "Home Assistant climate", entityConfiguration("sensorId", it.id))) }
             addAll(data.switches.cardCandidates())
+            addAll(haCardCandidates(cardControls))
             if (connected && switchRegistryReady) {
                 addAll(controlCardCandidates(CONTROL_CARD_KINDS.flatMap { kind ->
                     store.discovered(kind.name.lowercase()).mapNotNull { store.homeDevice(it, connected) }
@@ -524,6 +569,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
     private companion object {
         val REGISTRY_RETRY_DELAYS = longArrayOf(5_000, 30_000, 120_000, 600_000)
         val HOME_DOMAINS = HomeKind.entries.map { it.name.lowercase() }.toSet()
+        val CARD_DOMAINS = HaCardKind.entries.map { it.domain }.toSet()
     }
     private fun appearanceHelper(id: String, domain: String): HaEntity? {
         if (!connected || !legacyHelpers || !id.startsWith("$domain.")) return null

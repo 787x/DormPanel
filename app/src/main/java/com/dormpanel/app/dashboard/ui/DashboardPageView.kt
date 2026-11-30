@@ -16,6 +16,7 @@ import com.dormpanel.app.dashboard.DashboardStateHolder
 import com.dormpanel.app.dashboard.DashboardUiState
 import com.dormpanel.app.dashboard.ConfigurationSaveState
 import com.dormpanel.app.dashboard.card.*
+import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.catalog.CardAddCandidate
 import com.dormpanel.app.dashboard.layout.LayoutFailureReason
 import com.dormpanel.app.weather.WeatherSettingsDialog
@@ -41,6 +42,7 @@ class DashboardPageView @JvmOverloads constructor(
     }
     private var picker: CardPickerDialog? = null
     private var switchPicker: SwitchConfigurationDialog? = null
+    private var haCardPicker: android.app.AlertDialog? = null
     private data class SwitchSave(
         val picker: SwitchConfigurationDialog,
         val cardId: String,
@@ -140,6 +142,7 @@ class DashboardPageView @JvmOverloads constructor(
         backend?.ha?.removeStatusListener(haListener)
         picker?.dismiss(); picker = null
         switchPicker?.dismiss(); switchPicker = null
+        haCardPicker?.dismiss(); haCardPicker = null
         switchSave = null
         weatherSettings?.dismiss(); weatherSettings = null
         weatherSave = null
@@ -242,6 +245,7 @@ class DashboardPageView @JvmOverloads constructor(
 
     private fun leaveEditMode() {
         if (!editing) return
+        haCardPicker?.dismiss()
         editing = false
         editToolbar.visibility = GONE
         editButton.visibility = VISIBLE
@@ -292,6 +296,17 @@ class DashboardPageView @JvmOverloads constructor(
     private fun configureCard(cardId: String) {
         if (!editing) return
         val card = stateHolder.state.cards.firstOrNull { it.id == cardId } ?: return
+        val kind = HaCardKind.forType(card.providerType)
+        if (kind != null) {
+            val source = backend?.haCards ?: return
+            val binding = HaCardConfiguration.decode(kind, card.configurationJson)
+                ?: HaCardConfiguration(source.scope, "")
+            haCardPicker?.dismiss()
+            haCardPicker = showHaCardConfiguration(context, appearance.state, kind, source, binding) { json ->
+                editing && stateHolder.updateConfiguration(cardId, json) is LayoutMutationResult.Success
+            }
+            return
+        }
         if (card.providerType != "calendar") {
             configureSwitch(cardId)
             return

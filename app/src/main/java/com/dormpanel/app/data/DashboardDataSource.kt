@@ -64,6 +64,7 @@ data class DashboardData(
  * Subscribe sends the current snapshot immediately. Commands do not imply optimistic UI state.
  */
 interface DashboardDataSource {
+    val haCards: HaCardData? get() = null
     val state: DashboardData
     fun addListener(listener: (DashboardData) -> Unit)
     fun removeListener(listener: (DashboardData) -> Unit)
@@ -75,7 +76,7 @@ interface DashboardDataSource {
     fun setColorTemperature(id: String, kelvin: Int)
 }
 
-class FakeDashboardDataSource : DashboardDataSource {
+class FakeDashboardDataSource(override val haCards: HaCardData? = null) : DashboardDataSource {
     private val initialDay = java.time.LocalDate.now()
     private fun demoForecastTime(daysFromToday: Long) =
         initialDay.plusDays(daysFromToday).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()

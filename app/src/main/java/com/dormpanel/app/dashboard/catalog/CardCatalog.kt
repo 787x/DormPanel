@@ -10,6 +10,18 @@ import com.dormpanel.app.dashboard.card.SWITCH_GROUP_CARD
 import com.dormpanel.app.dashboard.card.SwitchCardConfiguration
 import com.dormpanel.app.dashboard.card.SwitchChannelBinding
 import com.dormpanel.app.data.DashboardSwitches
+import com.dormpanel.app.data.HaCardData
+import com.dormpanel.app.data.HaCardKind
+import com.dormpanel.app.dashboard.card.HaCardConfiguration
+import com.dormpanel.app.dashboard.card.description
+
+internal fun haCardCandidates(source: HaCardData): List<CardAddCandidate> =
+    HaCardKind.entries.flatMap { kind ->
+        source.discover(kind).map {
+            CardAddCandidate(it.id, CardCategory.HOME, kind.type, it.name, "",
+                HaCardConfiguration(source.scope, it.id).encode(kind), kind.description())
+        }
+    }
 
 enum class CardCategory { INFORMATION, HOME, PRODUCTIVITY, SYSTEM, APPS }
 
@@ -67,6 +79,7 @@ class SourceCardCatalog(private val source: DashboardDataSource, private val lab
                 add(CardAddCandidate("light:${it.id}", CardCategory.HOME, "light", it.name, description, entityConfiguration("lightId", it.id)))
             }
             addAll(source.state.switches.cardCandidates())
+            source.haCards?.let { addAll(haCardCandidates(it)) }
             addAll(extraCandidates())
         }
     private val subscriptions = mutableMapOf<(List<CardAddCandidate>) -> Unit, (DashboardData) -> Unit>()

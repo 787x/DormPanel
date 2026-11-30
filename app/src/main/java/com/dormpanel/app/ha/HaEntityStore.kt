@@ -27,8 +27,30 @@ class HaEntityStore {
         scriptInputs.clear()
         val scripts = result?.optJSONObject("script") ?: return
         scripts.keys().forEach { name ->
-            val fields = scripts.optJSONObject(name)?.optJSONObject("fields")
-            scriptInputs["script.$name"] = fields?.keys()?.asSequence()?.any { fields.optJSONObject(it)?.optBoolean("required") == true } == true
+            val service = scripts.optJSONObject(name) ?: return@forEach
+            val required = requiredFields(service) ?: return@forEach
+            scriptInputs["script.$name"] = required
+        }
+    }
+    private fun requiredFields(container: JSONObject): Boolean? {
+        if (!container.has("fields")) return false
+        val fields = container.optJSONObject("fields") ?: return null
+        val definitions = fields.keys().asSequence().map { fields.optJSONObject(it) }.toList()
+        if (definitions.any { it?.opt("required") == true }) return true
+        if (definitions.any { it == null || it.has("required") && it.opt("required") !is Boolean }) return null
+        return false
+    }
+
+    internal fun actionState(entity: HaEntity): HaActionState {
+        if (!enabled(entity) || entity.value == "unavailable" || entity.value.isBlank()) return HaActionState.UNAVAILABLE
+        if (entity.id.startsWith("scene.")) return HaActionState.READY
+        if (entity.value !in setOf("on", "off")) return HaActionState.UNAVAILABLE
+        val required = requiredFields(entity.attributes)
+        return when {
+            required == true || scriptInputs[entity.id] == true -> HaActionState.NEEDS_INPUT
+            required == null || scriptInputs[entity.id] != false -> HaActionState.INPUT_UNKNOWN
+            entity.value == "on" -> HaActionState.RUNNING
+            else -> HaActionState.READY
         }
     }
     val areas = linkedMapOf<String, HomeArea>()
@@ -76,11 +98,14 @@ class HaEntityStore {
             if (!enabled(e) || meta?.category in setOf("diagnostic", "config")) return@mapNotNull null
             val device = devices[meta?.device]
             val area = (meta?.area?.takeIf { it.isNotEmpty() } ?: device?.areaId)?.takeIf { it in areas }
-            val availability = if (!connected) Availability.STALE else if (!e.usable) Availability.UNAVAILABLE else Availability.AVAILABLE
-            val fields = e.attributes.optJSONObject("fields")
-            val needsInput = fields?.keys()?.asSequence()?.any { fields.optJSONObject(it)?.optBoolean("required") == true } == true
+            val action = if (kind == HomeKind.SCENE || kind == HomeKind.SCRIPT) actionState(e) else null
+            val availability = when {
+                !connected -> Availability.STALE
+                action == HaActionState.UNAVAILABLE || action == null && !e.usable -> Availability.UNAVAILABLE
+                else -> Availability.AVAILABLE
+            }
             HomeEntity("ha:${e.id}", name(e), kind, area, device?.id, availability,
-                e.value, e.attributes.text("unit_of_measurement"), e.value == "on", lights["ha:${e.id}"], !needsInput && (kind != HomeKind.SCRIPT || scriptInputs[e.id] == false))
+                e.value, e.attributes.text("unit_of_measurement"), e.value == "on", lights["ha:${e.id}"], action?.canRun ?: true)
         }.sortedWith(compareBy({ it.name }, { it.id }))
         return HomeControlState(areas.values.sortedWith(compareBy({ it.name }, { it.id })),
             devices.values.sortedWith(compareBy({ it.name }, { it.id })), values, connected)

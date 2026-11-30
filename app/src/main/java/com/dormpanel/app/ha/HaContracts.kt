@@ -1,6 +1,7 @@
 package com.dormpanel.app.ha
 
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.util.concurrent.TimeUnit
 
 enum class BackendMode { DEMO, HOME_ASSISTANT }
 enum class HaConnectionState { NOT_CONFIGURED, CONNECTING, SYNCING, CONNECTED, RECONNECTING, AUTH_ERROR, ERROR }
@@ -49,7 +50,10 @@ fun reconnectDelay(attempt: Int): Long = listOf(1000L, 2000L, 5000L, 10000L, 300
 interface HaScheduler {
     fun execute(action: () -> Unit)
     fun after(delayMillis: Long, action: () -> Unit): () -> Unit
+    fun elapsedMillis(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - schedulerStartNanos)
 }
+
+private val schedulerStartNanos = System.nanoTime()
 
 /** One pending value per entity/property; continuous drags flush every 180ms, including the tail. */
 class LatestCommands(private val scheduler: HaScheduler, private val send: (String, String, Int) -> Unit) {

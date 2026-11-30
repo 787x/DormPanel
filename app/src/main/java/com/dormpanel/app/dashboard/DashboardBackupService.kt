@@ -4,6 +4,8 @@ import com.dormpanel.app.apps.AppConfiguration
 import com.dormpanel.app.dashboard.card.SwitchCardConfiguration
 import com.dormpanel.app.dashboard.card.WeatherCardConfiguration
 import com.dormpanel.app.dashboard.card.isWeatherCard
+import com.dormpanel.app.dashboard.card.HaCardConfiguration
+import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.card.place
 import com.dormpanel.app.dashboard.catalog.CONTROL_CARD_KINDS
 import com.dormpanel.app.dashboard.catalog.controlCardTarget
@@ -78,8 +80,12 @@ internal class DashboardBackupService(private val model: DashboardViewModel) {
                 "calendar" -> CardCalendars.decode(json).selected.orEmpty().any { id ->
                     model.cloudCalendar.calendars.none { it.id == id }
                 }
-                else -> card.providerType.isWeatherCard() && (WeatherCardConfiguration.decode(json) as? WeatherCardConfiguration.Bound)
-                    ?.let { it.place(backend.weatherRepository.places) == null } == true
+                else -> HaCardKind.forType(card.providerType)?.let { kind ->
+                    val binding = HaCardConfiguration.decode(kind, json)
+                    binding == null || binding.scope != backend.haCards.scope ||
+                        !backend.haCards.connected || backend.haCards.entity(binding.entityId) == null
+                } ?: (card.providerType.isWeatherCard() && (WeatherCardConfiguration.decode(json) as? WeatherCardConfiguration.Bound)
+                    ?.let { it.place(backend.weatherRepository.places) == null } == true)
             }
             if (missing) "第 ${index + 1} 张可恢复卡片（${card.providerType}）的绑定未找到或暂不可验证。恢复后请检查连接、重新绑定，或移除后添加正确的卡片。"
             else null

@@ -4,6 +4,8 @@ import com.dormpanel.app.dashboard.card.DashboardCardRegistry
 import com.dormpanel.app.dashboard.card.SwitchCardConfiguration
 import com.dormpanel.app.dashboard.card.WeatherCardConfiguration
 import com.dormpanel.app.dashboard.card.isSwitchCard
+import com.dormpanel.app.dashboard.card.HaCardConfiguration
+import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.card.isWeatherCard
 import com.dormpanel.app.dashboard.catalog.CONTROL_CARD_KINDS
 import com.dormpanel.app.dashboard.catalog.controlCardTarget
@@ -118,6 +120,9 @@ internal object DashboardBackup {
     private fun parse(text: String): JSONObject = BackupJson(text).read()
 
     private fun safeConfiguration(type: String, json: JSONObject): JSONObject {
+        HaCardKind.forType(type)?.let { kind ->
+            return JSONObject(requireNotNull(HaCardConfiguration.decode(kind, json.toString())).encode(kind))
+        }
         fun only(vararg keys: String) = require(json.keys().asSequence().all { it in keys })
         fun text(key: String, pattern: Regex) {
             if (json.has(key)) require((json.get(key) as? String)?.matches(pattern) == true)

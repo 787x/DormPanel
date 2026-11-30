@@ -11,6 +11,7 @@ data class HomeEntity(
     val isOn: Boolean = false, val light: LightState? = null, val actionable: Boolean = true,
     val controls: HomeDeviceState? = null, val target: HomeTarget? = null,
     val request: DeviceRequestState? = null,
+    val actionState: HaActionState? = null,
 )
 data class HomeControlState(
     val areas: List<HomeArea> = emptyList(), val devices: List<HomeDevice> = emptyList(),

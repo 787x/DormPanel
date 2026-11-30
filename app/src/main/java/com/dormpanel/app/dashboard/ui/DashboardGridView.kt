@@ -18,6 +18,7 @@ import com.dormpanel.app.dashboard.DashboardStateHolder
 import com.dormpanel.app.dashboard.card.CardInteractionScope
 import com.dormpanel.app.dashboard.card.DashboardCardRegistry
 import com.dormpanel.app.dashboard.card.isSwitchCard
+import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.layout.LayoutMutationResult
 import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.dashboard.model.DashboardGridPolicy
@@ -194,9 +195,14 @@ class DashboardGridView @JvmOverloads constructor(
                 rightMargin = 12.dp
             },
         )
-        if (switchCard || card.providerType == "calendar") {
+        val haCard = HaCardKind.forType(card.providerType) != null
+        if (switchCard || haCard || card.providerType == "calendar") {
             val configure = editButton("⚙", TextView(context)).apply {
-                contentDescription = if (switchCard) context.getString(R.string.switch_configure) else "配置卡片显示的日历"
+                contentDescription = when {
+                    switchCard -> context.getString(R.string.switch_configure)
+                    haCard -> context.getString(R.string.ha_card_configure)
+                    else -> "配置卡片显示的日历"
+                }
                 setOnClickListener { onConfigureCard(card.id) }
             }
             chrome.addView(configure, FrameLayout.LayoutParams(48.dp, 48.dp).apply {
