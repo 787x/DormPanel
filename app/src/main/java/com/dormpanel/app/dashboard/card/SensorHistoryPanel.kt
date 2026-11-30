@@ -104,6 +104,7 @@ internal class SensorHistoryPanel(context: Context, private val compact: Boolean
             HistoryStatus.RECORDER -> R.string.ha_history_recorder
             HistoryStatus.TIMEOUT -> R.string.ha_timed_out
             HistoryStatus.TOO_LARGE -> R.string.ha_history_large
+            HistoryStatus.RATE_LIMITED -> R.string.ha_history_rate_limited
             HistoryStatus.FAILED -> R.string.ha_history_failed
             null -> R.string.ha_history_no_binding
         }

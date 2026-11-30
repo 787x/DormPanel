@@ -31,6 +31,7 @@
     <string name="ha_history_recorder">历史服务不可用</string>
     <string name="ha_history_large">历史数据过多，请缩短范围</string>
     <string name="ha_history_failed">历史查询失败</string>
+    <string name="ha_history_rate_limited">HA 限流，请稍后刷新</string>
     <string name="ha_history_unit">仅显示最新单位</string>
     <string name="ha_history_extrema">最小 %1$s · 最大 %2$s %3$s</string>
     <string name="ha_history_refresh">刷新历史</string>

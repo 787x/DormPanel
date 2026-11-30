@@ -260,7 +260,7 @@ class HaSensorHistoryTest {
             var now = end
             val scheduler = ManualScheduler()
             val http = haHttpClient().newBuilder().readTimeout(200, TimeUnit.MILLISECONDS).build()
-            val history = HaSensorHistory(http, scheduler) { now }
+            val history = HaSensorHistory(http, scheduler, scheduler::elapsedMillis) { now }
             history.configure(HaEndpoint.parse(server.url("/").toString()), "fixture")
             history.connection(true)
             val response = body(reading(start.toString(), "24"))
@@ -269,14 +269,15 @@ class HaSensorHistoryTest {
             var result: HistoryResult? = null
             val cancel = history.observe(id, HistoryRange.HOUR) { result = it }
             await(scheduler) { result?.status == HistoryStatus.FAILED }
-            now = now.plusSeconds(11)
             history.refresh(id, HistoryRange.HOUR)
-            scheduler.advance(4999)
-            assertEquals(1, server.requestCount)
-            scheduler.advance(1)
+            assertEquals(HistoryStatus.LOADING, result?.status)
+            repeat(5) { history.refresh(id, HistoryRange.HOUR) }
             await(scheduler) { result?.status == HistoryStatus.READY }
+            scheduler.advance(5000)
+            history.refresh(id, HistoryRange.HOUR)
             assertEquals(2, server.requestCount)
 
+            scheduler.advance(6000)
             now = now.plusSeconds(11)
             server.enqueue(MockResponse().setBody(response).setHeadersDelay(1, TimeUnit.SECONDS))
             server.enqueue(MockResponse().setBody(response))
@@ -298,12 +299,15 @@ class HaSensorHistoryTest {
             repeat(3) { server.enqueue(MockResponse().setResponseCode(500)) }
             val failures = mutableListOf<HistoryStatus>()
             val cancel = history.observe(id, HistoryRange.HOUR) { failures += it.status }
-            await(scheduler) { failures.count { it == HistoryStatus.FAILED } == 1 }
+            await(scheduler) { failures.last() == HistoryStatus.RATE_LIMITED }
+            history.refresh(id, HistoryRange.HOUR)
             scheduler.advance(19_999)
+            history.refresh(id, HistoryRange.HOUR)
             assertEquals(1, server.requestCount)
             for ((index, delay) in listOf(1L, 30_000, 120_000).withIndex()) {
                 scheduler.advance(delay)
-                await(scheduler) { failures.count { it == HistoryStatus.FAILED } == index + 2 }
+                history.refresh(id, HistoryRange.HOUR)
+                await(scheduler) { failures.count { it == HistoryStatus.FAILED } == index + 1 }
             }
             scheduler.advance(899_999)
             assertEquals(4, server.requestCount)
@@ -320,6 +324,122 @@ class HaSensorHistoryTest {
                 stop()
             }
             assertEquals(7, server.requestCount)
+        }
+    }
+
+    @Test fun manualRefreshReplacesLongBackoffAndFailureQueuesOnlyOneNewRetry() {
+        MockWebServer().use { server ->
+            val scheduler = ManualScheduler()
+            val history = repository(server, scheduler)
+            repeat(5) { server.enqueue(MockResponse().setResponseCode(500)) }
+            server.enqueue(MockResponse().setBody(body(reading(start.toString(), "27"))))
+            var failures = 0
+            var result: HistoryResult? = null
+            val stop = history.observe(id, HistoryRange.HOUR) {
+                result = it
+                if (it.status == HistoryStatus.FAILED) failures++
+            }
+            await(scheduler) { failures == 1 }
+            for ((index, delay) in listOf(5_000L, 30_000, 120_000).withIndex()) {
+                scheduler.advance(delay)
+                await(scheduler) { failures == index + 2 }
+            }
+            scheduler.advance(1000)
+            history.refresh(id, HistoryRange.HOUR)
+            assertEquals(HistoryStatus.LOADING, result?.status)
+            await(scheduler) { failures == 5 }
+            repeat(5) { history.refresh(id, HistoryRange.HOUR) }
+            scheduler.advance(899_000) // The superseded automatic retry was due here.
+            assertEquals(5, server.requestCount)
+            scheduler.advance(1000)
+            history.refresh(id, HistoryRange.HOUR) // The replacement retry already owns the slot.
+            await(scheduler) { result?.status == HistoryStatus.READY }
+            assertEquals(27.0, result?.history?.points?.last()?.value)
+            assertEquals(6, server.requestCount)
+            stop()
+        }
+    }
+
+    @Test fun serverCooldownSurvivesResubscriptionAndReconnectButNotBackendSwitch() {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val scheduler = ManualScheduler()
+                val history = repository(first, scheduler)
+                first.enqueue(MockResponse().setResponseCode(503)
+                    .setHeader("Date", "Thu, 01 Jan 2026 00:00:00 GMT")
+                    .setHeader("Retry-After", "Thu, 01 Jan 2026 00:00:30 GMT"))
+                var result: HistoryResult? = null
+                val hour = history.observe(id, HistoryRange.HOUR) { result = it }
+                await(scheduler) { result?.status == HistoryStatus.RATE_LIMITED }
+                hour()
+                history.connection(false)
+                val day = history.observe(id, HistoryRange.DAY) { result = it }
+                history.refresh(id, HistoryRange.DAY)
+                assertEquals(HistoryStatus.OFFLINE, result?.status)
+                history.connection(true)
+                history.refresh(id, HistoryRange.DAY)
+                assertEquals(HistoryStatus.RATE_LIMITED, result?.status)
+                scheduler.advance(29_999)
+                assertEquals(1, first.requestCount)
+
+                history.configure(HaEndpoint.parse(second.url("/").toString()), "next-token")
+                second.enqueue(MockResponse().setBody("[]"))
+                history.connection(true)
+                await(scheduler) { result?.status == HistoryStatus.EMPTY }
+                scheduler.advance(1000)
+                assertEquals(1, first.requestCount)
+                assertEquals(1, second.requestCount)
+                day()
+            }
+        }
+    }
+
+    @Test fun validCooldownWithoutAnAutomaticTimerStillBlocksManualRefresh() {
+        MockWebServer().use { server ->
+            val scheduler = ManualScheduler()
+            var now = end
+            val history = HaSensorHistory(haHttpClient(), scheduler, scheduler::elapsedMillis) { now }
+            history.configure(HaEndpoint.parse(server.url("/").toString()), "fixture")
+            history.connection(true)
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "86401"))
+            server.enqueue(MockResponse().setBody("[]"))
+            var result: HistoryResult? = null
+            val stop = history.observe(id, HistoryRange.HOUR) { result = it }
+            await(scheduler) { result?.status == HistoryStatus.RATE_LIMITED }
+            now = now.plusSeconds(86_400)
+            scheduler.advance(86_400_000)
+            history.refresh(id, HistoryRange.HOUR)
+            assertEquals(HistoryStatus.RATE_LIMITED, result?.status)
+            assertEquals(1, server.requestCount)
+            scheduler.advance(1000)
+            history.refresh(id, HistoryRange.HOUR)
+            await(scheduler) { result?.status == HistoryStatus.EMPTY }
+            assertEquals(2, server.requestCount)
+            stop()
+        }
+    }
+
+    @Test fun manualRefreshCanReplaceLocalBackoffAsSoonAsServerCooldownEnds() {
+        MockWebServer().use { server ->
+            val scheduler = ManualScheduler()
+            val history = repository(server, scheduler)
+            server.enqueue(MockResponse().setResponseCode(500))
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "8"))
+            server.enqueue(MockResponse().setBody("[]"))
+            var result: HistoryResult? = null
+            val stop = history.observe(id, HistoryRange.HOUR) { result = it }
+            await(scheduler) { result?.status == HistoryStatus.FAILED }
+            scheduler.advance(5000)
+            await(scheduler) { result?.status == HistoryStatus.RATE_LIMITED }
+            scheduler.advance(7999)
+            history.refresh(id, HistoryRange.HOUR)
+            assertEquals(2, server.requestCount)
+            scheduler.advance(1)
+            history.refresh(id, HistoryRange.HOUR)
+            await(scheduler) { result?.status == HistoryStatus.EMPTY }
+            scheduler.advance(22_000)
+            assertEquals(3, server.requestCount)
+            stop()
         }
     }
 
@@ -387,7 +507,7 @@ class HaSensorHistoryTest {
     }
 
     private fun repository(server: MockWebServer, scheduler: ManualScheduler, now: Instant = end) =
-        HaSensorHistory(haHttpClient(), scheduler) { now }.apply {
+        HaSensorHistory(haHttpClient(), scheduler, scheduler::elapsedMillis) { now }.apply {
             configure(HaEndpoint.parse(server.url("/").toString()), "fixture")
             connection(true)
         }

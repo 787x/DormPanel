@@ -35,7 +35,7 @@ data class SensorHistory(
     val unitChanged: Boolean = false,
 )
 
-enum class HistoryStatus { LOADING, READY, EMPTY, STALE, OFFLINE, AUTH, DENIED, RECORDER, TIMEOUT, TOO_LARGE, FAILED }
+enum class HistoryStatus { LOADING, READY, EMPTY, STALE, OFFLINE, AUTH, DENIED, RECORDER, TIMEOUT, TOO_LARGE, RATE_LIMITED, FAILED }
 data class HistoryResult(val status: HistoryStatus, val history: SensorHistory? = null)
 
 /** Main-thread projections and subscriptions shared by Demo and HA. */

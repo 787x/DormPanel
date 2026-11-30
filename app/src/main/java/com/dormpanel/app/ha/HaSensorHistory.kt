@@ -4,23 +4,28 @@ import com.dormpanel.app.data.*
 import okhttp3.OkHttpClient
 import java.time.Instant
 import java.util.LinkedHashMap
+import java.util.concurrent.TimeUnit
 
 /** Scheduler-confined cache. Only HTTP callbacks read and parse response bodies. */
 internal class HaSensorHistory(
     private val http: OkHttpClient,
     private val scheduler: HaScheduler,
+    private val elapsedMillis: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos) },
     private val clock: () -> Instant = Instant::now,
 ) {
     private data class Key(val id: String, val range: HistoryRange)
+    private class Retry { var cancel: (() -> Unit)? = null }
     private class Entry {
         val observers = linkedSetOf<(HistoryResult) -> Unit>()
         var query: HaHistoryQuery? = null
         var retries = 0
-        var cancelRetry: (() -> Unit)? = null
+        var retry: Retry? = null
+        var lastManualRefresh: Long? = null
         var result = HistoryResult(HistoryStatus.LOADING)
         var cached: SensorHistory? = null
         var requestedAt: Instant? = null
         var expires: (() -> Unit)? = null
+        val queued get() = observers.isNotEmpty() && query == null && retry == null && requestedAt == null
     }
     private val entries = LinkedHashMap<Key, Entry>(16, 0.75f, true)
     private var endpoint: HaEndpoint? = null
@@ -28,8 +33,12 @@ internal class HaSensorHistory(
     private var connected = false
     private var disconnectedStatus = HistoryStatus.OFFLINE
     private var pumping = false
+    // A server cooldown applies to new history requests for this endpoint and credentials,
+    // even if the user closes the detail, changes ranges, or reconnects the WebSocket.
+    private var serverRetryAt = 0L
 
     fun configure(endpoint: HaEndpoint?, token: String?) {
+        if (this.endpoint != endpoint || this.token != token) serverRetryAt = 0
         this.endpoint = endpoint
         this.token = token
         connected = false
@@ -39,6 +48,7 @@ internal class HaSensorHistory(
             it.cached = null
             it.requestedAt = null
             it.retries = 0
+            it.lastManualRefresh = null
             emit(it, HistoryStatus.OFFLINE)
         }
         entries.entries.removeAll { it.value.observers.isEmpty() }
@@ -69,7 +79,7 @@ internal class HaSensorHistory(
         entry.observers += listener
         val due = entry.requestedAt?.plusSeconds(range.freshSeconds())?.isAfter(clock()) != true
         if (!connected) entry.result = HistoryResult(disconnectedStatus, entry.cached)
-        else if (entry.query == null && entry.cancelRetry == null && due) {
+        else if (entry.query == null && entry.retry == null && due) {
             entry.retries = 0
             entry.requestedAt = null
             entry.result = HistoryResult(if (entry.cached == null) HistoryStatus.LOADING else HistoryStatus.STALE, entry.cached)
@@ -80,7 +90,7 @@ internal class HaSensorHistory(
         return {
             entry.observers -= listener
             if (entry.observers.isEmpty()) {
-                if (entry.query != null || entry.cancelRetry != null) entry.requestedAt = null
+                if (entry.query != null || entry.retry != null) entry.requestedAt = null
                 cancel(entry)
                 entries.entries.filter { it.value.observers.isEmpty() }.dropLast(16).forEach { entries.remove(it.key) }
                 pump()
@@ -90,9 +100,19 @@ internal class HaSensorHistory(
 
     fun refresh(id: String, range: HistoryRange) {
         val entry = entries[Key(id, range)] ?: return
-        if (entry.query != null || entry.cancelRetry != null || entry.observers.isEmpty() || !connected ||
-            entry.requestedAt?.plusSeconds(10)?.isAfter(clock()) == true) return
-        entry.retries = 0
+        if (entry.query != null || entry.observers.isEmpty() || !connected) return
+        val now = elapsedMillis()
+        if (serverRetryAt > now) {
+            showRateLimit(entry)
+            return
+        }
+        if (entry.lastManualRefresh?.let { now - it < 10_000 } == true) return
+        if (entry.retry == null) {
+            if (entry.requestedAt?.plusSeconds(10)?.isAfter(clock()) == true) return
+            entry.retries = 0
+        }
+        entry.lastManualRefresh = now
+        cancelRetry(entry)
         entry.requestedAt = null
         pump()
     }
@@ -100,15 +120,24 @@ internal class HaSensorHistory(
     private fun cancel(entry: Entry) {
         entry.expires?.invoke()
         entry.expires = null
-        entry.cancelRetry?.invoke()
-        entry.cancelRetry = null
+        cancelRetry(entry)
         entry.query?.cancel()
         entry.query = null
+    }
+
+    private fun cancelRetry(entry: Entry) {
+        val retry = entry.retry
+        entry.retry = null
+        retry?.cancel?.invoke()
     }
 
     private fun emit(entry: Entry, status: HistoryStatus) {
         entry.result = HistoryResult(status, entry.cached)
         entry.observers.toList().forEach { it(entry.result) }
+    }
+
+    private fun showRateLimit(entry: Entry) {
+        if (entry.result.status != HistoryStatus.RATE_LIMITED) emit(entry, HistoryStatus.RATE_LIMITED)
     }
 
     private fun expire(key: Key, entry: Entry) {
@@ -132,10 +161,15 @@ internal class HaSensorHistory(
             while (connected && entries.values.count { it.query != null } < 2) {
                 val endpoint = endpoint ?: return
                 val token = token ?: return
-                val (key, entry) = entries.entries.firstOrNull { (_, entry) ->
-                    entry.observers.isNotEmpty() && entry.query == null && entry.cancelRetry == null &&
-                        entry.requestedAt == null
-                } ?: return
+                val wait = serverRetryAt - elapsedMillis()
+                if (wait > 0) {
+                    entries.values.filter { it.queued }.forEach { waiting ->
+                        if (wait <= MAX_RETRY_MILLIS && waiting.queued) queueRetry(waiting, wait)
+                        showRateLimit(waiting)
+                    }
+                    return
+                }
+                val (key, entry) = entries.entries.firstOrNull { it.value.queued } ?: return
                 start(endpoint, token, key, entry, clock())
             }
         } finally {
@@ -149,15 +183,21 @@ internal class HaSensorHistory(
             scheduler.execute {
                 if (entry.query !== query) return@execute
                 entry.query = null
+                val limited = outcome.retryAfterSeconds > 0
+                if (limited) {
+                    val now = elapsedMillis()
+                    val wait = TimeUnit.SECONDS.toMillis(outcome.retryAfterSeconds).coerceAtMost(Long.MAX_VALUE - now)
+                    serverRetryAt = maxOf(serverRetryAt, now + wait)
+                }
                 when (outcome.status) {
                     HistoryStatus.READY, HistoryStatus.EMPTY -> {
                         entry.retries = 0
                         entry.cached = outcome.history
                         if (entry.observers.isNotEmpty()) expire(key, entry)
                     }
-                    else -> if (outcome.retryable && entry.observers.isNotEmpty()) scheduleRetry(key, entry, outcome)
+                    else -> if (outcome.retryable && entry.observers.isNotEmpty()) scheduleRetry(key, entry)
                 }
-                emit(entry, outcome.status)
+                emit(entry, if (limited) HistoryStatus.RATE_LIMITED else outcome.status)
                 pump()
             }
         }
@@ -169,15 +209,21 @@ internal class HaSensorHistory(
         query.start()
     }
 
-    private fun scheduleRetry(key: Key, entry: Entry, outcome: HaHistoryOutcome) {
+    private fun scheduleRetry(key: Key, entry: Entry) {
         // After the initial retry budget, visible queries only probe at the normal
         // refresh cadence (at least 15 minutes). A success restores the short budget.
         val interval = if (entry.retries < RETRY_SECONDS.size) RETRY_SECONDS[entry.retries++]
             else maxOf(900, key.range.freshSeconds())
-        val delay = maxOf(interval, outcome.retryAfterSeconds)
-        if (delay > 86_400) return
-        entry.cancelRetry = scheduler.after(delay * 1000) {
-            entry.cancelRetry = null
+        val delay = maxOf(interval * 1000, serverRetryAt - elapsedMillis())
+        if (delay <= MAX_RETRY_MILLIS) queueRetry(entry, delay)
+    }
+
+    private fun queueRetry(entry: Entry, delay: Long) {
+        val retry = Retry()
+        entry.retry = retry
+        retry.cancel = scheduler.after(delay) {
+            if (entry.retry !== retry) return@after
+            entry.retry = null
             if (connected && entry.observers.isNotEmpty()) {
                 entry.requestedAt = null
                 pump()
@@ -186,7 +232,9 @@ internal class HaSensorHistory(
     }
 
     private companion object {
+        val startNanos = System.nanoTime()
         val RETRY_SECONDS = longArrayOf(5, 30, 120)
+        const val MAX_RETRY_MILLIS = 86_400_000L
     }
 }
 

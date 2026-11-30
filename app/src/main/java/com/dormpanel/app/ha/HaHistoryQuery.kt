@@ -199,9 +199,9 @@ internal class HaHistoryQuery(
             401 -> return HaHistoryOutcome(HistoryStatus.AUTH)
             403 -> return HaHistoryOutcome(HistoryStatus.DENIED)
             404 -> return HaHistoryOutcome(HistoryStatus.RECORDER)
-            408 -> return HaHistoryOutcome(HistoryStatus.TIMEOUT, retryable = true)
-            429, in 500..599 -> return HaHistoryOutcome(HistoryStatus.FAILED, retryable = true,
-                retryAfterSeconds = retryAfter(response.header("Retry-After")))
+            408, 429, in 500..599 -> return HaHistoryOutcome(
+                if (response.code == 408) HistoryStatus.TIMEOUT else HistoryStatus.FAILED, retryable = true,
+                retryAfterSeconds = retryAfter(response.header("Retry-After"), response.header("Date")))
         }
         val body = response.body?.takeIf { response.isSuccessful } ?: return HaHistoryOutcome(HistoryStatus.FAILED)
         val source = body.source()
@@ -225,11 +225,15 @@ internal class HaHistoryQuery(
     private fun networkFailure(e: IOException) = HaHistoryOutcome(
         if (e is InterruptedIOException) HistoryStatus.TIMEOUT else HistoryStatus.FAILED, retryable = true)
 
-    private fun retryAfter(value: String?): Long {
-        if (value == null) return 0
-        return (value.toLongOrNull() ?: runCatching {
-            Duration.between(Instant.now(), ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()).seconds + 1
-        }.getOrDefault(0)).coerceAtLeast(0)
+    private fun retryAfter(value: String?, date: String?): Long {
+        val header = value?.trim()?.takeUnless { it.isEmpty() } ?: return 0
+        if (header.all { it in '0'..'9' }) return header.trimStart('0').ifEmpty { "0" }.toLongOrNull() ?: Long.MAX_VALUE
+        fun parseDate(text: String) = ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()
+        return runCatching {
+            val now = date?.let { runCatching { parseDate(it) }.getOrNull() } ?: Instant.now()
+            val remaining = Duration.between(now, parseDate(header))
+            (remaining.seconds + if (remaining.nano > 0) 1 else 0).coerceAtLeast(0)
+        }.getOrDefault(0)
     }
 
     private companion object {

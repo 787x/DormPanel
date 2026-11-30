@@ -31,6 +31,7 @@
     <string name="ha_history_recorder">History service unavailable</string>
     <string name="ha_history_large">Too much history; choose a shorter range</string>
     <string name="ha_history_failed">History request failed</string>
+    <string name="ha_history_rate_limited">HA paused history requests</string>
     <string name="ha_history_unit">Showing latest unit only</string>
     <string name="ha_history_extrema">Min %1$s · Max %2$s %3$s</string>
     <string name="ha_history_refresh">Refresh history</string>
