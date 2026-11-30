@@ -189,7 +189,7 @@ private class SensorHistoryChart(context: Context) : View(context), AppearanceAw
             val y = bottom - (bottom - top) * ratio.toFloat()
             if (segment != point.segment) {
                 path.moveTo(x, y)
-                canvas.drawCircle(x, y, 2 * density, paint)
+                if (!point.boundary) canvas.drawCircle(x, y, 2 * density, paint)
                 segment = point.segment
             } else path.lineTo(x, y)
         }

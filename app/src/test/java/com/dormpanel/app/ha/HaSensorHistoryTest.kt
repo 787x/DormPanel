@@ -3,11 +3,14 @@ package com.dormpanel.app.ha
 import com.dormpanel.app.data.*
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class HaSensorHistoryTest {
@@ -18,6 +21,35 @@ class HaSensorHistoryTest {
     private fun reading(at: String, state: String, unit: String = "°C") =
         JSONObject().put("entity_id", id).put("last_updated", at).put("state", state)
             .put("attributes", JSONObject().put("unit_of_measurement", unit))
+
+    private fun body(vararg rows: JSONObject) = JSONArray().put(JSONArray(rows.toList())).toString()
+
+    @Test fun initialReadingIsHeldAcrossAnOtherwiseConstantRange() {
+        val prior = reading(start.minusSeconds(600).toString(), "23.5")
+        val model = parseSensorHistory(JSONArray(body(prior)), id, start, end)
+        assertEquals(listOf(HistoryPoint(start, 23.5, 0, boundary = true),
+            HistoryPoint(end, 23.5, 0, boundary = true)), model.points)
+        val changed = parseSensorHistory(JSONArray(body(prior, reading(start.plusSeconds(300).toString(), "24"))), id, start, end)
+        assertEquals(listOf(23.5, 23.5, 24.0, 24.0), changed.points.map { it.value })
+        assertTrue(changed.points[1].boundary)
+        assertFalse(changed.points[2].boundary)
+    }
+
+    @Test fun unavailableInitialStateOverridesOlderValuesAndGapsDoNotExtendTheTail() {
+        val prior = reading(start.minusSeconds(600).toString(), "23.5", "°F")
+        val missing = reading(start.minusSeconds(60).toString(), "unavailable")
+        val at = start.plusSeconds(300)
+        val measured = reading(at.toString(), "24")
+        val gap = reading(start.plusSeconds(800).toString(), "unknown")
+        val model = parseSensorHistory(JSONArray(body(gap, missing, measured, prior)), id, start, end)
+        assertEquals(listOf(at), model.points.map { it.at })
+        assertFalse(model.unitChanged)
+        assertTrue(parseSensorHistory(JSONArray(body(prior, missing)), id, start, end).points.isEmpty())
+        assertTrue(parseSensorHistory(JSONArray("[]"), id, start, end).points.isEmpty())
+        val heldUntilGap = parseSensorHistory(JSONArray(body(prior, gap)), id, start, end)
+        assertEquals(listOf(start, start.plusSeconds(800).minusNanos(1)), heldUntilGap.points.map { it.at })
+        assertTrue(heldUntilGap.points.all { it.boundary })
+    }
 
     @Test fun parsingSortsUtcBreaksGapsAndKeepsOnlyComparableUnits() {
         val history = JSONArray().put(JSONArray().apply {
@@ -34,7 +66,7 @@ class HaSensorHistoryTest {
             put(reading("2026-01-01T00:40:00Z", "17"))
         })
         val model = parseSensorHistory(history, id, start, end)
-        assertEquals(listOf(4.0, 1.0, 17.0, 19.0), model.points.map { it.value })
+        assertEquals(listOf(4.0, 1.0, 17.0, 19.0, 19.0), model.points.map { it.value })
         assertEquals(2, model.points.map { it.segment }.distinct().size)
         assertEquals("°C", model.unit)
         assertTrue(model.unitChanged)
@@ -85,7 +117,7 @@ class HaSensorHistoryTest {
                 val a = repository.observe(id, HistoryRange.HOUR) { results += it }
                 val b = repository.observe(id, HistoryRange.HOUR) { results += it }
                 val request = first.takeRequest(3, TimeUnit.SECONDS)!!
-                assertEquals("/prefix/api/history/period/${start}", request.requestUrl!!.encodedPath)
+                assertEquals("/prefix/api/history/period/${start.minusMillis(1)}", request.requestUrl!!.encodedPath)
                 assertEquals(end.toString(), request.requestUrl!!.queryParameter("end_time"))
                 assertEquals(id, request.requestUrl!!.queryParameter("filter_entity_id"))
                 assertEquals("Bearer fixture-one", request.getHeader("Authorization"))
@@ -139,6 +171,226 @@ class HaSensorHistoryTest {
             cancel()
         }
     }
+
+    @Test fun sevenDaysOfMinuteSamplesKeepSeamGapsAndExtremaWithinTheDrawingBudget() {
+        MockWebServer().use { server ->
+            val finish = start.plus(HistoryRange.WEEK.duration)
+            val padding = "x".repeat(240)
+            val windows = (0 until 7).map { day ->
+                val from = start.plusSeconds(day * 86_400L)
+                val records = JSONArray()
+                repeat(1440) { minute ->
+                    val value = when (day to minute) {
+                        2 to 123 -> "104"
+                        2 to 124 -> "-51"
+                        3 to 0 -> "unavailable"
+                        4 to 120 -> "unknown"
+                        else -> (20 + minute % 3).toString()
+                    }
+                    val row = reading(from.plusSeconds(minute * 60L).toString(), value)
+                    row.getJSONObject("attributes").put("friendly_name", padding)
+                    records.put(row)
+                }
+                server.enqueue(MockResponse().setBody(JSONArray().put(records).toString()))
+                from
+            }
+            val scheduler = ManualScheduler()
+            val history = repository(server, scheduler, finish)
+            var result: HistoryResult? = null
+            val cancel = history.observe(id, HistoryRange.WEEK) { result = it }
+            await(scheduler) { result?.status == HistoryStatus.READY }
+            val model = checkNotNull(result?.history)
+            assertEquals(start, model.start)
+            assertEquals(finish, model.end)
+            assertTrue(model.points.size <= 240)
+            assertEquals(104.0, model.points.maxOf { it.value }, 0.0)
+            assertEquals(-51.0, model.points.minOf { it.value }, 0.0)
+            assertTrue(model.points.zipWithNext().all { (a, b) -> a.at < b.at })
+            assertEquals(3, model.points.map { it.segment }.distinct().size)
+            assertEquals(7, server.requestCount)
+            windows.forEachIndexed { day, from ->
+                val url = server.takeRequest(2, TimeUnit.SECONDS)!!.requestUrl!!
+                assertEquals(from.minusMillis(1).toString(), url.pathSegments.last())
+                assertEquals(from.plusSeconds(86_400).toString(), url.queryParameter("end_time"))
+                assertEquals(day != 0, "skip_initial_state" in url.queryParameterNames)
+            }
+            cancel()
+        }
+    }
+
+    @Test fun oversizedWindowsAreSplitAndAnIncompleteRangeIsNeverPublished() {
+        MockWebServer().use { server ->
+            val oversized = "x".repeat(2 * 1024 * 1024 + 1)
+            val scheduler = ManualScheduler()
+            val finish = start.plus(HistoryRange.DAY.duration)
+            val history = repository(server, scheduler, finish)
+            val middle = start.plusSeconds(43_200)
+            server.enqueue(MockResponse().setChunkedBody(oversized, 16384))
+            server.enqueue(MockResponse().setBody(body(reading(start.toString(), "15"))))
+            server.enqueue(MockResponse().setBody(body(reading(middle.toString(), "28"))))
+            var result: HistoryResult? = null
+            val cancel = history.observe(id, HistoryRange.DAY) { result = it }
+            await(scheduler) { result?.status == HistoryStatus.READY }
+            assertEquals(finish, result?.history?.end)
+            assertEquals(listOf(15.0, 28.0, 28.0), result?.history?.points?.map { it.value })
+            assertEquals(3, server.requestCount)
+            cancel()
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val from = Instant.parse(request.requestUrl!!.pathSegments.last())
+                    return if (from < finish.minusSeconds(6 * 86_400L))
+                        MockResponse().setBody(body(reading(from.plusSeconds(10).toString(), "15")))
+                    else MockResponse().setBody(oversized)
+                }
+            }
+            val failed = history.observe(id, HistoryRange.WEEK) { result = it }
+            await(scheduler) { result?.status == HistoryStatus.TOO_LARGE }
+            assertNull(result?.history)
+            val count = server.requestCount
+            assertTrue(count in 5..27)
+            scheduler.advance(900_000)
+            assertEquals(count, server.requestCount)
+            failed()
+        }
+    }
+
+    @Test fun transientHttpAndReadTimeoutRecoverWithoutParallelManualRequests() {
+        MockWebServer().use { server ->
+            var now = end
+            val scheduler = ManualScheduler()
+            val http = haHttpClient().newBuilder().readTimeout(200, TimeUnit.MILLISECONDS).build()
+            val history = HaSensorHistory(http, scheduler) { now }
+            history.configure(HaEndpoint.parse(server.url("/").toString()), "fixture")
+            history.connection(true)
+            val response = body(reading(start.toString(), "24"))
+            server.enqueue(MockResponse().setResponseCode(500))
+            server.enqueue(MockResponse().setBody(response))
+            var result: HistoryResult? = null
+            val cancel = history.observe(id, HistoryRange.HOUR) { result = it }
+            await(scheduler) { result?.status == HistoryStatus.FAILED }
+            now = now.plusSeconds(11)
+            history.refresh(id, HistoryRange.HOUR)
+            scheduler.advance(4999)
+            assertEquals(1, server.requestCount)
+            scheduler.advance(1)
+            await(scheduler) { result?.status == HistoryStatus.READY }
+            assertEquals(2, server.requestCount)
+
+            now = now.plusSeconds(11)
+            server.enqueue(MockResponse().setBody(response).setHeadersDelay(1, TimeUnit.SECONDS))
+            server.enqueue(MockResponse().setBody(response))
+            history.refresh(id, HistoryRange.HOUR)
+            await(scheduler) { result?.status == HistoryStatus.TIMEOUT }
+            assertNotNull(result?.history)
+            scheduler.advance(5000)
+            await(scheduler) { result?.status == HistoryStatus.READY }
+            assertEquals(4, server.requestCount)
+            cancel()
+        }
+    }
+
+    @Test fun retryBudgetAndRetryAfterAreRespectedAndAuthenticationDoesNotRetry() {
+        MockWebServer().use { server ->
+            val scheduler = ManualScheduler()
+            val history = repository(server, scheduler)
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "20"))
+            repeat(3) { server.enqueue(MockResponse().setResponseCode(500)) }
+            val failures = mutableListOf<HistoryStatus>()
+            val cancel = history.observe(id, HistoryRange.HOUR) { failures += it.status }
+            await(scheduler) { failures.count { it == HistoryStatus.FAILED } == 1 }
+            scheduler.advance(19_999)
+            assertEquals(1, server.requestCount)
+            for ((index, delay) in listOf(1L, 30_000, 120_000).withIndex()) {
+                scheduler.advance(delay)
+                await(scheduler) { failures.count { it == HistoryStatus.FAILED } == index + 2 }
+            }
+            scheduler.advance(899_999)
+            assertEquals(4, server.requestCount)
+            server.enqueue(MockResponse().setBody(body(reading(start.toString(), "23"))))
+            scheduler.advance(1)
+            await(scheduler) { failures.last() == HistoryStatus.READY }
+            cancel()
+
+            for (code in listOf(401, 403)) {
+                server.enqueue(MockResponse().setResponseCode(code))
+                val stop = history.observe("sensor.auth_$code", HistoryRange.HOUR) { failures += it.status }
+                await(scheduler) { failures.last() == if (code == 401) HistoryStatus.AUTH else HistoryStatus.DENIED }
+                scheduler.advance(900_000)
+                stop()
+            }
+            assertEquals(7, server.requestCount)
+        }
+    }
+
+    @Test fun queuedRetriesAreCancelledOnRangeAndServerOrTokenChange() {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val scheduler = ManualScheduler()
+                val history = repository(first, scheduler)
+                var result: HistoryResult? = null
+                first.enqueue(MockResponse().setResponseCode(500))
+                val hour = history.observe(id, HistoryRange.HOUR) { result = it }
+                await(scheduler) { result?.status == HistoryStatus.FAILED }
+                hour()
+                first.enqueue(MockResponse().setResponseCode(500))
+                val day = history.observe(id, HistoryRange.DAY) { result = it }
+                await(scheduler) { result?.status == HistoryStatus.FAILED }
+                history.configure(HaEndpoint.parse(second.url("/").toString()), "next-token")
+                second.enqueue(MockResponse().setResponseCode(500))
+                history.connection(true)
+                await(scheduler) { result?.status == HistoryStatus.FAILED }
+                history.configure(HaEndpoint.parse(second.url("/").toString()), "rotated-token")
+                second.enqueue(MockResponse().setBody(body(reading(start.toString(), "30"))))
+                history.connection(true)
+                await(scheduler) { result?.status == HistoryStatus.READY }
+                scheduler.advance(6000)
+                assertEquals(2, first.requestCount)
+                assertEquals(2, second.requestCount)
+                assertEquals("Bearer next-token", second.takeRequest().getHeader("Authorization"))
+                assertEquals("Bearer rotated-token", second.takeRequest().getHeader("Authorization"))
+                assertEquals(30.0, result?.history?.points?.last()?.value)
+                day()
+            }
+        }
+    }
+
+    @Test fun onlyTwoQueriesCanHoldNetworkSlotsAtOnce() {
+        MockWebServer().use { server ->
+            val firstTwo = CountDownLatch(2)
+            val release = CountDownLatch(1)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    firstTwo.countDown()
+                    if (!release.await(5, TimeUnit.SECONDS)) return MockResponse().setResponseCode(500)
+                    return MockResponse().setBody("[]")
+                }
+            }
+            val scheduler = ManualScheduler()
+            val history = repository(server, scheduler)
+            var completed = 0
+            val observers = (1..3).map { index ->
+                history.observe("sensor.queue_$index", HistoryRange.HOUR) {
+                    if (it.status == HistoryStatus.EMPTY) completed++
+                }
+            }
+            try {
+                assertTrue(firstTwo.await(3, TimeUnit.SECONDS))
+                assertEquals(2, server.requestCount)
+            } finally {
+                release.countDown()
+            }
+            await(scheduler) { completed == 3 }
+            assertEquals(3, server.requestCount)
+            observers.forEach { it() }
+        }
+    }
+
+    private fun repository(server: MockWebServer, scheduler: ManualScheduler, now: Instant = end) =
+        HaSensorHistory(haHttpClient(), scheduler) { now }.apply {
+            configure(HaEndpoint.parse(server.url("/").toString()), "fixture")
+            connection(true)
+        }
 
     private fun await(scheduler: ManualScheduler, condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)

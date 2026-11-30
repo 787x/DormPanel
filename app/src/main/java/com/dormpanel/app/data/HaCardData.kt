@@ -29,7 +29,7 @@ enum class HistoryRange(val label: String, val duration: Duration) {
     HOUR("1h", Duration.ofHours(1)), DAY("24h", Duration.ofDays(1)), WEEK("7d", Duration.ofDays(7))
 }
 
-data class HistoryPoint(val at: Instant, val value: Double, val segment: Int)
+data class HistoryPoint(val at: Instant, val value: Double, val segment: Int, val boundary: Boolean = false)
 data class SensorHistory(
     val start: Instant, val end: Instant, val unit: String, val points: List<HistoryPoint>,
     val unitChanged: Boolean = false,
