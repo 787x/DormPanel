@@ -382,7 +382,7 @@ class HaSensorHistoryTest {
                 scheduler.advance(29_999)
                 assertEquals(1, first.requestCount)
 
-                history.configure(HaEndpoint.parse(second.url("/").toString()), "next-token")
+                history.configure(HaEndpoint.parse(second.url("/").toString()), "fixture")
                 second.enqueue(MockResponse().setBody("[]"))
                 history.connection(true)
                 await(scheduler) { result?.status == HistoryStatus.EMPTY }
@@ -394,28 +394,46 @@ class HaSensorHistoryTest {
         }
     }
 
-    @Test fun validCooldownWithoutAnAutomaticTimerStillBlocksManualRefresh() {
+    @Test fun cooldownLongerThanADayResumesAutomaticallyAtTheDeadline() {
         MockWebServer().use { server ->
             val scheduler = ManualScheduler()
-            var now = end
-            val history = HaSensorHistory(haHttpClient(), scheduler, scheduler::elapsedMillis) { now }
-            history.configure(HaEndpoint.parse(server.url("/").toString()), "fixture")
-            history.connection(true)
+            val history = repository(server, scheduler)
             server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "86401"))
             server.enqueue(MockResponse().setBody("[]"))
             var result: HistoryResult? = null
             val stop = history.observe(id, HistoryRange.HOUR) { result = it }
             await(scheduler) { result?.status == HistoryStatus.RATE_LIMITED }
-            now = now.plusSeconds(86_400)
+            assertEquals(listOf(86_400_000L), scheduler.pendingDelays())
             scheduler.advance(86_400_000)
+            assertEquals(listOf(1000L), scheduler.pendingDelays())
+            scheduler.advance(999)
             history.refresh(id, HistoryRange.HOUR)
             assertEquals(HistoryStatus.RATE_LIMITED, result?.status)
             assertEquals(1, server.requestCount)
-            scheduler.advance(1000)
-            history.refresh(id, HistoryRange.HOUR)
+            scheduler.advance(1)
             await(scheduler) { result?.status == HistoryStatus.EMPTY }
             assertEquals(2, server.requestCount)
             stop()
+        }
+    }
+
+    @Test fun longAndSaturatedCooldownsOnlyScheduleBoundedCancellableChecks() {
+        for (header in listOf("86401", "999999999999999999999999")) {
+            MockWebServer().use { server ->
+                val scheduler = ManualScheduler()
+                val history = repository(server, scheduler)
+                server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", header))
+                var status: HistoryStatus? = null
+                val stop = history.observe(id, HistoryRange.HOUR) { status = it.status }
+                await(scheduler) { status == HistoryStatus.RATE_LIMITED }
+                assertEquals(listOf(86_400_000L), scheduler.pendingDelays())
+                scheduler.advance(86_400_000)
+                assertEquals(listOf(if (header == "86401") 1000L else 86_400_000L), scheduler.pendingDelays())
+                stop()
+                assertTrue(scheduler.pendingDelays().isEmpty())
+                scheduler.advance(172_800_000)
+                assertEquals(1, server.requestCount)
+            }
         }
     }
 
@@ -457,9 +475,9 @@ class HaSensorHistoryTest {
                 val day = history.observe(id, HistoryRange.DAY) { result = it }
                 await(scheduler) { result?.status == HistoryStatus.FAILED }
                 history.configure(HaEndpoint.parse(second.url("/").toString()), "next-token")
-                second.enqueue(MockResponse().setResponseCode(500))
+                second.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "60"))
                 history.connection(true)
-                await(scheduler) { result?.status == HistoryStatus.FAILED }
+                await(scheduler) { result?.status == HistoryStatus.RATE_LIMITED }
                 history.configure(HaEndpoint.parse(second.url("/").toString()), "rotated-token")
                 second.enqueue(MockResponse().setBody(body(reading(start.toString(), "30"))))
                 history.connection(true)

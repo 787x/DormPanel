@@ -228,20 +228,47 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
     }
     fun configure(value: HaConnectionSettings, token: String?) {
         val changedServer = settings.baseUrl != value.baseUrl
-        stop(); settings = value; memory.scope(value.baseUrl)
+        stopConnection(); settings = value; memory.scope(value.baseUrl)
         switchSourceId = com.dormpanel.app.weather.weatherDigest(value.baseUrl)
         store.homeSourceId = switchSourceId
         if (changedServer) { store.temperatureUnit = ""; store.snapshot(org.json.JSONArray()); store.metadata.clear(); store.areas.clear(); store.devices.clear(); store.scriptServices(null); store.registryKnown = false; store.forecast = emptyList(); weatherId = "" }
-        if (value.mode != BackendMode.HOME_ASSISTANT || token.isNullOrBlank() || value.baseUrl.isBlank()) {
-            statusChanged(HaStatus(HaConnectionState.NOT_CONFIGURED, if (value.mode == BackendMode.HOME_ASSISTANT) "Enter HA URL and access token." else "Demo backend")); return
+        val credential = token?.takeIf { value.mode == BackendMode.HOME_ASSISTANT && value.baseUrl.isNotBlank() && it.isNotBlank() }
+        val endpoint = credential?.let { runCatching { HaEndpoint.parse(value.baseUrl) }.getOrNull() }
+        // Apply the replacement configuration directly so a reconnect can retain the
+        // deadline for the same endpoint and token. An absent configuration clears it.
+        sensorHistory.configure(endpoint, credential.takeIf { endpoint != null })
+        when {
+            endpoint != null -> socket.start(endpoint, credential)
+            credential == null -> statusChanged(HaStatus(HaConnectionState.NOT_CONFIGURED,
+                if (value.mode == BackendMode.HOME_ASSISTANT) "Enter HA URL and access token." else "Demo backend"))
+            else -> statusChanged(HaStatus(HaConnectionState.ERROR, "Invalid HA base URL."))
         }
-        runCatching { HaEndpoint.parse(value.baseUrl) }.onSuccess {
-            sensorHistory.configure(it, token)
-            socket.start(it, token)
-        }
-            .onFailure { statusChanged(HaStatus(HaConnectionState.ERROR, "Invalid HA base URL.")) }
     }
-    fun stop() { socket.stop(); cardControls.connection(false); sensorHistory.configure(null, null); resetRegistryRetry(); switchRegistryReady = false; resetControlConnection(); forecasts.connection(false); commands.clear(); deviceCommands.clear(); pendingLights.clear(); clearPendingSwitches(); clearDeviceRequests(); legacyForecast?.invoke(); legacyForecast = null; initialized = false; bufferedEvents.clear(); registryPending.clear(); registryDirty.clear() }
+
+    fun stop() {
+        stopConnection()
+        sensorHistory.configure(null, null)
+    }
+
+    private fun stopConnection() {
+        socket.stop()
+        cardControls.connection(false)
+        resetRegistryRetry()
+        switchRegistryReady = false
+        resetControlConnection()
+        forecasts.connection(false)
+        commands.clear()
+        deviceCommands.clear()
+        pendingLights.clear()
+        clearPendingSwitches()
+        clearDeviceRequests()
+        legacyForecast?.invoke()
+        legacyForecast = null
+        initialized = false
+        bufferedEvents.clear()
+        registryPending.clear()
+        registryDirty.clear()
+    }
     private fun initialize() {
         bufferedEvents.clear()
         socket.request(JSONObject().put("type", "get_config")) { result ->

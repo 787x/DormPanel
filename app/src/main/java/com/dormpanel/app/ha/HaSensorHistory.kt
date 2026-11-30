@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit
 internal class HaSensorHistory(
     private val http: OkHttpClient,
     private val scheduler: HaScheduler,
-    private val elapsedMillis: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos) },
+    private val elapsedMillis: () -> Long = scheduler::elapsedMillis,
     private val clock: () -> Instant = Instant::now,
 ) {
     private data class Key(val id: String, val range: HistoryRange)
@@ -164,7 +164,7 @@ internal class HaSensorHistory(
                 val wait = serverRetryAt - elapsedMillis()
                 if (wait > 0) {
                     entries.values.filter { it.queued }.forEach { waiting ->
-                        if (wait <= MAX_RETRY_MILLIS && waiting.queued) queueRetry(waiting, wait)
+                        if (waiting.queued) queueRetry(waiting, wait)
                         showRateLimit(waiting)
                     }
                     return
@@ -215,13 +215,15 @@ internal class HaSensorHistory(
         val interval = if (entry.retries < RETRY_SECONDS.size) RETRY_SECONDS[entry.retries++]
             else maxOf(900, key.range.freshSeconds())
         val delay = maxOf(interval * 1000, serverRetryAt - elapsedMillis())
-        if (delay <= MAX_RETRY_MILLIS) queueRetry(entry, delay)
+        queueRetry(entry, delay)
     }
 
     private fun queueRetry(entry: Entry, delay: Long) {
         val retry = Retry()
         entry.retry = retry
-        retry.cancel = scheduler.after(delay) {
+        // Each wakeup passes through pump's monotonic deadline check. Very long
+        // cooldowns use bounded timer intervals while keeping the full server deadline.
+        retry.cancel = scheduler.after(delay.coerceAtMost(MAX_RETRY_MILLIS)) {
             if (entry.retry !== retry) return@after
             entry.retry = null
             if (connected && entry.observers.isNotEmpty()) {
@@ -232,7 +234,6 @@ internal class HaSensorHistory(
     }
 
     private companion object {
-        val startNanos = System.nanoTime()
         val RETRY_SECONDS = longArrayOf(5, 30, 120)
         const val MAX_RETRY_MILLIS = 86_400_000L
     }

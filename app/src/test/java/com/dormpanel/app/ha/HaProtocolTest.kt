@@ -3,6 +3,8 @@ package com.dormpanel.app.ha
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.data.Availability
 import com.dormpanel.app.data.HaActionState
+import com.dormpanel.app.data.HistoryRange
+import com.dormpanel.app.data.HistoryStatus
 import com.dormpanel.app.home.*
 import com.dormpanel.app.weather.HaWeatherProvider
 import com.dormpanel.app.weather.WeatherBlock
@@ -167,6 +169,72 @@ class HaProtocolTest {
         fun state(value: String) { peer.send(JSONObject().put("type", "event").put("id", subscription).put("event", JSONObject().put("event_type", "state_changed")
             .put("data", JSONObject().put("entity_id", "light.a").put("new_state", JSONObject("""{"entity_id":"light.a","state":"$value","attributes":{"supported_color_modes":["color_temp"],"brightness":255,"min_color_temp_kelvin":2700,"max_color_temp_kelvin":6500}}""")))).toString()) }
         override fun close() { source.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); server.close(); http.dispatcher.executorService.shutdown() }
+    }
+
+    @Test fun applicationReconfigureKeepsHistoryCooldownForTheSameHaIdentity() {
+        Fixture().use { f ->
+            f.start()
+            f.until { f.source.connected }
+            f.server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "60"))
+            val cards = f.source.haCards
+            val id = "sensor.temperature"
+            var result: HistoryStatus? = null
+            val stop = cards.history(id, HistoryRange.HOUR) { result = it.status }
+            f.until { result == HistoryStatus.RATE_LIMITED }
+            assertEquals(2, f.server.requestCount) // WebSocket and one history request.
+
+            f.scheduler.advance(15_000)
+            f.enqueueSocket()
+            f.server.enqueue(MockResponse().setBody("[]"))
+            // The same configure entry point that DashboardBackend.reconnect invokes.
+            f.source.configure(f.source.settings, "test-token")
+            f.until { f.source.connected }
+            assertEquals(HistoryStatus.RATE_LIMITED, result)
+            cards.refreshHistory(id, HistoryRange.HOUR)
+            f.scheduler.advance(44_999)
+            assertEquals(3, f.server.requestCount) // Only the replacement WebSocket was sent.
+            f.scheduler.advance(1)
+            f.until { result == HistoryStatus.EMPTY }
+            assertEquals(4, f.server.requestCount)
+            stop()
+        }
+    }
+
+    @Test fun applicationConfigurationClearsCooldownWhenCredentialsChangeOrHaIsDisabled() {
+        Fixture().use { f ->
+            f.start()
+            f.until { f.source.connected }
+            val settings = f.source.settings
+            val cards = f.source.haCards
+            var result: HistoryStatus? = null
+            f.server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "60"))
+            val stop = cards.history("sensor.temperature", HistoryRange.HOUR) { result = it.status }
+            f.until { result == HistoryStatus.RATE_LIMITED }
+
+            f.enqueueSocket()
+            f.server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "60"))
+            f.source.configure(settings, "rotated-token")
+            f.until { f.source.connected && result == HistoryStatus.RATE_LIMITED }
+            assertEquals(4, f.server.requestCount)
+
+            f.source.configure(settings.copy(mode = BackendMode.DEMO), "rotated-token")
+            assertEquals(HistoryStatus.OFFLINE, result)
+            f.enqueueSocket()
+            f.server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "60"))
+            f.source.configure(settings, "rotated-token")
+            f.until { f.source.connected && result == HistoryStatus.RATE_LIMITED }
+            assertEquals(6, f.server.requestCount)
+
+            f.source.configure(settings, null)
+            assertEquals(HistoryStatus.OFFLINE, result)
+            f.enqueueSocket()
+            f.server.enqueue(MockResponse().setBody("[]"))
+            f.source.configure(settings, "rotated-token")
+            f.until { result == HistoryStatus.EMPTY }
+            f.scheduler.advance(60_000)
+            assertEquals(8, f.server.requestCount)
+            stop()
+        }
     }
 
     @Test fun shortcutsUseAuthoritativeAdmissionAndWireAcknowledgements() {

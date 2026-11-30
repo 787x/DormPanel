@@ -114,7 +114,8 @@ class ManualScheduler : HaScheduler {
     private data class Entry(val at: Long, val action: () -> Unit, var cancelled: Boolean = false)
     private val entries = mutableListOf<Entry>()
     private var now = 0L
-    fun elapsedMillis() = now
+    override fun elapsedMillis() = now
+    fun pendingDelays() = synchronized(entries) { entries.filterNot { it.cancelled }.map { it.at - now } }
     override fun execute(action: () -> Unit) { synchronized(entries) { entries += Entry(now, action) } }
     override fun after(delayMillis: Long, action: () -> Unit): () -> Unit {
         val entry = Entry(now + delayMillis, action); synchronized(entries) { entries += entry }
