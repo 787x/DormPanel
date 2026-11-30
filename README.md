@@ -20,7 +20,7 @@ DormPanel 是一个面向 **小米 Redmi 小爱触屏音箱 Pro 8（X08E）** �
 
 | 组件 | 当前公开版本 | 适合谁 | 是否必需 |
 | --- | --- | --- | --- |
-| [X08E 应用](https://github.com/787x/DormPanel/releases/tag/v0.2.0) | **0.2.0** | 在小爱触屏音箱 Pro 8 上使用桌面、天气、控制与课表 | 核心应用 |
+| [X08E 应用](https://github.com/787x/DormPanel/releases/tag/v0.2.1) | **0.2.1** | 在小爱触屏音箱 Pro 8 上使用桌面、天气、控制与课表 | 核心应用 |
 | [Phone 应用](https://github.com/787x/DormPanel/releases/tag/v0.1.13) | **0.1.13** | 在 Android 手机上查看、编辑课程、Todo 和备忘，以及添加桌面小部件 | 可选 |
 | [fnOS Schedule Manager](https://github.com/787x/DormPanel/releases/tag/fpk-v0.8.3) | **0.8.3 · Pre-release** | 在 NAS 浏览器中管理课程、Todo、备忘、工作区和备份 | 可选 |
 | [Home Assistant 集成](https://github.com/787x/DormPanel/releases/tag/ha-v0.1.3) | **0.1.3** | 在 HA 中控制 X08E 并发送课表或 APK | 可选 |
@@ -49,7 +49,7 @@ X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不
 | 天气 | **天气**、**经典天气**、**2×3 紧凑天气** | 实时温度、天气描述、温度范围、湿度及预报；各卡片可同时放置，分别选择地点和来源 |
 | 智能家居 | 灯光、传感器、独立开关、组合开关、空调、风扇 | 开关灯、调光、查看传感器数值、逐路操作开关，并调节受支持的空调与风扇 |
 | 效率工具 | Todo、备忘、计时器 | 勾选任务、编辑纯文本备忘、启动/暂停/重置倒计时 |
-| 日程 | 日历、课表 | 查看日期、课程及本机/iCloud 日程；在日历页编辑受支持的日程 |
+| 日程 | 日历、课表 | 查看日期、课程与多来源日程；在日历页编辑受支持的日程 |
 | 媒体 | AirPlay 音乐 | 显示音频接收状态及发送端提供的曲目、封面、进度与可用控制 |
 | 课程速览 | 今日课程、近日课程 | 按卡片尺寸展示当天或近日课程；近日课程支持可滚动列表 |
 | 应用 | 应用快捷卡片 | 快速打开设备中的应用 |
@@ -58,9 +58,21 @@ X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不
 
 首页之外，还可以通过方向手势进入**应用列表、控制中心、完整课表/日历、完整家居控制**等页面。页面保留明确的返回首页操作；目前不承诺任意方向目标都可自定义。
 
-X08E v0.2.0 可在「日历 → iCloud 日历」本机输入 Apple Account 邮箱和专用 App 密码，选择要显示的日历并设置刷新周期。首页日历卡片默认跟随全局选择，在首页编辑模式点卡片齿轮可单独设置。日历页支持查看本机与 iCloud 日程，并在具备写入权限的日历中创建、编辑和删除受支持的普通日程；重复系列、例外实例、邀请及无法安全写回的资源仍只读，写入冲突需由用户处理。离线时显示已缓存的月份并提示可能过期，不离线写回 iCloud。凭据和日程缓存单独保存在设备上。专用密码的生成方式见 [Apple 支持](https://support.apple.com/zh-cn/102654)。
+### 2. 日历：多来源日程与日期信息
 
-### 2. 天气：一个桌面，查看多个地方
+X08E 的**日历**用于查看和管理个人日程；**课程表**仍是独立的课程管理与多端同步功能。日历周视图可按需叠加课程，但不会改变原有课表数据或同步关系。
+
+- **月视图与周视图**：在月历、可滚动的周时间轴和当天日程列表之间查看安排；周视图可单独开启或关闭课程表叠加。
+- **本机与 iCloud 日程**：可创建和编辑本机日程；连接 iCloud 后选择要显示的日历、设置刷新周期，并在有写入权限的日历中增删改受支持的普通日程。复杂重复系列、例外实例和邀请等仍可能只读，离线不会向 iCloud 写回。
+- **ICS 文件**：从本机导入并预览 ICS，按来源改名、调整颜色、显示或隐藏、替换和删除；可选择来源与日期范围，将日程导出为 ICS 文件。
+- **网络日历订阅**：添加 Webcal 或远程 ICS 链接，独立设置名称、颜色与刷新周期；订阅日程只读，网络失败时保留上次有效缓存并提示状态。
+- **F1 赛程**：按需要开启，选择赛事场次和赛季中的分站；赛程与个人日程一起显示，详情只读。
+- **节假日、农历与生日**：可分别开关中国大陆节假日及调休标记、农历与传统节日、公历或农历生日。生日可在本机管理；已内置的中国大陆放假调休安排覆盖 2025–2027 年。
+- **首页日历卡片**：快速查看日期和近期日程，默认跟随全局日历来源选择，也可给不同卡片单独设置。
+
+连接 iCloud 需要 Apple Account 邮箱和[专用 App 密码](https://support.apple.com/zh-cn/102654)；凭据及日程缓存保存在 X08E 本机。日历文件、订阅和生日的具体使用及限制见 [X08E 日历与 ICS 使用说明](docs/x08e-calendar-ics.md)。
+
+### 3. 天气：一个桌面，查看多个地方
 
 X08E 天气功能可以选择 **和风天气（QWeather）**或 **Home Assistant 天气实体**，每张天气卡片可独立绑定地点和来源。新版天气卡片偏重信息密度和可读性，经典天气卡片保留更醒目的大号温度与传统布局。「2×3 紧凑天气」支持宽 2～4 格、高 1～3 格，默认 2×3 时可显示三条预报，其他尺寸采用普通天气布局。
 
@@ -76,7 +88,7 @@ X08E 天气功能可以选择 **和风天气（QWeather）**或 **Home Assistant
 
 配置与使用详见 [X08E 天气服务](docs/x08e-weather.md)。
 
-### 3. Home Assistant：快捷控制，而不是重做一个 HA 客户端
+### 4. Home Assistant：快捷控制，而不是重做一个 HA 客户端
 
 连接 Home Assistant 后，DormPanel 主要通过 **WebSocket** 接收实体状态变化并发送常规控制；REST 仅用于必要的辅助请求。
 
@@ -98,7 +110,7 @@ X08E 天气功能可以选择 **和风天气（QWeather）**或 **Home Assistant
 
 HA 集成 0.1.3 支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overview` 卡片切换设备、直接操作 X08E 的 10 项原生设置，并查看设备的实际状态与文件传输记录。原生实体也可用于仪表盘和自动化，无需创建 Helper；已有 Helper 绑定可用于兼容旧版 HA 集成。安装、升级和操作步骤见 [DormPanel HA 管理指南](docs/ha-dormpanel-management.md)。
 
-### 4. X08E 控制中心与系统共存
+### 5. X08E 控制中心与系统共存
 
 控制中心集中提供媒体音量、AirPlay 音频接收、DormPanel 自身亮度、系统亮度、主题外观、常亮、黑屏、开机启动以及 HA/WebDAV/天气配置。
 
@@ -112,7 +124,20 @@ HA 集成 0.1.3 支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overvie
 
 应用列表还提供从**本地文件、局域网临时上传、WebDAV、HA 中继**选择单个 APK 的安装入口。安装需要用户和 Android 系统双重确认，不是静默安装；暂不支持 XAPK/APKS 等分包格式。
 
-### 5. 课程表：从查看到完整编辑
+### 6. 扫码配置：用手机设置，回音箱确认
+
+在 X08E 上显示临时二维码，用同一可信局域网内的手机打开配置网页，可以更方便地输入长网址、账号和密码，也能管理日历。无需另装手机 App。
+
+- **控制中心「扫码配置」**：填写 Home Assistant 地址与令牌、WebDAV 连接信息，以及和风天气的 API Key/JWT 凭据；还可添加或修改天气地点、坐标与时区等设置。
+- **日历「扫码管理日历」**：设置日历显示选项、iCloud 账户与日历选择、网络订阅、F1 场次和分站筛选，以及公历/农历生日。
+- **ICS 文件管理与交换**：在手机上上传 ICS，管理文件来源的名称、颜色和显示状态；可选择日期范围和来源导出日程，设备确认后直接在手机上下载 `.ics` 文件。
+- **设备复核与操作反馈**：需要确认的修改会先在 X08E 上显示预览或摘要，确认后才执行；手机页面可查看结果，遇到版本变化或连接中断时提示重新核对。
+
+**安全提示**：扫码链接最多有效 10 分钟，网页使用局域网 **HTTP**，凭据和日程内容会在网络中明文传输。请只在可信、可互访的局域网使用，不要转发链接或暴露到公网。
+
+详见 [扫码配置指南](docs/PR26-settings-phone-entry.md)和 [日历扫码与 ICS 操作说明](docs/x08e-calendar-ics.md)。
+
+### 7. 课程表：从查看到完整编辑
 
 课程表是 X08E、Phone 和 fnOS 共同使用的主要功能之一。
 
@@ -141,7 +166,7 @@ HA 集成 0.1.3 支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overvie
 
 **ICS 导出是日历交换，不是完整备份**：不会保留全部来源、颜色、编辑覆盖与同步历史。导出最多 366 天、20,000 个事件、8 MiB；当前 ICS 导入另有 256 个事件/1 MiB 的限制。
 
-### 6. Phone：课程表、Todo、备忘与桌面小部件
+### 8. Phone：课程表、Todo、备忘与桌面小部件
 
 Phone 可在课表的「管理」中创建和编辑 Todo 清单、任务与纯文本备忘，并选择仅本机或共享数据来源。Phone 提供以下原生桌面小部件：
 
@@ -210,7 +235,7 @@ fnOS FPK ──┘  （可选：网页管理、备份、历史、CLI/MCP）
 
 ### 第一步：下载安装
 
-1. **X08E**：从 [X08E v0.2.0 Release](https://github.com/787x/DormPanel/releases/tag/v0.2.0) 下载 `DormPanel-X08E-0.2.0.apk`。
+1. **X08E**：从 [X08E v0.2.1 Release](https://github.com/787x/DormPanel/releases/tag/v0.2.1) 下载 `DormPanel-X08E-0.2.1.apk`。
 2. **Phone**（可选）：从 [Android v0.1.13 Release](https://github.com/787x/DormPanel/releases/tag/v0.1.13) 下载 `DormPanel-Phone-0.1.13.apk`。
 3. **fnOS**（可选）：从 [fpk-v0.8.3](https://github.com/787x/DormPanel/releases/tag/fpk-v0.8.3) 下载 `dormpanel-schedule-manager-0.8.3.fpk`，通过官方应用中心安装。
 4. **HA 集成**（按需）：从 [ha-v0.1.3](https://github.com/787x/DormPanel/releases/tag/ha-v0.1.3) 获取 `DormPanel-HA-0.1.3.zip`，按 [安装说明](docs/RELEASE-ha-0.1.3.md) 复制代码后重启 HA。首次安装需添加 DormPanel 集成，升级保留已有配置。
@@ -218,7 +243,7 @@ fnOS FPK ──┘  （可选：网页管理、备份、历史、CLI/MCP）
 下载后请按 Release 内的 `SHA256SUMS.txt` 校验文件。Android APK 可以通过系统安装器安装，或在具备 ADB 的电脑上原位安装：
 
 ```bash
-adb install -r DormPanel-X08E-0.2.0.apk
+adb install -r DormPanel-X08E-0.2.1.apk
 # Phone 使用：adb install -r DormPanel-Phone-0.1.13.apk
 ```
 
@@ -271,7 +296,7 @@ X08E 的 HA、WebDAV 和和风天气配置支持**同一个限时扫码配置网
 
 ## 更多文档
 
-- [最新 X08E 发布说明](https://github.com/787x/DormPanel/releases/tag/v0.2.0)
+- [最新 X08E 发布说明](https://github.com/787x/DormPanel/releases/tag/v0.2.1)
 - [Home Assistant 0.1.3 发布说明](docs/RELEASE-ha-0.1.3.md)
 - [fnOS 0.8.3 发布说明](docs/RELEASE-fpk-0.8.3.md)
 - [X08E 天气功能与和风配置](docs/x08e-weather.md)
