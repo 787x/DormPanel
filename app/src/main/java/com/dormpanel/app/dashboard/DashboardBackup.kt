@@ -15,6 +15,7 @@ import com.dormpanel.app.dashboard.persistence.RawDashboardCard
 import com.dormpanel.app.dashboard.persistence.RecoveryReason
 import com.dormpanel.app.icloud.CardCalendars
 import com.dormpanel.app.weather.WeatherSourceRef
+import com.dormpanel.app.productivity.ProductivityLayoutSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.InputStream
@@ -24,7 +25,7 @@ internal object DashboardBackup {
     const val MAX_BYTES = 128 * 1024
     const val FILENAME = "DormPanel-layout.json"
     private const val FORMAT = "DormPanel.dashboard"
-    private const val VERSION = 1
+    private const val VERSION = 2
     private val identifier = Regex("[a-zA-Z0-9_-]{1,100}")
     private val providerType = Regex("[a-zA-Z0-9_.-]{1,100}")
     private val entity = Regex("[a-zA-Z0-9_.:-]{1,200}")
@@ -66,7 +67,8 @@ internal object DashboardBackup {
         require(bytes.size in 1..MAX_BYTES) { "布局文件为空或超过 128 KiB" }
         val root = runCatching { parse(Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()) }
             .getOrElse { throw IllegalArgumentException("布局文件不是有效的 UTF-8 JSON") }
-        require(root.opt("format") == FORMAT && root.opt("version") == VERSION) { "布局文件格式或版本不受支持" }
+        val version = root.opt("version") as? Int
+        require(root.opt("format") == FORMAT && (version == 1 || version == VERSION)) { "布局文件格式或版本不受支持" }
         val array = root.optJSONArray("cards") ?: throw IllegalArgumentException("布局文件缺少卡片列表")
         require(array.length() <= grid.columns * grid.rows) { "卡片数量超过网格容量" }
         val ids = mutableSetOf<String>()
@@ -95,7 +97,10 @@ internal object DashboardBackup {
             require(policy == null || policy.allows(size)) { "第 ${index + 1} 张卡片的尺寸不受支持" }
             val rawConfig = item.optJSONObject("configuration")
             val configuration = if (policy == null || rawConfig == null || rawConfig.toString().length > 4096) null
-                else runCatching { safeConfiguration(type, rawConfig) }.getOrNull()
+                else runCatching {
+                    if (version == 1 && ProductivityLayoutSource.supports(type)) require(rawConfig.length() == 0)
+                    safeConfiguration(type, rawConfig)
+                }.getOrNull()
             if (configuration == null) {
                 // Unknown fields may contain credentials. Isolate the placement and only retain allowlisted configuration.
                 val reason = if (policy == null) "卡片类型不受支持" else "配置不受支持"
@@ -141,6 +146,7 @@ internal object DashboardBackup {
                 require(hasTypedBindingFields(json))
                 return canonical
             }
+            ProductivityLayoutSource.supports(type) -> ProductivityLayoutSource.readPortable(json)
             type == "calendar" -> {
                 only("icloudCalendars")
                 requireNotNull(CardCalendars.decodeOrNull(json.toString()))

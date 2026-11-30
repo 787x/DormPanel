@@ -11,6 +11,8 @@ internal class LayoutFilePortal(private val backup: DashboardBackupService) : Se
     private var staged: Upload? = null
     private var approved: SettingsEntryDownload? = null
     private var closed = false
+    // Preview, review and session closure run on the main thread.
+    private var checkingRestore = false
 
     @Synchronized override fun upload(id: String, bytes: ByteArray): Boolean {
         if (closed || bytes.size !in 1..DashboardBackup.MAX_BYTES) return false
@@ -29,6 +31,10 @@ internal class LayoutFilePortal(private val backup: DashboardBackupService) : Se
         closed = true
         staged = null
         approved = null
+        if (checkingRestore) {
+            checkingRestore = false
+            backup.cancelRestore()
+        }
     }
 
     @Synchronized private fun take(id: String): ByteArray {
@@ -40,36 +46,49 @@ internal class LayoutFilePortal(private val backup: DashboardBackupService) : Se
         return current.bytes
     }
 
-    fun prepare(kind: String?, id: String): ReviewedPortalOperations.Operation = when (kind) {
-        "export" -> ReviewedPortalOperations.Operation("向手机下载桌面备份",
-            "允许当前扫码会话下载此刻已保存的桌面布局和卡片绑定。请核对操作手机。") { done ->
-            val bytes = try { backup.export() } catch (error: IllegalArgumentException) {
-                throw SettingsEntryError("", error.message.orEmpty())
-            } catch (_: IllegalStateException) {
-                throw SettingsEntryError("", "桌面尚未保存，请稍后重试")
-            }
-            synchronized(this) {
-                if (!closed) approved = SettingsEntryDownload(id, DashboardBackup.FILENAME, bytes)
-            }
-            done(true, "桌面备份已授权，可以下载")
-            null
+    fun prepareExport(id: String) = ReviewedPortalOperations.Operation("向手机下载桌面备份",
+        "允许当前扫码会话下载此刻已保存的桌面布局和卡片绑定。请核对操作手机。") { done ->
+        val bytes = try { backup.export() } catch (error: IllegalArgumentException) {
+            throw SettingsEntryError("", error.message.orEmpty())
+        } catch (_: IllegalStateException) {
+            throw SettingsEntryError("", "桌面尚未保存，请稍后重试")
         }
-        "restore" -> {
-            val bytes = take(id)
-            val preview = try { backup.preview(backup.decode(bytes)) } catch (error: Exception) {
-                val message = when (error) {
-                    is IllegalArgumentException, is IllegalStateException -> error.message
-                    else -> null
-                }
-                throw SettingsEntryError("", message ?: "布局文件格式或内容无效")
-            }
-            ReviewedPortalOperations.Operation("恢复桌面布局", preview.summary) { done ->
-                backup.restore(preview) {
-                    done(it.isSuccess, if (it.isSuccess) "桌面已恢复" else "恢复失败，原布局已保留。请重新预览后重试。")
-                }
-                null
-            }
+        synchronized(this) {
+            if (!closed) approved = SettingsEntryDownload(id, DashboardBackup.FILENAME, bytes)
         }
-        else -> throw SettingsEntryError("", "布局操作无效")
+        done(true, "桌面备份已授权，可以下载")
+        null
     }
+
+    fun prepareRestore(id: String): ((Result<ReviewedPortalOperations.Operation>) -> Unit) -> Unit {
+        val layout = try {
+            backup.decode(take(id))
+        } catch (error: Exception) {
+            backup.markNotStarted()
+            throw SettingsEntryError("", restorePreviewMessage(error))
+        }
+        return { checked ->
+            checkingRestore = true
+            backup.preview(layout) { result ->
+                if (checkingRestore) {
+                    checkingRestore = false
+                    checked(result.map { preview ->
+                        ReviewedPortalOperations.Operation("恢复桌面布局", preview.summary, backup::cancelRestore) { done ->
+                            backup.restore(preview) {
+                                done(it.isSuccess, if (it.isSuccess) "桌面已恢复" else "恢复失败，原布局已保留。请重新预览后重试。")
+                            }
+                            null
+                        }
+                    }.recoverCatching { error ->
+                        backup.markNotStarted()
+                        throw SettingsEntryError("", restorePreviewMessage(error))
+                    })
+                }
+            }
+        }
+    }
+
+    private fun restorePreviewMessage(error: Throwable) =
+        (error as? IllegalArgumentException)?.message ?: (error as? IllegalStateException)?.message
+            ?: "布局文件格式或内容无效"
 }

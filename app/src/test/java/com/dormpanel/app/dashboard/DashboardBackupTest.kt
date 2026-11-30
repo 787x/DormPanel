@@ -10,6 +10,8 @@ import com.dormpanel.app.dashboard.persistence.*
 import com.dormpanel.app.data.FakeDashboardDataSource
 import com.dormpanel.app.data.SwitchIdentity
 import com.dormpanel.app.weather.WeatherSourceRef
+import com.dormpanel.app.productivity.ProductivityLayoutSource
+import com.dormpanel.app.schedule.*
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -50,7 +52,7 @@ class DashboardBackupTest {
             ByteArray(DashboardBackup.MAX_BYTES + 1),
         )) assertThrows(IllegalArgumentException::class.java) { DashboardBackup.decode(bytes, registry) }
         for (candidate in listOf(
-            json(clock).put("version", 2),
+            json(clock).put("version", 3),
             json(clock, weather).apply { cards().getJSONObject(1).put("id", clock.id) },
             json(clock, weather).apply { cards().getJSONObject(1).put("column", 2) },
             json(clock).apply { cards().getJSONObject(0).put("width", 0) },
@@ -75,14 +77,60 @@ class DashboardBackupTest {
             """{"token":"fixture-secret"}"""))) }
     }
 
+    @Test fun legacyAndVersionedProductivityReferencesCheckDatasetRecordAndKind() {
+        val productivity = DashboardCardRegistry(registry.providers + listOf("todo", "memo").map { type ->
+            object : DashboardCardProvider by registry.providers.first() { override val typeKey = type }
+        })
+        val dataset = "11111111-1111-1111-1111-111111111111"
+        val list = ProductivityRecord.TodoList("22222222-2222-2222-2222-222222222222", "私密清单")
+        val memo = ProductivityRecord.Memo("33333333-3333-3333-3333-333333333333", "私密备忘", "私密正文")
+        val records = listOf(list, memo).map(SharedProductivity::encode)
+        val view = ProductivityView(SharedProductivity.project(records), ProductivityVersion(dataset, 1, ""),
+            writeBlock = null, conflict = null, pending = false)
+        val todoCard = clock.copy(providerType = "todo")
+        val memoCard = weather.copy(providerType = "memo", configurationJson = "{}")
+        val legacy = json(todoCard, memoCard).put("version", 1).toString().toByteArray()
+        for (card in DashboardBackup.decode(legacy, productivity).cards) {
+            val reference = ProductivityLayoutSource.readPortable(JSONObject(card.configurationJson))
+            assertEquals(ProductivityLayoutSource.REBIND, reference)
+            assertTrue(productivitySourcePreview(card.providerType, reference, view).contains("需要重新绑定"))
+        }
+
+        val refs = listOf(ProductivityTarget(dataset, list.id).encode(), ProductivityTarget(dataset, memo.id).encode())
+        val portable = listOf(todoCard, memoCard).zip(refs).map { (card, ref) ->
+            card.copy(configurationJson = ProductivityLayoutSource.portable(ref).toString())
+        }
+        val bytes = DashboardBackup.encode(portable)
+        assertFalse(bytes.decodeToString().contains("私密"))
+        val layout = DashboardBackup.decode(bytes, productivity)
+        assertEquals(portable, layout.cards)
+        for ((card, ref) in layout.cards.zip(refs)) {
+            assertTrue(productivitySourcePreview(card.providerType, ref, view).contains("已验证，可以恢复"))
+            assertTrue(productivitySourcePreview(card.providerType, ref, null).contains("需要重新绑定"))
+            assertTrue(productivitySourcePreview(card.providerType, ref, view.copy(
+                version = ProductivityVersion("44444444-4444-4444-4444-444444444444", 1, ""))).contains("需要重新绑定"))
+            assertTrue(productivitySourcePreview(card.providerType, ref, view.copy(
+                content = SharedProductivity.project(emptyList()))).contains("需要重新绑定"))
+        }
+        assertTrue(productivitySourcePreview("memo", refs.first(), view).contains("需要重新绑定"))
+        assertTrue(productivitySourcePreview("todo", "local", view).contains("本机数据"))
+        assertThrows(IllegalArgumentException::class.java) {
+            DashboardBackup.encode(listOf(todoCard.copy(
+                configurationJson = """{"productivitySource":"token/password"}""")))
+        }
+    }
+
     @Test fun restoreRequiresMatchingPreviewAndOnlyPublishesAfterSuccessfulWrite() {
         val store = RestoreStore(clock)
         val holder = DashboardStateHolder(registry, store)
         val layout = decode(json(weather))
         val cancelled = holder.previewRestore(layout, emptyList())
+        holder.recordRestore(DashboardRestoreOutcome.CANCELLED)
+        assertEquals(DashboardRestoreOutcome.CANCELLED, holder.latestRestore?.outcome)
         assertEquals(0, store.restoreCalls)
         holder.move(clock.id, 1, 0)
         holder.restore(cancelled) { assertTrue(it.isFailure) }
+        assertEquals(DashboardRestoreOutcome.CONFLICT, holder.latestRestore?.outcome)
         assertEquals(0, store.restoreCalls)
         val current = holder.state.cards
         val preview = holder.previewRestore(layout, emptyList())
@@ -91,10 +139,14 @@ class DashboardBackupTest {
         assertFalse(holder.delete(clock.id) is com.dormpanel.app.dashboard.layout.LayoutMutationResult.Success)
         store.finish(Result.failure(IllegalStateException("Injected write failure")))
         assertEquals(current, holder.state.cards)
+        assertEquals(DashboardRestoreOutcome.STORAGE_FAILED, holder.latestRestore?.outcome)
+        assertTrue(requireNotNull(holder.latestRestore).time > 0)
+        assertFalse(holder.state.storageError)
         holder.restore(preview) { assertTrue(it.isSuccess) }
         assertEquals(current, holder.state.cards)
         store.finish(Result.success(Unit))
         assertEquals(layout.cards, holder.state.cards)
+        assertEquals(DashboardRestoreOutcome.SUCCESS, holder.latestRestore?.outcome)
         holder.restore(preview) { assertTrue(it.isFailure) }
         assertEquals(2, store.restoreCalls)
     }

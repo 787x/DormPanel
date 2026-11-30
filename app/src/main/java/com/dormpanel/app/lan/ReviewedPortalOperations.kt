@@ -14,10 +14,12 @@ internal class ReviewedPortalOperations(
     val busy get() = slot.current.busy
     private var dialog: AlertDialog? = null
     private var stop: (() -> Unit)? = null
+    private var cancelReview: (() -> Unit)? = null
 
     class Operation(
         val title: String,
         val impact: String,
+        val onCancelled: (() -> Unit)? = null,
         val execute: ((Boolean?, String) -> Unit) -> (() -> Unit)?,
     )
 
@@ -63,12 +65,19 @@ internal class ReviewedPortalOperations(
             stop?.invoke()
             stop = null
         }
+        fun cancel() {
+            cancelReview?.invoke()
+            cancelReview = null
+            finish("pending", "cancelled", "已在 X08E 取消")
+        }
         try {
+            cancelReview = operation.onCancelled
             val review = AlertDialog.Builder(context).setTitle(operation.title).setMessage(operation.impact)
-                .setNegativeButton("取消") { _, _ -> finish("pending", "cancelled", "已在 X08E 取消") }
-                .setOnCancelListener { finish("pending", "cancelled", "已在 X08E 取消") }
+                .setNegativeButton("取消") { _, _ -> cancel() }
+                .setOnCancelListener { cancel() }
                 .setPositiveButton("确认") { _, _ ->
                     if (active() && slot.run(revision)) {
+                        cancelReview = null
                         try {
                             val cleanup = operation.execute { success, message ->
                                 finish("running", when (success) { true -> "success"; false -> "failed"; null -> "cancelled" }, message)
@@ -89,12 +98,16 @@ internal class ReviewedPortalOperations(
         } catch (_: RuntimeException) {
             dialog?.dismiss()
             dialog = null
+            cancelReview?.invoke()
+            cancelReview = null
             finish("pending", "failed", "无法打开设备确认窗口，请重试")
         }
     }
 
     fun close() {
         slot.close()
+        cancelReview?.invoke()
+        cancelReview = null
         dialog?.dismiss()
         dialog = null
         stop?.invoke()

@@ -11,6 +11,9 @@ import com.dormpanel.app.BuildConfig
 import com.dormpanel.app.airplay.AirPlayPhase
 import com.dormpanel.app.airplay.label
 import com.dormpanel.app.dashboard.DashboardViewModel
+import com.dormpanel.app.dashboard.DashboardRestoreOutcome
+import com.dormpanel.app.dashboard.DashboardRestoreStatus
+import com.dormpanel.app.weather.QWeatherStatistics
 import com.dormpanel.app.ha.BackendMode
 import com.dormpanel.app.ha.HaConnectionState
 import com.dormpanel.app.lan.LanAddress
@@ -54,7 +57,8 @@ internal class DeviceDiagnostics(context: Context, private val model: DashboardV
             lastPortal = portalActive
         }
         return "DormPanel 脱敏诊断报告\n采集时间 ${diagnosticTime(lastWallTime)}\n\n" +
-            previous.joinToString("\n\n", transform = DiagnosticRow::render)
+            (previous + restoreDiagnostic(model.stateHolder.latestRestore))
+                .joinToString("\n\n", transform = DiagnosticRow::render)
     }
 
     private fun read(portalActive: Boolean) = buildList {
@@ -95,19 +99,7 @@ internal class DeviceDiagnostics(context: Context, private val model: DashboardV
             val label = if (source is WeatherSourceRef.HomeAssistant) "Home Assistant" else "和风天气"
             add(weatherDiagnostic("天气来源 ${index + 1} · $label", backend.weatherRepository.cachedCurrent(id, source)))
         }
-        val stats = weather.budget.stats()
-        val qConfigured = weather.settings.config != null
-        add(DiagnosticRow("和风请求额度", when {
-            weather.settings.hasPayload && !qConfigured -> Health.ERROR
-            !qConfigured -> Health.UNCONFIGURED
-            stats.lastError != null || stats.remaining == 0 -> Health.NOTICE
-            else -> Health.OK
-        }, if (!qConfigured) "请在天气设置检查凭据。" else
-            "本月已请求 ${stats.requests} / ${stats.limit} 次。" + when {
-                stats.remaining == 0 -> " 已达到本机请求上限，请检查刷新频率与配额。"
-                stats.lastError != null -> " 最近请求失败，请检查天气设置、网络和服务商配额。"
-                else -> ""
-            }, stats.lastSuccess?.toEpochMilli() ?: 0))
+        add(qWeatherDiagnostic(weather.budget.stats(), weather.settings.config != null, weather.settings.hasPayload))
         val dav = model.webDav.settings
         val davConfigured = dav.publicAccount().first.isNotBlank()
         val davUsable = davConfigured && dav.account() != null
@@ -217,4 +209,41 @@ internal fun sharedDiagnostic(facts: SharedSchedulePresentation): DiagnosticRow 
     val evidence = if (facts.result in setOf("PUBLISHED", "VERIFIED") && facts.bound && !facts.busy)
         "\n最近检查有远端确认记录。其他设备的接收状态未知。" else ""
     return DiagnosticRow("共享课表同步", health, facts.summary() + evidence, facts.lastSuccess)
+}
+
+internal fun qWeatherDiagnostic(stats: QWeatherStatistics, configured: Boolean, hasPayload: Boolean): DiagnosticRow {
+    val title = "和风请求额度"
+    if (!configured) return DiagnosticRow(title, if (hasPayload) Health.ERROR else Health.UNCONFIGURED,
+        "请在天气设置检查凭据。")
+    val request = when (stats.lastRequestState) {
+        WeatherState.FRESH.name -> Health.OK to "最近请求成功。"
+        WeatherState.EMPTY.name -> Health.NOTICE to "最近请求未取得可用数据。"
+        WeatherState.UNSUPPORTED.name -> Health.NOTICE to "最近请求的接口或地点不可用，请检查天气来源。"
+        WeatherState.UNCONFIGURED.name -> Health.NOTICE to "最近请求缺少有效配置，请检查凭据。"
+        WeatherState.UNAUTHORIZED.name -> Health.ERROR to "最近请求认证失败，请检查凭据。"
+        WeatherState.ERROR.name, WeatherState.INVALID_REQUEST.name ->
+            Health.ERROR to "最近请求失败，请检查天气设置与网络。"
+        WeatherState.BUDGET.name -> Health.NOTICE to "最近请求受到额度限制。"
+        else -> Health.UNKNOWN to "最近请求状态未知。"
+    }
+    val exhausted = stats.remaining == 0
+    val health = if (exhausted && request.first != Health.ERROR) Health.NOTICE else request.first
+    val detail = buildString {
+        append("本月已请求 " + stats.requests + " / " + stats.limit + " 次。" + request.second)
+        if (exhausted) append(" 已达到本机请求上限，请检查刷新频率与配额。")
+        stats.lastSuccess?.let { append("\n最近成功 " + diagnosticTime(it.toEpochMilli())) }
+    }
+    return DiagnosticRow(title, health, detail)
+}
+
+internal fun restoreDiagnostic(status: DashboardRestoreStatus?): DiagnosticRow {
+    val (health, detail) = when (status?.outcome) {
+        DashboardRestoreOutcome.SUCCESS -> Health.OK to "最近一次桌面布局恢复成功。"
+        DashboardRestoreOutcome.CANCELLED -> Health.NOTICE to "最近一次桌面布局恢复已取消。"
+        DashboardRestoreOutcome.NOT_STARTED -> Health.NOTICE to "最近一次请求未进入桌面写入阶段。"
+        DashboardRestoreOutcome.CONFLICT -> Health.NOTICE to "恢复遇到布局版本冲突，请重新预览。"
+        DashboardRestoreOutcome.STORAGE_FAILED -> Health.ERROR to "恢复事务写入失败，原布局已保留。请检查可用存储并重试。"
+        null -> Health.UNKNOWN to "暂无桌面布局恢复记录。"
+    }
+    return DiagnosticRow("桌面布局恢复", health, detail, status?.time ?: 0)
 }

@@ -62,16 +62,18 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     private val sharedDialogs = linkedSetOf<android.app.AlertDialog>()
 
     override fun onBound(previous: PlacedCard?) {
-        if (previous?.id != card.id) {
+        val sourceChanged = previous?.id != card.id || previous.configurationJson != card.configurationJson
+        if (sourceChanged) {
             changingSource = false
             readBinding()
+            dialogs.toList().forEach { it.dismiss() }
         }
-        if (!interactions.enabled || previous?.id != card.id) sharedDialogs.toList().forEach { it.dismiss() }
+        if (!interactions.enabled || sourceChanged) sharedDialogs.toList().forEach { it.dismiss() }
     }
 
     private fun readBinding() {
         if (kind == "timer") return
-        binding = runCatching { bindings.get(card.id) }
+        binding = runCatching { ProductivityLayoutSource.binding(card).read(bindings) }
         resetShared()
     }
 
@@ -122,15 +124,18 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     override fun secondaryAction() {
         if (kind == "timer" || !interactions.enabled || changingSource) return
         dialogs.toList().forEach { it.dismiss() }
-        val owner = card.id
+        val reviewed = card
+        val owner = reviewed.id
         val expected = binding.getOrElse {
             track(context.productivityMessage("读取失败", it.message.orEmpty()))
             return
         }
-        ProductivityCardBinding(context, data, bindings, owner, productivityKind, expected,
-            { isAttachedToWindow && card.id == owner && interactions.enabled }, ::track,
+        val reference = ProductivityLayoutSource.binding(reviewed)
+        fun sameSource() = card.id == owner && card.configurationJson == reviewed.configurationJson
+        ProductivityCardBinding(context, data, { reference.setIf(bindings, expected, it) }, owner, productivityKind, expected,
+            { isAttachedToWindow && sameSource() && interactions.enabled }, ::track,
             { pending ->
-                if (card.id == owner) {
+                if (sameSource()) {
                     changingSource = pending
                     if (pending) {
                         dialogs.toList().forEach { it.dismiss() }
@@ -245,10 +250,11 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         detail.show(true)
         detail.maxLines = if (card.size.rowSpan == 1) 1 else 2
         detail.text = when {
+            binding.getOrNull() == ProductivityLayoutSource.REBIND -> "来源未知 · 需要重新绑定"
             target == null -> "读取数据来源失败"
-            shared?.isFailure == true -> shared?.exceptionOrNull()?.message ?: "本机读取失败"
+            shared?.isFailure == true -> "共享数据集不可用 · 需要重新绑定"
             view == null -> "正在读取共享内容…"
-            record == null -> "共享目标已删除或不可用"
+            record == null -> "共享目标不可用 · 需要重新绑定"
             else -> (if (kind == "todo") "剩余 ${tasks.size} 项 · " else "") + view.status(false, facts)
         }
         controls.show(false)
@@ -260,11 +266,11 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         if (binding.isFailure) { secondaryAction(); return }
         val target = ProductivityTarget.decode(binding.getOrNull())
         if (target != null) {
-            val owner = card.id
+            val reference = ProductivityLayoutSource.binding(card)
             val panel = ProductivityPanel(context, data, productivityKind, target.datasetId, target.recordId,
                 fixed = true, sourceAction = ::secondaryAction, decorate = ::decorateShared,
                 decorateContent = { applyAppearanceTree(it, appearance.state) },
-                validate = { check(bindings.get(owner) == target.encode()) { "卡片数据来源已变化" } })
+                validate = { check(reference.read(bindings) == target.encode()) { "卡片数据来源已变化" } })
             val dialog = android.app.AlertDialog.Builder(context).setTitle(productivityKind.label)
                 .setView(panel.view).setNegativeButton("关闭", null).show()
             decorateShared(dialog)
@@ -273,7 +279,8 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             panel.start()
             return
         }
-        if (binding.getOrNull() != null || !source.ready) return
+        if (binding.getOrNull() != null) { secondaryAction(); return }
+        if (!source.ready) return
         when (kind) { "todo" -> todoDialog(); "memo" -> memoDialog(); else -> timerDialog() }
     }
     override fun applyAppearance(state: AppearanceState) { super.applyAppearance(state); applyAppearanceTree(controls, state) }

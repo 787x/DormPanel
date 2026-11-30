@@ -84,8 +84,14 @@ class DashboardDaoTest {
     @Test fun restoreRollsBackOnRevisionConflictOrTransactionFailureAndSurvivesReopen() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "dashboard-restore-" + UUID.randomUUID() + ".db"
-        val original = PlacedCard("clock", "clock", 0, 0, CardSize(3, 3))
-        val restored = PlacedCard("sensor", "sensor", 3, 2, CardSize(2, 1), """{"sensorId":"ha:sensor.room"}""")
+        val fileName = "dashboard-restore-binding-" + UUID.randomUUID()
+        val bindings = com.dormpanel.app.schedule.ProductivityBindings(context, fileName)
+        val oldSource = "11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222"
+        val newSource = "33333333-3333-3333-3333-333333333333/44444444-4444-4444-4444-444444444444"
+        val original = PlacedCard("same-id", "todo", 0, 0, CardSize(3, 3))
+        bindings.set(original.id, oldSource)
+        val source = com.dormpanel.app.productivity.ProductivityLayoutSource
+        val restored = source.restored(original.copy(column = 3, row = 2, size = CardSize(2, 1)), newSource)
         val isolated = QuarantinedCard(RawDashboardCard("future", "future.card", 0, 0, 1, 1, "{}"),
             RecoveryReason.BACKUP_ISOLATED)
         val earlier = QuarantinedCard(RawDashboardCard("earlier", "clock", 0, 0, 2, 1, "{}"), RecoveryReason.NO_SPACE)
@@ -103,13 +109,15 @@ class DashboardDaoTest {
                 val store = RoomDashboardStore(db)
                 try {
                     await<Unit> { store.saveRepair(listOf(original), listOf(earlier), it) }.getOrThrow()
-                    assertTrue(await<Unit> { store.restore(0, listOf(restored), listOf(isolated), it) }.isFailure)
+                    val conflict = await<Unit> { store.restore(0, listOf(restored), listOf(isolated), it) }
+                    assertTrue(conflict.exceptionOrNull() is DashboardRevisionConflict)
                     db.openHelper.writableDatabase.execSQL(
                         "CREATE TRIGGER injected_failure BEFORE INSERT ON dashboard_quarantine " +
                             "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
                     assertTrue(await<Unit> { store.restore(1, listOf(restored), listOf(isolated), it) }.isFailure)
                     val intact = await<StoredDashboard>(store::load).getOrThrow()
                     assertEquals(listOf(original), intact.cards)
+                    assertEquals(oldSource, source.binding(intact.cards.single()).read(bindings))
                     assertEquals(1L, intact.revision)
                     assertEquals(listOf(earlier), intact.quarantine)
                     db.openHelper.writableDatabase.execSQL("DROP TRIGGER injected_failure")
@@ -121,11 +129,22 @@ class DashboardDaoTest {
                 try {
                     val saved = await<StoredDashboard>(store::load).getOrThrow()
                     assertEquals(listOf(restored), saved.cards)
+                    val reopened = com.dormpanel.app.schedule.ProductivityBindings(context, fileName)
+                    assertEquals(oldSource, reopened.get(original.id))
+                    val restoredBinding = source.binding(saved.cards.single())
+                    assertEquals(newSource, restoredBinding.read(reopened))
+                    restoredBinding.setIf(reopened, newSource, null)
+                    assertNull(restoredBinding.read(com.dormpanel.app.schedule.ProductivityBindings(context, fileName)))
+                    assertEquals(newSource, source.binding(source.restored(original, newSource)).read(reopened))
+                    assertEquals(source.REBIND, source.binding(source.restored(original, source.REBIND)).read(reopened))
                     assertEquals(listOf(earlier.copy(reason = RecoveryReason.SUPERSEDED_BY_RESTORE), isolated), saved.quarantine)
                     assertEquals(2L, saved.revision)
                 } finally { store.close() }
             }
-        } finally { context.deleteDatabase(name) }
+        } finally {
+            context.deleteDatabase(name)
+            context.deleteFile(fileName)
+        }
     }
 
     @Test fun repairQuarantineSurvivesOrdinarySaveAndRawMalformedLoad() {

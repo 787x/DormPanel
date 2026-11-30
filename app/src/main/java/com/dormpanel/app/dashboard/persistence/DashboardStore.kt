@@ -7,6 +7,9 @@ import com.dormpanel.app.dashboard.model.PlacedCard
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
+internal class DashboardRevisionConflict : IllegalStateException("桌面已修改，请重新预览")
+internal class DashboardRestoreRejected : IllegalStateException("隔离区已满，请使用兼容的备份")
+
 data class StoredDashboard(
     val initialized: Boolean,
     val revision: Long,
@@ -81,7 +84,14 @@ class RoomDashboardStore(
             val result = runCatching {
                 database.runInTransaction {
                     val revision = dao.getState()?.revision ?: 0L
-                    if (expectedRevision != null) check(revision == expectedRevision) { "桌面已修改，请重新预览" }
+                    if (expectedRevision != null && revision != expectedRevision) throw DashboardRevisionConflict()
+                    val additions = if (expectedRevision != null && recoverySnapshot.orEmpty().isNotEmpty()) {
+                        val existing = dao.getQuarantine().map { it.toModel() }.toSet()
+                        recoverySnapshot.orEmpty().filterNot { it in existing }.also { added ->
+                            if (added.isNotEmpty() && existing.count { it.reason == RecoveryReason.BACKUP_ISOLATED } +
+                                added.size > 256) throw DashboardRestoreRejected()
+                        }
+                    } else emptyList()
                     val nextRevision = revision + 1L
                     dao.deleteCards()
                     if (immutableSnapshot.isNotEmpty()) {
@@ -92,13 +102,9 @@ class RoomDashboardStore(
                             dao.deleteQuarantine()
                             dao.insertQuarantine(recoverySnapshot.map(DashboardQuarantineEntity::from))
                         } else {
-                            val existing = dao.getQuarantine().map { it.toModel() }.toSet()
-                            val added = recoverySnapshot.filterNot { it in existing }
-                            check(added.isEmpty() || existing.count { it.reason == RecoveryReason.BACKUP_ISOLATED } +
-                                added.size <= 256) { "隔离区已满，请使用兼容的备份" }
                             // Earlier repair candidates would otherwise reappear on the next startup.
                             dao.markQuarantineSuperseded()
-                            dao.insertQuarantine(added.map(DashboardQuarantineEntity::from))
+                            dao.insertQuarantine(additions.map(DashboardQuarantineEntity::from))
                         }
                     }
                     dao.putState(DashboardStateEntity(STATE_ID, nextRevision))

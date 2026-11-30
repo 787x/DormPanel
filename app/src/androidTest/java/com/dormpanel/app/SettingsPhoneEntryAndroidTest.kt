@@ -1022,7 +1022,22 @@ class SettingsPhoneEntryAndroidTest {
             assertEquals("pending", portal.layoutSubmit("restore", cancelled).getString("state"))
             portal.click("取消")
             assertEquals("cancelled", portal.layoutReceipt(cancelled).getString("state"))
+            assertTrue(portal.diagnosticReport().contains("恢复已取消"))
             scenario.onActivity { assertEquals(original, model.stateHolder.state.cards) }
+
+            val failing = portal.upload(bytes, layout = true)
+            assertEquals("pending", portal.layoutSubmit("restore", failing).getString("state"))
+            scenario.onActivity { isolation.failNextRestore = java.io.IOException("https://test.invalid/secret-path") }
+            portal.click("确认")
+            portal.await { portal.layoutReceipt(failing).getString("state") == "failed" }
+            val failedReport = portal.diagnosticReport()
+            assertTrue(failedReport.contains("桌面布局恢复 · 故障"))
+            assertTrue(failedReport.contains("恢复事务写入失败"))
+            assertFalse(failedReport.contains("secret-path"))
+            scenario.onActivity {
+                assertTrue(model.diagnostics.report(false).contains("桌面布局恢复 · 故障"))
+                assertEquals(original, model.stateHolder.state.cards)
+            }
 
             val restore = portal.upload(bytes, layout = true)
             val restoreRevision = portal.layoutRevision()
@@ -1040,6 +1055,7 @@ class SettingsPhoneEntryAndroidTest {
             assertTrue(report.contains("DormPanel 脱敏诊断报告"))
             assertTrue(report.contains("扫码会话进行中"))
             assertTrue(report.contains("共享课表同步"))
+            assertTrue(report.contains("最近一次桌面布局恢复成功"))
             for (secret in listOf("fixture-dav.invalid", "fixture-user", "fixture-dav-password", "fixture-ha-token", "fixture-ha.invalid")) {
                 assertFalse(report.contains(secret))
             }

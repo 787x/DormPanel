@@ -1,0 +1,59 @@
+package com.dormpanel.app.productivity
+
+import com.dormpanel.app.dashboard.model.PlacedCard
+import com.dormpanel.app.schedule.ProductivityBindings
+import com.dormpanel.app.schedule.ProductivityTarget
+import org.json.JSONObject
+import java.util.UUID
+
+/** A restored card has a fresh override key. Its initial source commits with its Room row. */
+internal object ProductivityLayoutSource {
+    const val REBIND = "rebind"
+    private const val LOCAL = "local"
+    private const val SOURCE = "productivitySource"
+    private const val SCOPE = "bindingScope"
+    private val identity = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+    private const val ZERO_ID = "00000000-0000-0000-0000-000000000000"
+
+    fun supports(type: String) = type == "todo" || type == "memo"
+
+    fun readPortable(config: JSONObject): String {
+        require(config.keys().asSequence().all { it == SOURCE })
+        val value = if (config.length() == 0) REBIND else config.get(SOURCE) as? String
+        require(value == LOCAL || value == REBIND || target(value) != null)
+        return requireNotNull(value)
+    }
+
+    fun target(value: String?) = ProductivityTarget.decode(value)?.takeIf {
+        listOf(it.datasetId, it.recordId).all { id -> identity.matches(id) && id != ZERO_ID }
+    }
+
+    fun portable(value: String?) = JSONObject().put(SOURCE,
+        if (value == null) LOCAL else target(value)?.encode() ?: REBIND)
+
+    fun restored(card: PlacedCard, value: String): PlacedCard = card.copy(configurationJson =
+        JSONObject().put(SOURCE, value).put(SCOPE, UUID.randomUUID().toString()).toString())
+
+    fun binding(card: PlacedCard): Binding {
+        val config = JSONObject(card.configurationJson)
+        if (config.length() == 0) return Binding(card.id, null, false)
+        val scope = config.getString(SCOPE)
+        require(UUID.fromString(scope).toString() == scope)
+        config.remove(SCOPE)
+        return Binding("restore:$scope", readPortable(config).takeUnless { it == LOCAL }, true)
+    }
+
+    data class Binding(private val key: String, private val initial: String?, private val restored: Boolean) {
+        fun read(bindings: ProductivityBindings): String? {
+            val value = bindings.get(key) ?: return initial
+            return value.takeUnless { restored && it == LOCAL }
+        }
+
+        fun setIf(bindings: ProductivityBindings, expected: String?, value: String?) {
+            val stored = bindings.get(key)
+            val current = if (stored == null) initial else stored.takeUnless { restored && it == LOCAL }
+            check(current == expected) { "数据来源已变化，请重新选择" }
+            bindings.setIf(key, stored, if (restored) value ?: LOCAL else value)
+        }
+    }
+}

@@ -1,6 +1,9 @@
 package com.dormpanel.app.diagnostics
 
 import com.dormpanel.app.ha.HaConnectionState
+import com.dormpanel.app.dashboard.DashboardRestoreOutcome
+import com.dormpanel.app.dashboard.DashboardRestoreStatus
+import java.time.YearMonth
 import com.dormpanel.app.schedule.SharedMode
 import com.dormpanel.app.schedule.SharedSchedulePresentation
 import com.dormpanel.app.weather.*
@@ -27,6 +30,39 @@ class DeviceDiagnosticsTest {
         assertTrue(row.detail.contains("离线"))
         assertFalse(row.render().contains("fixture-secret"))
         assertFalse(row.render().contains("password"))
+    }
+
+    @Test fun qWeatherFollowsLatestRequestWithIndependentQuotaAndNoErrorLeak() {
+        val failed = QWeatherStatistics(YearMonth.of(2026, 11), 1, 3, null,
+            "https://user:password@weather.invalid/?key=fixture-secret", WeatherState.ERROR.name)
+        fun diagnostic(stats: QWeatherStatistics) = qWeatherDiagnostic(stats, configured = true, hasPayload = true)
+        val success = failed.copy(requests = 2, lastSuccess = Instant.ofEpochMilli(2000), lastRequestState = WeatherState.FRESH.name)
+        val exhausted = success.copy(requests = 3)
+        val failedAgain = success.copy(lastRequestState = WeatherState.UNAUTHORIZED.name)
+        assertEquals(Health.ERROR, diagnostic(failed).health)
+        assertEquals(Health.OK, diagnostic(success).health)
+        assertFalse(diagnostic(success).detail.contains("请求失败"))
+        assertEquals(Health.NOTICE, diagnostic(exhausted).health)
+        assertTrue(diagnostic(exhausted).detail.contains("达到本机请求上限"))
+        assertTrue(diagnostic(exhausted).detail.contains("最近请求成功"))
+        assertEquals(Health.ERROR, diagnostic(failedAgain).health)
+        assertTrue(diagnostic(failedAgain).detail.contains("认证失败"))
+        for (stats in listOf(failed, success, exhausted, failedAgain)) {
+            assertFalse(diagnostic(stats).render().contains("fixture-secret"))
+            assertFalse(diagnostic(stats).render().contains("weather.invalid"))
+        }
+    }
+
+    @Test fun restoreHealthOnlyFlagsStorageFailure() {
+        val expected = mapOf(DashboardRestoreOutcome.SUCCESS to Health.OK,
+            DashboardRestoreOutcome.CANCELLED to Health.NOTICE, DashboardRestoreOutcome.NOT_STARTED to Health.NOTICE,
+            DashboardRestoreOutcome.CONFLICT to Health.NOTICE, DashboardRestoreOutcome.STORAGE_FAILED to Health.ERROR)
+        for ((outcome, health) in expected) {
+            val row = restoreDiagnostic(DashboardRestoreStatus(outcome, 1234))
+            assertEquals(health, row.health)
+            assertEquals(1234L, row.updated)
+        }
+        assertEquals(Health.UNKNOWN, restoreDiagnostic(null).health)
     }
 
     @Test fun sharedSyncPreservesDifferentEvidenceLevels() {

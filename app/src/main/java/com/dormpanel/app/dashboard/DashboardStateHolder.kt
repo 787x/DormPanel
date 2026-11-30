@@ -8,6 +8,8 @@ import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.dashboard.model.DashboardGridPolicy
 import com.dormpanel.app.dashboard.model.PlacedCard
 import com.dormpanel.app.dashboard.persistence.DashboardStore
+import com.dormpanel.app.dashboard.persistence.DashboardRevisionConflict
+import com.dormpanel.app.dashboard.persistence.DashboardRestoreRejected
 import com.dormpanel.app.dashboard.persistence.QuarantinedCard
 import com.dormpanel.app.dashboard.card.WeatherCardConfiguration
 import com.dormpanel.app.dashboard.card.canSave
@@ -41,6 +43,22 @@ class DashboardStateHolder(
     private var completedAttempt = 0L
     private var storedRevision = 0L
     private var restoring = false
+    internal var latestRestore: DashboardRestoreStatus? = null
+        private set
+
+    private var restoreHistory: DashboardRestoreHistory? = null
+
+    internal fun useRestoreHistory(history: DashboardRestoreHistory) {
+        restoreHistory = history
+        latestRestore = history.read()
+    }
+
+    internal fun recordRestore(outcome: DashboardRestoreOutcome) {
+        if (restoring || closed) return
+        val result = DashboardRestoreStatus(outcome, System.currentTimeMillis())
+        latestRestore = result
+        restoreHistory?.record(result)
+    }
 
     internal data class RestorePreview(val layout: DashboardBackup.Layout, val attempt: Long, val revision: Long,
         val replacedCount: Int, val bindingWarnings: List<String>) {
@@ -66,13 +84,25 @@ class DashboardStateHolder(
         completedAttempt == writeAttempt
 
     internal fun restore(preview: RestorePreview, done: (Result<Unit>) -> Unit) {
-        if (!canRestore() || preview.attempt != writeAttempt || preview.revision != storedRevision) {
-            done(Result.failure(IllegalStateException("桌面已修改或尚未保存，请重新预览")))
+        if (preview.attempt != writeAttempt || preview.revision != storedRevision || restoring) {
+            recordRestore(DashboardRestoreOutcome.CONFLICT)
+            done(Result.failure(DashboardRevisionConflict()))
+            return
+        }
+        if (!canRestore()) {
+            recordRestore(DashboardRestoreOutcome.NOT_STARTED)
+            done(Result.failure(IllegalStateException("桌面尚未保存，请重新预览")))
             return
         }
         restoring = true
         fun complete(result: Result<Unit>) {
             restoring = false
+            recordRestore(when (result.exceptionOrNull()) {
+                null -> DashboardRestoreOutcome.SUCCESS
+                is DashboardRevisionConflict -> DashboardRestoreOutcome.CONFLICT
+                is DashboardRestoreRejected -> DashboardRestoreOutcome.NOT_STARTED
+                else -> DashboardRestoreOutcome.STORAGE_FAILED
+            })
             if (!closed && result.isSuccess) {
                 storedRevision++
                 configurationWrites.clear()

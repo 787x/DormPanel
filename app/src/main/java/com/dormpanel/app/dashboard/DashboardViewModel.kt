@@ -34,12 +34,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val apkInstall = com.dormpanel.app.apps.ApkInstallController(application, apps)
     val productivity = ProductivitySource(ProductivityStores.create(application), AndroidProductivityClock)
     val termProfiles = TermScheduleProfileStore(application)
-    private val productivityBindings = ProductivityBindings(application, "dashboard-productivity-bindings")
+    internal val productivityBindings = ProductivityBindings(application, "dashboard-productivity-bindings")
     val schedule = ScheduleSource(ScheduleStores.create(application, termProfiles), profileResolver = termProfiles::get)
     val importedCalendars = com.dormpanel.app.calendar.ImportedCalendars.create(application)
     val f1Calendar = com.dormpanel.app.f1.F1CalendarService.create(application)
     val cloudCalendar = com.dormpanel.app.icloud.CloudCalendarService.create(application)
-    private val productivityData = AndroidProductivity(application, schedule.syncStore)
+    internal val productivityData = AndroidProductivity(application, schedule.syncStore)
     private val nativeControls = NativeDeviceControls(dataSource.ha.relayChannel, dataSource.scheduler,
         dataSource.relayIdentity::credentials, deviceControls, appearance, startupPolicy,
         onSessionAvailable = { dataSource.ha.enableLegacyControls(!it) })
@@ -76,6 +76,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     internal val diagnostics = com.dormpanel.app.diagnostics.DeviceDiagnostics(application, this)
 
     init {
+        stateHolder.useRestoreHistory(DashboardRestoreHistory(application))
         dataSource.ha.onNativeProtocolSupported = nativeControls::protocolSupported
         termProfiles.editable = { schedule.editable }
         // Reconcile any PackageInstaller session interrupted by process death

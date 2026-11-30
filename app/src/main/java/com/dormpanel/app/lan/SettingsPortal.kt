@@ -336,8 +336,12 @@ internal class SettingsPortal(
                 val files = layouts ?: throw SettingsEntryError("", "设备暂不支持布局备份")
                 if (action == "layout_submit") {
                     expect(!operations.busy && step.state !in setOf("pending", "testing"), "", "请先完成设备上的待确认操作")
-                    layoutOperations.submit(checkNotNull(id), values["kind"].orEmpty(), values["_revision"]) {
-                        files.prepare(values["kind"], id)
+                    val operationId = checkNotNull(id)
+                    val revision = values["_revision"]
+                    when (values["kind"]) {
+                        "export" -> layoutOperations.submit(operationId, "export", revision) { files.prepareExport(operationId) }
+                        "restore" -> layoutOperations.submitChecked(operationId, "restore", revision) { files.prepareRestore(operationId) }
+                        else -> throw SettingsEntryError("", "布局操作无效")
                     }
                 }
                 val state = JSONObject().put("operation", layoutOperations.status())

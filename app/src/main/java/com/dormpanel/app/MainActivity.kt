@@ -35,7 +35,7 @@ class MainActivity : AppCompatActivity() {
             { layoutImport.launch(arrayOf("application/json", "text/plain", "*/*")) }, layoutExport::launch)
     }
     private val layoutImport = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) backupUi.selected(uri)
+        backupUi.selected(uri)
     }
     private val layoutExport = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json")) { uri ->
         backupUi.save(uri)

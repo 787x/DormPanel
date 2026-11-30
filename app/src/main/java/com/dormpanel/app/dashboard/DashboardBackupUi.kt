@@ -25,7 +25,8 @@ internal class DashboardBackupUi(private val activity: MainActivity, private val
             }.show()
     }
 
-    fun selected(uri: Uri) {
+    fun selected(uri: Uri?) {
+        if (uri == null) { backup.cancelRestore(); return }
         activity.lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -33,20 +34,26 @@ internal class DashboardBackupUi(private val activity: MainActivity, private val
                         .use(DashboardBackup::read)
                     backup.decode(bytes)
                 }
-            }.mapCatching(backup::preview)
-            result.onSuccess { preview ->
-                if (activity.isFinishing) return@onSuccess
-                AlertDialog.Builder(activity).setTitle("确认替换桌面布局").setMessage(preview.summary)
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("确认恢复") { _, _ ->
-                        backup.restore(preview) {
-                            toast(if (it.isSuccess) "桌面布局已恢复" else "恢复失败，原布局已保留。请重新预览后重试。")
-                        }
-                    }.show()
-            }.onFailure {
-                val message = if (it is IllegalArgumentException || it is IllegalStateException) it.message else null
-                toast(message ?: "无法读取或解析布局文件")
             }
+            result.fold({ layout -> backup.preview(layout, ::review) }, { review(Result.failure(it)) })
+        }
+    }
+
+    private fun review(result: Result<DashboardStateHolder.RestorePreview>) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        result.onSuccess { preview ->
+            AlertDialog.Builder(activity).setTitle("确认替换桌面布局").setMessage(preview.summary)
+                .setNegativeButton("取消") { _, _ -> backup.cancelRestore() }
+                .setOnCancelListener { backup.cancelRestore() }
+                .setPositiveButton("确认恢复") { _, _ ->
+                    backup.restore(preview) {
+                        toast(if (it.isSuccess) "桌面布局已恢复" else "恢复失败，原布局已保留。请重新预览后重试。")
+                    }
+                }.show()
+        }.onFailure {
+            backup.markNotStarted()
+            val message = if (it is IllegalArgumentException || it is IllegalStateException) it.message else null
+            toast(message ?: "无法读取或解析布局文件")
         }
     }
 
