@@ -21,15 +21,16 @@ internal class DashboardBackupService(private val model: DashboardViewModel) {
     fun export(): ByteArray {
         val cards = model.stateHolder.backupCards()
         val sources by lazy {
-            val bytes = model.productivityBindings.readPersisted()
-            if (bytes == null) JSONObject()
-            else BackupJson(Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()).read()
+            val (bytes, cached) = model.productivityBindings.backupSnapshot()
+            val persisted = bytes?.let { BackupJson(Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(it)).toString()).read() }
+            (persisted ?: JSONObject()) to cached?.let(::JSONObject)
         }
         return DashboardBackup.encode(cards.map { card ->
             if (!ProductivityLayoutSource.supports(card.providerType)) card
             else try {
                 val binding = ProductivityLayoutSource.binding(card, BackupJson(card.configurationJson).read())
-                val source = ProductivityLayoutSource.portable(binding.readPersisted(sources))
+                val (persisted, cached) = sources
+                val source = ProductivityLayoutSource.portable(binding.readForBackup(persisted, cached))
                 card.copy(configurationJson = source.toString())
             } catch (_: Exception) {
                 val name = if (card.providerType == "todo") "Todo" else "备忘"

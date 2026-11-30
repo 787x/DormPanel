@@ -222,8 +222,12 @@ class ProductivityBindings(context: Context, name: String) {
 
     @Synchronized fun get(key: String): String? = load().optString(key).ifEmpty { null }
 
-    /** Returns the durable snapshot so backup can validate it before applying any defaults. */
-    @Synchronized fun readPersisted(): ByteArray? = try {
+    data class BackupSnapshot(val persisted: ByteArray?, val cached: String?)
+
+    /** Capture both views between saves without reloading or repairing the in-memory view. */
+    @Synchronized fun backupSnapshot() = BackupSnapshot(readPersisted(), values?.let { checkNotNull(it.toString()) })
+
+    private fun readPersisted(): ByteArray? = try {
         file.readFully()
     } catch (error: java.io.FileNotFoundException) {
         val path = file.baseFile.toPath()

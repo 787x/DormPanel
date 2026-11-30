@@ -147,6 +147,80 @@ class DashboardReviewAndroidTest {
         }
     }
 
+    @Test fun layoutExportRejectsCachedBindingsMissingOrChangedOnDisk() {
+        org.junit.Assume.assumeTrue("test requires an isolated applicationId", context.packageName.endsWith(".testbed"))
+        val file = context.getFileStreamPath("dashboard-productivity-bindings")
+        val original = if (file.exists()) file.readBytes() else null
+        try {
+            if (file.exists()) check(file.delete())
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val vm = model(scenario)
+                waitFor(scenario) { canExport(vm.layoutBackup) }
+                lateinit var memoId: String
+                scenario.onActivity {
+                    vm.stateHolder.state.cards.forEach { vm.stateHolder.delete(it.id) }
+                    listOf("todo", "memo").forEach { kind ->
+                        vm.stateHolder.add(vm.catalog.candidates.first { it.providerType == kind })
+                    }
+                    memoId = vm.stateHolder.state.cards.last().id
+                }
+                waitFor(scenario) { canExport(vm.layoutBackup) }
+
+                fun exportedSource(beforeRead: () -> Unit = {}): String {
+                    var source = ""
+                    scenario.onActivity {
+                        beforeRead()
+                        val cards = vm.layoutBackup.decode(vm.layoutBackup.export()).cards
+                        assertEquals(listOf("todo", "memo"), cards.map { it.providerType })
+                        source = JSONObject(cards.single { it.id == memoId }.configurationJson)
+                            .getString("productivitySource")
+                    }
+                    return source
+                }
+
+                assertFalse(file.exists())
+                assertEquals("local", exportedSource())
+                val shared = ProductivityTarget(UUID.randomUUID().toString(), UUID.randomUUID().toString()).encode()
+                val other = ProductivityTarget(UUID.randomUUID().toString(), UUID.randomUUID().toString()).encode()
+                val bindings = vm.productivityBindings
+                bindings.setIf(memoId, null, shared)
+                assertEquals(shared, exportedSource())
+                val stored = file.readBytes()
+                check(file.delete())
+                for (replacement in listOf(null, "{}", JSONObject().put(memoId, other).toString())) {
+                    if (replacement != null) file.writeText(replacement)
+                    assertEquals(shared, bindings.get(memoId))
+                    scenario.onActivity {
+                        val failure = runCatching { vm.layoutBackup.export() }.exceptionOrNull()
+                        assertTrue(failure?.message.orEmpty().contains("请检查卡片绑定后重新导出"))
+                        assertFalse(failure?.message.orEmpty().contains(shared))
+                        assertFalse(failure?.message.orEmpty().contains(other))
+                    }
+                }
+                file.writeBytes(stored)
+                bindings.setIf(memoId, shared, null)
+                assertEquals("local", exportedSource())
+                file.writeText(JSONObject().put(memoId, "local").toString())
+                assertEquals("local", exportedSource())
+
+                val saving = java.util.concurrent.CountDownLatch(1)
+                val exporting = java.util.concurrent.CountDownLatch(1)
+                val write = CompletableFuture.runAsync {
+                    synchronized(bindings) {
+                        saving.countDown()
+                        check(exporting.await(10, TimeUnit.SECONDS))
+                        bindings.setIf(memoId, null, shared)
+                    }
+                }
+                assertTrue(saving.await(10, TimeUnit.SECONDS))
+                assertEquals(shared, exportedSource { exporting.countDown() })
+                write.get(10, TimeUnit.SECONDS)
+            }
+        } finally {
+            if (original == null) file.delete() else file.writeBytes(original)
+        }
+    }
+
     @Test fun qWeatherBudgetKeepsHistoryButReportsTheLatestRequestAndQuota() {
         val name = "layout-review-weather-" + UUID.randomUUID()
         val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)

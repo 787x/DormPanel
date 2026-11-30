@@ -47,7 +47,13 @@ internal object ProductivityLayoutSource {
     }
 
     data class Binding(private val key: String, private val initial: String?, private val restored: Boolean) {
-        fun readPersisted(snapshot: JSONObject): String? =
+        fun readForBackup(persisted: JSONObject, cached: JSONObject?): String? {
+            val source = readSnapshot(persisted)
+            if (cached != null) check((readSnapshot(cached) ?: LOCAL) == (source ?: LOCAL))
+            return source
+        }
+
+        private fun readSnapshot(snapshot: JSONObject): String? =
             if (snapshot.has(key)) snapshot.get(key) as? String ?: error("Invalid stored binding") else initial
 
         fun read(bindings: ProductivityBindings): String? {
