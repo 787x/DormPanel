@@ -15,6 +15,7 @@ class IsolatedDashboardRule : ExternalResource() {
     private lateinit var productivityDatabase: com.dormpanel.app.productivity.ProductivityDatabase
     private lateinit var database: DashboardDatabase
     var interceptNextSave: (((Result<Unit>) -> Unit) -> Unit)? = null
+    var failNextRestore: Throwable? = null
     var deferNextSave: ((() -> Unit) -> Unit)? = null
     private val executors = mutableListOf<ExecutorService>()
     override fun before() {
@@ -41,6 +42,14 @@ class IsolatedDashboardRule : ExternalResource() {
             executors += executor
             val store = RoomDashboardStore(database, executor)
             object : DashboardStore by store {
+                override fun restore(expectedRevision: Long, cards: List<com.dormpanel.app.dashboard.model.PlacedCard>,
+                    isolated: List<QuarantinedCard>, callback: (Result<Unit>) -> Unit) {
+                    val failure = failNextRestore
+                    failNextRestore = null
+                    if (failure == null) store.restore(expectedRevision, cards, isolated, callback)
+                    else callback(Result.failure(failure))
+                }
+
                 override fun save(cards: List<com.dormpanel.app.dashboard.model.PlacedCard>, callback: (Result<Unit>) -> Unit) {
                     val intercept = interceptNextSave
                     interceptNextSave = null

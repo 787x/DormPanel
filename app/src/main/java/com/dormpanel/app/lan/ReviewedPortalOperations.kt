@@ -14,10 +14,12 @@ internal class ReviewedPortalOperations(
     val busy get() = slot.current.busy
     private var dialog: AlertDialog? = null
     private var stop: (() -> Unit)? = null
+    private var cancelReview: (() -> Unit)? = null
 
     class Operation(
         val title: String,
         val impact: String,
+        val onCancelled: (() -> Unit)? = null,
         val execute: ((Boolean?, String) -> Unit) -> (() -> Unit)?,
     )
 
@@ -44,7 +46,7 @@ internal class ReviewedPortalOperations(
                 if (slot.readyForReview(ticket.revision)) review(ticket.revision, it)
             }.onFailure {
                 slot.finish(ticket.revision, "checking", "failed",
-                    (it as? SettingsEntryError)?.message ?: "设备无法检查日历，请读取设备状态后重试")
+                    (it as? SettingsEntryError)?.message ?: "设备无法检查文件，请读取设备状态后重试")
             }
         }
         try { ticket.payload(::checked) } catch (error: Exception) { checked(Result.failure(error)) }
@@ -63,12 +65,19 @@ internal class ReviewedPortalOperations(
             stop?.invoke()
             stop = null
         }
+        fun cancel() {
+            cancelReview?.invoke()
+            cancelReview = null
+            finish("pending", "cancelled", "已在 X08E 取消")
+        }
         try {
+            cancelReview = operation.onCancelled
             val review = AlertDialog.Builder(context).setTitle(operation.title).setMessage(operation.impact)
-                .setNegativeButton("取消") { _, _ -> finish("pending", "cancelled", "已在 X08E 取消") }
-                .setOnCancelListener { finish("pending", "cancelled", "已在 X08E 取消") }
+                .setNegativeButton("取消") { _, _ -> cancel() }
+                .setOnCancelListener { cancel() }
                 .setPositiveButton("确认") { _, _ ->
                     if (active() && slot.run(revision)) {
+                        cancelReview = null
                         try {
                             val cleanup = operation.execute { success, message ->
                                 finish("running", when (success) { true -> "success"; false -> "failed"; null -> "cancelled" }, message)
@@ -89,12 +98,16 @@ internal class ReviewedPortalOperations(
         } catch (_: RuntimeException) {
             dialog?.dismiss()
             dialog = null
+            cancelReview?.invoke()
+            cancelReview = null
             finish("pending", "failed", "无法打开设备确认窗口，请重试")
         }
     }
 
     fun close() {
         slot.close()
+        cancelReview?.invoke()
+        cancelReview = null
         dialog?.dismiss()
         dialog = null
         stop?.invoke()
@@ -140,7 +153,7 @@ internal class PortalOperationSlot {
         if (current.revision.toString() != revision) throw SettingsEntryError("", "操作状态已变化，请读取设备状态")
         requireCapacity()
         val payload = prepare()
-        val next = if (checking) Status(current.revision + 1, "checking", "X08E 正在检查 ICS 文件", id)
+        val next = if (checking) Status(current.revision + 1, "checking", "X08E 正在检查文件", id)
             else Status(current.revision + 1, "pending", "请在 X08E 上核对并确认", id)
         receipts[id] = Receipt(fingerprint, next)
         current = next

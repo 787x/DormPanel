@@ -18,6 +18,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
     private val deviceRequests = mutableMapOf<HomeTarget, DeviceRequest>()
     var settings = HaConnectionSettings(); private set
     var status = HaStatus(HaConnectionState.NOT_CONFIGURED); private set
+    internal var statusChangedAt = 0L; private set
     override var state = projector.dashboard(store, false, ""); private set
     // Fresh access is independent of notification deduplication; never cache unused Home projections.
     override val homeState get() = projectHome(store.lightStates(connected).mapValues { memory.project(it.value) })
@@ -207,6 +208,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
     fun addStatusListener(listener: (HaStatus) -> Unit) { statusListeners += listener; listener(status) }
     fun removeStatusListener(listener: (HaStatus) -> Unit) { statusListeners -= listener }
     private fun statusChanged(value: HaStatus) {
+        if (status.state != value.state) statusChangedAt = System.currentTimeMillis()
         status = value
         if (!connected) {
             resetRegistryRetry()

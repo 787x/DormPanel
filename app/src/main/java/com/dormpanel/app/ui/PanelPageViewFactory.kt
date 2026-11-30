@@ -12,7 +12,7 @@ import com.dormpanel.app.navigation.PanelPage
 import com.dormpanel.app.appearance.AppearanceController
 import com.dormpanel.app.dashboard.catalog.CardCatalog
 
-class PanelPageViewFactory(
+internal class PanelPageViewFactory(
     private val inflater: LayoutInflater,
     private val dashboardStateHolder: DashboardStateHolder,
     private val cardRegistry: DashboardCardRegistry,
@@ -37,12 +37,16 @@ class PanelPageViewFactory(
     private val cloudCalendar: com.dormpanel.app.icloud.CloudCalendarService? = null,
     private val importedCalendars: com.dormpanel.app.calendar.ImportedCalendars? = null,
     private val calendarFiles: com.dormpanel.app.calendar.CalendarFileUi? = null,
+    private val layoutBackup: com.dormpanel.app.dashboard.DashboardBackupService? = null,
+    private val openLayoutBackup: (() -> Unit)? = null,
+    private val diagnostics: ((Boolean) -> String)? = null,
+    private val openCalendarSettings: (() -> Unit)? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
 ) {
     private val portal = if (webDavSettings != null && webDavSync != null)
         com.dormpanel.app.lan.SettingsPortal(inflater.context, backend, webDavSettings, webDavSync,
             cloudCalendar = cloudCalendar, importedCalendars = importedCalendars, f1Calendar = f1Calendar,
-            localCalendar = schedule) else null
+            localCalendar = schedule, backup = layoutBackup, diagnostics = diagnostics) else null
     private val openPortal: (() -> Unit)? = portal?.let { shared -> { shared.show() } }
     private val closePortal: () -> Unit = { portal?.close() }
 
@@ -67,6 +71,9 @@ class PanelPageViewFactory(
             webDavSettings = webDavSettings,
             webDavSync = webDavSync,
             showPortal = portal?.let { it::show },
+            openLayoutBackup = openLayoutBackup,
+            openCalendarSettings = openCalendarSettings,
+            diagnosticReport = diagnostics?.let { report -> { report(portal?.isActive() == true) } },
             closePortal = closePortal,
             onReturnHome = onReturnHome,
         ).apply {

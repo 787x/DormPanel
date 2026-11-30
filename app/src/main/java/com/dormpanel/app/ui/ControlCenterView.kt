@@ -60,6 +60,9 @@ class ControlCenterView(
     private val showPortal: ((() -> Unit) -> Unit)? = null,
     private val closePortal: () -> Unit = {},
     private val onReturnHome: () -> Unit,
+    private val openLayoutBackup: (() -> Unit)? = null,
+    private val openCalendarSettings: (() -> Unit)? = null,
+    private val diagnosticReport: (() -> String)? = null,
 ) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val openPortal: (() -> Unit)? = showPortal?.let { show -> { show(::updateWebDavStatus) } }
     private var openWeatherCenter: (() -> Unit)? = null
@@ -285,7 +288,11 @@ class ControlCenterView(
         setPadding(dp(24), dp(10), dp(24), dp(24))
         val title = label(context.getString(R.string.control_center_title), 28f, heading = true)
         val home = action(context.getString(R.string.control_center_home), context.getString(R.string.control_center_home_description), onReturnHome)
-        val headerActions = listOfNotNull(home, openPortal?.let { action("扫码配置", click = it) })
+        val headerActions = listOfNotNull(
+            openLayoutBackup?.let { action("桌面备份与恢复", click = it) },
+            diagnosticReport?.let { action("设备诊断", click = ::openDiagnostics) },
+            openPortal?.let { action("扫码配置", click = it) }, home,
+        )
         addView(row(title, *headerActions.toTypedArray()), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(8)
         })
@@ -433,6 +440,21 @@ class ControlCenterView(
         val label = context.getString(if (account == null) R.string.control_center_not_configured else R.string.control_center_configured)
         val host = account?.let { Uri.parse(it.baseUrl).host }
         webDavStatus.text = if (host.isNullOrBlank()) label else "$label · $host"
+    }
+
+    private fun openDiagnostics() {
+        val report = diagnosticReport ?: return
+        val links = buildMap<String, () -> Unit> {
+            if (backend != null) {
+                put("Home Assistant") { com.dormpanel.app.ha.HaSettingsDialog(context, backend, openPortal).show() }
+                put("天气设置") { com.dormpanel.app.weather.WeatherSettingsDialog(context, backend.weatherServices, openPortal = openPortal).show() }
+            }
+            if (webDavSettings != null) put("WebDAV 设置", ::showWebDavSettings)
+            openCalendarSettings?.let { put("日历与课表", it) }
+            put("AirPlay 设置") { showAirPlaySettings(context, appearance, airPlay) }
+            openPortal?.let { put("扫码配置", it) }
+        }
+        com.dormpanel.app.diagnostics.showDiagnostics(context, report, links)
     }
 
     private fun showWebDavSettings() {

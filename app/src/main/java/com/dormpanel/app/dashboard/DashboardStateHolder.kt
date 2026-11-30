@@ -8,6 +8,8 @@ import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.dashboard.model.DashboardGridPolicy
 import com.dormpanel.app.dashboard.model.PlacedCard
 import com.dormpanel.app.dashboard.persistence.DashboardStore
+import com.dormpanel.app.dashboard.persistence.DashboardRevisionConflict
+import com.dormpanel.app.dashboard.persistence.DashboardRestoreRejected
 import com.dormpanel.app.dashboard.persistence.QuarantinedCard
 import com.dormpanel.app.dashboard.card.WeatherCardConfiguration
 import com.dormpanel.app.dashboard.card.canSave
@@ -38,6 +40,83 @@ class DashboardStateHolder(
     private class ConfigurationWrite(val waitForLatest: Boolean = false, var attempt: Long = 0)
     private val configurationWrites = mutableMapOf<String, ConfigurationWrite>()
     private var writeAttempt = 0L
+    private var completedAttempt = 0L
+    private var storedRevision = 0L
+    private var restoring = false
+    internal var latestRestore: DashboardRestoreStatus? = null
+        private set
+
+    private var restoreHistory: DashboardRestoreHistory? = null
+
+    internal fun useRestoreHistory(history: DashboardRestoreHistory) {
+        restoreHistory = history
+        latestRestore = history.read()
+    }
+
+    internal fun recordRestore(outcome: DashboardRestoreOutcome) {
+        if (restoring || closed) return
+        val result = DashboardRestoreStatus(outcome, System.currentTimeMillis())
+        latestRestore = result
+        restoreHistory?.record(result)
+    }
+
+    internal data class RestorePreview(val layout: DashboardBackup.Layout, val attempt: Long, val revision: Long,
+        val replacedCount: Int, val bindingWarnings: List<String>) {
+        val summary: String get() = buildString {
+            append("将替换当前桌面的 $replacedCount 张卡片，恢复 ${layout.cards.size} 张卡片。")
+            append("\n隔离 ${layout.isolated.size} 张卡片。课程、日程、待办、备忘及服务设置保持原样。")
+            if (layout.warnings.isNotEmpty()) append("\n\n" + layout.warnings.joinToString("\n"))
+            if (bindingWarnings.isNotEmpty()) append("\n\n" + bindingWarnings.joinToString("\n"))
+        }
+    }
+
+    internal fun backupCards(): List<PlacedCard> {
+        check(canRestore()) { "桌面尚未保存，请稍后重试" }
+        return state.cards.toList()
+    }
+
+    internal fun previewRestore(layout: DashboardBackup.Layout, bindingWarnings: List<String>): RestorePreview {
+        check(canRestore()) { "桌面尚未保存，请稍后重新预览" }
+        return RestorePreview(layout, writeAttempt, storedRevision, state.cards.size, bindingWarnings)
+    }
+
+    private fun canRestore() = !closed && !restoring && state.loaded && !state.storageError &&
+        completedAttempt == writeAttempt
+
+    internal fun restore(preview: RestorePreview, done: (Result<Unit>) -> Unit) {
+        if (preview.attempt != writeAttempt || preview.revision != storedRevision || restoring) {
+            recordRestore(DashboardRestoreOutcome.CONFLICT)
+            done(Result.failure(DashboardRevisionConflict()))
+            return
+        }
+        if (!canRestore()) {
+            recordRestore(DashboardRestoreOutcome.NOT_STARTED)
+            done(Result.failure(IllegalStateException("桌面尚未保存，请重新预览")))
+            return
+        }
+        restoring = true
+        fun complete(result: Result<Unit>) {
+            restoring = false
+            recordRestore(when (result.exceptionOrNull()) {
+                null -> DashboardRestoreOutcome.SUCCESS
+                is DashboardRevisionConflict -> DashboardRestoreOutcome.CONFLICT
+                is DashboardRestoreRejected -> DashboardRestoreOutcome.NOT_STARTED
+                else -> DashboardRestoreOutcome.STORAGE_FAILED
+            })
+            if (!closed && result.isSuccess) {
+                storedRevision++
+                configurationWrites.clear()
+                state = state.copy(cards = preview.layout.cards, configurationSaves = emptyMap())
+                notifyListeners()
+            }
+            done(result)
+        }
+        try {
+            store.restore(preview.revision, preview.layout.cards, preview.layout.isolated, ::complete)
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            complete(Result.failure(error))
+        }
+    }
     private val listeners = linkedSetOf<(DashboardUiState) -> Unit>()
     var state = DashboardUiState()
         private set
@@ -73,19 +152,19 @@ class DashboardStateHolder(
             configurationJson = candidate.configurationJson,
         )
         val placement = engine.addBestFit(state.cards, newCard)
-        if (!closed && placement is LayoutMutationResult.Success && provider.typeKey.isSwitchCard()) {
+        if (!closed && !restoring && placement is LayoutMutationResult.Success && provider.typeKey.isSwitchCard()) {
             beginConfigurationSave(cardId, waitForLatest = true)
         }
         return commit(placement)
     }
 
     fun updateConfiguration(cardId: String, configurationJson: String): LayoutMutationResult {
+        if (closed || restoring) return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_EXISTING_LAYOUT, state.cards)
         val card = state.cards.firstOrNull { it.id == cardId }
             ?: return LayoutMutationResult.Failure(LayoutFailureReason.CARD_NOT_FOUND, state.cards)
         if (!validConfiguration(card.providerType, configurationJson, editing = true)) {
             return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_CONFIGURATION, state.cards)
         }
-        if (closed) return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_EXISTING_LAYOUT, state.cards)
         val saveState = state.configurationSaves[cardId]
         if (card.configurationJson == configurationJson &&
             (saveState == ConfigurationSaveState.SAVING || (saveState == null && !state.storageError))) {
@@ -145,6 +224,7 @@ class DashboardStateHolder(
         if (closed) return
         result.fold(
             onSuccess = { stored ->
+                storedRevision = stored.revision
                 val repair = com.dormpanel.app.dashboard.layout.DashboardLayoutRepair(
                     DashboardGridPolicy.definition, registry,
                 ).repair(stored.rawCards, stored.quarantine)
@@ -167,7 +247,7 @@ class DashboardStateHolder(
     }
 
     private fun commit(result: LayoutMutationResult): LayoutMutationResult {
-        if (closed) return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_EXISTING_LAYOUT, state.cards)
+        if (closed || restoring) return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_EXISTING_LAYOUT, state.cards)
         if (result is LayoutMutationResult.Success) {
             val ids = result.cards.mapTo(mutableSetOf()) { it.id }
             configurationWrites.keys.retainAll(ids)
@@ -187,6 +267,8 @@ class DashboardStateHolder(
         val recovery = pendingRecovery
         val complete: (Result<Unit>) -> Unit = complete@{ result ->
             if (closed) return@complete
+            if (result.isSuccess) storedRevision++
+            completedAttempt = attempt
             if (recovery != null && result.isSuccess && pendingRecovery === recovery) pendingRecovery = null
 
             val saves = state.configurationSaves.toMutableMap()

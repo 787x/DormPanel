@@ -51,13 +51,15 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 </head>
 <body><main>
 <header><h1>DormPanel 配置门户</h1><span id="state" role="status">已连接 X08E</span></header>
-<p class="notice">仅在可信局域网使用。此网页通过 HTTP 明文传输凭据和日历文件。</p>
+<p class="notice">仅在可信局域网使用。此网页通过 HTTP 明文传输凭据和所选文件。</p>
 <noscript><p class="notice">请启用浏览器 JavaScript 后重新打开配置门户。</p></noscript>
 <nav aria-label="配置分区" id="nav">
 <button type="button" data-tab="ha" aria-pressed="true">智能家居</button>
 <button type="button" data-tab="dav" aria-pressed="false">课表同步</button>
 <button type="button" data-tab="weather" aria-pressed="false">天气</button>
 <button type="button" data-tab="calendar" aria-pressed="false">日历</button>
+<button type="button" data-tab="layout" aria-pressed="false">桌面备份</button>
+<button type="button" data-tab="diagnostics" aria-pressed="false">设备诊断</button>
 </nav>
 <nav id="weather_nav" aria-label="天气设置" hidden>
 <button type="button" data-weather="qw">和风天气</button>
@@ -146,6 +148,22 @@ footer{margin-top:1rem}.actions{align-items:center}.queue li{margin:.35rem 0}.qu
 <button type="button" id="discard_place" hidden>放弃当前地点草稿</button></div>
 <ul id="queue_list" class="queue"></ul>
 </fieldset>
+</section>
+<section id="layout" hidden>
+<h2>桌面布局备份与恢复</h2>
+<p>备份包含首页卡片的位置、尺寸和显示配置。请在 X08E 核对并确认下载或恢复。</p>
+<div class="actions"><button type="button" id="layout_export">请求下载备份</button><a id="layout_download" class="download" hidden>下载已授权的 JSON</a></div>
+<label for="layout_file">选择布局备份（JSON，最大 128 KiB）</label>
+<input id="layout_file" type="file" accept=".json,application/json">
+<div class="actions"><button type="button" id="layout_restore">上传并请求恢复</button><button type="button" id="layout_check">查看操作结果</button></div>
+<p id="layout_result" role="status"></p>
+</section>
+<section id="diagnostics" hidden>
+<h2>设备状态与故障诊断</h2>
+<div class="actions"><button type="button" id="diagnostic_refresh">刷新诊断</button><button type="button" id="diagnostic_copy">复制脱敏报告</button></div>
+<p id="diagnostic_status" role="status"></p>
+<label for="diagnostic_report">脱敏诊断报告</label>
+<textarea id="diagnostic_report" readonly rows="20" style="white-space:pre-wrap"></textarea>
 </section>
 <section id="calendar" hidden>
 <h2>日历</h2>
@@ -426,14 +444,15 @@ function openTab(id) {
   document.querySelectorAll("[data-tab]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.tab === id);
   });
-  for (const pane of ["ha","dav","calendar","qw","places"]) {
+  for (const pane of ["ha","dav","calendar","qw","places","layout","diagnostics"]) {
     $(pane).hidden = pane !== (id === "weather" ? weatherPage : id);
   }
   $("weather_nav").hidden = id !== "weather";
   document.querySelectorAll("[data-weather]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.weather === weatherPage);
   });
-  $("legacy_progress").hidden = $("submit").hidden = id === "calendar";
+  $("legacy_progress").hidden = $("submit").hidden = ["calendar", "layout", "diagnostics"].includes(id);
+  if (id === "diagnostics" && !ended && !$("diagnostic_report").value) readDiagnostics();
   if (id === "calendar" && !ended) {
     requestCalendarRead();
   }
@@ -611,6 +630,8 @@ function renderState() {
     "与 X08E 的连接中断" : "已连接 X08E · " + Math.max(0, seconds) + " 秒内有效";
 }
 function end(title,message) {
+  $("layout_download").hidden = true;
+  $("layout_result").textContent = message;
   ended = true;
   clearWebcalLink();
   icsTransfer?.abort();
@@ -1757,6 +1778,132 @@ $("ics_export").onsubmit = event => {
     ics_selected:[...icsExport.selected].join(",")});
 };
 openCalendarPage("display");
+let layoutId = null;
+let layoutKind = null;
+let layoutBusy = false;
+let layoutPoll;
+let readingDiagnostics = false;
+
+async function deviceRequest(fields, uploadId, bytes) {
+  if (ended || Date.now() >= expires) throw new Error("扫码会话已过期，请重新扫码。");
+  const timeout = new AbortController();
+  const deadline = setTimeout(() => timeout.abort(), 15000);
+  try {
+    const response = await fetch(location.pathname + (uploadId ? "layout-upload/" + uploadId : ""), {
+      method: "POST", cache: "no-store", signal: timeout.signal,
+      body: bytes || new URLSearchParams(fields),
+      headers: bytes ? {"Content-Type": "application/json", "X-DormPanel-CRC32": icsChecksum(new Uint8Array(bytes))} : undefined
+    });
+    if (response.status === 404) throw new Error("扫码会话已结束，请重新扫码。");
+    if (uploadId) {
+      if (!response.ok) throw new Error(await response.text());
+      return;
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(data.message || "设备暂时无法处理请求。");
+      error.rejected = response.status === 422;
+      throw error;
+    }
+    return data;
+  } finally { clearTimeout(deadline); }
+}
+
+function layoutControls() {
+  const disabled = ended || layoutBusy || Boolean(layoutId);
+  $("layout_export").disabled = $("layout_restore").disabled = $("layout_file").disabled = disabled;
+  $("layout_check").disabled = ended || layoutBusy || !layoutId;
+}
+
+function showLayoutReceipt(receipt) {
+  if (!receipt || receipt.id !== layoutId) return;
+  $("layout_result").textContent = receipt.message || "设备未接受此请求，请重新提交。";
+  if (["checking", "pending", "running"].includes(receipt.state)) {
+    clearTimeout(layoutPoll);
+    layoutPoll = setTimeout(checkLayout, 1800);
+    return;
+  }
+  if (receipt.state === "success" && layoutKind === "export") {
+    const link = $("layout_download");
+    link.href = location.pathname + "layout-download/" + layoutId;
+    link.download = "DormPanel-layout.json";
+    link.hidden = false;
+  }
+  if (receipt.state === "success" && layoutKind === "restore") $("layout_file").value = "";
+  layoutId = null;
+}
+
+async function checkLayout() {
+  if (ended || layoutBusy || !layoutId) return;
+  clearTimeout(layoutPoll);
+  layoutBusy = true;
+  layoutControls();
+  try {
+    const data = await deviceRequest({_action:"layout_status", _operation:layoutId});
+    showLayoutReceipt(data.receipt);
+  } catch (error) {
+    $("layout_result").textContent = error.name === "AbortError" || error instanceof TypeError
+      ? "暂时无法读取结果，请检查局域网或重新扫码。" : error.message;
+  } finally { layoutBusy = false; layoutControls(); }
+}
+
+async function submitLayout(kind) {
+  if (ended || layoutBusy || layoutId) return;
+  const file = $("layout_file").files[0];
+  if (kind === "restore" && (!file || !file.size || file.size > 128 * 1024)) {
+    $("layout_result").textContent = "请选择非空且不超过 128 KiB 的 JSON 文件。";
+    return;
+  }
+  layoutBusy = true;
+  layoutControls();
+  $("layout_download").hidden = true;
+  $("layout_result").textContent = kind === "restore" ? "正在上传布局备份…" : "正在请求下载授权…";
+  const id = portalId();
+  try {
+    const state = await deviceRequest({_action:"layout_state"});
+    if (kind === "restore") await deviceRequest(null, id, await file.arrayBuffer());
+    layoutId = id;
+    layoutKind = kind;
+    const reply = await deviceRequest({_action:"layout_submit", _operation:id, _revision:state.operation.revision, kind});
+    showLayoutReceipt(reply.receipt);
+  } catch (error) {
+    if (error.rejected) layoutId = null;
+    $("layout_result").textContent = error.name === "AbortError" || error instanceof TypeError
+      ? "连接中断。如果请求已发送，请点击查看操作结果。" : error.message;
+  } finally { layoutBusy = false; layoutControls(); }
+}
+
+async function readDiagnostics() {
+  if (ended || readingDiagnostics) return;
+  readingDiagnostics = true;
+  $("diagnostic_refresh").disabled = true;
+  try {
+    const data = await deviceRequest({_action:"diagnostics"});
+    $("diagnostic_report").value = data.report;
+    $("diagnostic_status").textContent = "";
+  } catch (error) {
+    $("diagnostic_status").textContent = error.name === "AbortError" || error instanceof TypeError
+      ? "暂时无法读取诊断，请检查扫码会话和局域网。" : error.message;
+  } finally { readingDiagnostics = false; $("diagnostic_refresh").disabled = ended; }
+}
+
+$("layout_export").onclick = () => submitLayout("export");
+$("layout_restore").onclick = () => submitLayout("restore");
+$("layout_check").onclick = checkLayout;
+$("layout_download").onclick = () => setTimeout(() => { $("layout_download").hidden = true; }, 0);
+$("diagnostic_refresh").onclick = readDiagnostics;
+$("diagnostic_copy").onclick = async () => {
+  const report = $("diagnostic_report");
+  if (!report.value) return;
+  report.select();
+  let copied = false;
+  try {
+    if (navigator.clipboard) { await navigator.clipboard.writeText(report.value); copied = true; }
+    else copied = document.execCommand("copy");
+  } catch (_) {}
+  $("diagnostic_status").textContent = copied ? "已复制脱敏报告。" : "报告已选中，请使用浏览器的复制命令。";
+};
+layoutControls();
 openTab(model.initialTab || "ha");
 renderControls();
 if (["pending","testing"].includes(step.state)) stepPoll = setTimeout(refreshStatus, 1000);

@@ -7,7 +7,7 @@ import com.dormpanel.app.schedule.*
 internal class ProductivityCardBinding(
     private val context: Context,
     private val data: AndroidProductivity,
-    private val bindings: ProductivityBindings,
+    private val persist: (String?) -> Unit,
     private val owner: String,
     private val kind: ProductivityKind,
     private val expected: String?,
@@ -27,10 +27,6 @@ internal class ProductivityCardBinding(
 
     private fun <T> accept(result: Result<T>, next: (T) -> Unit) {
         if (active()) result.fold(next, ::error)
-    }
-
-    private fun persist(value: String?) {
-        bindings.setIf(owner, expected, value)
     }
 
     fun open() {
