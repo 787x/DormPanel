@@ -126,6 +126,42 @@ class ProductivityAndroidTest {
         }
     }
 
+    @Test fun compactTodoKeepsTimedDeadlineAndPriorityOnOneLinePerTask() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            scenario.onActivity { activity ->
+                val vm = model(activity)
+                val yesterday = java.time.LocalDate.now().minusDays(1).toString()
+                repeat(9) { index ->
+                    vm.productivity.addTodo(id, "任务${index + 1}需提交的实验报告与相关资料", TodoPlan(
+                        ProductivityDate(yesterday, "16:30", java.time.ZonedDateTime.now().offset.id
+                            .let { if (it == "Z") "+00:00" else it }), TodoPriority.HIGH))
+                }
+            }
+            awaitProductivity(scenario) { it.state(id).todos.size == 9 }
+            listOf(CardSize(2, 1) to 2, CardSize(2, 2) to 5).forEach { (size, minimum) ->
+                scenario.onActivity {
+                    assertTrue(model(it).stateHolder.resize(id, size) is LayoutMutationResult.Success)
+                }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity { activity ->
+                    val card = activity.window.decorView.findViewWithTag<ProductivityCardView>(id)
+                    val body = card.getChildAt(1) as android.widget.TextView
+                    val layout = requireNotNull(body.layout)
+                    assertTrue("Expected at least $minimum visible tasks, got ${layout.lineCount}", layout.lineCount >= minimum)
+                    for (line in 0 until layout.lineCount) {
+                        val text = body.text.subSequence(layout.getLineStart(line), layout.getLineEnd(line)).toString()
+                        assertTrue(text, text.contains("逾期") && text.contains("16:30") && text.contains("高优"))
+                        assertEquals("Task metadata must be visible", 0, layout.getEllipsisCount(line))
+                    }
+                    assertTrue(card.getChildAt(2).bottom <= card.height - card.paddingBottom)
+                }
+                screenshot("pr117-todo-compact-${size.rowSpan}")
+            }
+        }
+    }
+
     @Test fun todoTallSizesUseAvailableHeightAndSurviveRestore() {
         var id = ""
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -400,10 +436,10 @@ class ProductivityAndroidTest {
                 }
                 assertFalse(body.text.contains("逾期"))
                 step(500)
-                assertTrue(body.text.lineSequence().filter { "截止" in it }.first().contains("逾期"))
-                assertFalse(body.text.lineSequence().filter { "截止" in it }.last().contains("逾期"))
+                assertTrue(body.text.lineSequence().filter { "日期" in it || "定时" in it }.first().contains("逾期"))
+                assertFalse(body.text.lineSequence().filter { "日期" in it || "定时" in it }.last().contains("逾期"))
                 step(60_001)
-                assertTrue(body.text.lineSequence().filter { "截止" in it }.all { it.contains("逾期") })
+                assertTrue(body.text.lineSequence().filter { "日期" in it || "定时" in it }.all { it.contains("逾期") })
                 assertTrue(pending.isEmpty())
                 assertEquals(original, source.state(id))
             }

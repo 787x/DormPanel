@@ -16,11 +16,15 @@
 
 本次 UI 调整复验了 6×4 和 3×2 两档概览，确认不同状态的颜色、字号与空间分配。Todo 实机测试覆盖日期和时间选择、按设备本地时间保存、恢复日期型截止、每月重复推进，以及保存失败后保留草稿。
 
+Todo 紧凑排版在 X08E 上分别验证了 2×1 显示 2 条、2×2 显示 6 条。测试任务同时带逾期状态、具体截止时间和高优先级，并检查三项都在同一行可见。
+
 ## 截图
 
 - [今日概览 6×4](x08e-today-overview.png)
 - [今日概览 3×2 与隐藏时钟](x08e-today-compact.png)
 - [Todo 卡片](x08e-todo-card.png)
+- [Todo 紧凑 2×1](x08e-todo-2x1.png)
+- [Todo 紧凑 2×2](x08e-todo-2x2.png)
 - [Todo 清单](x08e-todo-list.png)
 - [Todo 截止日期与时间](x08e-todo-deadline.png)
 - [显示条件与判断结果](x08e-visibility-rule.png)

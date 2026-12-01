@@ -54,8 +54,9 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     private val detail = label(16f, true)
     private val controls = row()
     private data class TodoPreview(val tasks: List<Pair<String, TodoPlan>>, val empty: String,
-        val now: Instant, val zone: ZoneId, val stacked: Boolean)
+        val now: Instant, val zone: ZoneId, val compact: Boolean)
     private var preview: TodoPreview? = null
+    private var previewWidth = 0
     private var previewTheme = appearance.state.themeMode
     private val start = Button(context).apply { textSize = 16f }
     private val reset = Button(context).apply { textSize = 16f }
@@ -237,7 +238,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         val shown = visible && isAttachedToWindow && windowVisibility == VISIBLE
         watchTodoClock(shown && dates.isNotEmpty())
         todoRefresh.update(shown, dates, now, zone)
-        val model = TodoPreview(tasks.take(36), empty, now, zone, stacked = card.size.rowSpan >= 2)
+        val model = TodoPreview(tasks.take(36), empty, now, zone, compact = card.size.rowSpan <= 2)
         preview = model
         previewTheme = appearance.state.themeMode
         return renderTodoPreview(model, previewTheme)
@@ -246,12 +247,30 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     private fun renderTodoPreview(model: TodoPreview, theme: ThemeMode): CharSequence {
         if (model.tasks.isEmpty()) return model.empty
         return android.text.SpannableStringBuilder().apply {
-            model.tasks.forEachIndexed { index, (text, plan) ->
+            val tasks = if (model.compact && previewWidth > 0) model.tasks.take(body.maxLines) else model.tasks
+            tasks.forEachIndexed { index, (text, plan) ->
                 if (index > 0) append("\n")
-                append(styledTodo("• $text", plan, false, theme, model.now, model.zone, model.stacked))
+                append(if (model.compact && previewWidth > 0) {
+                    compactTodo(text, plan, theme, model.now, model.zone, body.paint, previewWidth.toFloat())
+                } else styledTodo("• $text", plan, false, theme, model.now, model.zone, stacked = !model.compact))
             }
         }
     }
+    private fun styleTodoCard() {
+        val compact = card.size.rowSpan <= 2
+        heading.textSize = if (compact) 17f else 20f
+        detail.textSize = if (compact) 13f else 16f
+        body.textSize = when {
+            compact -> if (card.size.columnSpan == 2) 17f else 19f
+            card.size.columnSpan >= 3 -> 24f
+            else -> 22f
+        }
+        body.setLineSpacing(if (compact) 2.dp.toFloat() else 3.dp.toFloat(), 1f)
+        val horizontal = if (compact) 12.dp else 20.dp
+        val vertical = if (compact) 7.dp else 12.dp
+        setPadding(horizontal, vertical, horizontal, vertical)
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (kind == "todo" && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
             measureChild(heading, widthMeasureSpec, heightMeasureSpec)
@@ -260,7 +279,20 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             // while keeping the heading and remaining-task count visible.
             val available = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom -
                 heading.measuredHeight - detail.measuredHeight
-            body.maxLines = (available / body.lineHeight.coerceAtLeast(1)).coerceAtLeast(1)
+            val lines = (available + body.lineSpacingExtra.toInt()) /
+                body.lineHeight.coerceAtLeast(1)
+            val previousLines = body.maxLines
+            body.maxLines = lines.coerceAtLeast(1)
+            if (MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) {
+                val width = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight - 1).coerceAtLeast(0)
+                if (width != previewWidth || previousLines != body.maxLines) {
+                    previewWidth = width
+                    preview?.takeIf { it.compact }?.let {
+                        body.text = renderTodoPreview(it, previewTheme)
+                        describe(heading.text, body.text, detail.text)
+                    }
+                }
+            }
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
@@ -282,8 +314,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         when (kind) {
             "todo" -> {
                 val incomplete = state.todos.filterNot { it.completed }
-                body.textSize = if (card.size.columnSpan >= 3 && large) 24f else 22f
-                body.setLineSpacing(3.dp.toFloat(), 1f)
+                styleTodoCard()
                 body.text = todoPreview(incomplete.map { it.text to it.plan }, context.getString(R.string.productivity_todo_empty))
                 detail.text = resources.getQuantityString(R.plurals.productivity_remaining, incomplete.size, incomplete.size) + " · 仅本机"
             }
@@ -319,10 +350,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         val tasks = if (record is ProductivityRecord.TodoList) view.content.tasks(record.id).filterNot { it.completed } else emptyList()
         heading.text = record?.title ?: productivityKind.label
         heading.maxLines = 1
-        body.textSize = if (kind == "todo") {
-            body.setLineSpacing(3.dp.toFloat(), 1f)
-            if (card.size.columnSpan >= 3 && card.size.rowSpan > 1) 24f else 22f
-        } else 20f
+        if (kind == "todo") styleTodoCard() else body.textSize = 20f
         if (kind == "memo") body.maxLines = if (card.size.rowSpan == 1) 1 else 3
         if (kind == "todo" && record !is ProductivityRecord.TodoList) stopTodoRefresh()
         body.text = when (record) {
@@ -331,7 +359,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             else -> ""
         }
         detail.show(true)
-        detail.maxLines = if (card.size.rowSpan == 1) 1 else 2
+        detail.maxLines = if (kind == "todo" && card.size.rowSpan <= 2 || card.size.rowSpan == 1) 1 else 2
         detail.text = when {
             binding.getOrNull() == ProductivityLayoutSource.REBIND -> "来源未知 · 需要重新绑定"
             target == null -> "读取数据来源失败"

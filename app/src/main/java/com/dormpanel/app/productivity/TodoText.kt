@@ -1,6 +1,9 @@
 package com.dormpanel.app.productivity
 
 import android.graphics.Typeface
+import android.text.Layout
+import android.text.TextPaint
+import android.text.TextUtils
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.BackgroundColorSpan
@@ -19,7 +22,7 @@ import java.time.ZoneId
 
 internal fun styledTodo(
     title: String, plan: TodoPlan, completed: Boolean, mode: ThemeMode,
-    now: Instant, zone: ZoneId, stacked: Boolean,
+    now: Instant, zone: ZoneId, stacked: Boolean, compact: Boolean = false,
 ): CharSequence {
     val palette = PanelPalette.forMode(mode)
     val dark = mode == ThemeMode.DARK
@@ -36,10 +39,10 @@ internal fun styledTodo(
 
     var first = true
     fun field(text: String, color: Int, badge: Boolean = false) {
-        result.append(if (first && stacked) "\n" else "  ·  ")
+        result.append(if (first && stacked) "\n" else if (compact) "\u2009·\u2009" else "  ·  ")
         first = false
         val start = result.length
-        result.append(if (badge) " $text " else text)
+        result.append(if (badge && !compact) " $text " else text)
         fun span(value: Any) = result.setSpan(value, start, result.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         val foreground = if (completed) palette.secondary else color
         span(RelativeSizeSpan(0.78f))
@@ -53,13 +56,42 @@ internal fun styledTodo(
     plan.due()?.let { due ->
         val late = !completed && due.overdue(now, zone)
         if (late) field("逾期", overdue, badge = true)
-        field("截止 ${due.panelDeadlineLabel(zone)}", if (late) overdue else palette.secondary)
+        val label = due.panelDeadlineLabel(zone)
+        val deadline = if (compact) {
+            val date = due.onDate(zone)
+            val year = if (date.year == now.atZone(zone).year) "" else "${date.year}/"
+            "$year${date.monthValue}/${date.dayOfMonth}" + label.substringAfter(' ', "").let {
+                if (it.isEmpty()) "" else " $it"
+            }
+        } else "截止 $label"
+        field(deadline, if (late) overdue else palette.secondary)
     }
     when (plan.priority) {
-        TodoPriority.HIGH -> field("高优先级", priority, badge = true)
-        TodoPriority.LOW -> field("低优先级", palette.secondary)
+        TodoPriority.HIGH -> field(if (compact) "高优" else "高优先级", priority, badge = true)
+        TodoPriority.LOW -> field(if (compact) "低优" else "低优先级", palette.secondary)
         TodoPriority.NORMAL -> Unit
     }
     if (plan.repeat != TodoRepeat.NONE) field(plan.repeat.label, palette.secondary)
     return result
+}
+
+private val taskWhitespace = Regex("\\s+")
+
+/** Fit a complete task on one preview line, shortening the title first. */
+internal fun compactTodo(title: String, plan: TodoPlan, mode: ThemeMode, now: Instant, zone: ZoneId,
+    paint: TextPaint, width: Float): CharSequence {
+    val styled = styledTodo(title.replace(taskWhitespace, " ").trim(), plan, false, mode, now, zone,
+        stacked = true, compact = true)
+    val split = styled.indexOf('\n')
+    if (split < 0) return TextUtils.ellipsize(styled, paint, width, TextUtils.TruncateAt.END)
+    val name = styled.subSequence(0, split)
+    val metadata = styled.subSequence(split + 1, styled.length)
+    val gap = "  "
+    val gapWidth = paint.measureText(gap)
+    val titleMinimum = minOf(Layout.getDesiredWidth(name, paint), paint.measureText("任务名…"))
+    val metadataWidth = (width - gapWidth - titleMinimum).coerceAtLeast(0f)
+    val fitted = TextUtils.ellipsize(metadata, paint, metadataWidth, TextUtils.TruncateAt.END)
+    val remaining = (width - gapWidth - Layout.getDesiredWidth(fitted, paint)).coerceAtLeast(0f)
+    return SpannableStringBuilder().append(TextUtils.ellipsize(name, paint, remaining, TextUtils.TruncateAt.END))
+        .append(gap).append(fitted)
 }
