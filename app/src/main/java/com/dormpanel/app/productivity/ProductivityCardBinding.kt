@@ -46,7 +46,7 @@ internal class ProductivityCardBinding(
 
     private fun saved(result: Result<Unit>) {
         pending(false)
-        accept(result) { changed(); com.dormpanel.app.today.ReminderRuntime.get(context).localDataChanged() }
+        accept(result) { changed() }
     }
 
     private fun existing(preferred: String? = null, difference: String? = null) {

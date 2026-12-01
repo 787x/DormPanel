@@ -35,11 +35,8 @@ class RoomDashboardStore(
     private val database: DashboardDatabase,
     private val executor: ExecutorService = Executors.newSingleThreadExecutor(),
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
-    private val onCommitted: () -> Unit = {},
 ) : DashboardStore {
-    constructor(context: Context) : this(DashboardDatabase.getInstance(context), onCommitted = {
-        com.dormpanel.app.today.ReminderRuntime.get(context).localDataChanged()
-    })
+    constructor(context: Context) : this(DashboardDatabase.getInstance(context))
     private var closed = false
     private val dao = database.dashboardDao()
 
@@ -113,7 +110,7 @@ class RoomDashboardStore(
                     dao.putState(DashboardStateEntity(STATE_ID, nextRevision))
                 }
             }
-            mainHandler.post { if (result.isSuccess) onCommitted(); callback(result) }
+            mainHandler.post { callback(result) }
         }
     }
 

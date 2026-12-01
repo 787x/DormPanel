@@ -30,6 +30,14 @@ private const val SAVE_MISSING = "已核对，本次修改尚未保存。草稿�
 
 interface ProductivityStore {
     fun load(callback: (Result<Map<String, ProductivityState>>) -> Unit)
+    /** Null result for a particular owner means the persisted identity no longer exists. */
+    fun readReminderTodos(selected: Set<String>, discover: Boolean,
+        callback: (Result<Map<String, Result<List<TodoItem>?>>>) -> Unit) = load { result ->
+        callback(result.map { states ->
+            val owners = if (discover) selected + states.filterValues { it.todos.isNotEmpty() }.keys else selected
+            owners.associateWith { Result.success(states[it]?.todos) }
+        })
+    }
     fun loadOwner(owner: String, callback: (Result<ProductivityState>) -> Unit)
     // Apply edits to trusted storage in admission order. Deliver outcomes in the same order on the main thread.
     fun edit(owner: String, change: (ProductivityState) -> ProductivityState, callback: (ProductivityWrite) -> Unit)

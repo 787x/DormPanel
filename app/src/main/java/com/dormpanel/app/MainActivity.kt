@@ -4,6 +4,7 @@ import android.os.Bundle
 import com.dormpanel.app.productivity.PanelDateEditor
 import com.dormpanel.app.productivity.panelDeadlineLabel
 import com.dormpanel.app.productivity.styledTodo
+import com.dormpanel.app.productivity.showSavedLocalTodo
 import android.content.Intent
 import android.Manifest
 import java.time.LocalDate
@@ -221,11 +222,7 @@ class MainActivity : AppCompatActivity() {
             diagnostics = dashboardViewModel.diagnostics::report,
             today = dashboardViewModel.today,
             openToday = ::openTodayLink,
-            openReminders = {
-                showReminderSettings(this, dashboardViewModel.appearance, dashboardViewModel.reminders) {
-                    reminderPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            },
+            openReminders = ::openReminderSettings,
             openCalendarSettings = { showPage(PanelPage.CALENDAR, null, false) },
             onReturnHome = ::returnHome,
             onPageGestureClaimed = {
@@ -386,6 +383,12 @@ class MainActivity : AppCompatActivity() {
         } else openTodayLink(TodayLink(section, day, target))
     }
 
+    private fun openReminderSettings() {
+        showReminderSettings(this, dashboardViewModel.appearance, dashboardViewModel.reminders) {
+            reminderPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     private fun openLocalReminder(owner: String) {
         val dashboard = dashboardViewModel.stateHolder
         val todos = dashboardViewModel.productivity
@@ -395,7 +398,8 @@ class MainActivity : AppCompatActivity() {
             reminderNavigation = null
             if (currentPage != PanelPage.HOME) showPage(PanelPage.HOME, null, false)
             if ((activePageInteraction as? DashboardPageView)?.openLocalTodo(owner) != true) {
-                android.widget.Toast.makeText(this, "待办来源当前不可用", android.widget.Toast.LENGTH_SHORT).show()
+                val dialog = showSavedLocalTodo(this, owner, dashboardViewModel.appearance, ::openReminderSettings)
+                reminderNavigation = AutoCloseable { dialog.dismiss() }
             }
         }
         val refresh = { pageContainer.removeCallbacks(run); pageContainer.post(run); Unit }

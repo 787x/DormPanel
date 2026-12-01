@@ -36,10 +36,22 @@ internal class ReminderRuntime private constructor(private val context: Context)
     private var generation = 0L
     private val sources = ReminderSources(context)
 
-    fun todoChoices(done: (List<Pair<String, String>>) -> Unit) {
+    fun todoChoices(selected: Set<String>, done: (List<TodoReminderSource>) -> Unit) {
         val schedule = live?.schedule
-        if (schedule == null) sources.choices(null, done)
-        else schedule.readExportSnapshot { sources.choices(it.getOrNull(), done) }
+        if (schedule == null) sources.choices(null, selected, done)
+        else schedule.readExportSnapshot { sources.choices(it.getOrNull(), selected, done) }
+    }
+
+    private val todoChoiceListeners = linkedSetOf<() -> Unit>()
+
+    fun observeTodoChoices(listener: () -> Unit): AutoCloseable {
+        val schedule = live?.schedule
+        todoChoiceListeners.add(listener)
+        schedule?.subscribe(listener)
+        return AutoCloseable {
+            todoChoiceListeners.remove(listener)
+            schedule?.unsubscribe(listener)
+        }
     }
 
     fun schedulingUnavailable() = alarmFailure
@@ -49,7 +61,10 @@ internal class ReminderRuntime private constructor(private val context: Context)
     }.map { it.label }
 
     fun localDataChanged() {
-        main.post { if (settings().let { it.enabled && it.todo.enabled }) changed() }
+        main.post {
+            todoChoiceListeners.toList().forEach { it() }
+            if (settings().let { it.enabled && it.todo.enabled }) changed()
+        }
     }
 
     private data class Feed(val schedule: ScheduleSource, val agenda: TodayAgenda?) {
@@ -143,7 +158,7 @@ internal class ReminderRuntime private constructor(private val context: Context)
 
     fun committed() {
         main.post {
-            if (!settings().enabled) return@post
+            if (!settings().enabled && todoChoiceListeners.isEmpty()) return@post
             val schedule = live?.schedule
             if (schedule == null) {
                 // The existing sync job may have started this process. Recheck the durable store.
@@ -168,7 +183,7 @@ internal class ReminderRuntime private constructor(private val context: Context)
     }
 
     private fun reconcile(expiredWait: Boolean = false, verified: Result<ScheduleState>? = null,
-        local: Result<List<DeadlineItem>>? = null) {
+        local: List<TodoReminderSource>? = null) {
         val settings = settings()
         if (!settings.enabled) { finishCold(); return }
         val now = Instant.now()
@@ -197,15 +212,16 @@ internal class ReminderRuntime private constructor(private val context: Context)
             val ticket = Any()
             val requestedGeneration = generation
             readingLocal = ticket
-            sources.localItems(settings.todoSources) { result ->
-                if (readingLocal !== ticket) return@localItems
+            sources.local(settings.todoSources, discover = false) { result ->
+                if (readingLocal !== ticket) return@local
                 readingLocal = null
                 if (generation == requestedGeneration) reconcile(verified = verified, local = result) else changed()
             }
             return
         }
-        val localItems = local?.getOrNull().orEmpty()
-        if (local?.isFailure == true) android.util.Log.w("DormPanelReminder", "本机待办来源读取失败")
+        val localItems = local.orEmpty().flatMap { it.items }
+        val localUnavailable = localSelected && (local == null || local.any { it.availability == TodoReminderAvailability.TEMPORARY })
+        if (localUnavailable) android.util.Log.w("DormPanelReminder", "本机待办来源读取失败")
         val dueItems = if (settings.productivityEnabled) localItems + sharedDeadlineItems(data, settings) else emptyList()
         val candidates = (reminderCandidates(settings, data, agenda.items, now, zone, through) +
             deadlineCandidates(settings, dueItems, now, zone, through) { item, reason ->
@@ -228,12 +244,12 @@ internal class ReminderRuntime private constructor(private val context: Context)
         else planReminders(available.filter { it.trigger > now }, ::wasDelivered, now, zone, false).next
         val day = today.toString()
         val retry = now.plusSeconds(900)
-        if ((data == null || agenda.loading || localSelected && local?.isSuccess != true) && retry < next && history.getString(RETRY_DAY, null) != day) arm(retry, day)
+        if ((data == null || agenda.loading || localUnavailable) && retry < next && history.getString(RETRY_DAY, null) != day) arm(retry, day)
         else arm(next)
         finishCold()
     }
 
-    private fun verifyDelivery(feed: Feed, local: Result<List<DeadlineItem>>?) {
+    private fun verifyDelivery(feed: Feed, local: List<TodoReminderSource>?) {
         if (verifyingDelivery != null) return
         val ticket = Any()
         verifyingDelivery = ticket

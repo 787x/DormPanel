@@ -42,6 +42,8 @@ internal fun String?.toTodoPlan(): TodoPlan = this?.let {
 interface ProductivityDao {
     @Query("SELECT * FROM owners") fun owners(): List<ProductivityEntity>
     @Query("SELECT * FROM todos ORDER BY position, id") fun todos(): List<TodoEntity>
+    @Query("SELECT DISTINCT owner FROM todos") fun todoOwners(): List<String>
+    @Query("SELECT EXISTS(SELECT 1 FROM owners WHERE owner = :owner)") fun hasOwner(owner: String): Boolean
     @Query("SELECT * FROM owners WHERE owner = :owner") fun owner(owner: String): ProductivityEntity?
     @Query("SELECT * FROM todos WHERE owner = :owner ORDER BY position, id") fun todos(owner: String): List<TodoEntity>
     @Insert(onConflict = OnConflictStrategy.REPLACE) fun putOwner(owner: ProductivityEntity)
@@ -96,8 +98,21 @@ class RoomProductivityStore(private val database: ProductivityDatabase,
     }
 
     private fun ProductivityEntity.state(todos: List<TodoEntity>) = ProductivityState(
-        todos.map { TodoItem(it.id, it.text, it.completed, it.plan.toTodoPlan()) }, memo,
+        todos.map(::readTodo), memo,
         TimerState(duration, remaining, TimerStatus.valueOf(status), wallDeadline))
+
+    private fun readTodo(row: TodoEntity) = TodoItem(row.id, row.text, row.completed, row.plan.toTodoPlan())
+
+    override fun readReminderTodos(selected: Set<String>, discover: Boolean,
+        callback: (Result<Map<String, Result<List<TodoItem>?>>>) -> Unit) = submit(callback) {
+        database.runInTransaction<Map<String, Result<List<TodoItem>?>>> {
+            val dao = database.dao()
+            val owners = if (discover) selected + dao.todoOwners() else selected
+            owners.associateWith { owner -> runCatching {
+                if (dao.hasOwner(owner)) dao.todos(owner).map(::readTodo) else null
+            } }
+        }
+    }
 
     private fun ProductivityDao.readOwner(owner: String) =
         owner(owner)?.state(todos(owner)) ?: ProductivityState()

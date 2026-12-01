@@ -56,7 +56,8 @@ internal fun deadlineCandidates(settings: ReminderSettings, items: List<Deadline
         if (day > through) return@flatMap emptyList()
         val dateOnly = item.due.time == null
         val start = if (dateOnly) day.atTime(option.dateAt).atZone(zone).toInstant() else item.due.instant()
-        listOfNotNull(option.lead, option.second).mapIndexedNotNull { stage, lead ->
+        val deadlineKey = if (dateOnly) item.due.date else start.toString()
+        listOfNotNull(option.lead, option.second).sortedDescending().mapNotNull { lead ->
             val expires = when {
                 dateOnly -> day.plusDays(1).atStartOfDay(zone).toInstant().minusMillis(1)
                 lead == 0 -> start.plusSeconds(60)
@@ -72,14 +73,15 @@ internal fun deadlineCandidates(settings: ReminderSettings, items: List<Deadline
                 quiet.boundaries(original, zone).sorted().firstOrNull { !quiet.contains(it.atZone(zone)) } else original
             if (trigger == null || trigger > expires) {
                 if (original <= now && now <= expires.plusSeconds(600)) skipped(item, "静默结束时已过有效期")
-                return@mapIndexedNotNull null
+                return@mapNotNull null
             }
             val deadline = minOf(expires, trigger.plusSeconds(600))
             if (deadline < now) {
                 if (now <= deadline.plusSeconds(600)) skipped(item, "触发窗口已过")
-                return@mapIndexedNotNull null
+                return@mapNotNull null
             }
-            ReminderCandidate(listOf(item.kind.name, item.source, item.id, item.occurrence.toString(), stage.toString()),
+            ReminderCandidate(listOf("deadline-v2", item.kind.name, item.source, item.id, item.occurrence.toString(),
+                deadlineKey, lead.toString()),
                 item.kind, item.title, "", day, start, trigger, dateOnly, target = item.source, deliveryDeadline = deadline)
         }.distinctBy { it.trigger }
     }.sortedBy { it.trigger }

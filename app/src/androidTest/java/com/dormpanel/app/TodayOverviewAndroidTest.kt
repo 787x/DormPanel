@@ -215,6 +215,7 @@ class TodayOverviewAndroidTest {
             lateinit var vm: DashboardViewModel
             scenario.onActivity { vm = ViewModelProvider(it)[DashboardViewModel::class.java] }
             waitFor(scenario) { vm.schedule.ready && vm.productivity.ready && vm.stateHolder.state.loaded }
+            val detached = InstrumentationRegistry.getArguments().getString("detachedTodo") == "true"
             val delaySeconds = InstrumentationRegistry.getArguments().getString("todoDelaySeconds")?.toLong() ?: 135
             val start = Instant.now().plusSeconds(delaySeconds).truncatedTo(ChronoUnit.MINUTES).atOffset(ZoneOffset.UTC)
             val due = ProductivityDate(start.toLocalDate().toString(), start.toLocalTime().toString(), "+00:00")
@@ -225,11 +226,12 @@ class TodayOverviewAndroidTest {
                 vm.stateHolder.state.cards.filter { it.providerType == "todo" }.forEach { vm.stateHolder.delete(it.id) }
                 assertTrue(vm.stateHolder.add(catalog) is LayoutMutationResult.Success)
                 owner = vm.stateHolder.state.cards.last().id
-                vm.productivity.addTodo(owner, "PR118 cold Todo probe", TodoPlan(due, repeat = TodoRepeat.DAILY,
-                    rule = TodoRecurrence(interval = 2, count = 2)))
+                val plan = if (detached) TodoPlan(due) else TodoPlan(due, repeat = TodoRepeat.DAILY,
+                    rule = TodoRecurrence(interval = 2, count = 2))
+                vm.productivity.addTodo(owner, "PR118 cold Todo probe", plan)
             }
             waitFor(scenario) { vm.productivity.state(owner).todos.any { it.text == "PR118 cold Todo probe" } }
-            scenario.onActivity { runtime.todoChoices { choices -> done.complete(choices.single { it.first == "local:$owner" }.second) } }
+            scenario.onActivity { runtime.todoChoices(emptySet()) { choices -> done.complete(choices.single { it.id == "local:$owner" }.label) } }
             val option = done.get(5, TimeUnit.SECONDS)
             scenario.onActivity { showReminderSettings(it, vm.appearance, runtime) {} }
             onView(withText("启用系统提醒")).perform(scrollTo(), click())
@@ -248,6 +250,22 @@ class TodayOverviewAndroidTest {
                 assertEquals(0, runtime.settings().todo.lead)
                 assertFalse(runtime.settings().homework.enabled)
                 assertFalse(runtime.settings().exam.enabled)
+            }
+            if (detached) {
+                scenario.onActivity { assertTrue(vm.stateHolder.delete(owner) is LayoutMutationResult.Success) }
+                waitFor(scenario) { vm.stateHolder.state.cards.none { it.id == owner } && runCatching { vm.stateHolder.backupCards() }.isSuccess }
+                scenario.recreate()
+                waitFor(scenario) { activity -> ViewModelProvider(activity)[DashboardViewModel::class.java].let {
+                    it.stateHolder.state.loaded && it.stateHolder.state.cards.none { card -> card.id == owner } && it.productivity.ready
+                } }
+                val checked = CompletableFuture<TodoReminderSource>()
+                scenario.onActivity { runtime.todoChoices(setOf("local:$owner")) {
+                    checked.complete(it.single { source -> source.id == "local:$owner" })
+                } }
+                val source = checked.get(7, TimeUnit.SECONDS)
+                assertEquals(TodoReminderAvailability.READABLE, source.availability)
+                assertEquals(due, source.items.single().due)
+                assertEquals(setOf("local:$owner"), runtime.settings().todoSources)
             }
             File(context.filesDir, "pr118-cold-todo.txt").writeText("${start.toInstant().toEpochMilli()} $owner")
             Thread.sleep(1000)
@@ -284,6 +302,81 @@ class TodayOverviewAndroidTest {
                 activity.finish()
             }
         } finally { instrumentation.removeMonitor(monitor) }
+    }
+
+    @Test fun verifyDetachedNotificationAndRetiming() {
+        val phase = InstrumentationRegistry.getArguments().getString("detachedPhase")
+        assumeTrue(phase in setOf("retime", "finish"))
+        requireIsolated()
+        val file = File(context.filesDir, "pr118-cold-todo.txt")
+        val (deadline, owner) = file.readText().split(' ')
+        val runtime = ReminderRuntime.get(context)
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        val match = notifications.activeNotifications.single { it.notification.extras.getString("android.title") == "PR118 cold Todo probe" &&
+            it.notification.`when` == deadline.toLong() }
+        val monitor = instrumentation.addMonitor(MainActivity::class.java.name, null, false)
+        try {
+            match.notification.contentIntent.send()
+            val activity = instrumentation.waitForMonitorWithTimeout(monitor, 8000) as MainActivity
+            onView(withText("已保存的本机待办")).check(matches(isDisplayed()))
+            onView(withSubstring("PR118 cold Todo probe")).check(matches(isDisplayed()))
+            if (phase == "retime") {
+                File(context.filesDir, "pr118-first-tag.txt").writeText(match.tag)
+                val next = Instant.now().plusSeconds(100).truncatedTo(ChronoUnit.MINUTES).atOffset(ZoneOffset.UTC)
+                val saved = CompletableFuture<Boolean>()
+                val store = com.dormpanel.app.productivity.ProductivityStores.create(context)
+                try {
+                    store.edit(owner, { state ->
+                        val task = state.todos.single()
+                        check(!task.completed && task.plan.repeat == TodoRepeat.NONE)
+                        val due = ProductivityDate(next.toLocalDate().toString(), next.toLocalTime().toString(), "+00:00")
+                        state.copy(todos = listOf(task.copy(plan = task.plan.copy(anchor = due))))
+                    }) { saved.complete(it.failure == null) }
+                    assertTrue(saved.get(8, TimeUnit.SECONDS))
+                } finally { store.close() }
+                file.writeText("${next.toInstant().toEpochMilli()} $owner")
+                Thread.sleep(1000)
+            } else {
+                assertNotEquals(File(context.filesDir, "pr118-first-tag.txt").readText(), match.tag)
+                instrumentation.runOnMainSync { assertTrue(runtime.update(ReminderSettings())) }
+            }
+            onView(withText("关闭")).perform(click())
+            instrumentation.runOnMainSync { activity.finish() }
+        } finally { instrumentation.removeMonitor(monitor) }
+    }
+
+    @Test fun unavailableTodoSettingsWarnAndCanRemoveMissingSource() {
+        requireIsolated()
+        val runtime = ReminderRuntime.get(context)
+        val old = runtime.settings()
+        val missing = "local:${java.util.UUID.randomUUID()}"
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity {
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    assertTrue(runtime.update(ReminderSettings(enabled = true,
+                        todo = DeadlineReminder(true, 15), todoSources = setOf(missing))))
+                    showReminderSettings(it, vm.appearance, runtime) {}
+                }
+                Thread.sleep(1200)
+                onView(withText("已选择 1 个待办来源 · 当前可读取 0")).perform(scrollTo()).check(matches(isDisplayed()))
+                onView(withSubstring(TODO_UNAVAILABLE_WARNING)).perform(scrollTo()).check(matches(isDisplayed()))
+                onView(withText("保存")).perform(click())
+                onView(withText("返回检查")).perform(click())
+                assertEquals(setOf(missing), runtime.settings().todoSources)
+                onView(withText("选择待办提醒来源")).perform(scrollTo(), click())
+                val option = "本机待办 · ${missing.takeLast(8)} · 本机待办记录已不存在"
+                onView(withText(option)).perform(scrollTo(), click())
+                onView(withText("待办提醒")).perform(scrollTo(), click())
+                onView(withText("保存")).perform(click())
+                scenario.onActivity {
+                    assertTrue(runtime.settings().todoSources.isEmpty())
+                    assertFalse(runtime.settings().todo.enabled)
+                }
+            }
+        } finally {
+            instrumentation.runOnMainSync { runtime.update(old) }
+        }
     }
 
     @Test fun prepareColdProcessAlarmProbe() {
@@ -329,7 +422,7 @@ class TodayOverviewAndroidTest {
     }
 
     private fun requireIsolated() {
-        check(context.packageName in setOf("com.dormpanel.app.pr117verify", "com.dormpanel.app.pr118verify") || context.packageName.endsWith(".testbed")) {
+        check(context.packageName in setOf("com.dormpanel.app.pr117verify", "com.dormpanel.app.pr118verify", "com.dormpanel.app.pr118review") || context.packageName.endsWith(".testbed")) {
             "This test needs an isolated X08E test package"
         }
     }

@@ -1,78 +1,95 @@
 package com.dormpanel.app.today
 
 import android.content.Context
-import com.dormpanel.app.dashboard.persistence.DashboardStores
-import com.dormpanel.app.productivity.ProductivityLayoutSource
+import com.dormpanel.app.productivity.ProductivityStore
 import com.dormpanel.app.productivity.ProductivityStores
+import com.dormpanel.app.productivity.TodoItem
 import com.dormpanel.app.schedule.*
-import org.json.JSONObject
 
-internal class ReminderSources(private val context: Context) {
-    private val bindings = ProductivityBindings(context, "dashboard-productivity-bindings")
-
-    fun localChoices(done: (Result<List<Pair<String, String>>>) -> Unit) {
-        val layout = DashboardStores.create(context)
-        layout.load { result ->
-            layout.close()
-            done(result.mapCatching { snapshot ->
-                val persisted = bindings.backupSnapshot().persisted?.let { JSONObject(it.toString(Charsets.UTF_8)) } ?: JSONObject()
-                snapshot.cards.filter { card ->
-                    card.providerType == "todo" && runCatching {
-                        ProductivityLayoutSource.binding(card).isLocalIn(persisted)
-                    }.getOrDefault(false)
-                }.map { "local:${it.id}" to "本机待办 · 第 ${it.row + 1} 行 / 第 ${it.column + 1} 列" }
-            })
-        }
-    }
-
-    fun localItems(sources: Set<String>, done: (Result<List<DeadlineItem>>) -> Unit) {
-        localChoices { result ->
-            val choices = result.getOrElse { done(Result.failure(it)); return@localChoices }
-            val selected = choices.map { it.first }.filter { it in sources }
-            if (selected.isEmpty()) { done(Result.success(emptyList())); return@localChoices }
-            val store = ProductivityStores.create(context)
-            val items = mutableListOf<DeadlineItem>()
-            var remaining = selected.size
-            var failure: Throwable? = null
-            for (source in selected) store.loadOwner(source.removePrefix("local:")) { read ->
-                read.onSuccess { state ->
-                    state.todos.filter { !it.completed && !it.plan.ended }.mapNotNullTo(items) { task ->
-                        task.plan.due()?.let { DeadlineItem(source, task.id, ReminderKind.TODO, task.text, it, task.plan.occurrenceIdentity) }
-                    }
-                }.onFailure { failure = it }
-                if (--remaining == 0) {
-                    store.close()
-                    done(failure?.let { Result.failure(it) } ?: Result.success(items.toList()))
-                }
-            }
-        }
-    }
-
-    fun choices(state: ScheduleState?, done: (List<Pair<String, String>>) -> Unit) {
-        localChoices { local ->
-            val (dataset, content) = shared(state) ?: return@localChoices done(local.getOrDefault(emptyList()))
-            val lists = if (todoReadable(content)) content.lists.map { ProductivityTarget(dataset, it.id).encode() to "共享 · ${it.name}" }
-                else emptyList()
-            done(local.getOrDefault(emptyList()) + lists)
-        }
-    }
-
+internal enum class TodoReminderAvailability(val reason: String) {
+    READABLE("可读取"),
+    TEMPORARY("暂时无法读取"),
+    MISSING("本机待办记录已不存在"),
+    CHANGED("共享数据集或清单已变化，请重新选择")
 }
 
+internal data class TodoReminderSource(val id: String, val label: String,
+    val availability: TodoReminderAvailability, val items: List<DeadlineItem> = emptyList())
+
+internal class ReminderSources(context: Context, private val storeFactory: () -> ProductivityStore = {
+    ProductivityStores.create(context)
+}) {
+    fun local(selected: Set<String>, discover: Boolean, done: (List<TodoReminderSource>) -> Unit) {
+        val owners = selected.filter { it.startsWith("local:") }.mapTo(linkedSetOf()) { it.removePrefix("local:") }
+        val store = storeFactory()
+        store.readReminderTodos(owners, discover) { result ->
+            store.close()
+            done(result.fold({ rows -> rows.toSortedMap().map { (owner, read) ->
+                localTodoSource(owner, read)
+            } }, { error -> owners.map { localTodoSource(it, Result.failure(error)) } }))
+        }
+    }
+
+    fun choices(state: ScheduleState?, selected: Set<String>, done: (List<TodoReminderSource>) -> Unit) {
+        local(selected, discover = true) { local ->
+            done(local + sharedTodoChoices(state, selected))
+        }
+    }
+}
+
+internal fun localTodoSource(owner: String, read: Result<List<TodoItem>?>): TodoReminderSource {
+    val rows = read.getOrNull()
+    val id = "local:$owner"
+    val availability = when {
+        read.isFailure -> TodoReminderAvailability.TEMPORARY
+        rows == null -> TodoReminderAvailability.MISSING
+        else -> TodoReminderAvailability.READABLE
+    }
+    val name = rows?.firstOrNull()?.text?.lineSequence()?.firstOrNull()?.take(28)
+    val label = listOfNotNull("本机待办", name, owner.takeLast(8)).joinToString(" · ")
+    val items = rows.orEmpty().mapNotNull { task ->
+        todoDeadline(id, task.id, task.text, task.completed, task.plan)
+    }
+    return TodoReminderSource(id, label, availability, items)
+}
+
+private fun todoDeadline(source: String, id: String, text: String, completed: Boolean, plan: TodoPlan): DeadlineItem? =
+    if (completed || plan.ended) null else plan.due()?.let {
+        DeadlineItem(source, id, ReminderKind.TODO, text, it, plan.occurrenceIdentity)
+    }
+
+private fun sharedTodoSources(state: ScheduleState?, projected: Pair<String, SharedProductivity.Content>?,
+    selected: Set<String>, discover: Boolean): List<TodoReminderSource> {
+    val saved = selected.filterNot { it.startsWith("local:") }.toSet()
+    val readable = projected?.takeIf { todoReadable(it.second) }
+    val dataset = state?.sync?.datasetId
+    val known = readable?.let { (current, content) ->
+        val tasks = if (discover) emptyMap() else content.tasks.groupBy { it.listId }
+        content.lists.mapNotNull { list ->
+            val id = ProductivityTarget(current, list.id).encode()
+            if (discover || id in saved) id to TodoReminderSource(id, "共享 · ${list.name}", TodoReminderAvailability.READABLE,
+                tasks[list.id].orEmpty().mapNotNull { todoDeadline(id, it.id, it.text, it.completed, content.plan(it.id)) })
+            else null
+        }.toMap()
+    }.orEmpty()
+    return known.values.toList() + (saved - known.keys).sorted().map { id ->
+        val target = ProductivityTarget.decode(id)
+        val status = when {
+            target == null || dataset != null && target.datasetId != dataset || readable != null -> TodoReminderAvailability.CHANGED
+            else -> TodoReminderAvailability.TEMPORARY
+        }
+        TodoReminderSource(id, "共享待办 · ${id.takeLast(8)}", status)
+    }
+}
+
+internal fun sharedTodoChoices(state: ScheduleState?, selected: Set<String>) =
+    sharedTodoSources(state, shared(state), selected, discover = true)
+
 internal fun sharedDeadlineItems(state: ScheduleState?, settings: ReminderSettings): List<DeadlineItem> {
-    val (dataset, content) = shared(state) ?: return emptyList()
-    val tasks = if (settings.todo.enabled && todoReadable(content)) {
-        val selected = content.lists.map { it.id }.filterTo(hashSetOf()) {
-            ProductivityTarget(dataset, it).encode() in settings.todoSources
-        }
-        content.tasks.filter { !it.completed && it.listId in selected }.mapNotNull { task ->
-            val plan = content.plan(task.id)
-            plan.due()?.takeUnless { plan.ended }?.let {
-                DeadlineItem(ProductivityTarget(dataset, task.listId).encode(), task.id,
-                    ReminderKind.TODO, task.text, it, plan.occurrenceIdentity)
-            }
-        }
-    } else emptyList()
+    val projection = shared(state) ?: return emptyList()
+    val (dataset, content) = projection
+    val tasks = if (settings.todo.enabled) sharedTodoSources(state, projection, settings.todoSources, discover = false)
+        .flatMap { it.items } else emptyList()
     val academic = if (SharedProductivity.ACADEMIC in content.unreadableTypes) emptyList() else
         content.academics.filterNot { it.completed }.map {
             DeadlineItem(dataset, it.id, if (it.kind == AcademicKind.EXAM) ReminderKind.EXAM else ReminderKind.HOMEWORK,

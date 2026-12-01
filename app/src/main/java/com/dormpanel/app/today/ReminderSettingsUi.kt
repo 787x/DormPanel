@@ -12,6 +12,8 @@ import com.dormpanel.app.appearance.*
 import com.dormpanel.app.schedule.*
 import java.time.*
 
+internal const val TODO_UNAVAILABLE_WARNING = "当前无法提供待办提醒，已选来源均不可读取。"
+
 internal fun showReminderSettings(context: Context, appearance: AppearanceController,
     runtime: ReminderRuntime, requestPermission: () -> Unit) {
     val settings = runtime.settings()
@@ -51,8 +53,10 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     val calendar = lead("有开始时间的日程", settings.calendarLead)
     val allDay = field("全天提醒时间 HH:mm（留空关闭）", settings.allDay?.toString().orEmpty())
     val supported = DeadlineReminder.allowed
-    fun deadline(label: String, value: DeadlineReminder, twoStages: Boolean = false): () -> DeadlineReminder {
+    fun deadline(label: String, value: DeadlineReminder, twoStages: Boolean = false,
+        onToggle: (Boolean) -> Unit = {}): () -> DeadlineReminder {
         val on = toggle("${label}提醒", value.enabled)
+        on.setOnCheckedChangeListener { _, checked -> onToggle(checked) }
         val first = lead("$label · 第一阶段", value.lead, supported, optional = false)
         val second = if (twoStages) lead("$label · 第二阶段", value.second, supported) else null
         val dateAt = field("${label}仅日期事项的提醒时间 HH:mm", value.dateAt.toString())
@@ -61,38 +65,63 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
                 second?.let { supported.getOrNull(it.selectedItemPosition - 1) }, parsePanelTime(dateAt.text.toString()))
         }
     }
-    val todo = deadline("待办", settings.todo)
     val selected = settings.todoSources.toMutableSet()
-    val sourceLabel = context.scheduleLabel("已选择 ${selected.size} 个待办来源", 16f)
-    panel.addView(sourceLabel)
+    var choices: List<TodoReminderSource>? = null
+    var todoEnabled = settings.todo.enabled
+    val sourceLabel = context.scheduleLabel("", 16f)
+    val unavailableLabel = context.scheduleLabel("", 16f)
     val sourceOptions = context.scheduleColumn().apply { visibility = View.GONE }
-    panel.addView(context.scheduleButton("选择待办提醒来源") {
-        if (sourceOptions.visibility == View.VISIBLE) {
-            sourceOptions.visibility = View.GONE
-        } else {
-            sourceOptions.removeAllViews()
-            sourceOptions.addView(context.scheduleLabel("正在读取待办来源…", 16f))
-            sourceOptions.visibility = View.VISIBLE
-            runtime.todoChoices { choices ->
-                if (!sourceOptions.isAttachedToWindow) return@todoChoices
-                val available = choices.map { it.first }.toSet()
-                val options = choices + selected.filter { it !in available }.map { it to "来源暂不可用 · $it" }
-                sourceOptions.removeAllViews()
-                if (options.isEmpty()) sourceOptions.addView(context.scheduleLabel("没有可选择的待办来源。", 16f))
-                for ((key, description) in options) sourceOptions.addView(CheckBox(context).apply {
-                    text = description
-                    minHeight = context.dp(48)
-                    isChecked = key in selected
-                    setOnCheckedChangeListener { _, checked ->
-                        if (checked) selected.add(key) else selected.remove(key)
-                        sourceLabel.text = "已选择 ${selected.size} 个待办来源"
-                    }
-                })
-                applyAppearanceTree(sourceOptions, appearance.state)
+    fun readableCount() = choices.orEmpty().count { it.id in selected && it.availability == TodoReminderAvailability.READABLE }
+    fun describeSources() {
+        val readable = readableCount()
+        val snapshot = choices
+        sourceLabel.text = "已选择 ${selected.size} 个待办来源 · 当前可读取 ${if (snapshot == null) "核对中" else readable}"
+        unavailableLabel.text = buildList {
+            if (todoEnabled && snapshot != null && readable == 0) add(TODO_UNAVAILABLE_WARNING)
+            snapshot.orEmpty().filter { it.id in selected && it.availability != TodoReminderAvailability.READABLE }
+                .forEach { add("${it.label} · ${it.availability.reason}") }
+        }.joinToString("\n")
+        unavailableLabel.visibility = if (unavailableLabel.text.isEmpty()) View.GONE else View.VISIBLE
+    }
+    val todo = deadline("待办", settings.todo, onToggle = { todoEnabled = it; describeSources() })
+    panel.addView(sourceLabel)
+    panel.addView(unavailableLabel)
+    fun renderChoices() {
+        describeSources()
+        if (sourceOptions.visibility != View.VISIBLE) return
+        sourceOptions.removeAllViews()
+        val snapshot = choices
+        if (snapshot.isNullOrEmpty()) sourceOptions.addView(context.scheduleLabel(
+            if (snapshot == null) "正在读取待办来源…" else "没有可选择的待办来源，请先创建任务。", 16f))
+        for (choice in snapshot.orEmpty()) sourceOptions.addView(CheckBox(context).apply {
+            text = if (choice.availability == TodoReminderAvailability.READABLE) choice.label
+                else "${choice.label} · ${choice.availability.reason}"
+            minHeight = context.dp(48)
+            isChecked = choice.id in selected
+            setOnCheckedChangeListener { _, checked ->
+                if (checked) selected.add(choice.id) else selected.remove(choice.id)
+                describeSources()
+            }
+        })
+        applyAppearanceTree(sourceOptions, appearance.state)
+    }
+    var loadGeneration = 0
+    fun refreshSources() {
+        val request = ++loadGeneration
+        runtime.todoChoices(selected.toSet()) { result ->
+            if (request == loadGeneration && sourceLabel.isAttachedToWindow) {
+                choices = result
+                renderChoices()
             }
         }
+    }
+    panel.addView(context.scheduleButton("选择待办提醒来源") {
+        sourceOptions.visibility = if (sourceOptions.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        renderChoices()
+        if (sourceOptions.visibility == View.VISIBLE) refreshSources()
     })
     panel.addView(sourceOptions)
+    describeSources()
     val homework = deadline("作业", settings.homework)
     val exam = deadline("考试", settings.exam, twoStages = true)
     panel.addView(context.scheduleLabel("仅日期事项按设置时间提醒。提前 1 天会使用前一民用日的同一时间。", 15f))
@@ -126,6 +155,24 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
         it.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)
         applyAppearanceTree(it, appearance.state)
     }
+    val refresh = Runnable { refreshSources() }
+    val subscription = runtime.observeTodoChoices {
+        sourceLabel.removeCallbacks(refresh)
+        sourceLabel.postDelayed(refresh, 250)
+    }
+    dialog.setOnDismissListener {
+        subscription.close()
+        sourceLabel.removeCallbacks(refresh)
+    }
+    sourceLabel.post(refresh)
+    fun save(next: ReminderSettings) {
+        if (!runtime.update(next)) {
+            error.text = "保存失败，请重试"
+            return
+        }
+        dialog.dismiss()
+        if (next.enabled && Build.VERSION.SDK_INT >= 33 && !allowed) requestPermission()
+    }
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
         runCatching {
             val allDayAt = allDay.text.toString().trim().takeIf(String::isNotEmpty)?.let(::parsePanelTime)
@@ -136,11 +183,15 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
                 todo(), homework(), exam(), selected.toSet())
             require(!next.enabled || next.courseLead != null || next.calendarEnabled || next.productivityEnabled) { "请至少启用一个提醒类别" }
             require(!next.enabled || !next.todo.enabled || next.todoSources.isNotEmpty()) { "请至少选择一个待办来源" }
-            check(runtime.update(next)) { "保存失败，请重试" }
             next
         }.onFailure { error.text = it.message ?: "提醒设置无效" }.onSuccess {
-            dialog.dismiss()
-            if (it.enabled && Build.VERSION.SDK_INT >= 33 && !allowed) requestPermission()
+            if (it.enabled && it.todo.enabled && readableCount() == 0) {
+                val message = if (choices == null) "待办来源尚未核对。设置可以保留，提醒需等来源可读取后才能运行。"
+                    else "$TODO_UNAVAILABLE_WARNING 可以保留所选来源，恢复后会重新核对。"
+                AlertDialog.Builder(context).setTitle("待办提醒暂不可用").setMessage(message)
+                    .setNegativeButton("返回检查", null)
+                    .setPositiveButton("仍然保存") { _, _ -> save(it) }.show().matchActivityBrightness()
+            } else save(it)
         }
     }
 }

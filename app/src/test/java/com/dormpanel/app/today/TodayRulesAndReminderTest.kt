@@ -82,6 +82,70 @@ class TodayRulesAndReminderTest {
         assertTrue(sharedDeadlineItems(deleted, opts).none { it.kind == ReminderKind.TODO })
     }
 
+    @Test fun editedDeadlinesGetNewReceiptsAndUnchangedReloadsKeepThem() {
+        val now = Instant.parse("2026-11-30T00:00:00Z")
+        val options = ReminderSettings(enabled = true, todo = DeadlineReminder(true, 15),
+            homework = DeadlineReminder(true, 1440), exam = DeadlineReminder(true, 1440, 60),
+            todoSources = setOf("local:list"))
+        val delivered = mutableSetOf<List<String?>>()
+        fun plan(item: DeadlineItem, settings: ReminderSettings = options, zone: ZoneId = ZoneOffset.UTC) =
+            deadlineCandidates(settings, listOf(item), now, zone, LocalDate.parse("2026-12-08"))
+        fun due(candidate: ReminderCandidate, candidates: List<ReminderCandidate>) =
+            planReminders(candidates, { it.key in delivered }, candidate.trigger, ZoneOffset.UTC, true).due
+        for (kind in listOf(ReminderKind.TODO, ReminderKind.HOMEWORK, ReminderKind.EXAM)) {
+            val item = DeadlineItem(if (kind == ReminderKind.TODO) "local:list" else "dataset", "item",
+                kind, "原正文", ProductivityDate("2026-12-04", "12:00", "+00:00"))
+            val original = plan(item)
+            for (candidate in original) {
+                assertEquals(listOf(candidate), due(candidate, original))
+                delivered += candidate.key
+            }
+            val updated = item.copy(due = ProductivityDate("2026-12-07", "18:00", "+00:00"))
+            val next = plan(updated)
+            assertEquals(original.size, next.size)
+            for (candidate in next) {
+                assertEquals(listOf(candidate), due(candidate, next))
+                delivered += candidate.key
+                assertTrue(due(candidate, plan(updated.copy(title = "修改正文"))).isEmpty())
+            }
+            if (kind == ReminderKind.EXAM) {
+                assertEquals(next.map { it.key }, plan(updated, options.copy(exam = DeadlineReminder(true, 60, 1440))).map { it.key })
+                assertNotEquals(next.last().key, plan(updated, options.copy(exam = DeadlineReminder(true, 1440, 30))).last().key)
+            }
+            if (kind == ReminderKind.TODO) {
+                assertNotEquals(next.single().key, plan(updated.copy(occurrence = 1)).single().key)
+                val sameInstant = updated.copy(due = ProductivityDate("2026-12-08", "02:00", "+08:00"))
+                assertEquals(next.single().key, plan(sameInstant, zone = shanghai).single().key)
+                val civil = updated.copy(due = ProductivityDate("2026-12-07"))
+                assertEquals(plan(civil).single().key, plan(civil, zone = shanghai).single().key)
+            }
+        }
+    }
+
+    @Test fun sourceAvailabilityKeepsSavedIdentityAcrossAbsenceAndRecovery() {
+        val id = "00000000-0000-0000-0000-000000000001"
+        val dataset = "00000000-0000-0000-0000-000000000002"
+        val otherDataset = "00000000-0000-0000-0000-000000000003"
+        val selected = setOf(ProductivityTarget(dataset, id).encode())
+        val taskId = "00000000-0000-0000-0000-000000000004"
+        val due = ProductivityDate("2026-12-01")
+        fun state(dataset: String) = ScheduleState(sync = SnapshotIdentity(dataset, "verified"),
+            sharedRecords = listOf(ProductivityRecord.TodoList(id, "课程待办"),
+                ProductivityRecord.Task(taskId, id, "共享任务", false, 0),
+                ProductivityRecord.TaskPlan(taskId, TodoPlan(due))).map(SharedProductivity::encode))
+        val options = ReminderSettings(enabled = true, todo = DeadlineReminder(true, 0), todoSources = selected)
+        assertTrue(sharedDeadlineItems(null, options).isEmpty())
+        assertEquals(due, sharedDeadlineItems(state(dataset), options).single().due)
+        assertTrue(sharedDeadlineItems(state(otherDataset), options).isEmpty())
+        assertEquals(TodoReminderAvailability.TEMPORARY, sharedTodoChoices(null, selected).single().availability)
+        val changed = sharedTodoChoices(state(otherDataset), selected)
+        assertEquals(TodoReminderAvailability.CHANGED, changed.single { it.id in selected }.availability)
+        assertEquals(TodoReminderAvailability.READABLE, sharedTodoChoices(state(dataset), selected).single().availability)
+        assertEquals(TodoReminderAvailability.MISSING, localTodoSource("removed", Result.success(null)).availability)
+        assertEquals(TodoReminderAvailability.TEMPORARY, localTodoSource("saved", Result.failure(IllegalStateException())).availability)
+        assertEquals(TodoReminderAvailability.READABLE, localTodoSource("saved", Result.success(emptyList())).availability)
+    }
+
     @Test fun deadlineQuietAcrossMidnightDefersOnlyWithinValidity() {
         val options = ReminderSettings(enabled = true, exam = DeadlineReminder(true, 60),
             quiet = TimeWindow(DayOfWeek.entries.toSet(), LocalTime.of(22, 0), LocalTime.of(7, 0)))
