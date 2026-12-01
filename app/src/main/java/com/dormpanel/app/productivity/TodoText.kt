@@ -1,7 +1,6 @@
 package com.dormpanel.app.productivity
 
 import android.graphics.Typeface
-import android.text.Layout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.text.Spannable
@@ -60,15 +59,15 @@ internal fun styledTodo(
         val deadline = if (compact) {
             val date = due.onDate(zone)
             val year = if (date.year == now.atZone(zone).year) "" else "${date.year}/"
-            "$year${date.monthValue}/${date.dayOfMonth}" + label.substringAfter(' ', "").let {
+            "截止 $year${date.monthValue}/${date.dayOfMonth}" + label.substringAfter(' ', "").let {
                 if (it.isEmpty()) "" else " $it"
             }
         } else "截止 $label"
         field(deadline, if (late) overdue else palette.secondary)
     }
     when (plan.priority) {
-        TodoPriority.HIGH -> field(if (compact) "高优" else "高优先级", priority, badge = true)
-        TodoPriority.LOW -> field(if (compact) "低优" else "低优先级", palette.secondary)
+        TodoPriority.HIGH -> field("高优先级", priority, badge = true)
+        TodoPriority.LOW -> field("低优先级", palette.secondary)
         TodoPriority.NORMAL -> Unit
     }
     if (plan.repeat != TodoRepeat.NONE) field(plan.repeat.label, palette.secondary)
@@ -77,21 +76,15 @@ internal fun styledTodo(
 
 private val taskWhitespace = Regex("\\s+")
 
-/** Fit a complete task on one preview line, shortening the title first. */
+/** Fit the title and the metadata independently to the available card width. */
 internal fun compactTodo(title: String, plan: TodoPlan, mode: ThemeMode, now: Instant, zone: ZoneId,
     paint: TextPaint, width: Float): CharSequence {
     val styled = styledTodo(title.replace(taskWhitespace, " ").trim(), plan, false, mode, now, zone,
         stacked = true, compact = true)
     val split = styled.indexOf('\n')
     if (split < 0) return TextUtils.ellipsize(styled, paint, width, TextUtils.TruncateAt.END)
-    val name = styled.subSequence(0, split)
-    val metadata = styled.subSequence(split + 1, styled.length)
-    val gap = "  "
-    val gapWidth = paint.measureText(gap)
-    val titleMinimum = minOf(Layout.getDesiredWidth(name, paint), paint.measureText("任务名…"))
-    val metadataWidth = (width - gapWidth - titleMinimum).coerceAtLeast(0f)
-    val fitted = TextUtils.ellipsize(metadata, paint, metadataWidth, TextUtils.TruncateAt.END)
-    val remaining = (width - gapWidth - Layout.getDesiredWidth(fitted, paint)).coerceAtLeast(0f)
-    return SpannableStringBuilder().append(TextUtils.ellipsize(name, paint, remaining, TextUtils.TruncateAt.END))
-        .append(gap).append(fitted)
+    val name = TextUtils.ellipsize(styled.subSequence(0, split), paint, width, TextUtils.TruncateAt.END)
+    val metadata = TextUtils.ellipsize(styled.subSequence(split + 1, styled.length),
+        paint, width, TextUtils.TruncateAt.END)
+    return SpannableStringBuilder().append(name).append("\n").append(metadata)
 }

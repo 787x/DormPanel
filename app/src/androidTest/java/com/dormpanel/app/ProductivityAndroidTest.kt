@@ -126,7 +126,7 @@ class ProductivityAndroidTest {
         }
     }
 
-    @Test fun compactTodoKeepsTimedDeadlineAndPriorityOnOneLinePerTask() {
+    @Test fun compactTodoSeparatesTitleFromOneMetadataLine() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             ready(scenario)
             val id = add(scenario, "todo").single()
@@ -140,7 +140,7 @@ class ProductivityAndroidTest {
                 }
             }
             awaitProductivity(scenario) { it.state(id).todos.size == 9 }
-            listOf(CardSize(2, 1) to 2, CardSize(2, 2) to 5).forEach { (size, minimum) ->
+            listOf(CardSize(2, 1) to 1, CardSize(2, 2) to 3).forEach { (size, minimum) ->
                 scenario.onActivity {
                     assertTrue(model(it).stateHolder.resize(id, size) is LayoutMutationResult.Success)
                 }
@@ -149,11 +149,15 @@ class ProductivityAndroidTest {
                     val card = activity.window.decorView.findViewWithTag<ProductivityCardView>(id)
                     val body = card.getChildAt(1) as android.widget.TextView
                     val layout = requireNotNull(body.layout)
-                    assertTrue("Expected at least $minimum visible tasks, got ${layout.lineCount}", layout.lineCount >= minimum)
-                    for (line in 0 until layout.lineCount) {
-                        val text = body.text.subSequence(layout.getLineStart(line), layout.getLineEnd(line)).toString()
-                        assertTrue(text, text.contains("逾期") && text.contains("16:30") && text.contains("高优"))
-                        assertEquals("Task metadata must be visible", 0, layout.getEllipsisCount(line))
+                    assertTrue("Expected at least $minimum complete tasks", layout.lineCount >= minimum * 2)
+                    assertEquals("Every title must have its status line", 0, layout.lineCount % 2)
+                    for (line in 0 until layout.lineCount step 2) {
+                        fun textAt(index: Int) = body.text.subSequence(layout.getLineStart(index), layout.getLineEnd(index)).toString()
+                        val title = textAt(line)
+                        val metadata = textAt(line + 1)
+                        assertTrue(title, title.contains("需提交的实验报告") && !title.contains("逾期"))
+                        assertTrue(metadata, metadata.contains("逾期") && metadata.contains("16:30") && metadata.contains("高优先级"))
+                        assertEquals("Task metadata must be visible", 0, layout.getEllipsisCount(line + 1))
                     }
                     assertTrue(card.getChildAt(2).bottom <= card.height - card.paddingBottom)
                 }
@@ -436,10 +440,10 @@ class ProductivityAndroidTest {
                 }
                 assertFalse(body.text.contains("逾期"))
                 step(500)
-                assertTrue(body.text.lineSequence().filter { "日期" in it || "定时" in it }.first().contains("逾期"))
-                assertFalse(body.text.lineSequence().filter { "日期" in it || "定时" in it }.last().contains("逾期"))
+                assertTrue(body.text.lineSequence().filter { "截止" in it }.first().contains("逾期"))
+                assertFalse(body.text.lineSequence().filter { "截止" in it }.last().contains("逾期"))
                 step(60_001)
-                assertTrue(body.text.lineSequence().filter { "日期" in it || "定时" in it }.all { it.contains("逾期") })
+                assertTrue(body.text.lineSequence().filter { "截止" in it }.all { it.contains("逾期") })
                 assertTrue(pending.isEmpty())
                 assertEquals(original, source.state(id))
             }

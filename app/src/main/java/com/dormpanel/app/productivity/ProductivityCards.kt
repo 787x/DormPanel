@@ -247,12 +247,20 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     private fun renderTodoPreview(model: TodoPreview, theme: ThemeMode): CharSequence {
         if (model.tasks.isEmpty()) return model.empty
         return android.text.SpannableStringBuilder().apply {
-            val tasks = if (model.compact && previewWidth > 0) model.tasks.take(body.maxLines) else model.tasks
-            tasks.forEachIndexed { index, (text, plan) ->
-                if (index > 0) append("\n")
-                append(if (model.compact && previewWidth > 0) {
-                    compactTodo(text, plan, theme, model.now, model.zone, body.paint, previewWidth.toFloat())
-                } else styledTodo("• $text", plan, false, theme, model.now, model.zone, stacked = !model.compact))
+            val fitted = model.compact && previewWidth > 0
+            var remainingLines = if (fitted) body.maxLines else Int.MAX_VALUE
+            for ((title, plan) in model.tasks) {
+                val task = if (fitted) {
+                    compactTodo(title, plan, theme, model.now, model.zone, body.paint, previewWidth.toFloat())
+                } else styledTodo("• $title", plan, false, theme, model.now, model.zone, stacked = true)
+                val lines = 1 + task.count { it == '\n' }
+                if (lines > remainingLines) {
+                    if (isEmpty()) append(task.subSequence(0, task.indexOf('\n')))
+                    break
+                }
+                if (isNotEmpty()) append("\n")
+                append(task)
+                remainingLines -= lines
             }
         }
     }
