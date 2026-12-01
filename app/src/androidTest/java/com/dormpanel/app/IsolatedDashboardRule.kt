@@ -3,6 +3,9 @@ package com.dormpanel.app
 import androidx.room.Room
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.dashboard.persistence.*
+import com.dormpanel.app.productivity.ProductivityState
+import com.dormpanel.app.productivity.ProductivityStore
+import com.dormpanel.app.productivity.ProductivityWrite
 import org.junit.Assert.assertTrue
 import org.junit.rules.ExternalResource
 import java.util.concurrent.Executors
@@ -17,6 +20,7 @@ class IsolatedDashboardRule : ExternalResource() {
     var interceptNextSave: (((Result<Unit>) -> Unit) -> Unit)? = null
     var failNextRestore: Throwable? = null
     var deferNextSave: ((() -> Unit) -> Unit)? = null
+    var interceptNextProductivityEdit: (((((ProductivityWrite) -> Unit) -> Unit), (ProductivityWrite) -> Unit) -> Unit)? = null
     private val executors = mutableListOf<ExecutorService>()
     override fun before() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -35,7 +39,15 @@ class IsolatedDashboardRule : ExternalResource() {
         com.dormpanel.app.productivity.ProductivityStores.overrideFactory = {
             val executor = Executors.newSingleThreadExecutor()
             executors += executor
-            com.dormpanel.app.productivity.RoomProductivityStore(productivityDatabase, executor, closeDatabase = false)
+            val store = com.dormpanel.app.productivity.RoomProductivityStore(productivityDatabase, executor, closeDatabase = false)
+            object : ProductivityStore by store {
+                override fun edit(owner: String, change: (ProductivityState) -> ProductivityState, callback: (ProductivityWrite) -> Unit) {
+                    val intercept = interceptNextProductivityEdit
+                    interceptNextProductivityEdit = null
+                    if (intercept == null) store.edit(owner, change, callback)
+                    else intercept({ receive -> store.edit(owner, change, receive) }, callback)
+                }
+            }
         }
         DashboardStores.overrideFactory = {
             val executor = Executors.newSingleThreadExecutor()

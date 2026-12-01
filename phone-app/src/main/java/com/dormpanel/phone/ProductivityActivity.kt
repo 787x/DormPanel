@@ -38,6 +38,8 @@ class ProductivityActivity : AppCompatActivity() {
     private var panel: ProductivityPanel? = null
     private val data get() = PhoneProductivity.data
     private val kind get() = if (intent.getBooleanExtra("memo", false)) ProductivityKind.MEMO else ProductivityKind.TODO
+    private val academics get() = intent.getBooleanExtra("academics", false)
+    private val pageLabel get() = if (academics) "作业／考试" else kind.label
     private var busy = false
     private var target: ProductivityTarget? = null
     private var task: String? = null
@@ -49,7 +51,7 @@ class ProductivityActivity : AppCompatActivity() {
         task = intent.getStringExtra("task").takeIf { savedInstanceState == null }
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
-        title = kind.label
+        title = pageLabel
     }
 
     override fun onPostCreate(savedInstanceState: Bundle?) {
@@ -80,7 +82,7 @@ class ProductivityActivity : AppCompatActivity() {
         }
         val editor = ProductivityPanel(this, data, kind, PhoneProductivity.dataset(mode), target?.recordId, task,
             editMemo = intent.getBooleanExtra("editMemo", false),
-            local = mode == PhoneProductivity.LOCAL, sourceAction = ::sources,
+            local = mode == PhoneProductivity.LOCAL, sourceAction = ::sources, academicsOnly = academics,
             validate = when {
                 binding != null -> ({
                     check(ProductivityWidgets.isTodoBindingCurrent(applicationContext, widgetId, binding)) { "小组件绑定已变化" }
@@ -94,7 +96,7 @@ class ProductivityActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(android.widget.Button(this@ProductivityActivity).apply {
-                text = "返回 · ${kind.label}"
+                text = "返回 · $pageLabel"
                 isAllCaps = false
                 setOnClickListener { finish() }
             })
@@ -119,7 +121,8 @@ class ProductivityActivity : AppCompatActivity() {
     private fun sources() {
         if (busy) return
         val origin = PhoneProductivity.bindings.get(PhoneProductivity.MODE)
-        val labels = arrayOf("使用仅本机数据", "使用现有共享数据", "预览并导入本机 Todo 和备忘")
+        val labels = arrayOf("使用仅本机数据", "使用现有共享数据",
+            if (academics) "预览并导入本机效率数据（含作业／考试）" else "预览并导入本机 Todo 和备忘")
         AlertDialog.Builder(this).setTitle("数据来源").setItems(labels) { _, index ->
             if (index == 0) changeMode(PhoneProductivity.LOCAL, origin)
             else sharedPreview(index == 2, origin)
@@ -173,12 +176,13 @@ class ProductivityActivity : AppCompatActivity() {
                     val source = requireNotNull(preview.version)
                     val lists = preview.content.lists
                     val memos = preview.content.memos
-                    if (lists.isEmpty() && memos.isEmpty()) {
+                    if (lists.isEmpty() && memos.isEmpty() && preview.content.academics.isEmpty()) {
                         error(IllegalStateException("没有可导入的本机内容"))
                     } else PhoneProductivity.local.transfer(store, source, version, false, {}) { checked ->
                         checked.fold(checked@{
                             if (isFinishing || isDestroyed) return@checked
-                            AlertDialog.Builder(this).setTitle("导入本机 Todo 和备忘")
+                            AlertDialog.Builder(this).setTitle(if (preview.content.academics.isEmpty()) "导入本机 Todo 和备忘"
+                                else "导入本机效率数据（含作业／考试）")
                                 .setMessage("${preview.content.importPreview()}\n\n原本机内容会保留。")
                                 .setNegativeButton("取消", null)
                                 .setPositiveButton("确认导入并切换") { _, _ ->

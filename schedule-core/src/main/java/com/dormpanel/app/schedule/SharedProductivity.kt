@@ -11,12 +11,17 @@ sealed interface ProductivityRecord {
     data class Task(override val id: String, val listId: String, val text: String, val completed: Boolean,
         val position: Int) : ProductivityRecord
     data class Memo(override val id: String, val title: String, val body: String) : ProductivityRecord
+    data class TaskPlan(override val id: String, val plan: TodoPlan) : ProductivityRecord
+    data class Academic(override val id: String, val kind: AcademicKind, val title: String, val note: String?,
+        val due: ProductivityDate, val course: AcademicCourse? = null, val completed: Boolean = false) : ProductivityRecord
 }
 
 object SharedProductivity {
     const val LIST = "todo.list"
     const val TASK = "todo.task"
     const val MEMO = "memo.text"
+    const val PLAN = "todo.plan"
+    const val ACADEMIC = "academic.item"
     private const val TITLE_BYTES = 256
     const val MAX_TASK_BYTES = 4096
     const val MAX_MEMO_BYTES = 32768
@@ -44,6 +49,11 @@ object SharedProductivity {
                 out.writeInt(raw.size)
                 out.write(raw)
             }
+            fun date(value: ProductivityDate?) {
+                field(value?.date.orEmpty(), 10, false)
+                field(value?.time.orEmpty(), 5, false)
+                field(value?.offset.orEmpty(), 6, false)
+            }
             when (value) {
                 is ProductivityRecord.TodoList -> { field(value.name, TITLE_BYTES); LIST }
                 is ProductivityRecord.Task -> {
@@ -55,13 +65,34 @@ object SharedProductivity {
                     TASK
                 }
                 is ProductivityRecord.Memo -> { field(value.title, TITLE_BYTES); field(value.body, MAX_MEMO_BYTES, false); MEMO }
+                is ProductivityRecord.TaskPlan -> {
+                    require(value.plan != TodoPlan()) { "默认任务属性应省略" }
+                    date(value.plan.anchor)
+                    out.writeByte(value.plan.priority.ordinal)
+                    out.writeByte(value.plan.repeat.ordinal)
+                    out.writeInt(value.plan.occurrence)
+                    PLAN
+                }
+                is ProductivityRecord.Academic -> {
+                    require(value.kind == AcademicKind.HOMEWORK || !value.completed) { "考试无完成状态" }
+                    out.writeByte(value.kind.ordinal)
+                    out.writeByte(if (value.completed) 1 else 0)
+                    field(value.title, TITLE_BYTES)
+                    out.writeByte(if (value.note == null) 0 else 1)
+                    value.note?.let { field(it, MAX_TASK_BYTES, false) }
+                    date(value.due)
+                    field(value.course?.sourceId.orEmpty(), 200, value.course?.sourceId != null)
+                    field(value.course?.seriesId.orEmpty(), 200, value.course != null)
+                    ACADEMIC
+                }
             }
         }
         return SharedRecord(type, identity(value.id), 1, required = type != MEMO,
-            dependencies = if (type == TASK) listOf(LIST) else emptyList(), payload = bytes.toByteArray().toList())
+            dependencies = when (type) { TASK -> listOf(LIST); PLAN -> listOf(TASK); else -> emptyList() },
+            payload = bytes.toByteArray().toList())
     }
 
-    private val types = setOf(LIST, TASK, MEMO)
+    private val types = setOf(LIST, TASK, MEMO, PLAN, ACADEMIC)
     fun supports(record: SharedRecord) = record.schemaVersion == 1 && record.typeId in types
 
     fun decode(record: SharedRecord): ProductivityRecord {
@@ -77,6 +108,14 @@ object SharedProductivity {
                 require(size in 0..limit) { "文本超过 $limit UTF-8 字节" }
                 return Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(take(size))).toString()
             }
+            fun flag(): Boolean = input.readUnsignedByte().also { require(it in 0..1) } == 1
+            fun date(): ProductivityDate? {
+                val day = field(10).ifEmpty { null }
+                val time = field(5).ifEmpty { null }
+                val offset = field(6).ifEmpty { null }
+                require(day != null || time == null && offset == null)
+                return day?.let { ProductivityDate(it, time, offset) }
+            }
             val value = when (record.typeId) {
                 LIST -> ProductivityRecord.TodoList(id, field(TITLE_BYTES))
                 TASK -> {
@@ -86,7 +125,20 @@ object SharedProductivity {
                     require(flag in 0..1)
                     ProductivityRecord.Task(id, listId, field(MAX_TASK_BYTES), flag == 1, position)
                 }
-                else -> ProductivityRecord.Memo(id, field(TITLE_BYTES), field(MAX_MEMO_BYTES))
+                MEMO -> ProductivityRecord.Memo(id, field(TITLE_BYTES), field(MAX_MEMO_BYTES))
+                PLAN -> ProductivityRecord.TaskPlan(id, TodoPlan(date(), TodoPriority.entries[input.readUnsignedByte()],
+                    TodoRepeat.entries[input.readUnsignedByte()], input.readInt()))
+                else -> {
+                    val kind = AcademicKind.entries[input.readUnsignedByte()]
+                    val completed = flag()
+                    val title = field(TITLE_BYTES)
+                    val note = if (flag()) field(MAX_TASK_BYTES) else null
+                    val due = requireNotNull(date())
+                    val source = field(200).ifEmpty { null }
+                    val series = field(200).ifEmpty { null }
+                    require(source == null || series != null)
+                    ProductivityRecord.Academic(id, kind, title, note, due, series?.let { AcademicCourse(source, it) }, completed)
+                }
             }
             require(input.available() == 0)
             value
@@ -98,7 +150,9 @@ object SharedProductivity {
     val adapters: List<SharedTypeAdapter> = listOf(
         adapter(LIST, 128, 4 + TITLE_BYTES),
         adapter(TASK, MAX_TASKS, 45 + MAX_TASK_BYTES),
-        adapter(MEMO, 256, 8 + TITLE_BYTES + MAX_MEMO_BYTES)
+        adapter(MEMO, 256, 8 + TITLE_BYTES + MAX_MEMO_BYTES),
+        adapter(PLAN, MAX_TASKS, 39),
+        adapter(ACADEMIC, 2048, 4804)
     )
 
     private fun adapter(type: String, count: Int, bytes: Int) = object : SharedTypeAdapter {
@@ -113,14 +167,45 @@ object SharedProductivity {
                     "任务引用的 Todo 清单不存在"
                 }
             }
+            if (value is ProductivityRecord.TaskPlan) {
+                val task = records.find { it.typeId == TASK && it.recordId == value.id && it.schemaVersion == 1 }
+                require(task != null) { "任务属性引用的 Todo 不存在" }
+                require(value.plan.repeat == TodoRepeat.NONE || !(decode(task) as ProductivityRecord.Task).completed) {
+                    "重复任务必须保持待完成"
+                }
+            }
         }
-        override fun relatedKeys(record: SharedRecord, state: ScheduleState): Set<String> =
-            if (type == TASK) setOf("shared:$LIST/${(decode(record) as ProductivityRecord.Task).listId}") else emptySet()
+        override fun relatedKeys(record: SharedRecord, state: ScheduleState): Set<String> = when (type) {
+            TASK -> setOf("shared:$LIST/${(decode(record) as ProductivityRecord.Task).listId}")
+            PLAN -> setOf("shared:$TASK/${record.recordId}")
+            ACADEMIC -> setOfNotNull((decode(record) as ProductivityRecord.Academic).course?.parentKey)
+            else -> emptySet()
+        }
+        override fun validateState(state: ScheduleState) {
+            if (type != ACADEMIC) return
+            val items = state.sharedRecords.orEmpty().filter { it.typeId == ACADEMIC && supports(it) }
+            if (items.isEmpty()) return
+            val local = state.entries.mapTo(hashSetOf()) { it.id }
+            val sources = state.sources.mapTo(hashSetOf()) { it.id }
+            val imported = state.imported.mapTo(hashSetOf()) { it.sourceId to it.seriesId }
+            items.forEach { record ->
+                (decode(record) as ProductivityRecord.Academic).course?.let {
+                    require(if (it.sourceId == null) it.seriesId in local else
+                        it.sourceId in sources && (it.sourceId to it.seriesId) in imported) {
+                        "课程关联不存在，请先解绑、重绑或删除相关作业／考试"
+                    }
+                }
+            }
+        }
     }
 
     data class Content(val lists: List<ProductivityRecord.TodoList>, val tasks: List<ProductivityRecord.Task>,
-        val memos: List<ProductivityRecord.Memo>) {
+        val memos: List<ProductivityRecord.Memo>, val plans: Map<String, TodoPlan> = emptyMap(),
+        val academics: List<ProductivityRecord.Academic> = emptyList(), val unreadableTypes: Set<String> = emptySet()) {
         fun tasks(listId: String) = tasks.filter { it.listId == listId }
+        fun plan(id: String) = plans[id] ?: TodoPlan()
+        fun academicFor(course: AcademicCourse) = academics.filter { it.course == course }
+        fun academicOn(date: java.time.LocalDate, zone: java.time.ZoneId) = academics.filter { it.due.onDate(zone) == date }
     }
 
     fun project(records: List<SharedRecord>): Content {
@@ -128,7 +213,10 @@ object SharedProductivity {
         return Content(values.filterIsInstance<ProductivityRecord.TodoList>().sortedBy { it.id },
             values.filterIsInstance<ProductivityRecord.Task>().sortedWith(
                 compareBy<ProductivityRecord.Task> { it.listId }.thenBy { it.position }.thenBy { it.id }),
-            values.filterIsInstance<ProductivityRecord.Memo>().sortedBy { it.id })
+            values.filterIsInstance<ProductivityRecord.Memo>().sortedBy { it.id },
+            values.filterIsInstance<ProductivityRecord.TaskPlan>().associate { it.id to it.plan },
+            values.filterIsInstance<ProductivityRecord.Academic>().sortedWith(compareBy({ it.due.date }, { it.due.time }, { it.id })),
+            records.filter { it.typeId in types && !supports(it) }.mapTo(hashSetOf()) { it.typeId })
     }
 
     fun conflictRows(keys: Set<String>, base: ScheduleState, local: ScheduleState, remote: ScheduleState): List<ConflictRow> {

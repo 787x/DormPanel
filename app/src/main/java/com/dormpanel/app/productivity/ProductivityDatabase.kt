@@ -5,6 +5,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.dormpanel.app.schedule.ProductivityRecord
+import com.dormpanel.app.schedule.SharedProductivity
+import com.dormpanel.app.schedule.SharedRecord
+import com.dormpanel.app.schedule.TodoPlan
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -14,17 +20,38 @@ import java.util.concurrent.TimeUnit
 data class ProductivityEntity(@PrimaryKey val owner: String, val memo: String, val duration: Long,
     val remaining: Long, val status: String, val wallDeadline: Long)
 @Entity(tableName = "todos", primaryKeys = ["owner", "id"])
-data class TodoEntity(val owner: String, val id: String, val text: String, val completed: Boolean, val position: Int)
+data class TodoEntity(val owner: String, val id: String, val text: String, val completed: Boolean, val position: Int,
+    val plan: String? = null)
+
+// The local row identity can predate UUID validation; its payload uses the same versioned field codec.
+private const val LOCAL_PLAN_ID = "00000000-0000-0000-0000-000000000001"
+internal fun TodoPlan.toLocalPayload(): String? = takeUnless { it == TodoPlan() }?.let {
+    java.util.Base64.getEncoder().encodeToString(SharedProductivity.encode(ProductivityRecord.TaskPlan(LOCAL_PLAN_ID, it)).payload.toByteArray())
+}
+internal fun String?.toTodoPlan(): TodoPlan = this?.let {
+    require(it.length <= 52) { "本机任务属性超限" }
+    val bytes = java.util.Base64.getDecoder().decode(it)
+    (SharedProductivity.decode(SharedRecord(SharedProductivity.PLAN, LOCAL_PLAN_ID, 1, true,
+        listOf(SharedProductivity.TASK), bytes.toList())) as ProductivityRecord.TaskPlan).plan
+} ?: TodoPlan()
 @Dao
 interface ProductivityDao {
     @Query("SELECT * FROM owners") fun owners(): List<ProductivityEntity>
     @Query("SELECT * FROM todos ORDER BY position, id") fun todos(): List<TodoEntity>
+    @Query("SELECT * FROM owners WHERE owner = :owner") fun owner(owner: String): ProductivityEntity?
+    @Query("SELECT * FROM todos WHERE owner = :owner ORDER BY position, id") fun todos(owner: String): List<TodoEntity>
     @Insert(onConflict = OnConflictStrategy.REPLACE) fun putOwner(owner: ProductivityEntity)
     @Query("DELETE FROM todos WHERE owner = :owner") fun deleteTodos(owner: String)
     @Insert fun putTodos(todos: List<TodoEntity>)
 }
-@Database(entities = [ProductivityEntity::class, TodoEntity::class], version = 1, exportSchema = false)
+@Database(entities = [ProductivityEntity::class, TodoEntity::class], version = 2, exportSchema = false)
 abstract class ProductivityDatabase : RoomDatabase() { abstract fun dao(): ProductivityDao }
+
+internal val productivityMigration = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE todos ADD COLUMN plan TEXT")
+    }
+}
 
 object ProductivityStores {
     @Volatile var overrideFactory: ((Context) -> ProductivityStore)? = null
@@ -33,7 +60,8 @@ object ProductivityStores {
         allowCoreThreadTimeOut(true)
     }
     fun create(context: Context): ProductivityStore = overrideFactory?.invoke(context) ?: RoomProductivityStore(
-        Room.databaseBuilder(context.applicationContext, ProductivityDatabase::class.java, "productivity.db").build(), legacyQueue, ownsExecutor = false)
+        Room.databaseBuilder(context.applicationContext, ProductivityDatabase::class.java, "productivity.db")
+            .addMigrations(productivityMigration).build(), legacyQueue, ownsExecutor = false)
 }
 object AndroidProductivityClock : ProductivityClock {
     override fun wallMillis() = System.currentTimeMillis()
@@ -57,19 +85,47 @@ class RoomProductivityStore(private val database: ProductivityDatabase,
         database.runInTransaction<Map<String, ProductivityState>> {
             val dao = database.dao()
             val todos = dao.todos().groupBy { it.owner }
-            dao.owners().associate { entity -> entity.owner to ProductivityState(
-                todos[entity.owner].orEmpty().map { TodoItem(it.id, it.text, it.completed) }, entity.memo,
-                TimerState(entity.duration, entity.remaining, TimerStatus.valueOf(entity.status), entity.wallDeadline)) }
+            dao.owners().associate { entity -> entity.owner to entity.state(todos[entity.owner].orEmpty()) }
         }
     }
-    override fun save(owner: String, state: ProductivityState, callback: (Result<Unit>) -> Unit) = submit(callback) {
-        database.runInTransaction {
-            val dao = database.dao(); val timer = state.timer
-            dao.putOwner(ProductivityEntity(owner, state.memo, timer.duration, timer.remaining, timer.status.name, timer.wallDeadline))
-            dao.deleteTodos(owner)
-            dao.putTodos(state.todos.mapIndexed { index, item -> TodoEntity(owner, item.id, item.text, item.completed, index) })
+
+    private fun ProductivityEntity.state(todos: List<TodoEntity>) = ProductivityState(
+        todos.map { TodoItem(it.id, it.text, it.completed, it.plan.toTodoPlan()) }, memo,
+        TimerState(duration, remaining, TimerStatus.valueOf(status), wallDeadline))
+
+    private fun ProductivityDao.readOwner(owner: String) =
+        owner(owner)?.state(todos(owner)) ?: ProductivityState()
+
+    private fun readOwner(owner: String) =
+        database.runInTransaction<ProductivityState> { database.dao().readOwner(owner) }
+
+    override fun loadOwner(owner: String, callback: (Result<ProductivityState>) -> Unit) = submit(callback) { readOwner(owner) }
+
+    // Read, apply and commit within one admitted operation, including across Source replacement.
+    override fun edit(owner: String, change: (ProductivityState) -> ProductivityState, callback: (ProductivityWrite) -> Unit) =
+        submit({ callback(it.getOrElse { error -> ProductivityWrite(null, error) }) }) {
+            val result = runCatching {
+                database.runInTransaction<ProductivityState> {
+                    val dao = database.dao()
+                    val before = dao.readOwner(owner)
+                    val state = change(before)
+                    if (state != before) {
+                        val timer = state.timer
+                        dao.putOwner(ProductivityEntity(owner, state.memo, timer.duration, timer.remaining, timer.status.name, timer.wallDeadline))
+                        if (state.todos != before.todos) {
+                            dao.deleteTodos(owner)
+                            dao.putTodos(state.todos.mapIndexed { index, item ->
+                                TodoEntity(owner, item.id, item.text, item.completed, index, item.plan.toLocalPayload())
+                            })
+                        }
+                    }
+                    state
+                }
+            }
+            result.fold({ ProductivityWrite(it) }, { error ->
+                ProductivityWrite(runCatching { readOwner(owner) }.getOrNull(), error)
+            })
         }
-    }
     @Synchronized override fun close() {
         if (closed) return
         closed = true

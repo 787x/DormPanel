@@ -154,6 +154,7 @@
     <string name="productivity_timer_detail">%1$s · %2$s</string>
     <string name="productivity_loading">Loading local content…</string>
     <string name="productivity_error">Local storage error · changes may not be saved</string>
+    <string name="productivity_readback_retry">Local state unconfirmed · tap to reload</string>
     <string name="productivity_save">Save</string>
     <string name="productivity_clear">Clear text</string>
     <string name="productivity_add">Add task</string>

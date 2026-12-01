@@ -28,6 +28,8 @@ val ProductivityRecord.title: String get() = when (this) {
     is ProductivityRecord.TodoList -> name
     is ProductivityRecord.Task -> text
     is ProductivityRecord.Memo -> title
+    is ProductivityRecord.TaskPlan -> "任务属性"
+    is ProductivityRecord.Academic -> title
 }
 
 fun Context.productivityMessage(title: String, text: String) =
@@ -47,7 +49,8 @@ class ProductivityPanel(
     private val sourceAction: (() -> Unit)? = null,
     private val decorate: (AlertDialog) -> Unit = {},
     private val decorateContent: (View) -> Unit = {},
-    private val validate: () -> Unit = {}
+    private val validate: () -> Unit = {},
+    private val academicsOnly: Boolean = false
 ) : AutoCloseable {
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
     private val column = column()
@@ -58,6 +61,8 @@ class ProductivityPanel(
     private var showCompleted = false
     private var pendingLimit = 24
     private var completedLimit = 24
+    private var academicLimit = 24
+    private var academicFilter: AcademicCourse? = null
     private var latest: Result<ProductivityView>? = null
     private var facts: SharedSchedulePresentation? = null
     private var uncertain: List<ProductivityEdit>? = null
@@ -80,7 +85,7 @@ class ProductivityPanel(
         if (local) return
         data.syncFacts {
             if (opened) {
-                facts = it.getOrNull()?.takeIf { fact -> fact.bindingId == dataset }
+                facts = it.getOrNull()?.takeIf { fact -> fact.bindingId == (dataset ?: latest?.getOrNull()?.version?.datasetId) }
                 render()
             }
         }
@@ -177,6 +182,14 @@ class ProductivityPanel(
             if (expected != null) column.action("查看和处理共享冲突") { conflictDialog(expected, conflict) }
         }
         val writable = expected != null && current.writeBlock == null && !saving
+        val types = if (academicsOnly) setOf(SharedProductivity.ACADEMIC) else if (kind == ProductivityKind.TODO)
+            setOf(SharedProductivity.LIST, SharedProductivity.TASK, SharedProductivity.PLAN) else setOf(SharedProductivity.MEMO)
+        val unreadable = current.content.unreadableTypes.any { it in types }
+        if (unreadable) column.label("部分记录版本不受支持，只显示当前可以读取的内容。")
+        if (academicsOnly) {
+            academic(current, writable)
+            return
+        }
         val records = kind.records(current.content)
         val record = records.firstOrNull { it.id == selected } ?: if (selected == null && !fixed) records.firstOrNull() else null
         if (!fixed) {
@@ -201,7 +214,7 @@ class ProductivityPanel(
             }
         }
         if (record == null) {
-            column.label(if (selected == null) "暂无${kind.label}" else "所选内容已删除或不可用")
+            if (!unreadable) column.label(if (selected == null) "暂无${kind.label}" else "所选内容已删除或不可用")
             return
         }
         selected = record.id
@@ -214,8 +227,10 @@ class ProductivityPanel(
                 header.action("添加任务", writable) {
                     val id = AndroidProductivity.id()
                     val position = (tasks.lastOrNull()?.position ?: -1).let { if (it == Int.MAX_VALUE) it else it + 1 }
-                    form("添加任务", "任务正文", "", null, true, requireNotNull(expected)) { text, _ ->
-                        listOf(ProductivityEdit.Create(ProductivityRecord.Task(id, record.id, text, false, position)))
+                    var fields: TodoPlanFields? = null
+                    form("添加任务", "任务正文", "", null, true, requireNotNull(expected),
+                        extra = { fields = TodoPlanFields(it, TodoPlan()) }) { text, _ ->
+                        listOf(ProductivityEdit.Create(ProductivityRecord.Task(id, record.id, text, false, position), requireNotNull(fields).value()))
                     }
                 }
                 if (!fixed) {
@@ -235,7 +250,7 @@ class ProductivityPanel(
                     }
                 }
                 val pending = tasks.filterNot { it.completed }
-                pending.take(pendingLimit).forEach { task(it, expected, writable) }
+                pending.take(pendingLimit).forEach { task(it, current.content.plan(it.id), expected, writable) }
                 if (pending.size > pendingLimit) column.action("显示更多待办") { pendingLimit += 24; render() }
                 val completed = tasks.filter { it.completed }
                 if (completed.isNotEmpty()) {
@@ -243,13 +258,13 @@ class ProductivityPanel(
                         showCompleted = !showCompleted; render()
                     }
                     if (showCompleted) {
-                        completed.take(completedLimit).forEach { task(it, expected, writable) }
+                        completed.take(completedLimit).forEach { task(it, current.content.plan(it.id), expected, writable) }
                         if (completed.size > completedLimit) column.action("显示更多已完成任务") { completedLimit += 24; render() }
                     }
                 }
                 initialTask?.let { target ->
                     initialTask = null
-                    tasks.firstOrNull { it.id == target }?.let { if (writable) editTask(it, requireNotNull(expected)) }
+                    tasks.firstOrNull { it.id == target }?.let { if (writable) editTask(it, current.content.plan(it.id), requireNotNull(expected)) }
                 }
             }
             is ProductivityRecord.Memo -> {
@@ -272,19 +287,21 @@ class ProductivityPanel(
                     }
                 }
             }
-            is ProductivityRecord.Task -> Unit
+            else -> Unit
         }
     }
 
-    private fun task(task: ProductivityRecord.Task, expected: ProductivityVersion?, writable: Boolean) {
+    private fun task(task: ProductivityRecord.Task, plan: TodoPlan, expected: ProductivityVersion?, writable: Boolean) {
         column.section().apply {
             tag = task.id
             label(task.text, 17f)
+            plan.label(task.completed).takeIf(String::isNotEmpty)?.let { label(it) }
             val actions = actions()
-            actions.action(if (task.completed) "取消完成" else "标为完成", writable) {
-                save(requireNotNull(expected), listOf(ProductivityEdit.SetTaskCompleted(task.id, !task.completed)))
+            val occurrence = plan.occurrence.takeUnless { plan.repeat == TodoRepeat.NONE }
+            actions.action(if (occurrence != null) "完成本期" else if (task.completed) "取消完成" else "标为完成", writable) {
+                save(requireNotNull(expected), listOf(ProductivityEdit.SetTaskCompleted(task.id, !task.completed, occurrence)))
             }
-            actions.action("编辑", writable) { editTask(task, requireNotNull(expected)) }
+            actions.action("编辑", writable) { editTask(task, plan, requireNotNull(expected)) }
             actions.action("删除", writable) {
                 confirm("删除任务", task.text) {
                     save(requireNotNull(expected), listOf(ProductivityEdit.DeleteTask(task.id)))
@@ -293,15 +310,78 @@ class ProductivityPanel(
         }
     }
 
-    private fun editTask(task: ProductivityRecord.Task, expected: ProductivityVersion) {
-        form("编辑任务", "任务正文", task.text, null, true, expected) { text, _ ->
+    private fun editTask(task: ProductivityRecord.Task, plan: TodoPlan, expected: ProductivityVersion) {
+        var fields: TodoPlanFields? = null
+        form("编辑任务", "任务正文", task.text, null, true, expected, extra = { fields = TodoPlanFields(it, plan) }) { text, _ ->
             SharedProductivity.encode(task.copy(text = text))
-            listOf(ProductivityEdit.EditTask(task.id, text))
+            listOf(ProductivityEdit.EditTask(task.id, text, plan.edited(requireNotNull(fields).value())))
+        }
+    }
+
+    private fun courseLabel(choice: AcademicCourseChoice) = "${choice.title} · " +
+        (choice.course.sourceId?.let { "来源 $it / " } ?: "人工课程 ") + choice.course.seriesId
+
+    private fun academic(view: ProductivityView, writable: Boolean) {
+        val expected = view.version
+        if (expected == null) return
+        val courses = view.courses
+        val filters = listOf("全部课程") + courses.map(::courseLabel)
+        column.action(filters[courses.indexOfFirst { it.course == academicFilter } + 1], courses.isNotEmpty()) {
+            track(AlertDialog.Builder(context).setTitle("按课程查看").setItems(filters.toTypedArray()) { _, index ->
+                academicFilter = courses.getOrNull(index - 1)?.course
+                academicLimit = 24
+                render()
+            }.setNegativeButton("取消", null).show())
+        }
+        if (local) column.label("本机事项可独立记录。关联课程请切换到共享课表。")
+        column.action("新增作业／考试", writable) { academicForm(null, courses, expected) }
+        val filtered = academicFilter?.let(view.content::academicFor) ?: view.content.academics
+        if (filtered.isEmpty() && SharedProductivity.ACADEMIC !in view.content.unreadableTypes) column.label("暂无作业或考试")
+        val labels = courses.associate { it.course to courseLabel(it) }
+        filtered.take(academicLimit).forEach { item ->
+            column.section().apply {
+                label("${item.kind.label} · ${item.title}", 17f, true)
+                label("${item.due} · ${item.course?.let { labels[it] ?: "课程关联不可用" } ?: "未关联课程"}")
+                item.note?.takeIf(String::isNotEmpty)?.let { label(it) }
+                actions().apply {
+                    if (item.kind == AcademicKind.HOMEWORK) action(if (item.completed) "取消完成" else "标为完成", writable) {
+                        save(expected, listOf(ProductivityEdit.EditAcademic(item.copy(completed = !item.completed))))
+                    }
+                    action("编辑", writable) { academicForm(item, courses, expected) }
+                    action("删除", writable) {
+                        confirm("删除${item.kind.label}", item.title) { save(expected, listOf(ProductivityEdit.DeleteAcademic(item.id))) }
+                    }
+                }
+            }
+        }
+        if (filtered.size > academicLimit) column.action("显示更多事项") { academicLimit += 24; render() }
+    }
+
+    private fun academicForm(item: ProductivityRecord.Academic?, courses: List<AcademicCourseChoice>, expected: ProductivityVersion) {
+        lateinit var dates: ProductivityDateFields
+        lateinit var kind: Spinner
+        lateinit var course: Spinner
+        val id = item?.id ?: AndroidProductivity.id()
+        form(if (item == null) "新增作业／考试" else "编辑作业／考试", "标题", item?.title.orEmpty(),
+            item?.note.orEmpty(), false, expected, bodyHint = "备注（可留空）", extra = {
+                kind = it.productivitySelect("类型", AcademicKind.entries.map { type -> type.label }, item?.kind?.ordinal ?: 0)
+                dates = ProductivityDateFields(it, item?.due, required = true)
+                course = it.productivitySelect("关联课程", listOf("未关联课程") + courses.map(::courseLabel),
+                    courses.indexOfFirst { choice -> choice.course == (if (item == null) academicFilter else item.course) } + 1)
+            }) { title, body ->
+            val type = AcademicKind.entries[kind.selectedItemPosition]
+            val value = ProductivityRecord.Academic(id, type, title,
+                if (body.isNullOrEmpty()) item?.note?.takeIf(String::isEmpty) else body,
+                requireNotNull(dates.value()) { "请填写日期" }, courses.getOrNull(course.selectedItemPosition - 1)?.course,
+                type == AcademicKind.HOMEWORK && item?.completed == true)
+            SharedProductivity.encode(value)
+            listOf(if (item == null) ProductivityEdit.Create(value) else ProductivityEdit.EditAcademic(value))
         }
     }
 
     private fun form(title: String, hint: String, original: String, body: String?, multiline: Boolean,
-        expected: ProductivityVersion, onSaved: () -> Unit = {}, edits: (String, String?) -> List<ProductivityEdit>) {
+        expected: ProductivityVersion, onSaved: () -> Unit = {}, bodyHint: String = "备忘正文",
+        extra: (LinearLayout) -> Unit = {}, edits: (String, String?) -> List<ProductivityEdit>) {
         fun input(label: String, original: String, lines: Boolean) = EditText(context).apply {
             this.hint = label
             inputType = InputType.TYPE_CLASS_TEXT or if (lines) InputType.TYPE_TEXT_FLAG_MULTI_LINE else 0
@@ -311,12 +391,14 @@ class ProductivityPanel(
         }
         val fields = column()
         val first = input(hint, original, multiline).also(fields::addView)
-        val second = body?.let { input("备忘正文", it, true).also(fields::addView) }
+        val second = body?.let { input(bodyHint, it, true).also(fields::addView) }
+        extra(fields)
         val dialog = AlertDialog.Builder(context).setTitle(title)
             .setView(ScrollView(context).apply { addView(fields) })
             .setNegativeButton("取消", null).setPositiveButton("保存", null).create()
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         track(dialog.apply { show() })
+        decorateContent(fields)
         val submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         submit.setOnClickListener {
             val candidate = runCatching { edits(first.text.toString(), second?.text?.toString()) }
@@ -365,6 +447,11 @@ class ProductivityPanel(
                 "$label\n" + when (entry) {
                     is ProductivityRecord.Memo -> entry.title + "\n" + entry.body
                     is ProductivityRecord.Task -> (if (entry.completed) "☑ " else "☐ ") + entry.text
+                    is ProductivityRecord.TaskPlan -> "${entry.plan.anchor ?: "无截止日期"} · ${entry.plan.priority.label} · ${entry.plan.repeat.label} · 期次 ${entry.plan.occurrence}"
+                    is ProductivityRecord.Academic -> "${entry.kind.label} · ${entry.title}\n${entry.due}\n" +
+                        (entry.course?.let { "课程 ${it.sourceId?.let { source -> "$source / " }.orEmpty()}${it.seriesId}" } ?: "未关联课程") +
+                        (if (entry.kind == AcademicKind.HOMEWORK) "\n${if (entry.completed) "已完成" else "未完成"}" else "") +
+                        "\n备注 ${entry.note ?: "未填写"}"
                     else -> entry?.title ?: "无记录"
                 }
             }
@@ -374,7 +461,8 @@ class ProductivityPanel(
         fields.action("复制对比内容") {
             context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("共享冲突", text))
         }
-        if (conflict.rows.isNotEmpty()) listOf(ScheduleMerge.Choice.LOCAL to "采用本机方案",
+        if (conflict.includesOtherRecords) fields.label("本组还包含其他共享记录。请到 WebDAV 共享管理查看全部内容并选择方案。")
+        if (conflict.rows.isNotEmpty() && !conflict.includesOtherRecords) listOf(ScheduleMerge.Choice.LOCAL to "采用本机方案",
             ScheduleMerge.Choice.REMOTE to "采用远端方案").forEach { (choice, label) ->
             fields.action(label) {
                 confirm(label, "此决定应用于整组共享冲突，可能包含课表记录。") {
@@ -404,12 +492,17 @@ class ProductivityPanel(
 private fun ProductivityEdit.matches(content: SharedProductivity.Content): Boolean = when (this) {
     is ProductivityEdit.Create -> when (value) {
         is ProductivityRecord.TodoList -> value in content.lists
-        is ProductivityRecord.Task -> value in content.tasks
+        is ProductivityRecord.Task -> value in content.tasks && content.plan(value.id) == plan
         is ProductivityRecord.Memo -> value in content.memos
+        is ProductivityRecord.TaskPlan -> content.plans[value.id] == value.plan
+        is ProductivityRecord.Academic -> value in content.academics
     }
     is ProductivityEdit.RenameList -> content.lists.any { it.id == id && it.name == name }
-    is ProductivityEdit.EditTask -> content.tasks.any { it.id == id && it.text == text }
-    is ProductivityEdit.SetTaskCompleted -> content.tasks.any { it.id == id && it.completed == completed }
+    is ProductivityEdit.EditTask -> content.tasks.any { it.id == id && it.text == text } && (plan == null || content.plan(id) == plan)
+    is ProductivityEdit.SetTaskCompleted -> if (occurrence == null) content.tasks.any { it.id == id && it.completed == completed }
+        else content.plans[id]?.occurrence == occurrence + 1
+    is ProductivityEdit.EditAcademic -> value in content.academics
+    is ProductivityEdit.DeleteAcademic -> content.academics.none { it.id == id }
     is ProductivityEdit.RenameMemo -> content.memos.any { it.id == id && it.title == title }
     is ProductivityEdit.EditMemo -> content.memos.any { it.id == id && it.body == body }
     is ProductivityEdit.DeleteList -> content.lists.none { it.id == id } && content.tasks.none { it.listId == id }

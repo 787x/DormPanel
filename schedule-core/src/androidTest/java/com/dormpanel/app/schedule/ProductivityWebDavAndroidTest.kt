@@ -19,6 +19,10 @@ class ProductivityWebDavAndroidTest {
     private val list = ProductivityRecord.TodoList("00000000-0000-0000-0000-000000000011", "Android 清单")
     private val task = ProductivityRecord.Task("00000000-0000-0000-0000-000000000012", list.id, "Android 新任务", false, 0)
     private val memo = ProductivityRecord.Memo("00000000-0000-0000-0000-000000000013", "Android 备忘", "由 Android 建立\r\n第二行")
+    private val course = TimetableEntry("pr116-course", "测试课程", 1, 480, 540)
+    private val homework = ProductivityRecord.Academic("00000000-0000-0000-0000-000000000014", AcademicKind.HOMEWORK,
+        "Android 作业", "", ProductivityDate("2024-02-29"), AcademicCourse(null, course.id))
+    private val plan = TodoPlan(ProductivityDate("2024-01-31", "08:00", "+08:00"), TodoPriority.HIGH, TodoRepeat.MONTHLY)
     private val mirrors = AtomicInteger()
     private var fault: String? = null
 
@@ -54,6 +58,7 @@ class ProductivityWebDavAndroidTest {
                     assertTrue(await<Unit> { store.editProductivity(ProductivityVersion(list.id, 0, ""), ProductivityEdit.Create(list), it) }.isFailure)
                     store.prepareV3(url, sharedFormat = true)
                     settle(store)
+                    await<Unit> { store.put(course, it) }.getOrThrow()
                     val preEdit = readVersion(store)
                     val courseMirrors = mirrors.get()
                     save(ProductivityEdit.Create(list))
@@ -62,8 +67,10 @@ class ProductivityWebDavAndroidTest {
                     assertTrue(await<Unit> { store.editProductivity(readVersion(store), ProductivityEdit.Create(task), it) }.isFailure)
                     fault = null
                     assertTrue(read().content.tasks.isEmpty())
-                    save(ProductivityEdit.Create(task))
+                    save(ProductivityEdit.Create(task, plan))
                     save(ProductivityEdit.Create(memo))
+                    save(ProductivityEdit.Create(homework))
+                    assertTrue(await<Unit> { store.deleteEntry(course.id, it) }.isFailure)
                     assertEquals(courseMirrors, mirrors.get())
                     assertTrue(read().pending)
 
@@ -93,6 +100,8 @@ class ProductivityWebDavAndroidTest {
                     store = open()
                     assertEquals(task, read().content.tasks.single())
                     assertEquals(memo, read().content.memos.single())
+                    assertEquals(plan, read().content.plan(task.id))
+                    assertEquals(homework, read().content.academics.single())
                     assertEquals(attempted, store.v3Control()!!.getJSONObject("pending").getString("path"))
                     settle(store)
                     assertEquals(attempted, store.v3Control()!!.getJSONObject("receipt").getString("path"))
@@ -105,7 +114,7 @@ class ProductivityWebDavAndroidTest {
                     var subscription: AutoCloseable? = null
                     instrument.runOnMainSync {
                         subscription = store.observeProductivity { result ->
-                            if (result.getOrNull()?.content?.tasks?.singleOrNull()?.completed == true) received.countDown()
+                            if (result.getOrNull()?.content?.plan(task.id)?.occurrence == 1) received.countDown()
                         }
                     }
                     try {
@@ -113,7 +122,13 @@ class ProductivityWebDavAndroidTest {
                         settle(store)
                         assertTrue(received.await(20, TimeUnit.SECONDS))
                         val view = read()
-                        assertEquals(task.copy(text = "Node 已编辑", completed = true), view.content.tasks.single())
+                        assertEquals(task.copy(text = "Node 已编辑"), view.content.tasks.single())
+                        assertEquals(plan.advance(), view.content.plan(task.id))
+                        assertEquals(homework.copy(completed = true), view.content.academics.single())
+                        val stale = await<Unit> {
+                            store.editProductivity(view.version!!, ProductivityEdit.SetTaskCompleted(task.id, true, 0), it)
+                        }
+                        assertTrue(stale.isFailure)
                         assertEquals(memo.copy(body = "Node 正文\n末尾\n"), view.content.memos.single())
                         assertFalse(view.pending)
                         assertEquals(before, mirrors.get())

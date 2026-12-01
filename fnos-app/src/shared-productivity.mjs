@@ -1,10 +1,13 @@
 import { TextDecoder } from 'node:util';
+import { priorities, repeats, academicKinds, defaultPlan, taskDue, validateDate } from './productivity-dates.mjs';
 
 export const LIST = 'todo.list';
 export const TASK = 'todo.task';
 export const MEMO = 'memo.text';
+export const PLAN = 'todo.plan';
+export const ACADEMIC = 'academic.item';
 
-const limits = { [LIST]: [128, 260], [TASK]: [2048, 4141], [MEMO]: [256, 33032] };
+const limits = { [LIST]: [128, 260], [TASK]: [2048, 4141], [MEMO]: [256, 33032], [PLAN]:[2048, 39], [ACADEMIC]:[2048, 4804] };
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const check = (condition, message = '共享效率记录无效') => { if (!condition) throw new Error(message); };
 const identity = value => {
@@ -22,6 +25,9 @@ function field(text, limit, nonBlank = true) {
   check(!nonBlank || /[^ \t-\r]/.test(text), '文本不能为空');
   return Buffer.concat([int(bytes.length), bytes]);
 }
+const dateBytes = value => Buffer.concat([field(value?.date ?? '', 10, false),
+  field(value?.time ?? '', 5, false), field(value?.offset ?? '', 6, false)]);
+
 export function encodeProductivity(value) {
   const { typeId, id } = value;
   let payload;
@@ -34,9 +40,33 @@ export function encodeProductivity(value) {
         Buffer.from([value.completed ? 1 : 0]), field(value.text, 4096)]);
       break;
     case MEMO: payload = Buffer.concat([field(value.title, 256), field(value.body, 32768, false)]); break;
+    case PLAN: {
+      const plan = value.plan;
+      taskDue(plan);
+      check(plan.anchor !== null || plan.priority !== 'NORMAL', '默认任务属性应省略');
+      payload = Buffer.concat([dateBytes(plan.anchor), Buffer.from([priorities.indexOf(plan.priority),
+        repeats.indexOf(plan.repeat)]), int(plan.occurrence)]);
+      break;
+    }
+    case ACADEMIC: {
+      check(academicKinds.includes(value.kind) && typeof value.completed === 'boolean' &&
+        (value.kind === 'HOMEWORK' || !value.completed), '学业事项类型或完成状态无效');
+      validateDate(value.due);
+      const course = value.course;
+      if (course !== null) {
+        check(typeof course.seriesId === 'string' && /[^ \t-\r]/.test(course.seriesId) &&
+          (course.sourceId === null || typeof course.sourceId === 'string' && /[^ \t-\r]/.test(course.sourceId)), '课程身份无效');
+      }
+      payload = Buffer.concat([Buffer.from([academicKinds.indexOf(value.kind), Number(value.completed)]),
+        field(value.title, 256), Buffer.from([Number(value.note !== null)]),
+        ...(value.note === null ? [] : [field(value.note, 4096, false)]), dateBytes(value.due),
+        field(course?.sourceId ?? '', 200, false), field(course?.seriesId ?? '', 200, false)]);
+      break;
+    }
     default: throw new Error('未知共享效率类型');
   }
-  return { typeId, recordId: identity(id), schemaVersion: 1, required: typeId !== MEMO, dependencies: typeId === TASK ? [LIST] : [], payload };
+  return { typeId, recordId: identity(id), schemaVersion: 1, required: typeId !== MEMO,
+    dependencies: typeId === TASK ? [LIST] : typeId === PLAN ? [TASK] : [], payload };
 }
 export const supportedProductivity = r => r.schemaVersion === 1 && Object.hasOwn(limits, r.typeId);
 export function decodeProductivity(record) {
@@ -54,6 +84,12 @@ export function decodeProductivity(record) {
     check(size <= limit, `文本超过 ${limit} UTF-8 字节`);
     return decoder.decode(take(size));
   };
+  const flag = () => { const v = take(1)[0]; check(v <= 1); return v === 1; };
+  const readDate = () => {
+    const date = read(10) || null, time = read(5) || null, offset = read(6) || null;
+    check(date !== null || time === null && offset === null);
+    return date === null ? null : { date, time, offset };
+  };
   let value;
   switch (typeId) {
     case LIST: value = { typeId, id, name: read(256) }; break;
@@ -66,6 +102,16 @@ export function decodeProductivity(record) {
       break;
     }
     case MEMO: value = { typeId, id, title: read(256), body: read(32768) }; break;
+    case PLAN: value = { typeId, id, plan:{ anchor:readDate(), priority:priorities[take(1)[0]],
+      repeat:repeats[take(1)[0]], occurrence:take(4).readInt32BE() } }; break;
+    case ACADEMIC: {
+      const kind = academicKinds[take(1)[0]], completed = flag(), title = read(256);
+      const note = flag() ? read(4096) : null, due = readDate();
+      const sourceId = read(200) || null, seriesId = read(200) || null;
+      check(sourceId === null || seriesId !== null);
+      value = { typeId, id, kind, title, note, due, course:seriesId === null ? null : { sourceId, seriesId }, completed };
+      break;
+    }
   }
   const canonical = encodeProductivity(value);
   check(position === payload.length && canonical.payload.equals(payload) && canonical.required === record.required &&
@@ -79,18 +125,52 @@ export const productivityAdapters = Object.entries(limits).map(([typeId, [maxRec
     const value = decodeProductivity(record);
     if (typeId === TASK) check(records.some(r => r.typeId === LIST && r.schemaVersion === 1 && r.recordId === value.listId),
       '任务引用的 Todo 清单不存在');
+    if (typeId === PLAN) {
+      const task = records.find(r => r.typeId === TASK && r.recordId === value.id && r.schemaVersion === 1);
+      check(task, '任务属性引用的 Todo 不存在');
+      check(value.plan.repeat === 'NONE' || !decodeProductivity(task).completed, '重复任务必须保持待完成');
+    }
   },
-  relatedKeys: typeId === TASK ? record => [`shared:${LIST}/${decodeProductivity(record).listId}`] : undefined,
+  relatedKeys(record) {
+    if (typeId === TASK) return [`shared:${LIST}/${decodeProductivity(record).listId}`];
+    if (typeId === PLAN) return [`shared:${TASK}/${record.recordId}`];
+    if (typeId === ACADEMIC) {
+      const course = decodeProductivity(record).course;
+      if (course) return [course.sourceId === null ? `class:${course.seriesId}` : `source:${course.sourceId}`];
+    }
+    return [];
+  },
+  validateState(state) {
+    if (typeId !== ACADEMIC) return;
+    const items = (state.sharedRecords ?? []).filter(r => r.typeId === ACADEMIC && supportedProductivity(r));
+    if (!items.length) return;
+    const local = new Set(state.entries.map(r => r.id));
+    const sources = new Set(state.sources.map(r => r.id));
+    const imported = new Set(state.imported.map(r => JSON.stringify([r.sourceId, r.seriesId])));
+    for (const item of items) {
+      const { course } = decodeProductivity({ ...item, payload:typeof item.payload === 'string' ? Buffer.from(item.payload, 'hex') : item.payload });
+      if (course) check(course.sourceId === null ? local.has(course.seriesId) :
+        sources.has(course.sourceId) && imported.has(JSON.stringify([course.sourceId, course.seriesId])),
+      '课程关联不存在，请先解绑、重绑或删除相关作业／考试');
+    }
+  },
 }));
 const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 export function projectProductivity(records) {
   const values = records.filter(supportedProductivity).map(decodeProductivity);
   const byId = (a, b) => compare(a.id, b.id);
+  const plans = new Map(values.filter(v => v.typeId === PLAN).map(v => [v.id, v.plan]));
   return {
     lists: values.filter(v => v.typeId === LIST).sort(byId),
     tasks: values.filter(v => v.typeId === TASK).sort((a, b) =>
-      compare(a.listId, b.listId) || a.position - b.position || byId(a, b)),
+      compare(a.listId, b.listId) || a.position - b.position || byId(a, b)).map(task => {
+      const plan = plans.get(task.id) ?? defaultPlan;
+      return plan === defaultPlan ? task : { ...task, plan, due:taskDue(plan) };
+    }),
     memos: values.filter(v => v.typeId === MEMO).sort(byId),
+    academics: values.filter(v => v.typeId === ACADEMIC).sort((a, b) =>
+      compare(a.due.date, b.due.date) || compare(a.due.time ?? '', b.due.time ?? '') || byId(a, b)),
+    unreadableTypes:[...new Set(records.filter(r => Object.hasOwn(limits, r.typeId) && !supportedProductivity(r)).map(r => r.typeId))].sort(),
   };
 }
 export function productivityConflictRows(keys, sides) {

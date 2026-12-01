@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { ensure } from './protocol.mjs';
 import { json } from './store.mjs';
-import { LIST, TASK, MEMO, decodeProductivity } from './shared-productivity.mjs';
+import { LIST, TASK, MEMO, PLAN, ACADEMIC, decodeProductivity } from './shared-productivity.mjs';
+import { priorities, repeats, academicKinds, defaultPlan } from './productivity-dates.mjs';
 import { wireRecords } from './shared-records.mjs';
 import { productivityBlock, productivityConflict } from './productivity.mjs';
 
@@ -21,6 +22,13 @@ const plain = (bytes, blank = false) => z.string().max(bytes).refine(value =>
   Buffer.byteLength(value) <= bytes && Buffer.from(value).toString() === value &&
   !value.includes('\0') && (blank || /[^ \t-\r]/.test(value)), '纯文本超限或无效');
 const title = plain(256), task = plain(4096), memo = plain(32768, true);
+const courseId = plain(200);
+const date = z.strictObject({ date:z.string().length(10), time:z.string().length(5).nullable(),
+  offset:z.string().length(6).nullable() });
+const plan = z.strictObject({ anchor:date.nullable(), priority:z.enum(priorities), repeat:z.enum(repeats) });
+const occurrence = revision.max(3652058);
+const academic = { id, kind:z.enum(academicKinds), title, note:plain(4096, true).nullable(), due:date,
+  course:z.strictObject({ sourceId:courseId.nullable(), seriesId:courseId }).nullable(), completed:z.boolean() };
 
 export const productivityReads = {
   'todo.lists': { ...page },
@@ -29,6 +37,9 @@ export const productivityReads = {
   'todo.task': { id },
   'memo.list': { ...page },
   'memo.get': { id },
+  'academic.list': { ...page, sourceId:courseId.optional(), seriesId:courseId.optional() },
+  'academic.get': { id },
+  'academic.courses': { ...page, offset:revision.max(100000).default(0) },
   'productivity.conflicts': { offset:revision.max(100000).default(0), scope:z.enum(['efficiency','all']).default('efficiency'),
     reviewCursor:hex(64).optional().describe('完整检查的上一页返回的 reviewCursor') },
 };
@@ -38,14 +49,17 @@ export const productivityWrites = {
   'todo.createList': { id, name:title },
   'todo.renameList': { id, name:title },
   'todo.deleteList': { id, taskIds:z.array(id).max(2048).refine(ids => new Set(ids).size === ids.length) },
-  'todo.createTask': { id, listId:id, text:task },
-  'todo.editTask': { id, text:task },
-  'todo.setCompleted': { id, completed:z.boolean() },
+  'todo.createTask': { id, listId:id, text:task, plan:plan.optional() },
+  'todo.editTask': { id, text:task, plan:plan.optional() },
+  'todo.setCompleted': { id, completed:z.boolean(), occurrence:occurrence.optional() },
   'todo.deleteTask': { id },
   'memo.create': { id, title, body:memo },
   'memo.rename': { id, title },
   'memo.edit': { id, title:title.optional(), body:memo },
   'memo.delete': { id },
+  'academic.create': academic,
+  'academic.edit': academic,
+  'academic.delete': { id },
   'productivity.resolve': { token:conflictToken, choice, confirmScope:conflictConfirmation },
 };
 
@@ -139,7 +153,7 @@ export function readProductivity(catalog, db, input, reviewKey) {
   const status = productivityStatus(catalog, db, input.workspaceId);
   const view = db.productivity();
   const result = { ...status, writeBlock:status.contextBlock ?? view.writeBlock,
-    conflictCount:view.conflict?.rows.length ?? 0 };
+    conflictCount:view.conflict?.rows.length ?? 0, unreadableTypes:view.unreadableTypes };
   if (status.availability !== 'ready') return result;
   const tasksFor = id => view.tasks.filter(task => task.listId === id);
   const listDetails = (list, tasks) => ({ ...list, total:tasks.length,
@@ -159,6 +173,16 @@ export function readProductivity(catalog, db, input, reviewKey) {
     case 'memo.list': return { ...result, ...pageOf(view.memos.map(({ body, ...row }) =>
       ({ ...row, preview:Array.from(body.slice(0, 320)).slice(0, 160).join('') })), input) };
     case 'memo.get': return { ...result, memo:view.memos.find(memo => memo.id === input.id) ?? null };
+    case 'academic.list': {
+      ensure(input.sourceId === undefined || input.seriesId !== undefined, '按来源筛选需要课程系列 ID');
+      const items = pageOf(view.academics.filter(item => input.seriesId === undefined ||
+        item.course?.seriesId === input.seriesId && item.course.sourceId === (input.sourceId ?? null)), input);
+      const titles = new Map(view.courses.map(({ course, title }) => [JSON.stringify(course), title]));
+      return { ...result, ...items, rows:items.rows.map(item => ({ ...item,
+        courseTitle:item.course ? titles.get(JSON.stringify(item.course)) ?? null : null })) };
+    }
+    case 'academic.get': return { ...result, item:view.academics.find(item => item.id === input.id) ?? null };
+    case 'academic.courses': return { ...result, ...pageOf(view.courses, input) };
     case 'productivity.conflicts': {
       const conflict = input.scope === 'all' ? productivityConflict(db.frame, true) : view.conflict;
       const page = pageOf(conflict?.rows ?? [], { offset:input.offset, limit:1 });
@@ -172,9 +196,11 @@ export function readProductivity(catalog, db, input, reviewKey) {
 
 const expectedFields = {
   'todo.createList':['name'], 'todo.renameList':['name'],
-  'todo.createTask':['listId','text','completed'], 'todo.editTask':['text'], 'todo.setCompleted':['completed'],
+  'todo.createTask':['listId','text','completed','plan'], 'todo.editTask':['text','plan'], 'todo.setCompleted':['completed','occurrence'],
   'memo.create':['title','body'], 'memo.rename':['title'], 'memo.edit':['title','body'],
+  'academic.create':['kind','title','note','due','course','completed'], 'academic.edit':['kind','title','note','due','course','completed'],
 };
+const optionalEvidence = (action, key) => key === 'plan' || key === 'occurrence' || action === 'memo.edit' && key === 'title';
 const digest = (salt, value) => createHash('sha256').update(salt).update(JSON.stringify(value)).digest('hex');
 
 export function productivityExpectation(rawInput) {
@@ -183,7 +209,8 @@ export function productivityExpectation(rawInput) {
   if (token) return { action, token, choice, version };
   if (!expectedFields[action]) return { action, id, ...(taskIds ? { taskIds } : {}) };
   const salt = randomBytes(16).toString('hex');
-  const values = action === 'todo.createTask' ? { ...input, completed:false } : input;
+  const values = action === 'todo.createTask' ? { ...input, completed:false }
+    : input.occurrence !== undefined ? { ...input, completed:false, occurrence:input.occurrence + 1 } : input;
   const fields = Object.fromEntries(expectedFields[action].filter(key => values[key] !== undefined)
     .map(key => [key, digest(salt, values[key])]));
   return { action, id, salt, fields };
@@ -208,10 +235,10 @@ export function checkProductivityExpectation(frame, workspaceId, expected) {
   const isListDelete = action === 'todo.deleteList';
   const shape = { action:z.literal(action), id,
     ...(fields ? { salt:hex(32), fields:z.strictObject(Object.fromEntries(fields.map(key =>
-      [key, action === 'memo.edit' && key === 'title' ? hex(64).optional() : hex(64)]))) } : {}),
+      [key, optionalEvidence(action, key) ? hex(64).optional() : hex(64)]))) } : {}),
     ...(isListDelete ? { taskIds:productivityWrites[action].taskIds } : {}) };
   const target = z.strictObject(shape).parse(expected);
-  const type = action.startsWith('memo.') ? MEMO : action.endsWith('List') ? LIST : TASK;
+  const type = action.startsWith('academic.') ? ACADEMIC : action.startsWith('memo.') ? MEMO : action.endsWith('List') ? LIST : TASK;
   const rows = wireRecords(frame.local.sharedRecords);
   const record = rows.find(row => row.typeId === type && row.recordId === target.id);
   if (isListDelete) {
@@ -220,9 +247,16 @@ export function checkProductivityExpectation(frame, workspaceId, expected) {
     const remainingTasks = tasks.filter(task => task.listId === target.id || taskIds.has(task.id)).length;
     return { match:!record && remainingTasks === 0, exists:!!record, remainingTasks };
   }
-  if (!fields) return { match:!record, exists:!!record };
+  if (!fields) return { match:!record && (type !== TASK || !rows.some(row => row.typeId === PLAN && row.recordId === target.id)),
+    exists:!!record };
   if (!record) return { match:false, exists:false };
   const value = decodeProductivity(record);
+  if (type === TASK) {
+    const stored = rows.find(row => row.typeId === PLAN && row.recordId === target.id);
+    const { anchor, priority, repeat, occurrence } = stored ? decodeProductivity(stored).plan : defaultPlan;
+    value.plan = { anchor, priority, repeat };
+    value.occurrence = occurrence;
+  }
   const compared = Object.fromEntries(Object.entries(target.fields).map(([key, hash]) =>
     [key, digest(target.salt, value[key]) === hash]));
   return { match:Object.values(compared).every(Boolean), exists:true, compared };
@@ -250,13 +284,21 @@ export function productivityEdit(db, input) {
     case 'todo.createTask': {
       const tasks = db.productivity().tasks.filter(task => task.listId === listId);
       const position = (tasks.at(-1)?.position ?? -1) + 1;
-      return create({ typeId:TASK, listId, position:Math.min(2147483647, position), completed:false, text });
+      return { ...create({ typeId:TASK, listId, position:Math.min(2147483647, position), completed:false, text }),
+        plan:input.plan ? { ...input.plan, occurrence:0 } : undefined };
     }
     case 'memo.create': return create({ typeId:MEMO, title, body });
+    case 'academic.create':
+    case 'academic.edit': {
+      const { kind, note, due, course } = input;
+      const value = { typeId:ACADEMIC, id, kind, title, note, due, course, completed };
+      return { action:input.action === 'academic.create' ? 'create' : 'editAcademic', value };
+    }
+    case 'academic.delete': return { action:'deleteAcademic', id };
     case 'todo.renameList': return { action:'renameList', id, name };
     case 'todo.deleteList': return { action:'deleteList', id, taskIds };
-    case 'todo.editTask': return { action:'editTask', id, text };
-    case 'todo.setCompleted': return { action:'setTaskCompleted', id, completed };
+    case 'todo.editTask': return { action:'editTask', id, text, plan:input.plan };
+    case 'todo.setCompleted': return { action:'setTaskCompleted', id, completed, occurrence:input.occurrence };
     case 'todo.deleteTask': return { action:'deleteTask', id };
     case 'memo.rename': return { action:'renameMemo', id, title };
     case 'memo.edit': return { action:'editMemo', id, title, body };

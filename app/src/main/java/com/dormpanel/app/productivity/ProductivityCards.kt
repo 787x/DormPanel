@@ -1,18 +1,24 @@
 package com.dormpanel.app.productivity
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.ContextCompat
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.dashboard.card.*
 import com.dormpanel.app.dashboard.catalog.*
 import com.dormpanel.app.dashboard.model.*
 import com.dormpanel.app.schedule.*
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 
 class ProductivityCatalog(context: Context) : CardCatalog {
@@ -154,6 +160,17 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     private var updateDialog: (() -> Unit)? = null
     private val listener: () -> Unit = { refresh(); updateDialog?.invoke() }
     private val ticker = CountdownDisplayTicker({ task, delay -> postDelayed(task, delay) }, { removeCallbacks(it) }) { refresh(); updateDialog?.invoke() }
+    private var todoTiming: ClockTiming = DeviceClockTiming
+    private var todoZone: () -> ZoneId = ZoneId::systemDefault
+    private val todoRefresh = TodoDisplayRefresh(
+        { task, delay -> todoTiming.schedule(this, task, delay) },
+        { todoTiming.cancel(this, it) }, listener)
+    private var watchingTodoClock = false
+    private val todoClockChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (watchingTodoClock) listener()
+        }
+    }
     init {
         addView(heading); addView(body); addView(detail); addView(controls)
         controls.addView(start, LayoutParams(0, 48.dp, 1f)); controls.addView(reset, LayoutParams(0, 48.dp, 1f))
@@ -178,12 +195,46 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     override fun onAttachedToWindow() { super.onAttachedToWindow(); if (isBound) readBinding(); subscribe(); refresh() }
     override fun onDetachedFromWindow() {
         resetShared(); sharedDialogs.toList().forEach { it.dismiss() }
-        ticker.stop(); subscribedOwner?.let { source.unsubscribe(it, listener) }; subscribedOwner = null
+        ticker.stop(); stopTodoRefresh(); subscribedOwner?.let { source.unsubscribe(it, listener) }; subscribedOwner = null
         dialogs.toList().forEach { it.dismiss() }; updateDialog = null
         super.onDetachedFromWindow()
     }
     override fun onVisibilityAggregated(isVisible: Boolean) { super.onVisibilityAggregated(isVisible); visible = isVisible; if (isBound) refresh() }
     override fun onWindowVisibilityChanged(visibility: Int) { super.onWindowVisibilityChanged(visibility); if (isBound) refresh() }
+
+    internal fun replaceTodoTimingForTest(timing: ClockTiming, zone: () -> ZoneId) {
+        todoRefresh.stop()
+        todoTiming = timing
+        todoZone = zone
+        refresh()
+    }
+
+    private fun stopTodoRefresh() {
+        todoRefresh.stop()
+        watchTodoClock(false)
+    }
+
+    private fun watchTodoClock(watch: Boolean) {
+        if (watchingTodoClock == watch) return
+        watchingTodoClock = watch
+        if (watch) ContextCompat.registerReceiver(context, todoClockChanges, IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        else context.unregisterReceiver(todoClockChanges)
+    }
+
+    private fun todoPreview(tasks: List<Pair<String, TodoPlan>>, empty: String): String {
+        val now = Instant.ofEpochMilli(todoTiming.nowMillis())
+        val zone = todoZone()
+        val dates = tasks.mapNotNull { (_, plan) -> plan.due() }
+        val shown = visible && isAttachedToWindow && windowVisibility == VISIBLE
+        watchTodoClock(shown && dates.isNotEmpty())
+        todoRefresh.update(shown, dates, now, zone)
+        return tasks.joinToString("\n") { (text, plan) -> "• ${todoLabel(text, plan, false, now, zone)}" }.ifEmpty { empty }
+    }
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (kind == "todo" && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
             measureChild(heading, widthMeasureSpec, heightMeasureSpec)
@@ -213,7 +264,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         when (kind) {
             "todo" -> {
                 val incomplete = state.todos.filterNot { it.completed }
-                body.text = incomplete.joinToString("\n") { "• ${it.text}" }.ifEmpty { context.getString(R.string.productivity_todo_empty) }
+                body.text = todoPreview(incomplete.map { it.text to it.plan }, context.getString(R.string.productivity_todo_empty))
                 detail.text = resources.getQuantityString(R.plurals.productivity_remaining, incomplete.size, incomplete.size) + " · 仅本机"
             }
             "memo" -> body.text = state.memo.ifEmpty { context.getString(R.string.productivity_memo_empty) }
@@ -223,11 +274,19 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
                 ticker.update(visible && isAttachedToWindow && windowVisibility == VISIBLE, state.timer.status, state.timer.remaining)
             }
         }
-        if (!source.ready || source.error) { detail.show(true); detail.setText(if (source.error) R.string.productivity_error else R.string.productivity_loading) }
+        if (!source.ready || source.writeFailed(card.id)) {
+            detail.show(true)
+            detail.setText(when {
+                source.ready && !source.writable(card.id) -> R.string.productivity_readback_retry
+                source.error || source.writeFailed(card.id) -> R.string.productivity_error
+                else -> R.string.productivity_loading
+            })
+        }
         controls.show(kind == "timer" && large)
         start.setText(if (state.timer.status == TimerStatus.RUNNING) R.string.productivity_pause else if (state.timer.status == TimerStatus.PAUSED) R.string.productivity_resume else R.string.productivity_start)
-        listOf(start, reset).forEach { it.isEnabled = interactions.enabled && source.ready; interactions.claimFromDown(it) }
-        if (!interactions.enabled) dialogs.toList().forEach { it.dismiss() }
+        listOf(start, reset).forEach { it.isEnabled = interactions.enabled && source.writable(card.id); interactions.claimFromDown(it) }
+        if (!interactions.enabled || kind == "timer" && source.ready && !source.writable(card.id))
+            dialogs.toList().forEach { it.dismiss() }
         applyAppearanceTree(controls, appearance.state)
         describe(heading.text, body.text, detail.text)
     }
@@ -242,8 +301,9 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         heading.maxLines = 1
         body.textSize = 20f
         if (kind == "memo") body.maxLines = if (card.size.rowSpan == 1) 1 else 3
+        if (kind == "todo" && record !is ProductivityRecord.TodoList) stopTodoRefresh()
         body.text = when (record) {
-            is ProductivityRecord.TodoList -> tasks.take(24).joinToString("\n") { "• ${it.text}" }.ifEmpty { "没有待办任务" }
+            is ProductivityRecord.TodoList -> todoPreview(tasks.take(24).map { it.text to view.content.plan(it.id) }, "没有待办任务")
             is ProductivityRecord.Memo -> record.body.ifEmpty { "空备忘" }
             else -> ""
         }
@@ -280,7 +340,10 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             return
         }
         if (binding.getOrNull() != null) { secondaryAction(); return }
-        if (!source.ready) return
+        if (!source.writable(card.id)) {
+            if (source.ready) source.reloadOwner(card.id)
+            return
+        }
         when (kind) { "todo" -> todoDialog(); "memo" -> memoDialog(); else -> timerDialog() }
     }
     override fun applyAppearance(state: AppearanceState) { super.applyAppearance(state); applyAppearanceTree(controls, state) }
@@ -316,27 +379,52 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     }
 
     private fun memoDialog() {
-        val edit = input(source.state(card.id).memo, true)
-        val content = column().apply { addView(edit); addView(button(R.string.productivity_clear) { edit.setText("") }); addView(sourceButton()) }
-        show(R.string.productivity_memo, content) { source.saveMemo(card.id, edit.text.toString()) }
+        val owner = card.id
+        val before = source.state(owner).memo
+        val edit = input(before, true)
+        val clear = button(R.string.productivity_clear) { edit.setText("") }
+        val status = localSaveStatus("productivity-memo-save-status")
+        val content = column().apply { addView(status); addView(edit); addView(clear); addView(sourceButton()) }
+        val dialog = show(R.string.productivity_memo, content, save = {})
+        bindLocalSave(dialog, dialog.getButton(AlertDialog.BUTTON_POSITIVE), status, listOf(edit, clear),
+            { MemoSaveRequest(owner, before, edit.text.toString()) }, source::saveMemo, source::checkMemo, dialog::dismiss)
     }
     private fun todoDialog() {
-        val content = column(); val edit = input(); edit.setHint(R.string.productivity_task_hint)
+        val content = column()
         val tasks = column()
+        val quick = input().apply { setHint(R.string.productivity_task_hint) }
+        val add = button(R.string.productivity_add) {}
+        val status = localSaveStatus("productivity-todo-save-status")
         content.addView(sourceButton())
-        content.addView(edit); content.addView(button(R.string.productivity_add) { source.addTodo(card.id, edit.text.toString()); edit.setText("") })
+        content.addView(quick)
+        content.addView(row().apply {
+            addView(add)
+            addView(Button(context).apply {
+                text = "添加带日期或优先级的任务"
+                minHeight = 48.dp
+                setOnClickListener { if (interactions.enabled) todoEditor(null) }
+            })
+        })
+        content.addView(status)
         content.addView(ScrollView(context).apply { addView(tasks) }, LayoutParams(LayoutParams.MATCH_PARENT, 260.dp))
         val update: () -> Unit = {
             tasks.removeAllViews()
+            if (source.writeFailed(card.id)) tasks.addView(TextView(context).apply { setText(R.string.productivity_error) })
             source.state(card.id).todos.sortedBy { it.completed }.forEach { task ->
                 val line = row()
                 line.addView(CheckBox(context).apply {
-                    text = task.text; textSize = 20f; minHeight = 48.dp; isChecked = task.completed
-                    setOnCheckedChangeListener { _, _ -> if (interactions.enabled) source.toggleTodo(card.id, task.id) }
+                    text = todoLabel(task.text, task.plan, task.completed); textSize = 20f; minHeight = 48.dp; isChecked = task.completed
+                    isEnabled = !source.completingTodo(card.id, task.id)
+                    if (task.plan.repeat != TodoRepeat.NONE) contentDescription = "完成本期 · $text"
+                    setOnCheckedChangeListener { _, _ ->
+                        if (interactions.enabled) runCatching { source.toggleTodo(card.id, task.id, task) }.onFailure {
+                            updateDialog?.invoke()
+                            track(context.productivityMessage("无法完成任务", it.message.orEmpty()))
+                        }
+                    }
                 }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                 line.addView(button(R.string.productivity_edit) {
-                    val taskEdit = input(task.text)
-                    show(R.string.productivity_edit, taskEdit) { source.editTodo(card.id, task.id, taskEdit.text.toString()) }
+                    todoEditor(task)
                 })
                 line.addView(button(R.string.productivity_delete) { source.deleteTodo(card.id, task.id) })
                 tasks.addView(line)
@@ -344,7 +432,94 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             applyAppearanceTree(tasks, appearance.state)
         }
         updateDialog = update; update()
-        show(R.string.productivity_todo, content).setOnDismissListener { dialog -> dialogs.remove(dialog); updateDialog = null }
+        val dialog = show(R.string.productivity_todo, content)
+        dialog.setOnDismissListener { dismissed -> dialogs.remove(dismissed); updateDialog = null }
+        val owner = card.id
+        bindLocalSave(dialog, add, status, listOf(quick), { source.prepareTodo(owner, quick.text.toString()) },
+            source::saveTodo, source::checkTodo) {
+            quick.setText("")
+        }
+    }
+
+    private fun todoLabel(text: String, plan: TodoPlan, completed: Boolean,
+        now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()) =
+        plan.label(completed, now, zone).takeIf(String::isNotEmpty)?.let { "$text · $it" } ?: text
+
+    private fun todoEditor(task: TodoItem?) {
+        val fields = column()
+        val input = input(task?.text.orEmpty()).apply {
+            setHint(R.string.productivity_task_hint)
+            tag = "productivity-todo-text"
+        }
+        fields.addView(input)
+        val plan = TodoPlanFields(fields, task?.plan ?: TodoPlan())
+        val inputs = (0 until fields.childCount).map(fields::getChildAt).filter { it is EditText || it is Spinner }
+        val status = localSaveStatus("productivity-todo-save-status")
+        val content = column().apply {
+            addView(status)
+            addView(ScrollView(context).apply { addView(fields) })
+        }
+        val dialog = show(if (task == null) R.string.productivity_add else R.string.productivity_edit,
+            content, save = {})
+        val owner = card.id
+        bindLocalSave(dialog, dialog.getButton(AlertDialog.BUTTON_POSITIVE), status, inputs,
+            { source.prepareTodo(owner, input.text.toString(), plan.value(), task) },
+            source::saveTodo, source::checkTodo, dialog::dismiss)
+    }
+
+    private fun localSaveStatus(statusTag: String) = TextView(context).apply {
+        tag = statusTag
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        visibility = View.GONE
+    }
+
+    private fun <Request : Any> bindLocalSave(dialog: AlertDialog, button: Button, status: TextView, inputs: List<View>,
+        prepare: () -> Request, save: (Request, (LocalSaveResult) -> Unit) -> Boolean,
+        check: (Request, (LocalSaveResult) -> Unit) -> Boolean, saved: () -> Unit) {
+        val reviewed = card
+        val idle = button.text
+        var pending = false
+        var uncertain: Request? = null
+        fun active() = dialog.isShowing && dialog in dialogs && isAttachedToWindow && interactions.enabled &&
+            !changingSource && card.id == reviewed.id && card.configurationJson == reviewed.configurationJson &&
+            binding.isSuccess && binding.getOrNull() == null
+        fun render(message: String = "") {
+            button.isEnabled = !pending
+            button.text = when {
+                pending -> if (uncertain == null) "正在保存…" else "正在核对…"
+                uncertain != null -> "核对保存结果"
+                else -> idle
+            }
+            inputs.forEach { it.isEnabled = !pending && uncertain == null }
+            status.text = message
+            status.show(message.isNotEmpty())
+        }
+        button.setOnClickListener {
+            if (pending || !active()) return@setOnClickListener
+            val checking = uncertain
+            val request = checking ?: runCatching(prepare).getOrElse {
+                render(it.message ?: "任务内容无效。")
+                return@setOnClickListener
+            }
+            pending = true
+            render()
+            val received: (LocalSaveResult) -> Unit = receive@{ result ->
+                if (!active()) return@receive
+                pending = false
+                uncertain = if (result == LocalSaveResult.Uncertain) request else null
+                when (result) {
+                    LocalSaveResult.Saved -> { render(); saved() }
+                    is LocalSaveResult.Failed -> render(result.message)
+                    LocalSaveResult.Uncertain -> render("保存结果尚未确认。请先核对，草稿已保留。")
+                }
+            }
+            val accepted = if (checking == null) save(request, received) else check(request, received)
+            if (!accepted && active()) {
+                pending = false
+                render("本机数据暂不可用，请稍后重试。草稿已保留。")
+                if (checking == null) source.reloadOwner(reviewed.id)
+            }
+        }
     }
     private fun timerDialog() {
         val content = column()

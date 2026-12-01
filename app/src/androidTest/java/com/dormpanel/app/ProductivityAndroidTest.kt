@@ -2,6 +2,7 @@ package com.dormpanel.app
 
 import android.view.View
 import androidx.lifecycle.ViewModelProvider
+import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.*
@@ -11,14 +12,21 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.card.CardInteractionScope
+import com.dormpanel.app.dashboard.card.ClockTiming
 import com.dormpanel.app.dashboard.catalog.CardCategory
 import com.dormpanel.app.dashboard.layout.*
 import com.dormpanel.app.dashboard.model.*
 import com.dormpanel.app.dashboard.persistence.RawDashboardCard
 import com.dormpanel.app.productivity.*
+import com.dormpanel.app.schedule.*
 import org.hamcrest.Matchers.*
 import org.junit.*
 import org.junit.Assert.*
+import java.time.Instant
+import java.time.ZoneId
+import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 class ProductivityAndroidTest {
     @get:Rule val persistence = IsolatedDashboardRule()
@@ -44,6 +52,16 @@ class ProductivityAndroidTest {
             if (!ready) Thread.sleep(30)
         }
         assertTrue(ready)
+    }
+    private fun awaitProductivity(scenario: ActivityScenario<MainActivity>, condition: (ProductivitySource) -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        do {
+            var received = false
+            scenario.onActivity { received = condition(model(it).productivity) }
+            if (received) return
+            Thread.sleep(20)
+        } while (System.nanoTime() < deadline)
+        fail("Room 回执超时")
     }
     private fun card(id: String) = allOf(withTagValue(equalTo(id)), isAssignableFrom(ProductivityCardView::class.java))
     private fun add(scenario: ActivityScenario<MainActivity>, vararg types: String): List<String> {
@@ -190,7 +208,7 @@ class ProductivityAndroidTest {
             scenario.onActivity { assertTrue(model(it).productivity.state(ids[0]).todos.single().completed) }
             onView(withText("First task")).perform(click())
             onView(withText(R.string.productivity_edit)).perform(click())
-            onView(isAssignableFrom(android.widget.EditText::class.java)).perform(replaceText("Edited task"), closeSoftKeyboard())
+            onView(withTagValue(equalTo("productivity-todo-text"))).perform(replaceText("Edited task"), closeSoftKeyboard())
             onView(withText(R.string.productivity_save)).perform(click())
             onView(withText(R.string.productivity_delete)).perform(click())
             onView(withHint(R.string.productivity_task_hint)).perform(replaceText("Retained task"), closeSoftKeyboard())
@@ -234,6 +252,355 @@ class ProductivityAndroidTest {
             onView(withText(R.string.productivity_save)).perform(click())
             scenario.onActivity { assertEquals("", model(it).productivity.state(ids[3]).memo) }
         }
+    }
+
+    @Test fun todoPlanEditorAndAdvanceAt1280By800() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            onView(card(id)).perform(click())
+            onView(withText("添加带日期或优先级的任务")).perform(click())
+            onView(withTagValue(equalTo("productivity-todo-text")))
+                .perform(replaceText("月底作业"), closeSoftKeyboard())
+            onView(withHint("截止日期 YYYY-MM-DD（可留空）")).perform(replaceText("2024-01-31"), closeSoftKeyboard())
+            onView(withContentDescription("优先级")).perform(scrollTo(), click())
+            onView(withText("高")).perform(click())
+            onView(withContentDescription("重复")).perform(scrollTo(), click())
+            onView(withText("每月")).perform(click())
+            screenshot("pr116-plan")
+            onView(withText(R.string.productivity_save)).perform(click())
+            val before = allOf(withSubstring("月底作业"), withSubstring("2024-01-31"))
+            onView(before).perform(click())
+            onView(allOf(withSubstring("月底作业"), withSubstring("2024-02-29"))).check(matches(isDisplayed()))
+            scenario.onActivity {
+                val task = model(it).productivity.state(id).todos.single()
+                assertFalse(task.completed)
+                assertEquals(1, task.plan.occurrence)
+                assertEquals("2024-01-31", task.plan.anchor?.date)
+            }
+            screenshot("pr116-advanced")
+        }
+    }
+
+    @Test fun visibleTodoCardRefreshesAtCivilAndTimedBoundaries() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            scenario.onActivity {
+                val source = model(it).productivity
+                source.addTodo(id, "日期", TodoPlan(ProductivityDate("2026-04-01")))
+                source.addTodo(id, "定时", TodoPlan(ProductivityDate("2026-04-02", "08:01", "+08:00")))
+            }
+            awaitProductivity(scenario) { it.state(id).todos.size == 2 }
+            scenario.onActivity { activity ->
+                val source = model(activity).productivity
+                val original = source.state(id)
+                val view = activity.window.decorView.findViewWithTag<ProductivityCardView>(id)
+                val body = view.getChildAt(1) as android.widget.TextView
+                var now = Instant.parse("2026-04-01T23:59:59.500Z").toEpochMilli()
+                val pending = linkedMapOf<Runnable, Long>()
+                view.replaceTodoTimingForTest(object : ClockTiming {
+                    override fun nowMillis() = now
+                    override fun schedule(view: View, callback: Runnable, delayMillis: Long) { pending[callback] = delayMillis }
+                    override fun cancel(view: View, callback: Runnable) { pending.remove(callback) }
+                }) { ZoneId.of("UTC") }
+                fun step(expectedDelay: Long) {
+                    val (callback, delay) = pending.entries.single()
+                    assertEquals(expectedDelay, delay)
+                    pending.remove(callback)
+                    now += delay
+                    callback.run()
+                }
+                assertFalse(body.text.contains("逾期"))
+                step(500)
+                assertTrue(body.text.lineSequence().first().contains("逾期"))
+                assertFalse(body.text.lineSequence().last().contains("逾期"))
+                step(60_001)
+                assertTrue(body.text.lineSequence().all { it.contains("逾期") })
+                assertTrue(pending.isEmpty())
+                assertEquals(original, source.state(id))
+            }
+        }
+    }
+
+    @Test fun todoDraftsWaitForReceiptsAndStayAfterFailureOrConflict() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            val receipts = LinkedBlockingQueue<() -> Unit>()
+            fun hold() = scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt -> receipts.add { deliver(receipt) } }
+                }
+            }
+            fun reject() = scenario.onActivity { activity ->
+                val snapshot = model(activity).productivity.state(id)
+                persistence.interceptNextProductivityEdit = { _, deliver ->
+                    receipts.add { deliver(ProductivityWrite(snapshot, IllegalStateException("test disk rejection"))) }
+                }
+            }
+            fun release() {
+                val deliver = requireNotNull(receipts.poll(8, TimeUnit.SECONDS))
+                instrumentation.runOnMainSync(deliver)
+            }
+            val quick = onView(withHint(R.string.productivity_task_hint))
+            val draft = onView(withTagValue(equalTo("productivity-todo-text")))
+            val day = onView(withHint("截止日期 YYYY-MM-DD（可留空）"))
+            val save = onView(withText(R.string.productivity_save))
+            val status = onView(withTagValue(equalTo("productivity-todo-save-status")))
+            fun advanced() = onView(withText("添加带日期或优先级的任务")).perform(click())
+
+            onView(card(id)).perform(click())
+            quick.perform(replaceText("快速提交"), closeSoftKeyboard())
+            reject()
+            onView(withText(R.string.productivity_add)).perform(click())
+            release()
+            quick.check(matches(withText("快速提交")))
+            status.check(matches(withSubstring("保存失败")))
+            hold()
+            onView(withText(R.string.productivity_add)).perform(click())
+            quick.check(matches(withText("快速提交")))
+            onView(withText("正在保存…")).check(matches(not(isEnabled())))
+            release()
+            quick.check(matches(withText("")))
+            awaitProductivity(scenario) { it.state(id).todos.size == 1 }
+
+            advanced()
+            draft.perform(replaceText("日期草稿"), closeSoftKeyboard())
+            day.perform(replaceText("2026-12-31"), closeSoftKeyboard())
+            onView(withContentDescription("优先级")).perform(scrollTo(), click())
+            onView(withText("高")).perform(click())
+            onView(withContentDescription("重复")).perform(scrollTo(), click())
+            onView(withText("每月")).perform(click())
+            reject()
+            save.perform(click())
+            draft.check(matches(withText("日期草稿")))
+            release()
+            status.check(matches(withSubstring("保存失败")))
+            day.check(matches(withText("2026-12-31")))
+            save.check(matches(isEnabled()))
+            hold()
+            save.perform(click())
+            draft.check(matches(withText("日期草稿")))
+            release()
+            awaitProductivity(scenario) {
+                it.state(id).todos.any { task -> task.text == "日期草稿" &&
+                    task.plan.priority == TodoPriority.HIGH && task.plan.repeat == TodoRepeat.MONTHLY }
+            }
+            draft.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+
+            onView(allOf(withText(R.string.productivity_edit), hasSibling(withSubstring("日期草稿")))).perform(click())
+            draft.perform(replaceText("日期修改"), closeSoftKeyboard())
+            hold()
+            save.perform(click())
+            draft.check(matches(withText("日期修改")))
+            day.check(matches(withText("2026-12-31")))
+            release()
+            awaitProductivity(scenario) { it.state(id).todos.any { task -> task.text == "日期修改" } }
+            draft.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+
+            val editQuick = allOf(withText(R.string.productivity_edit), hasSibling(withText("快速提交")))
+            onView(editQuick).perform(click())
+            draft.perform(replaceText("冲突草稿"), closeSoftKeyboard())
+            scenario.onActivity { activity ->
+                val source = model(activity).productivity
+                val first = source.state(id).todos.first()
+                source.editTodo(id, first.id, "另一次修改", expected = first)
+            }
+            awaitProductivity(scenario) { it.state(id).todos.first().text == "另一次修改" }
+            save.perform(click())
+            awaitProductivity(scenario) { it.writeFailed(id) }
+            status.check(matches(withSubstring("任务已变化")))
+            draft.check(matches(withText("冲突草稿")))
+        }
+    }
+
+    @Test fun todoUnknownSaveChecksIdentityAndLateReceiptLeavesNewEditorOpen() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            val receipts = LinkedBlockingQueue<() -> Unit>()
+            val draft = onView(withTagValue(equalTo("productivity-todo-text")))
+            val save = onView(withText(R.string.productivity_save))
+            fun advanced() = onView(withText("添加带日期或优先级的任务")).perform(click())
+            onView(card(id)).perform(click())
+            advanced()
+            draft.perform(replaceText("一次新增"), closeSoftKeyboard())
+            scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt ->
+                        assertNull(receipt.failure)
+                        deliver(ProductivityWrite(null, IllegalStateException("test lost receipt")))
+                    }
+                }
+            }
+            save.perform(click())
+            awaitProductivity(scenario) { !it.writable(id) }
+            draft.check(matches(withText("一次新增")))
+            onView(withText("核对保存结果")).perform(click())
+            awaitProductivity(scenario) { it.state(id).todos.singleOrNull()?.text == "一次新增" }
+            draft.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+
+            advanced()
+            draft.perform(replaceText("已经入队"), closeSoftKeyboard())
+            scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt -> receipts.add { deliver(receipt) } }
+                }
+            }
+            save.perform(click())
+            onView(withText(android.R.string.cancel)).perform(click())
+            advanced()
+            draft.perform(replaceText("新的草稿"), closeSoftKeyboard())
+            val deliver = requireNotNull(receipts.poll(8, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync(deliver)
+            draft.check(matches(withText("新的草稿")))
+            awaitProductivity(scenario) { it.state(id).todos.map { task -> task.text } == listOf("一次新增", "已经入队") }
+        }
+    }
+
+    @Test fun memoDraftAndClearAwaitTheirOwnSaveReceipts() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "memo").single()
+            val receipts = LinkedBlockingQueue<() -> Unit>()
+            val edit = onView(isAssignableFrom(android.widget.EditText::class.java))
+            val save = onView(withText(R.string.productivity_save))
+            fun hold() = scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt -> receipts.add { deliver(receipt) } }
+                }
+            }
+            fun release() {
+                val deliver = requireNotNull(receipts.poll(8, TimeUnit.SECONDS))
+                instrumentation.runOnMainSync(deliver)
+            }
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("原始备忘\n第二行"), closeSoftKeyboard())
+            hold()
+            save.perform(click())
+            edit.check(matches(withText("原始备忘\n第二行")))
+            onView(withText("正在保存…")).check(matches(not(isEnabled())))
+            onView(withText(R.string.productivity_clear)).check(matches(not(isEnabled())))
+            release()
+            awaitProductivity(scenario) { it.state(id).memo == "原始备忘\n第二行" }
+            edit.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+
+            onView(card(id)).perform(click())
+            onView(withText(R.string.productivity_clear)).perform(click())
+            scenario.onActivity { activity ->
+                val state = model(activity).productivity.state(id)
+                persistence.interceptNextProductivityEdit = { _, deliver ->
+                    receipts.add { deliver(ProductivityWrite(state, IllegalStateException("test write rejection"))) }
+                }
+            }
+            save.perform(click())
+            release()
+            onView(withTagValue(equalTo("productivity-memo-save-status"))).check(matches(withSubstring("保存失败")))
+            edit.check(matches(withText("")))
+            scenario.onActivity { assertEquals("原始备忘\n第二行", model(it).productivity.state(id).memo) }
+            hold()
+            save.perform(click())
+            edit.check(matches(withText("")))
+            release()
+            awaitProductivity(scenario) { it.state(id).memo.isEmpty() }
+            edit.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+        }
+    }
+
+    @Test fun memoUntrustedSaveSurvivesRenderAndLateReceiptLeavesNewDraftUntouched() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "memo").single()
+            val receipts = LinkedBlockingQueue<() -> Unit>()
+            val edit = onView(isAssignableFrom(android.widget.EditText::class.java))
+            val save = onView(withText(R.string.productivity_save))
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("已提交待核对\n原样保留"), closeSoftKeyboard())
+            scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt ->
+                        assertNull(receipt.failure)
+                        deliver(ProductivityWrite(null, IllegalStateException("test lost receipt")))
+                    }
+                }
+            }
+            save.perform(click())
+            awaitProductivity(scenario) { !it.writable(id) }
+            edit.check(matches(withText("已提交待核对\n原样保留")))
+            onView(withText("核对保存结果")).perform(click())
+            awaitProductivity(scenario) { it.state(id).memo == "已提交待核对\n原样保留" }
+            edit.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("旧编辑器提交"), closeSoftKeyboard())
+            scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt -> receipts.add { deliver(receipt) } }
+                }
+            }
+            save.perform(click())
+            onView(withText(android.R.string.cancel)).perform(click())
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("新编辑器草稿"), closeSoftKeyboard())
+            val deliver = requireNotNull(receipts.poll(8, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync(deliver)
+            edit.check(matches(withText("新编辑器草稿")))
+            awaitProductivity(scenario) { it.state(id).memo == "旧编辑器提交" }
+            save.perform(click())
+            awaitProductivity(scenario) { it.writeFailed(id) }
+            onView(withTagValue(equalTo("productivity-memo-save-status"))).check(matches(withSubstring("其他操作修改")))
+            edit.check(matches(withText("新编辑器草稿")))
+        }
+    }
+
+    @Test fun timetableShowsAndCompletesLinkedHomework() {
+        val url = InstrumentationRegistry.getArguments().getString("pr116AcademicUrl")
+        Assume.assumeNotNull(url)
+        val context = instrumentation.targetContext
+        check(context.packageName.endsWith(".pr116verify"))
+        check(Regex("http://127[.]0[.]0[.]1:[0-9]+/pr116-[0-9a-f-]{36}/").matches(requireNotNull(url)))
+        val name = "pr116-academics-${UUID.randomUUID()}.db"
+        val store = RoomScheduleStore(Room.databaseBuilder(context, ScheduleDatabase::class.java, name).build(),
+            profiles = TermScheduleProfileStore(context))
+        fun <T> await(call: ((Result<T>) -> Unit) -> Unit): T {
+            val queue = LinkedBlockingQueue<Result<T>>()
+            call { queue.add(it) }
+            return requireNotNull(queue.poll(15, TimeUnit.SECONDS)).getOrThrow()
+        }
+        val course = TimetableEntry("pr116-x08e-course", "实验课", 1, 480, 540)
+        val item = ProductivityRecord.Academic(AndroidProductivity.id(), AcademicKind.HOMEWORK, "实验报告", null,
+            ProductivityDate("2024-03-15"), AcademicCourse(null, course.id))
+        try {
+            store.prepareV3(url, sharedFormat = true)
+            val account = WebDavAccount(url, "fixture", "fixture")
+            assertTrue((1..4).any { store.synchronizeV3(account) == "OBSERVED" })
+            await<Unit> { store.put(course, it) }
+            val view = await(store::loadProductivity)
+            await<Unit> { store.editProductivity(view.version!!, ProductivityEdit.Create(item), it) }
+            lateinit var source: ScheduleSource
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    source = ScheduleSource(store)
+                    val session = ScheduleSession(source.clock).apply { mode = ScheduleMode.TIMETABLE }
+                    activity.setContentView(SchedulePageView(activity, source, session, model(activity).appearance, {}))
+                }
+                onView(withText("作业／考试")).perform(click())
+                await(store::loadProductivity)
+                instrumentation.waitForIdleSync()
+                onView(withText("全部课程")).perform(scrollTo(), click())
+                onView(withText("实验课 · 人工课程 pr116-x08e-course")).perform(click())
+                onView(withText("作业 · 实验报告")).check(matches(isDisplayed()))
+                screenshot("pr116-academics")
+                onView(withText("标为完成")).perform(scrollTo(), click())
+                val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (!await(store::loadProductivity).content.academics.single().completed && System.nanoTime() < until) {
+                    instrumentation.waitForIdleSync()
+                }
+                assertTrue(await(store::loadProductivity).content.academics.single().completed)
+            }
+            instrumentation.runOnMainSync { source.close() }
+        } finally { store.close() }
     }
     @Test fun timerControlsExpiryVisibilityAndSourceRecovery() {
         var ids = emptyList<String>()

@@ -77,11 +77,11 @@ function navigate(page) {
   invalidateHistory();invalidateBackup();
   currentPage = page;
   productivity.leave();
-  if (page === 'todo' || page === 'memo') void productivity.open(page, workspaceId);
+  if (['todo','memo','academic'].includes(page)) void productivity.open(page, workspaceId);
   for (const id of ['dashboard','dataSources','history','backups']) $(id).hidden = id !== page;
   $('dashboardActions').hidden = page !== 'dashboard';
-  $('pageTitle').textContent = {dashboard:'课程表',dataSources:'课程表与共享',history:'历史版本',backups:'备份与维护',todo:'Todo',memo:'备忘'}[page];
-  for (const [id,target] of [['schedulePage','dashboard'],['sourcesPage','dataSources'],['historyPage','history'],['backupsPage','backups'],['todoPage','todo'],['memoPage','memo']]) {
+  $('pageTitle').textContent = {dashboard:'课程表',dataSources:'课程表与共享',history:'历史版本',backups:'备份与维护',todo:'Todo',memo:'备忘',academic:'作业／考试'}[page];
+  for (const [id,target] of [['schedulePage','dashboard'],['sourcesPage','dataSources'],['historyPage','history'],['backupsPage','backups'],['todoPage','todo'],['memoPage','memo'],['academicPage','academic']]) {
     $(id).setAttribute('aria-current', target === page ? 'page' : 'false');
   }
   window.scrollTo(0,0);
@@ -112,7 +112,7 @@ async function load() {
     catalogVersion = s.catalogVersion;
     token = s.csrf;
     version = s.version; loadedVersion=s.version;
-    if (!switching && (currentPage === 'todo' || currentPage === 'memo')) void productivity.open(currentPage, workspaceId);
+    if (!switching && ['todo','memo','academic'].includes(currentPage)) void productivity.open(currentPage, workspaceId);
     $("status").textContent = scheduleStatus(s);
     $('managerStatus').textContent = $('status').textContent;
     $('currentContext').textContent = `${s.workspaceName ?? management?.workspaces.find(w=>w.id===workspaceId)?.name ?? '当前课程表'} · ${scheduleStatus(s)}`;
@@ -488,7 +488,7 @@ async function post(path, data = {}) {
       }else if(!switching || op.evidenceReady)await refreshAfterWrite(op);
     }
     activeWrite=null;renderWriteStatus();
-    if (path === productivityEditPath && (failure || detached) && (currentPage === 'todo' || currentPage === 'memo')) {
+    if (path === productivityEditPath && (failure || detached) && ['todo','memo','academic'].includes(currentPage)) {
       void productivity.open(currentPage, workspaceId);
     }
     if(detached)throw new DetachedWriteResult(op.message);
@@ -1439,6 +1439,7 @@ function showSources(open) { navigate(open ? 'dataSources' : 'dashboard'); }
 $('sourcesPage').onclick = () => showSources(true);
 $('todoPage').onclick = () => navigate('todo');
 $('memoPage').onclick = () => navigate('memo');
+$('academicPage').onclick = () => navigate('academic');
 $('schedulePage').onclick = () => navigate('dashboard');
 async function createWorkspace(c) {
   let creationForm;
