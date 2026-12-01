@@ -14,6 +14,16 @@ data class ProductivityState(val todos: List<TodoItem> = emptyList(), val memo: 
 /** A failed write may still have an authoritative readback. Null means the owner must be reloaded. */
 data class ProductivityWrite(val state: ProductivityState?, val failure: Throwable? = null)
 
+internal data class TodoSaveRequest(val owner: String, val before: TodoItem?, val after: TodoItem)
+internal sealed interface TodoSaveResult {
+    data object Saved : TodoSaveResult
+    data class Failed(val message: String) : TodoSaveResult
+    data object Uncertain : TodoSaveResult
+}
+
+private class TodoSaveRejected(message: String) : IllegalStateException(message)
+private const val TODO_CHANGED = "任务已变化。请先复制草稿，再取消并重新打开任务核对。"
+
 interface ProductivityStore {
     fun load(callback: (Result<Map<String, ProductivityState>>) -> Unit)
     fun loadOwner(owner: String, callback: (Result<ProductivityState>) -> Unit)
@@ -95,52 +105,98 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
     }
 
     fun reloadOwner(owner: String) {
-        if (closed || owner !in untrusted || owner in writes || !reloading.add(owner)) return
+        if (owner in untrusted) readOwner(owner)
+    }
+
+    private fun readOwner(owner: String, received: (ProductivityState?) -> Unit = {}): Boolean {
+        if (closed || !ready || owner in writes || !reloading.add(owner)) return false
         store.loadOwner(owner) { result ->
             if (!closed) {
                 reloading.remove(owner)
                 accept(owner, ProductivityWrite(result.getOrNull(), result.exceptionOrNull()))
                 notify(owner)
+                received(result.getOrNull())
             }
         }
+        return true
     }
 
-    private fun update(owner: String, completed: (() -> Unit)? = null, change: (ProductivityState) -> ProductivityState) {
-        if (!writable(owner)) return
+    private fun update(owner: String, completed: ((ProductivityWrite) -> Unit)? = null,
+        change: (ProductivityState) -> ProductivityState): Boolean {
+        if (!writable(owner)) return false
         writes[owner] = writes.getOrDefault(owner, 0) + 1
         store.edit(owner, change) { result ->
             if (!closed) {
                 val remaining = writes.getValue(owner) - 1
                 if (remaining == 0) writes.remove(owner) else writes[owner] = remaining
-                completed?.invoke()
                 accept(owner, result)
+                completed?.invoke(result)
                 notify(owner)
             }
         }
+        return true
     }
     private fun notify(owner: String) { listeners[owner]?.toList()?.forEach { it() } }
     fun addTodo(owner: String, text: String, plan: TodoPlan = TodoPlan()) {
         if (text.isBlank()) return
-        val normalized = checkedTodoText(text.trim())
-        val task = TodoItem(UUID.randomUUID().toString(), normalized, plan = plan.copy(occurrence = 0))
-        update(owner) {
-            require(it.todos.size < SharedProductivity.MAX_TASKS) { "任务条数超过预算" }
-            it.copy(todos = it.todos + task)
-        }
+        saveTodo(prepareTodo(owner, text, plan)) {}
     }
     fun editTodo(owner: String, id: String, text: String, plan: TodoPlan? = null, expected: TodoItem? = null) {
         if (text.isBlank()) return
-        if (expected != null) check(state(owner).todos.any { it == expected }) { "任务已变化，请重新读取" }
-        val normalized = if (expected?.text == text) text else checkedTodoText(text.trim())
-        update(owner) {
-            if (expected != null) check(it.todos.any { task -> task == expected }) { "任务已变化，请重新读取" }
-            it.copy(todos = it.todos.map { task ->
-                if (task.id != id) task else {
-                    val updated = task.plan.edited(plan ?: task.plan)
-                    val body = if (text == task.text) task.text else normalized
-                    task.copy(text = body, completed = task.completed && updated.repeat == TodoRepeat.NONE, plan = updated)
-                }
-            })
+        val before = expected ?: state(owner).todos.firstOrNull { it.id == id } ?: return
+        check(before.id == id)
+        saveTodo(prepareTodo(owner, text, plan ?: before.plan, before)) {}
+    }
+
+    internal fun prepareTodo(owner: String, text: String, plan: TodoPlan = TodoPlan(), before: TodoItem? = null): TodoSaveRequest {
+        require(text.isNotBlank()) { "任务正文不能为空" }
+        val normalized = if (before?.text == text) text else checkedTodoText(text.trim())
+        val after = if (before == null) {
+            TodoItem(UUID.randomUUID().toString(), normalized, plan = plan.copy(occurrence = 0))
+        } else {
+            val updated = before.plan.edited(plan)
+            before.copy(text = normalized, completed = before.completed && updated.repeat == TodoRepeat.NONE, plan = updated)
+        }
+        return TodoSaveRequest(owner, before, after)
+    }
+
+    internal fun saveTodo(request: TodoSaveRequest, received: (TodoSaveResult) -> Unit): Boolean =
+        update(request.owner, completed = { result ->
+            val rejection = result.failure as? TodoSaveRejected
+            val outcome = when {
+                result.state == null -> TodoSaveResult.Uncertain
+                rejection != null -> TodoSaveResult.Failed(rejection.message.orEmpty())
+                result.failure == null -> TodoSaveResult.Saved
+                else -> inspectTodo(request, result.state, "保存失败，草稿已保留。请重试。")
+            }
+            if (outcome == TodoSaveResult.Saved) writeErrors.remove(request.owner)
+            received(outcome)
+        }) { state ->
+            val before = request.before
+            val after = request.after
+            val current = state.todos.firstOrNull { it.id == after.id }
+            if (before == null && current == after) return@update state
+            if (current != before) throw TodoSaveRejected(TODO_CHANGED)
+            if (before != null) state.copy(todos = state.todos.map { if (it.id == after.id) after else it })
+            else {
+                if (state.todos.size >= SharedProductivity.MAX_TASKS)
+                    throw TodoSaveRejected("任务数量已达到上限（${SharedProductivity.MAX_TASKS} 项）。草稿已保留。")
+                state.copy(todos = state.todos + after)
+            }
+        }
+
+    internal fun checkTodo(request: TodoSaveRequest, received: (TodoSaveResult) -> Unit): Boolean =
+        readOwner(request.owner) { state ->
+            received(if (state == null) TodoSaveResult.Uncertain else
+                inspectTodo(request, state, "已核对，本次修改尚未保存。草稿已保留，可以重新保存。"))
+        }
+
+    private fun inspectTodo(request: TodoSaveRequest, state: ProductivityState, missing: String): TodoSaveResult {
+        val current = state.todos.firstOrNull { it.id == request.after.id }
+        return when (current) {
+            request.after -> TodoSaveResult.Saved
+            request.before -> TodoSaveResult.Failed(missing)
+            else -> TodoSaveResult.Failed(TODO_CHANGED)
         }
     }
     fun completingTodo(owner: String, id: String) = (owner to id) in completing
@@ -170,8 +226,8 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
             "任务正文无效或超过 ${SharedProductivity.MAX_TASK_BYTES} UTF-8 字节"
         }
     }
-    fun deleteTodo(owner: String, id: String) = update(owner) { it.copy(todos = it.todos.filterNot { task -> task.id == id }) }
-    fun saveMemo(owner: String, text: String) = update(owner) { it.copy(memo = text) }
+    fun deleteTodo(owner: String, id: String) { update(owner) { it.copy(todos = it.todos.filterNot { task -> task.id == id }) } }
+    fun saveMemo(owner: String, text: String) { update(owner) { it.copy(memo = text) } }
     fun configureTimer(owner: String, duration: Long) {
         if (duration !in 1_000..86_400_000) return
         update(owner) { it.copy(timer = TimerState(duration)) }
@@ -198,6 +254,6 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
                 it.copy(timer = timer.copy(status = TimerStatus.PAUSED, wallDeadline = 0))
         }
     }
-    fun resetTimer(owner: String) = update(owner) { it.copy(timer = TimerState(it.timer.duration)) }
+    fun resetTimer(owner: String) { update(owner) { it.copy(timer = TimerState(it.timer.duration)) } }
     fun close() { if (!closed) { closed = true; listeners.clear(); store.close() } }
 }

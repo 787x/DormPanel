@@ -35,16 +35,89 @@ class ProductivitySourceTest {
         }
         fun finish(commit: Boolean = true, reportFailure: Boolean = !commit, notify: Boolean = true): () -> Unit {
             val (owner, change, callback) = pending.removeFirst()
+            var failure: Throwable? = if (reportFailure) IllegalStateException("write") else null
             if (commit) {
                 val before = row(owner)
-                val next = change(before)
-                if (next != before) { rows[owner] = next; writes++ }
+                runCatching { change(before) }.onSuccess { next ->
+                    if (next != before) { rows[owner] = next; writes++ }
+                }.onFailure { failure = it }
             }
-            val failure = if (reportFailure) IllegalStateException("write") else null
-            val result = ProductivityWrite(row(owner).takeUnless { reportFailure && ownerReadFails }, failure)
+            val result = ProductivityWrite(row(owner).takeUnless { failure != null && ownerReadFails }, failure)
             return { callback(result) }.also { if (notify) it() }
         }
         override fun close() = Unit
+    }
+
+    @Test fun todoRequestsReportTheirOwnDeferredResultIncludingLimitAndVersionConflict() {
+        val max = com.dormpanel.app.schedule.SharedProductivity.MAX_TASKS
+        val existing = TodoItem("existing", "旧版本")
+        val store = Store().apply {
+            rows["a"] = ProductivityState(listOf(existing))
+            rows["full"] = ProductivityState(List(max) { TodoItem("task-$it", "满") })
+            delayEdits = true
+        }
+        val source = ProductivitySource(store, Clock())
+        val results = mutableListOf<Pair<String, TodoSaveResult>>()
+        fun save(request: TodoSaveRequest, key: String) = source.saveTodo(request) { results += key to it }
+        val add = source.prepareTodo("a", "新增")
+        assertTrue(save(add, "add"))
+        assertTrue(save(source.prepareTodo("full", "溢出"), "limit"))
+        assertTrue(save(source.prepareTodo("a", "新版本", before = existing), "new-edit"))
+        assertTrue(save(source.prepareTodo("a", "过期草稿", before = existing), "old-edit"))
+        assertTrue(results.isEmpty())
+        assertEquals(listOf(existing), source.state("a").todos)
+        repeat(4) { store.finish() }
+        assertEquals(listOf("add", "limit", "new-edit", "old-edit"), results.map { it.first })
+        assertEquals(TodoSaveResult.Saved, results[0].second)
+        assertTrue((results[1].second as TodoSaveResult.Failed).message.contains("$max"))
+        assertEquals(TodoSaveResult.Saved, results[2].second)
+        assertTrue((results[3].second as TodoSaveResult.Failed).message.contains("任务已变化"))
+        assertEquals(listOf("新版本", "新增"), store.row("a").todos.map { it.text })
+    }
+
+    @Test fun todoUnknownCommitRequiresReadbackAndSameCreationIdentityCannotDuplicate() {
+        val store = Store().apply { delayEdits = true; ownerReadFails = true }
+        val source = ProductivitySource(store, Clock())
+        val request = source.prepareTodo("a", "需核对", TodoPlan(ProductivityDate("2024-01-31"), repeat = TodoRepeat.MONTHLY))
+        val results = mutableListOf<TodoSaveResult>()
+        assertTrue(source.saveTodo(request, results::add))
+        store.finish(commit = true, reportFailure = true)
+        assertEquals(listOf(TodoSaveResult.Uncertain), results)
+        assertFalse(source.saveTodo(request, results::add))
+        assertTrue(store.pending.isEmpty())
+        assertTrue(source.checkTodo(request, results::add))
+        assertEquals(TodoSaveResult.Uncertain, results.last())
+        store.ownerReadFails = false
+        assertTrue(source.checkTodo(request, results::add))
+        assertEquals(TodoSaveResult.Saved, results.last())
+        assertTrue(source.saveTodo(request, results::add))
+        store.finish()
+        assertEquals(listOf(request.after), store.row("a").todos)
+        assertEquals(TodoSaveResult.Saved, results.last())
+        val recovered = source.prepareTodo("b", "首次回读确认")
+        assertTrue(source.saveTodo(recovered, results::add))
+        store.finish(commit = true, reportFailure = true)
+        assertEquals(TodoSaveResult.Saved, results.last())
+        assertFalse(source.writeFailed("b"))
+    }
+
+    @Test fun todoMissingAfterReadbackAllowsRetryAndDropLateReceiptAfterClose() {
+        val store = Store().apply { delayEdits = true; ownerReadFails = true }
+        val source = ProductivitySource(store, Clock())
+        val request = source.prepareTodo("a", "未保存")
+        val results = mutableListOf<TodoSaveResult>()
+        assertTrue(source.saveTodo(request, results::add))
+        store.finish(commit = false)
+        assertEquals(TodoSaveResult.Uncertain, results.single())
+        store.ownerReadFails = false
+        assertTrue(source.checkTodo(request, results::add))
+        assertTrue(results.last() is TodoSaveResult.Failed)
+        assertTrue(source.saveTodo(request, results::add))
+        val late = store.finish(notify = false)
+        source.close()
+        late()
+        assertEquals(2, results.size)
+        assertEquals(listOf(request.after), ProductivitySource(store, Clock()).state("a").todos)
     }
     @Test fun todoCommandsAreIndependentOrderedAndPersisted() {
         val store = Store(); val clock = Clock(); val source = ProductivitySource(store, clock)

@@ -285,7 +285,8 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         controls.show(kind == "timer" && large)
         start.setText(if (state.timer.status == TimerStatus.RUNNING) R.string.productivity_pause else if (state.timer.status == TimerStatus.PAUSED) R.string.productivity_resume else R.string.productivity_start)
         listOf(start, reset).forEach { it.isEnabled = interactions.enabled && source.writable(card.id); interactions.claimFromDown(it) }
-        if (!interactions.enabled || source.ready && !source.writable(card.id)) dialogs.toList().forEach { it.dismiss() }
+        if (!interactions.enabled || kind != "todo" && source.ready && !source.writable(card.id))
+            dialogs.toList().forEach { it.dismiss() }
         applyAppearanceTree(controls, appearance.state)
         describe(heading.text, body.text, detail.text)
     }
@@ -386,19 +387,19 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         val content = column()
         val tasks = column()
         val quick = input().apply { setHint(R.string.productivity_task_hint) }
+        val add = button(R.string.productivity_add) {}
+        val status = todoSaveStatus()
         content.addView(sourceButton())
         content.addView(quick)
         content.addView(row().apply {
-            addView(button(R.string.productivity_add) {
-                runCatching { source.addTodo(card.id, quick.text.toString()) }
-                    .onSuccess { quick.setText("") }.onFailure { quick.error = it.message }
-            })
+            addView(add)
             addView(Button(context).apply {
                 text = "添加带日期或优先级的任务"
                 minHeight = 48.dp
                 setOnClickListener { if (interactions.enabled) todoEditor(null) }
             })
         })
+        content.addView(status)
         content.addView(ScrollView(context).apply { addView(tasks) }, LayoutParams(LayoutParams.MATCH_PARENT, 260.dp))
         val update: () -> Unit = {
             tasks.removeAllViews()
@@ -425,7 +426,12 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             applyAppearanceTree(tasks, appearance.state)
         }
         updateDialog = update; update()
-        show(R.string.productivity_todo, content).setOnDismissListener { dialog -> dialogs.remove(dialog); updateDialog = null }
+        val dialog = show(R.string.productivity_todo, content)
+        dialog.setOnDismissListener { dismissed -> dialogs.remove(dismissed); updateDialog = null }
+        val owner = card.id
+        bindTodoSave(dialog, add, status, listOf(quick), { source.prepareTodo(owner, quick.text.toString()) }) {
+            quick.setText("")
+        }
     }
 
     private fun todoLabel(text: String, plan: TodoPlan, completed: Boolean,
@@ -440,17 +446,70 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         }
         fields.addView(input)
         val plan = TodoPlanFields(fields, task?.plan ?: TodoPlan())
+        val inputs = (0 until fields.childCount).map(fields::getChildAt).filter { it is EditText || it is Spinner }
+        val status = todoSaveStatus()
+        val content = column().apply {
+            addView(status)
+            addView(ScrollView(context).apply { addView(fields) })
+        }
         val dialog = show(if (task == null) R.string.productivity_add else R.string.productivity_edit,
-            ScrollView(context).apply { addView(fields) }, save = {})
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (!interactions.enabled) return@setOnClickListener
-            val value = input.text.toString()
-            runCatching {
-                require(value.isNotBlank()) { "任务正文不能为空" }
-                val options = plan.value()
-                if (task == null) source.addTodo(card.id, value, options)
-                else source.editTodo(card.id, task.id, value, options, task)
-            }.onSuccess { dialog.dismiss() }.onFailure { input.error = it.message ?: "无法保存任务" }
+            content, save = {})
+        val owner = card.id
+        bindTodoSave(dialog, dialog.getButton(AlertDialog.BUTTON_POSITIVE), status, inputs,
+            { source.prepareTodo(owner, input.text.toString(), plan.value(), task) }, dialog::dismiss)
+    }
+
+    private fun todoSaveStatus() = TextView(context).apply {
+        tag = "productivity-todo-save-status"
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        visibility = View.GONE
+    }
+
+    private fun bindTodoSave(dialog: AlertDialog, button: Button, status: TextView, inputs: List<View>,
+        prepare: () -> TodoSaveRequest, saved: () -> Unit) {
+        val reviewed = card
+        val idle = button.text
+        var pending = false
+        var uncertain: TodoSaveRequest? = null
+        fun active() = dialog.isShowing && dialog in dialogs && isAttachedToWindow && interactions.enabled &&
+            !changingSource && card.id == reviewed.id && card.configurationJson == reviewed.configurationJson &&
+            binding.isSuccess && binding.getOrNull() == null
+        fun render(message: String = "") {
+            button.isEnabled = !pending
+            button.text = when {
+                pending -> if (uncertain == null) "正在保存…" else "正在核对…"
+                uncertain != null -> "核对保存结果"
+                else -> idle
+            }
+            inputs.forEach { it.isEnabled = !pending && uncertain == null }
+            status.text = message
+            status.show(message.isNotEmpty())
+        }
+        button.setOnClickListener {
+            if (pending || !active()) return@setOnClickListener
+            val checking = uncertain
+            val request = checking ?: runCatching(prepare).getOrElse {
+                render(it.message ?: "任务内容无效。")
+                return@setOnClickListener
+            }
+            pending = true
+            render()
+            val received: (TodoSaveResult) -> Unit = receive@{ result ->
+                if (!active()) return@receive
+                pending = false
+                uncertain = if (result == TodoSaveResult.Uncertain) request else null
+                when (result) {
+                    TodoSaveResult.Saved -> { render(); saved() }
+                    is TodoSaveResult.Failed -> render(result.message)
+                    TodoSaveResult.Uncertain -> render("保存结果尚未确认。请先核对，草稿已保留。")
+                }
+            }
+            val accepted = if (checking == null) source.saveTodo(request, received) else source.checkTodo(request, received)
+            if (!accepted && active()) {
+                pending = false
+                render("本机数据暂不可用，请稍后重试。草稿已保留。")
+                if (checking == null) source.reloadOwner(request.owner)
+            }
         }
     }
     private fun timerDialog() {
