@@ -3,6 +3,13 @@ package com.dormpanel.app
 import android.content.Context
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.Espresso.pressBack
+import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.ViewMatchers.*
+import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.equalTo
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.dashboard.DashboardBackupService
 import com.dormpanel.app.dashboard.DashboardStateHolder
@@ -42,6 +49,9 @@ class DashboardReviewAndroidTest {
                 settle(store, account)
                 val version = requireNotNull(await(store::loadProductivity).version)
                 await<Unit> { store.editProductivity(version, listOf(list, memo, task).map(ProductivityEdit::Create), it) }
+                val editedVersion = requireNotNull(await(store::loadProductivity).version)
+                val plan = TodoPlan(ProductivityDate("2026-01-15"), TodoPriority.HIGH)
+                await<Unit> { store.editProductivity(editedVersion, listOf(ProductivityEdit.EditTask(task.id, task.text, plan)), it) }
                 settle(store, account)
                 val path = requireNotNull(store.v3Control()).getJSONObject("binding").getString("descriptorPath")
                 descriptor = requireNotNull(V3WebDavStore(account, account.baseUrl, V3Budget(), sharedFormat = true).read(path))
@@ -87,6 +97,10 @@ class DashboardReviewAndroidTest {
                     val note = it.window.decorView.findViewWithTag<ProductivityCardView>(ids[1])?.contentDescription
                     todo?.contains(task.text) == true && note?.contains(memo.body) == true
                 }
+                onView(withTagValue(equalTo<Any>(ids[0]))).perform(click())
+                onView(allOf(withSubstring(task.text), withSubstring("高优先级"), withSubstring("2026-01-15")))
+                    .check(matches(isDisplayed()))
+                pressBack()
                 val local = await(store::loadProductivity)
                 assertEquals(listOf(list), local.content.lists)
                 assertEquals(listOf(memo), local.content.memos)

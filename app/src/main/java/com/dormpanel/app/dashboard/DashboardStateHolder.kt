@@ -66,6 +66,8 @@ class DashboardStateHolder(
         val replacedCount: Int, val bindingWarnings: List<String>) {
         val summary: String get() = buildString {
             append("将替换当前桌面的 $replacedCount 张卡片，恢复 ${layout.cards.size} 张卡片。")
+            val ruleCount = layout.cards.count { it.visibilityRuleJson != null }
+            if (ruleCount > 0) append("\n其中 $ruleCount 张卡片包含显示条件。")
             append("\n隔离 ${layout.isolated.size} 张卡片。课程、日程、待办、备忘及服务设置保持原样。")
             if (layout.warnings.isNotEmpty()) append("\n\n" + layout.warnings.joinToString("\n"))
             if (bindingWarnings.isNotEmpty()) append("\n\n" + bindingWarnings.joinToString("\n"))
@@ -178,6 +180,49 @@ class DashboardStateHolder(
         }))
     }
 
+    internal fun updateVisibilityRule(cardId: String, expected: String?, rule: com.dormpanel.app.today.VisibilityRule?,
+        saved: (Boolean) -> Unit): LayoutMutationResult {
+        val card = state.cards.firstOrNull { it.id == cardId }
+        if (!canRestore() || card == null || card.visibilityRuleJson != expected)
+            return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_CONFIGURATION, state.cards)
+        return saveCardSettings(card.copy(visibilityRuleJson = rule?.encode()?.toString()), saved)
+    }
+
+    internal fun updateTodayConfig(cardId: String, expected: String, config: com.dormpanel.app.today.TodayConfig,
+        saved: (Boolean) -> Unit): LayoutMutationResult {
+        val card = state.cards.firstOrNull { it.id == cardId }
+        if (!canRestore() || card?.providerType != com.dormpanel.app.today.TodayCardProvider.TYPE ||
+            card.configurationJson != expected)
+            return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_CONFIGURATION, state.cards)
+        return saveCardSettings(card.copy(configurationJson = config.encode().toString()), saved)
+    }
+
+    private fun saveCardSettings(card: PlacedCard, saved: (Boolean) -> Unit): LayoutMutationResult {
+        val cards = state.cards.map { if (it.id == card.id) card else it }
+        if (cards == state.cards) {
+            saved(true)
+            return LayoutMutationResult.Success(cards)
+        }
+        restoring = true
+        val attempt = ++writeAttempt
+        val complete: (Result<Unit>) -> Unit = { result ->
+            restoring = false
+            completedAttempt = attempt
+            if (result.isSuccess && !closed) {
+                storedRevision++
+                state = state.copy(cards = cards)
+                notifyListeners()
+            }
+            saved(result.isSuccess)
+        }
+        try {
+            store.save(cards, complete)
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            complete(Result.failure(error))
+        }
+        return LayoutMutationResult.Success(cards)
+    }
+
     private fun beginConfigurationSave(cardId: String, waitForLatest: Boolean) {
         configurationWrites[cardId] = ConfigurationWrite(waitForLatest)
         state = state.copy(configurationSaves = state.configurationSaves + (cardId to ConfigurationSaveState.SAVING))
@@ -187,6 +232,9 @@ class DashboardStateHolder(
         HaCardKind.forType(type) != null -> HaCardConfiguration.decode(checkNotNull(HaCardKind.forType(type)), json) != null
         type.isWeatherCard() -> WeatherCardConfiguration.decode(json).canSave(weatherPlaces)
         type.isSwitchCard() -> SwitchCardConfiguration.decode(json)?.canSave(type) == true
+        type == com.dormpanel.app.today.TodayCardProvider.TYPE -> runCatching {
+            com.dormpanel.app.today.TodayConfig.decode(org.json.JSONObject(json))
+        }.isSuccess
         type == "calendar" && editing -> com.dormpanel.app.icloud.CardCalendars.decodeOrNull(json) != null
         else -> !editing
     }

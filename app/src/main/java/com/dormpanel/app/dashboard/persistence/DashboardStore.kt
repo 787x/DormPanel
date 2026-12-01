@@ -123,7 +123,7 @@ class RoomDashboardStore(
     }
 
     private fun DashboardCardEntity.toRaw() = RawDashboardCard(
-        id, providerType, columnIndex, rowIndex, columnSpan, rowSpan, configurationJson,
+        id, providerType, columnIndex, rowIndex, columnSpan, rowSpan, configurationJson, visibilityRuleJson,
     )
 
     private fun PlacedCard.toEntity() = DashboardCardEntity(
@@ -134,6 +134,7 @@ class RoomDashboardStore(
         size.columnSpan,
         size.rowSpan,
         configurationJson,
+        visibilityRuleJson,
     )
 
     private companion object {

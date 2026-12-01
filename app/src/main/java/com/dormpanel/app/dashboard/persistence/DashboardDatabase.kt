@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [DashboardCardEntity::class, DashboardStateEntity::class, DashboardQuarantineEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class DashboardDatabase : RoomDatabase() {
@@ -20,6 +20,13 @@ abstract class DashboardDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE dashboard_cards ADD COLUMN visibilityRuleJson TEXT")
+                db.execSQL("ALTER TABLE dashboard_quarantine ADD COLUMN visibilityRuleJson TEXT")
+            }
+        }
+
         @Volatile
         private var instance: DashboardDatabase? = null
 
@@ -28,7 +35,7 @@ abstract class DashboardDatabase : RoomDatabase() {
                 context.applicationContext,
                 DashboardDatabase::class.java,
                 "dashboard.db",
-            ).addMigrations(MIGRATION_1_2).build().also { instance = it }
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
         }
     }
 }

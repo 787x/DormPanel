@@ -12,6 +12,7 @@ import com.dormpanel.app.dashboard.persistence.DashboardStores
 import com.dormpanel.app.ha.NativeDeviceControls
 import com.dormpanel.app.productivity.*
 import com.dormpanel.app.schedule.*
+import com.dormpanel.app.today.*
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
     val appearance = AppearanceController(PreferencesAppearanceStore(application))
@@ -40,6 +41,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val f1Calendar = com.dormpanel.app.f1.F1CalendarService.create(application)
     val cloudCalendar = com.dormpanel.app.icloud.CloudCalendarService.create(application)
     internal val productivityData = AndroidProductivity(application, schedule.syncStore)
+    internal val todayAgenda = TodayAgenda(application, schedule, cloudCalendar, importedCalendars, f1Calendar)
+    internal val reminders = ReminderRuntime.get(application).also { it.ensureChannels() }
+    private val reminderFeed = reminders.attach(schedule, todayAgenda)
+    internal val today = TodayController(application, schedule, todayAgenda, productivity, productivityData, dataSource)
+    private val todayCard = TodayCardProvider(appearance, today)
     private val nativeControls = NativeDeviceControls(dataSource.ha.relayChannel, dataSource.scheduler,
         dataSource.relayIdentity::credentials, deviceControls, appearance, startupPolicy,
         onSessionAvailable = { dataSource.ha.enableLegacyControls(!it) })
@@ -63,9 +69,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         com.dormpanel.app.apps.AppCardProvider(apps, apps.icons, appearance) + listOf("todo", "memo", "timer").map { ProductivityCardProvider(it, productivity, appearance, productivityData, productivityBindings) } +
         ScheduleCardProvider("calendar", schedule, appearance, cloudCalendar, f1Calendar, importedCalendars) + ScheduleCardProvider("timetable", schedule, appearance) +
         listOf(false, true).map { CourseListCardProvider(it, schedule, appearance) } +
-        com.dormpanel.app.airplay.AirPlayCardProvider(appearance, airPlay))
+        com.dormpanel.app.airplay.AirPlayCardProvider(appearance, airPlay) + todayCard)
     val catalog: CardCatalog = CombinedCardCatalog(dataSource.catalog, com.dormpanel.app.apps.AppCardCatalog(apps),
-        ProductivityCatalog(application), ScheduleCatalog(application), com.dormpanel.app.airplay.AirPlayCatalog(application))
+        ProductivityCatalog(application), ScheduleCatalog(application), com.dormpanel.app.airplay.AirPlayCatalog(application), todayCard.catalog)
     val stateHolder = DashboardStateHolder(
         registry = registry,
         store = DashboardStores.create(application),
@@ -114,6 +120,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         webDav.close()
         apkInstall.close()
         haRelay.close()
+        reminderFeed.close()
+        today.unbind()
         f1Calendar.close()
         importedCalendars.close()
         cloudCalendar.close()

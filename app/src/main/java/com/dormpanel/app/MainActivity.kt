@@ -1,6 +1,18 @@
 package com.dormpanel.app
 
 import android.os.Bundle
+import com.dormpanel.app.productivity.PanelDateEditor
+import com.dormpanel.app.productivity.panelDeadlineLabel
+import com.dormpanel.app.productivity.styledTodo
+import android.content.Intent
+import android.Manifest
+import java.time.LocalDate
+import com.dormpanel.app.today.*
+import com.dormpanel.app.dashboard.ui.DashboardPageView
+import com.dormpanel.app.schedule.ScheduleMode
+import com.dormpanel.app.schedule.SchedulePageView
+import com.dormpanel.app.schedule.ProductivityPanel
+import com.dormpanel.app.schedule.ProductivityKind
 import com.dormpanel.app.weather.WeatherCenterSelection
 import com.dormpanel.app.weather.WeatherCenterView
 import android.os.Handler
@@ -28,6 +40,10 @@ import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.appearance.applyAppearanceTree
 
 class MainActivity : AppCompatActivity() {
+    private var resumed = false
+    private val reminderPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {
+        dashboardViewModel.reminders.changed()
+    }
     private val router = NavigationRouter.default()
     private val dashboardViewModel: DashboardViewModel by viewModels()
     private val backupUi: com.dormpanel.app.dashboard.DashboardBackupUi by lazy {
@@ -114,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         dashboardViewModel.dataSource.weatherRepository.setForeground(!state.blackout && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
         blackoutView.visibility = if (state.blackout) View.VISIBLE else View.GONE
+        (activePageInteraction as? DashboardPageView)?.setTodayActive(resumed && !state.blackout)
         (activePageInteraction as? WeatherCenterView)?.setActive(!state.blackout &&
             lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
     }
@@ -201,6 +218,13 @@ class MainActivity : AppCompatActivity() {
             layoutBackup = dashboardViewModel.layoutBackup,
             openLayoutBackup = { backupUi.show() },
             diagnostics = dashboardViewModel.diagnostics::report,
+            today = dashboardViewModel.today,
+            openToday = ::openTodayLink,
+            openReminders = {
+                showReminderSettings(this, dashboardViewModel.appearance, dashboardViewModel.reminders) {
+                    reminderPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
             openCalendarSettings = { showPage(PanelPage.CALENDAR, null, false) },
             onReturnHome = ::returnHome,
             onPageGestureClaimed = {
@@ -230,6 +254,7 @@ class MainActivity : AppCompatActivity() {
         pageViewFactory.weatherSelection = WeatherCenterSelection.restore(savedInstanceState?.getBundle("weather_selection"),
             dashboardViewModel.dataSource.weatherRepository.places)
         showPage(currentPage, direction = null, animate = false)
+        if (savedInstanceState == null) openReminderIntent(intent)
         dashboardViewModel.appearance.addListener(appearanceListener)
         dashboardViewModel.deviceControls.addListener(deviceListener)
         enterImmersiveMode()
@@ -251,6 +276,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        (activePageInteraction as? DashboardPageView)?.setTodayActive(blackoutView.visibility != View.VISIBLE)
+        dashboardViewModel.reminders.changed()
         dashboardViewModel.importedCalendars.subscriptions?.schedule()
         dashboardViewModel.f1Calendar.refreshOnResume()
         dashboardViewModel.apps.refresh()
@@ -265,6 +293,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        resumed = false
+        (activePageInteraction as? DashboardPageView)?.setTodayActive(false)
         contentResolver.unregisterContentObserver(volumeObserver)
         contentResolver.unregisterContentObserver(brightnessObserver)
         super.onPause()
@@ -331,14 +361,72 @@ class MainActivity : AppCompatActivity() {
         showPage(PanelPage.CALENDAR, null, false)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openReminderIntent(intent)
+    }
+
+    private fun openReminderIntent(intent: Intent) {
+        if (intent.action != ReminderRuntime.OPEN) return
+        val day = runCatching { LocalDate.parse(intent.getStringExtra("day")) }.getOrNull() ?: return
+        val kind = ReminderKind.entries.firstOrNull { it.name == intent.getStringExtra("kind") } ?: return
+        openTodayLink(TodayLink(if (kind == ReminderKind.COURSE) TodaySection.COURSES else TodaySection.CALENDAR, day))
+    }
+
+    private fun openTodayLink(link: TodayLink) {
+        val session = dashboardViewModel.scheduleSession
+        when (link.section) {
+            TodaySection.COURSES -> {
+                session.openTimetableDate(link.date)
+                showPage(PanelPage.CALENDAR, null, false)
+            }
+            TodaySection.CALENDAR -> {
+                session.select(link.date)
+                session.mode = ScheduleMode.CALENDAR
+                showPage(PanelPage.CALENDAR, null, false)
+            }
+            TodaySection.ACADEMICS -> {
+                session.openTimetableDate(link.date)
+                showPage(PanelPage.CALENDAR, null, false)
+                (activePageInteraction as? SchedulePageView)?.openAcademics()
+            }
+            TodaySection.WEATHER -> Unit
+            TodaySection.HOME -> showPage(PanelPage.HOME_CONTROL, null, false)
+            TodaySection.TODO -> {
+                val source = link.todo ?: return
+                if (source.startsWith("local:")) {
+                    (activePageInteraction as? DashboardPageView)?.openLocalTodo(source.removePrefix("local:"))
+                } else {
+                    val target = com.dormpanel.app.schedule.ProductivityTarget.decode(source) ?: return
+                    val panel = ProductivityPanel(this, dashboardViewModel.productivityData, ProductivityKind.TODO,
+                        target.datasetId, target.recordId, fixed = true,
+                        dateEditor = ::PanelDateEditor,
+                        dateLabel = { it.panelDeadlineLabel() },
+                        todoText = { title, plan, completed ->
+                            styledTodo(title, plan, completed, dashboardViewModel.appearance.state.themeMode,
+                                java.time.Instant.now(), java.time.ZoneId.systemDefault(), stacked = true)
+                        },
+                        decorateContent = { applyAppearanceTree(it, dashboardViewModel.appearance.state) })
+                    val dialog = android.app.AlertDialog.Builder(this).setTitle("共享待办").setView(panel.view)
+                        .setNegativeButton("关闭", null).show()
+                    dialog.setOnDismissListener { panel.close() }
+                    panel.start()
+                }
+            }
+        }
+    }
+
     private fun showPage(page: PanelPage, direction: SwipeDirection?, animate: Boolean, restored: View? = null) {
         if (currentPage == PanelPage.WEATHER && page != PanelPage.WEATHER) weatherReturnView = null
         val previousView = pageContainer.getChildAt(pageContainer.childCount - 1)
+        (previousView as? DashboardPageView)?.setTodayActive(false)
         val nextView = restored ?: pageViewFactory.create(page, pageContainer)
         applyPageAppearance(nextView, dashboardViewModel.appearance.state)
         (nextView as? WeatherCenterView)?.setActive(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
             blackoutView.visibility != View.VISIBLE)
         activePageInteraction = nextView as? PageInteraction
+        (nextView as? DashboardPageView)?.setTodayActive(resumed && blackoutView.visibility != View.VISIBLE)
         currentPage = page
 
         if (!animate || previousView == null || direction == null) {

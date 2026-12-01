@@ -1,6 +1,10 @@
 package com.dormpanel.app
 
 import android.view.View
+import android.widget.DatePicker
+import android.widget.TimePicker
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.lifecycle.ViewModelProvider
 import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
@@ -85,6 +89,85 @@ class ProductivityAndroidTest {
         }
         bitmap.recycle()
     }
+    @Test fun todoCardAndListDistinguishTitlesDatesAndPriority() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            scenario.onActivity {
+                val vm = model(it)
+                vm.appearance.setTheme(ThemeMode.DARK)
+                vm.stateHolder.resize(id, CardSize(3, 3))
+                val date = java.time.LocalDate.now()
+                vm.productivity.addTodo(id, "交实验报告", TodoPlan(ProductivityDate(date.minusDays(1).toString()), TodoPriority.HIGH))
+                vm.productivity.addTodo(id, "预习本周习题", TodoPlan(ProductivityDate(date.plusDays(1).toString())))
+                vm.productivity.addTodo(id, "整理资料", TodoPlan(priority = TodoPriority.LOW))
+            }
+            awaitProductivity(scenario) { it.state(id).todos.size == 3 }
+            scenario.onActivity { activity ->
+                val view = activity.window.decorView.findViewWithTag<ProductivityCardView>(id)
+                val body = view.getChildAt(1) as android.widget.TextView
+                val text = body.text as android.text.Spanned
+                fun color(word: String): Int {
+                    val start = text.indexOf(word)
+                    assertTrue(start >= 0)
+                    return text.getSpans(start, start + word.length, android.text.style.ForegroundColorSpan::class.java)
+                        .single().foregroundColor
+                }
+                assertTrue(text.toString().startsWith("• 交实验报告\n"))
+                assertNotEquals(color("逾期"), color("高优先级"))
+                assertNotEquals(color("高优先级"), color("低优先级"))
+                assertTrue(text.getSpans(0, text.length, android.text.style.RelativeSizeSpan::class.java)
+                    .all { it.sizeChange < 1f })
+            }
+            screenshot("pr117-todo-card")
+            onView(card(id)).perform(click())
+            onView(allOf(withSubstring("交实验报告"), withSubstring("高优先级"))).check(matches(isDisplayed()))
+            screenshot("pr117-todo-list")
+        }
+    }
+
+    @Test fun compactTodoSeparatesTitleFromOneMetadataLine() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            scenario.onActivity { activity ->
+                val vm = model(activity)
+                val yesterday = java.time.LocalDate.now().minusDays(1).toString()
+                repeat(9) { index ->
+                    vm.productivity.addTodo(id, "任务${index + 1}需提交的实验报告与相关资料", TodoPlan(
+                        ProductivityDate(yesterday, "16:30", java.time.ZonedDateTime.now().offset.id
+                            .let { if (it == "Z") "+00:00" else it }), TodoPriority.HIGH))
+                }
+            }
+            awaitProductivity(scenario) { it.state(id).todos.size == 9 }
+            listOf(CardSize(2, 1) to 1, CardSize(2, 2) to 3).forEach { (size, minimum) ->
+                scenario.onActivity {
+                    assertTrue(model(it).stateHolder.resize(id, size) is LayoutMutationResult.Success)
+                }
+                instrumentation.waitForIdleSync()
+                scenario.onActivity { activity ->
+                    val card = activity.window.decorView.findViewWithTag<ProductivityCardView>(id)
+                    val body = card.getChildAt(1) as android.widget.TextView
+                    val layout = requireNotNull(body.layout)
+                    assertTrue("Expected at least $minimum complete tasks", layout.lineCount >= minimum * 2)
+                    assertEquals("Every title must have its status line", 0, layout.lineCount % 2)
+                    for (line in 0 until layout.lineCount step 2) {
+                        fun textAt(index: Int) = body.text.subSequence(layout.getLineStart(index), layout.getLineEnd(index)).toString()
+                        val title = textAt(line)
+                        val metadata = textAt(line + 1)
+                        assertTrue(title, title.startsWith("• "))
+                        assertFalse(metadata, metadata.startsWith("• "))
+                        assertTrue(title, title.contains("需提交的实验报告") && !title.contains("逾期"))
+                        assertTrue(metadata, metadata.contains("逾期") && metadata.contains("16:30") && metadata.contains("高优先级"))
+                        assertEquals("Task metadata must be visible", 0, layout.getEllipsisCount(line + 1))
+                    }
+                    assertTrue(card.getChildAt(2).bottom <= card.height - card.paddingBottom)
+                }
+                screenshot("pr117-todo-compact-${size.rowSpan}")
+            }
+        }
+    }
+
     @Test fun todoTallSizesUseAvailableHeightAndSurviveRestore() {
         var id = ""
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -254,6 +337,52 @@ class ProductivityAndroidTest {
         }
     }
 
+    private fun selectDeadlineDate(year: Int, month: Int, day: Int) {
+        onView(withContentDescription(startsWith("截止日期"))).perform(scrollTo(), click())
+        onView(isAssignableFrom(DatePicker::class.java)).perform(object : ViewAction {
+            override fun getConstraints() = isAssignableFrom(DatePicker::class.java)
+            override fun getDescription() = "select a date in the system picker"
+            override fun perform(controller: UiController, view: View) {
+                (view as DatePicker).updateDate(year, month - 1, day)
+                controller.loopMainThreadUntilIdle()
+            }
+        })
+        onView(withId(android.R.id.button1)).perform(click())
+    }
+
+    @Test fun todoDeadlineTimeUsesLocalPickerAndCanReturnToDateOnly() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            onView(card(id)).perform(click())
+            onView(withText("添加带日期或优先级的任务")).perform(click())
+            onView(withTagValue(equalTo("productivity-todo-text"))).perform(replaceText("选时测试"), closeSoftKeyboard())
+            selectDeadlineDate(2027, 1, 15)
+            onView(withContentDescription(startsWith("截止时间"))).perform(scrollTo(), click())
+            onView(isAssignableFrom(TimePicker::class.java)).perform(object : ViewAction {
+                override fun getConstraints() = isAssignableFrom(TimePicker::class.java)
+                override fun getDescription() = "select 19:30 in the system picker"
+                override fun perform(controller: UiController, view: View) {
+                    (view as TimePicker).apply { hour = 19; minute = 30 }
+                    controller.loopMainThreadUntilIdle()
+                }
+            })
+            onView(withId(android.R.id.button1)).perform(click())
+            onView(withText("时间  19:30")).check(matches(isDisplayed()))
+            screenshot("pr117-todo-deadline")
+            onView(withText(R.string.productivity_save)).perform(click())
+            val local = java.time.LocalDateTime.of(2027, 1, 15, 19, 30)
+            val expected = local.atZone(ZoneId.systemDefault()).toInstant().plusMillis(1)
+            awaitProductivity(scenario) {
+                it.state(id).todos.singleOrNull()?.plan?.due()?.overdueBoundary(ZoneId.systemDefault()) == expected
+            }
+            onView(allOf(withText(R.string.productivity_edit), hasSibling(withSubstring("选时测试")))).perform(click())
+            onView(withText("仅保留日期")).perform(scrollTo(), click())
+            onView(withText(R.string.productivity_save)).perform(click())
+            awaitProductivity(scenario) { it.state(id).todos.singleOrNull()?.plan?.due() == ProductivityDate("2027-01-15") }
+        }
+    }
+
     @Test fun todoPlanEditorAndAdvanceAt1280By800() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             ready(scenario)
@@ -262,7 +391,7 @@ class ProductivityAndroidTest {
             onView(withText("添加带日期或优先级的任务")).perform(click())
             onView(withTagValue(equalTo("productivity-todo-text")))
                 .perform(replaceText("月底作业"), closeSoftKeyboard())
-            onView(withHint("截止日期 YYYY-MM-DD（可留空）")).perform(replaceText("2024-01-31"), closeSoftKeyboard())
+            selectDeadlineDate(2024, 1, 31)
             onView(withContentDescription("优先级")).perform(scrollTo(), click())
             onView(withText("高")).perform(click())
             onView(withContentDescription("重复")).perform(scrollTo(), click())
@@ -313,10 +442,10 @@ class ProductivityAndroidTest {
                 }
                 assertFalse(body.text.contains("逾期"))
                 step(500)
-                assertTrue(body.text.lineSequence().first().contains("逾期"))
-                assertFalse(body.text.lineSequence().last().contains("逾期"))
+                assertTrue(body.text.lineSequence().filter { "截止" in it }.first().contains("逾期"))
+                assertFalse(body.text.lineSequence().filter { "截止" in it }.last().contains("逾期"))
                 step(60_001)
-                assertTrue(body.text.lineSequence().all { it.contains("逾期") })
+                assertTrue(body.text.lineSequence().filter { "截止" in it }.all { it.contains("逾期") })
                 assertTrue(pending.isEmpty())
                 assertEquals(original, source.state(id))
             }
@@ -345,7 +474,7 @@ class ProductivityAndroidTest {
             }
             val quick = onView(withHint(R.string.productivity_task_hint))
             val draft = onView(withTagValue(equalTo("productivity-todo-text")))
-            val day = onView(withHint("截止日期 YYYY-MM-DD（可留空）"))
+            val day = onView(withContentDescription(startsWith("截止日期")))
             val save = onView(withText(R.string.productivity_save))
             val status = onView(withTagValue(equalTo("productivity-todo-save-status")))
             fun advanced() = onView(withText("添加带日期或优先级的任务")).perform(click())
@@ -367,7 +496,7 @@ class ProductivityAndroidTest {
 
             advanced()
             draft.perform(replaceText("日期草稿"), closeSoftKeyboard())
-            day.perform(replaceText("2026-12-31"), closeSoftKeyboard())
+            selectDeadlineDate(2026, 12, 31)
             onView(withContentDescription("优先级")).perform(scrollTo(), click())
             onView(withText("高")).perform(click())
             onView(withContentDescription("重复")).perform(scrollTo(), click())
@@ -377,7 +506,7 @@ class ProductivityAndroidTest {
             draft.check(matches(withText("日期草稿")))
             release()
             status.check(matches(withSubstring("保存失败")))
-            day.check(matches(withText("2026-12-31")))
+            day.check(matches(withSubstring("2026-12-31")))
             save.check(matches(isEnabled()))
             hold()
             save.perform(click())
@@ -394,7 +523,7 @@ class ProductivityAndroidTest {
             hold()
             save.perform(click())
             draft.check(matches(withText("日期修改")))
-            day.check(matches(withText("2026-12-31")))
+            day.check(matches(withSubstring("2026-12-31")))
             release()
             awaitProductivity(scenario) { it.state(id).todos.any { task -> task.text == "日期修改" } }
             draft.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())

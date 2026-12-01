@@ -66,8 +66,9 @@ data class TodoPlan(val anchor: ProductivityDate? = null, val priority: TodoPrio
     fun edited(proposed: TodoPlan) = if (anchor == proposed.anchor && repeat == proposed.repeat)
         proposed.copy(occurrence = occurrence) else proposed.copy(occurrence = 0)
 
-    fun label(completed: Boolean, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()) =
-        listOfNotNull(due()?.let { if (!completed && it.overdue(now, zone)) "$it · 逾期" else it.toString() },
+    fun label(completed: Boolean, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault(),
+        dateLabel: (ProductivityDate) -> String = ProductivityDate::toString) =
+        listOfNotNull(due()?.let { dateLabel(it) + if (!completed && it.overdue(now, zone)) " · 逾期" else "" },
             priority.takeUnless { it == TodoPriority.NORMAL }?.let { "${it.label}优先级" },
             repeat.takeUnless { it == TodoRepeat.NONE }?.label).joinToString(" · ")
 }
