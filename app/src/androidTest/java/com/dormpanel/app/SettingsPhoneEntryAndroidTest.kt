@@ -1035,7 +1035,10 @@ class SettingsPhoneEntryAndroidTest {
             assertTrue(failedReport.contains("恢复事务写入失败"))
             assertFalse(failedReport.contains("secret-path"))
             scenario.onActivity {
+                assertEquals(failedReport, model.diagnostics.snapshot(portalActive = true).report())
                 assertTrue(model.diagnostics.report(false).contains("桌面布局恢复 · 故障"))
+                assertTrue(failedReport.contains("提醒设置与应用内提示"))
+                assertTrue(failedReport.contains("X08E 的系统通知可能不显示"))
                 assertEquals(original, model.stateHolder.state.cards)
             }
 
@@ -1137,7 +1140,10 @@ class SettingsPhoneEntryAndroidTest {
     }
 
     @Test fun controlCenterOpensLayoutAndDiagnosticDialogsOnDevice() {
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity {
+                ViewModelProvider(it)[DashboardViewModel::class.java].appearance.setTheme(com.dormpanel.app.appearance.ThemeMode.DARK)
+            }
             onView(withId(R.id.page_container)).perform(swipeDown())
             onView(withText("桌面备份与恢复")).check(matches(isDisplayed())).perform(click())
             onView(withText("选择备份文件")).check(matches(isDisplayed()))
@@ -1145,6 +1151,17 @@ class SettingsPhoneEntryAndroidTest {
             onView(withText("关闭")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
             onView(withText("设备诊断")).check(matches(isDisplayed())).perform(click())
             onView(withText("设备状态与故障诊断")).check(matches(isDisplayed()))
+            if (InstrumentationRegistry.getArguments().getString("capture") == "true") {
+                val screenshot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                java.io.File(context.cacheDir, "device-diagnostics.png").outputStream().use {
+                    screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                }
+                screenshot.recycle()
+            }
+            onView(withText(org.hamcrest.Matchers.startsWith("X08E 提醒 ·"))).check(matches(isDisplayed())).perform(click())
+            onView(withText(org.hamcrest.Matchers.startsWith("提醒记录 ·"))).check(matches(isDisplayed()))
+            onView(withText("提醒设置")).check(matches(isDisplayed()))
+            onView(withText("返回")).perform(click())
             onView(withText("刷新")).perform(click())
             onView(withText("复制脱敏报告")).perform(click())
             onView(withText("关闭")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())

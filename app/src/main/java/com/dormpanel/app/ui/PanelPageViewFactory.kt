@@ -11,6 +11,7 @@ import com.dormpanel.app.dashboard.ui.DashboardPageView
 import com.dormpanel.app.navigation.PanelPage
 import com.dormpanel.app.appearance.AppearanceController
 import com.dormpanel.app.dashboard.catalog.CardCatalog
+import com.dormpanel.app.diagnostics.DeviceDiagnostics
 
 internal class PanelPageViewFactory(
     private val inflater: LayoutInflater,
@@ -39,7 +40,7 @@ internal class PanelPageViewFactory(
     private val calendarFiles: com.dormpanel.app.calendar.CalendarFileUi? = null,
     private val layoutBackup: com.dormpanel.app.dashboard.DashboardBackupService? = null,
     private val openLayoutBackup: (() -> Unit)? = null,
-    private val diagnostics: ((Boolean) -> String)? = null,
+    private val diagnostics: DeviceDiagnostics? = null,
     private val openCalendarSettings: (() -> Unit)? = null,
     private val today: com.dormpanel.app.today.TodayController? = null,
     private val openToday: (com.dormpanel.app.today.TodayLink) -> Unit = {},
@@ -52,7 +53,7 @@ internal class PanelPageViewFactory(
     private val portal = if (webDavSettings != null && webDavSync != null)
         com.dormpanel.app.lan.SettingsPortal(inflater.context, backend, webDavSettings, webDavSync,
             cloudCalendar = cloudCalendar, importedCalendars = importedCalendars, f1Calendar = f1Calendar,
-            localCalendar = schedule, backup = layoutBackup, diagnostics = diagnostics) else null
+            localCalendar = schedule, backup = layoutBackup, diagnostics = diagnostics?.let { it::report }) else null
     private val openPortal: (() -> Unit)? = portal?.let { shared -> { shared.show() } }
     private val closePortal: () -> Unit = { portal?.close() }
 
@@ -83,7 +84,7 @@ internal class PanelPageViewFactory(
             reminderUnread = reminderUnread,
             observeReminderRecords = observeReminderRecords,
             openCalendarSettings = openCalendarSettings,
-            diagnosticReport = diagnostics?.let { report -> { report(portal?.isActive() == true) } },
+            diagnosticSnapshot = diagnostics?.let { source -> { source.snapshot(portal?.isActive() == true, refresh = true) } },
             closePortal = closePortal,
             onReturnHome = onReturnHome,
         ).apply {

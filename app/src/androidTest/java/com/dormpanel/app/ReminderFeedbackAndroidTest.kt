@@ -286,6 +286,8 @@ class ReminderFeedbackAndroidTest {
                 scenario.onActivity {
                     assertFalse(opened)
                     assertFalse(fixture.records()!!.single().read)
+                    assertEquals(ReminderRecordState.WRITE_FAILED, fixture.diagnosticStatus().records)
+                    assertTrue(fixture.diagnosticStatus().recordsReadable)
                     failWrites = false
                 }
                 onView(withText("标为已读")).perform(click())
@@ -295,6 +297,7 @@ class ReminderFeedbackAndroidTest {
                     assertTrue(opened)
                     assertTrue(ReminderJournal(AtomicFile(base)) { emptyMap() }.records().single().read)
                     assertNull(fixture.journalWarning())
+                    assertEquals(ReminderRecordState.READABLE, fixture.diagnosticStatus().records)
                 }
             }
         } finally { folder.deleteRecursively() }
@@ -315,6 +318,9 @@ class ReminderFeedbackAndroidTest {
                     val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
                     showReminderRecords(it, vm.appearance, fixture) {}
                     assertNull(fixture.records())
+                    assertEquals(ReminderRecordState.READ_FAILED, fixture.diagnosticStatus().records)
+                    assertFalse(fixture.diagnosticStatus().recordsReadable)
+                    assertTrue(fixture.diagnosticStatus().recordsCheckedAt > 0)
                     assertFalse(fixture.deliver(listOf(candidate(ReminderKind.CALENDAR)), now, zone))
                     assertEquals("[", base.readText())
                 }
@@ -326,6 +332,8 @@ class ReminderFeedbackAndroidTest {
                 onView(withText("未读 1 项 · 最近 1 项")).check(matches(isDisplayed()))
                 scenario.onActivity {
                     assertNull(fixture.journalWarning())
+                    assertEquals(ReminderRecordState.READABLE, fixture.diagnosticStatus().records)
+                    assertTrue(fixture.diagnosticStatus().recordsReadable)
                     val fresh = candidate(ReminderKind.CALENDAR)
                     assertTrue(fixture.deliver(listOf(fresh), now, zone,
                         postNotice = { _, _, _ -> false }, playSound = { _, _, done -> done(ReminderAudioResult.NO_FOCUS) }))

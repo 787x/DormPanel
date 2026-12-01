@@ -82,12 +82,16 @@ internal class ReminderJournal(private val file: AtomicFile, private val legacy:
     private data class Entry(val id: String, val sequence: Long, val event: ReminderEvent? = null)
     private var snapshot: List<Entry>? = null
     private var knownJournal = false
+    var checkedAt: Long = 0
+        private set
+    val hasReadableSnapshot get() = snapshot != null
 
     private fun entries(): List<Entry> {
         snapshot?.let { return it }
         return try {
-            load().also { snapshot = it }
+            load().also { snapshot = it; checkedAt = System.currentTimeMillis() }
         } catch (error: Exception) {
+            checkedAt = System.currentTimeMillis()
             throw ReadFailure(error)
         }
     }
@@ -158,6 +162,7 @@ internal class ReminderJournal(private val file: AtomicFile, private val legacy:
         check(file.readFully().contentEquals(bytes)) { "提醒记录未成功提交" }
         knownJournal = true
         snapshot = next
+        checkedAt = System.currentTimeMillis()
     }
 
     fun delivered(id: String, oldId: String?): Boolean {

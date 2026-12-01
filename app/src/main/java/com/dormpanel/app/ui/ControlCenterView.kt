@@ -35,6 +35,9 @@ import com.dormpanel.app.appearance.ThemeMode
 import com.dormpanel.app.appearance.applyAppearanceTree
 import com.dormpanel.app.device.DeviceControlController
 import com.dormpanel.app.device.DeviceControlState
+import com.dormpanel.app.diagnostics.DiagnosticModule
+import com.dormpanel.app.diagnostics.DiagnosticSnapshot
+import com.dormpanel.app.diagnostics.showDiagnostics
 import com.dormpanel.app.ha.DashboardBackend
 import com.dormpanel.app.ha.HaConnectionState
 import com.dormpanel.app.ha.HaStatus
@@ -48,7 +51,7 @@ import com.dormpanel.app.startup.SystemHomeNavigator
 import kotlin.math.roundToInt
 
 @android.annotation.SuppressLint("ViewConstructor")
-class ControlCenterView(
+class ControlCenterView internal constructor(
     context: Context,
     private val appearance: AppearanceController,
     private val device: DeviceControlController,
@@ -66,7 +69,7 @@ class ControlCenterView(
     private val observeReminderRecords: ((() -> Unit) -> AutoCloseable)? = null,
     private val openLayoutBackup: (() -> Unit)? = null,
     private val openCalendarSettings: (() -> Unit)? = null,
-    private val diagnosticReport: (() -> String)? = null,
+    private val diagnosticSnapshot: (() -> DiagnosticSnapshot)? = null,
 ) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val openPortal: (() -> Unit)? = showPortal?.let { show -> { show(::updateWebDavStatus) } }
     private var openWeatherCenter: (() -> Unit)? = null
@@ -304,7 +307,7 @@ class ControlCenterView(
         val home = action(context.getString(R.string.control_center_home), context.getString(R.string.control_center_home_description), onReturnHome)
         val headerActions = listOfNotNull(
             openLayoutBackup?.let { action("桌面备份与恢复", click = it) },
-            diagnosticReport?.let { action("设备诊断", click = ::openDiagnostics) },
+            diagnosticSnapshot?.let { action("设备诊断", click = ::openDiagnostics) },
             openPortal?.let { action("扫码配置", click = it) }, home,
         )
         addView(row(title, *headerActions.toTypedArray()), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -462,18 +465,36 @@ class ControlCenterView(
     }
 
     private fun openDiagnostics() {
-        val report = diagnosticReport ?: return
-        val links = buildMap<String, () -> Unit> {
-            if (backend != null) {
-                put("Home Assistant") { com.dormpanel.app.ha.HaSettingsDialog(context, backend, openPortal).show() }
-                put("天气设置") { com.dormpanel.app.weather.WeatherSettingsDialog(context, backend.weatherServices, openPortal = openPortal).show() }
+        val snapshot = diagnosticSnapshot ?: return
+        val links = buildMap<DiagnosticModule, List<Pair<String, () -> Unit>>> {
+            fun link(module: DiagnosticModule, label: String, open: () -> Unit) {
+                put(module, get(module).orEmpty() + (label to open))
             }
-            if (webDavSettings != null) put("WebDAV 设置", ::showWebDavSettings)
-            openCalendarSettings?.let { put("日历与课表", it) }
-            put("AirPlay 设置") { showAirPlaySettings(context, appearance, airPlay) }
-            openPortal?.let { put("扫码配置", it) }
+            if (backend != null) {
+                link(DiagnosticModule.HA, "Home Assistant 设置") {
+                    com.dormpanel.app.ha.HaSettingsDialog(context, backend, openPortal).show()
+                }
+                link(DiagnosticModule.WEATHER, "天气设置") {
+                    com.dormpanel.app.weather.WeatherSettingsDialog(context, backend.weatherServices, openPortal = openPortal).show()
+                }
+            }
+            if (webDavSettings != null) link(DiagnosticModule.SYNC, "WebDAV 设置", ::showWebDavSettings)
+            openCalendarSettings?.let {
+                link(DiagnosticModule.SYNC, "日历与课表", it)
+                link(DiagnosticModule.CALENDAR, "日历与课表", it)
+            }
+            link(DiagnosticModule.AIRPLAY, "AirPlay 设置") { showAirPlaySettings(context, appearance, airPlay) }
+            openPortal?.let { link(DiagnosticModule.NETWORK, "扫码配置", it) }
+            openLayoutBackup?.let { link(DiagnosticModule.LAYOUT, "桌面布局备份与恢复", it) }
+            openReminders?.let { link(DiagnosticModule.REMINDERS, "提醒设置", it) }
+            openReminderRecords?.let { link(DiagnosticModule.REMINDERS, "提醒记录与重试", it) }
+            val notifications = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            if (notifications.resolveActivity(context.packageManager) != null) {
+                link(DiagnosticModule.REMINDERS, "系统通知设置") { context.startActivity(notifications) }
+            }
         }
-        com.dormpanel.app.diagnostics.showDiagnostics(context, report, links)
+        showDiagnostics(context, appearance.state, snapshot, links)
     }
 
     private fun showWebDavSettings() {

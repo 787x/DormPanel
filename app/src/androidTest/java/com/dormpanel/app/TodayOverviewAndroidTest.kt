@@ -31,6 +31,57 @@ class TodayOverviewAndroidTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
 
+    @Test fun deadlineEditorAndDashboardFollowTodoEditsAndDeletedSource() {
+        requireIsolated()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var vm: DashboardViewModel
+            scenario.onActivity { vm = ViewModelProvider(it)[DashboardViewModel::class.java] }
+            waitFor(scenario) { vm.stateHolder.state.loaded && vm.productivity.ready }
+            val state = vm.stateHolder
+            var clock = ""
+            var todo = ""
+            scenario.onActivity {
+                state.state.cards.forEach { state.delete(it.id) }
+                fun add(type: String): String {
+                    assertTrue(state.add(vm.catalog.candidates.first { it.providerType == type }) is LayoutMutationResult.Success)
+                    return state.state.cards.last().id
+                }
+                clock = add("clock")
+                todo = add("todo")
+            }
+            waitFor(scenario) { vm.productivity.writable(todo) }
+            val date = vm.schedule.clock.today()
+            scenario.onActivity { vm.productivity.addTodo(todo, "隔离验证待办", TodoPlan(ProductivityDate(date.plusDays(4).toString()))) }
+            waitFor(scenario) { vm.productivity.state(todo).todos.isNotEmpty() && runCatching { state.backupCards() }.isSuccess }
+            onView(withId(R.id.dashboard_edit)).perform(click())
+            onView(org.hamcrest.Matchers.allOf(withContentDescription("显示条件 · 始终显示"),
+                withParent(hasSibling(withTagValue(org.hamcrest.Matchers.equalTo<Any>(clock)))))).perform(click())
+            onView(withText("添加显示条件")).perform(click())
+            onView(withText("事项截止临近")).perform(click())
+            onView(withText("待办")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
+            onView(withText(org.hamcrest.Matchers.startsWith("本机待办 · 第"))).perform(click())
+            onView(withText("未来 3 天")).perform(click())
+            onView(withText("组合结果 · 不成立")).check(matches(isDisplayed()))
+            onView(withText("保存")).perform(click())
+            waitFor(scenario) { state.state.cards.first { it.id == clock }.visibilityRuleJson != null }
+            onView(withId(R.id.dashboard_done)).perform(click())
+            waitFor(scenario) { cardContainer(it, clock)?.visibility == View.INVISIBLE }
+
+            scenario.onActivity {
+                val task = vm.productivity.state(todo).todos.single()
+                vm.productivity.editTodo(todo, task.id, task.text, TodoPlan(ProductivityDate(date.toString())))
+            }
+            waitFor(scenario) { cardContainer(it, clock)?.visibility == View.VISIBLE }
+            scenario.onActivity { vm.productivity.toggleTodo(todo, vm.productivity.state(todo).todos.single().id) }
+            waitFor(scenario) { cardContainer(it, clock)?.visibility == View.INVISIBLE }
+            scenario.onActivity { assertTrue(state.delete(todo) is LayoutMutationResult.Success) }
+            waitFor(scenario) { cardContainer(it, clock)?.visibility == View.VISIBLE }
+            onView(withId(R.id.dashboard_edit)).perform(click())
+            onView(withContentDescription("显示条件 · 无法判断 · 保持显示")).perform(click())
+            onView(withText("无法判断 · 所选本机待办卡片不可用")).check(matches(isDisplayed()))
+        }
+    }
+
     @Test fun overviewAndRulesWorkOnLandscapeAndPersistAcrossActivityRecreation() {
         requireIsolated()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -57,9 +108,12 @@ class TodayOverviewAndroidTest {
                 assertTrue(state.resize(clock, CardSize(2, 1)) is LayoutMutationResult.Success)
                 state.move(clock, 6, 0)
                 state.move(todo, 6, 3)
-                vm.schedule.saveEntry("操作系统", today.dayOfWeek.value, (minute - 5).coerceIn(0, 1400),
-                    (minute + 35).coerceIn(35, 1440), "教学楼 B204")
-                vm.schedule.saveEvent("项目碰头会", now.plusSeconds(3600).toEpochMilli(), now.plusSeconds(5400).toEpochMilli())
+                val courseDay = if (minute == 1439) today.plusDays(1) else today
+                val start = if (courseDay == today) (minute - 5).coerceAtLeast(0) else 0
+                val end = if (courseDay == today) (minute + 35).coerceAtMost(1439) else 35
+                assertTrue(vm.schedule.saveEntry("操作系统", courseDay.dayOfWeek.value, start, end, "教学楼 B204"))
+                val meeting = minOf(now.plusSeconds(3600), today.plusDays(1).atStartOfDay(zone).toInstant().minusMillis(1))
+                vm.schedule.saveEvent("项目碰头会", meeting.toEpochMilli(), meeting.plusSeconds(1800).toEpochMilli())
                 vm.schedule.saveEvent("图书归还", now.minusSeconds(600).toEpochMilli(), now.plusSeconds(600).toEpochMilli())
                 vm.productivity.addTodo(todo, "提交实验报告", TodoPlan(ProductivityDate(today.minusDays(1).toString()), TodoPriority.HIGH))
                 vm.productivity.addTodo(todo, "复习第六章", TodoPlan(ProductivityDate(today.toString()), TodoPriority.HIGH))
@@ -159,6 +213,7 @@ class TodayOverviewAndroidTest {
         val notices = context.getSystemService(NotificationManager::class.java)
         val title = "日程提醒验证 ${System.currentTimeMillis()}"
         val old = runtime.settings()
+        lateinit var scheduledDate: LocalDate
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var vm: DashboardViewModel
@@ -168,6 +223,7 @@ class TodayOverviewAndroidTest {
                     assertTrue(runtime.update(ReminderSettings()))
                     assertTrue(notices.activeNotifications.none { it.notification.extras.getString("android.title") == title })
                     val start = Instant.now().plusSeconds(335)
+                    scheduledDate = start.atZone(vm.schedule.clock.zone()).toLocalDate()
                     assertTrue(vm.schedule.saveEvent(title, start.toEpochMilli(), start.plusSeconds(3600).toEpochMilli()))
                     vm.stateHolder.state.cards.forEach { vm.stateHolder.delete(it.id) }
                 }
@@ -195,7 +251,7 @@ class TodayOverviewAndroidTest {
                 instrumentation.runOnMainSync {
                     val vm = ViewModelProvider(checkNotNull(activity))[DashboardViewModel::class.java]
                     assertEquals(ScheduleMode.CALENDAR, vm.scheduleSession.mode)
-                    assertEquals(LocalDate.now(), vm.scheduleSession.selectedDate)
+                    assertEquals(scheduledDate, vm.scheduleSession.selectedDate)
                     assertTrue(runtime.update(ReminderSettings()))
                     activity.finish()
                 }

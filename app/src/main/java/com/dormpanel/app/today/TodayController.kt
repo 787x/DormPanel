@@ -51,6 +51,8 @@ internal class TodayController(
     private var rules = emptyMap<String, Result<VisibilityRule>>()
     private var configs = emptyMap<String, TodayConfig>()
     private var conditions = emptyList<Condition>()
+    private var previewConditions = emptyList<Condition>()
+    private var onPreviewChange: (() -> Unit)? = null
     private var onChange: (() -> Unit)? = null
     var snapshot: TodaySnapshot? = null
         private set
@@ -61,6 +63,8 @@ internal class TodayController(
             stop()
             active = false
             editing = false
+            previewConditions = emptyList()
+            onPreviewChange = null
             this.owner = owner
         }
         this.cards = cards
@@ -72,8 +76,7 @@ internal class TodayController(
             card.id to runCatching { TodayConfig.decode(JSONObject(card.configurationJson)) }.getOrDefault(TodayConfig())
         }
         conditions = rules.values.flatMap { it.getOrNull()?.conditions.orEmpty() }
-        entityIds = conditions.filterIsInstance<Condition.Entity>().map { it.id }.toSet()
-        if (configs.isEmpty() && rules.isEmpty()) {
+        if (configs.isEmpty() && rules.isEmpty() && previewConditions.isEmpty()) {
             snapshot = null
             stop()
         } else if (active) startWatching()
@@ -88,7 +91,7 @@ internal class TodayController(
             return
         }
         active = visible
-        if (visible && (configs.isNotEmpty() || rules.isNotEmpty())) startWatching()
+        if (visible && (configs.isNotEmpty() || rules.isNotEmpty() || previewConditions.isNotEmpty())) startWatching()
         else stop()
     }
 
@@ -102,6 +105,8 @@ internal class TodayController(
         rules = emptyMap()
         configs = emptyMap()
         conditions = emptyList()
+        previewConditions = emptyList()
+        onPreviewChange = null
         entityIds = emptySet()
         onChange = null
     }
@@ -153,11 +158,27 @@ internal class TodayController(
         else -> rules[card.id]?.getOrNull()?.result { snapshot?.evaluate(it) ?: Match.UNKNOWN } ?: Match.UNKNOWN
     }
 
+    fun preview(conditions: List<Condition>, changed: (() -> Unit)?) {
+        previewConditions = conditions.toList()
+        onPreviewChange = changed
+        if (active && (watching || conditions.isNotEmpty())) {
+            if (watching) change() else startWatching()
+        }
+    }
+
     fun config(card: PlacedCard) = configs[card.id] ?: TodayConfig()
 
     fun localChoices(): List<Pair<String, String>> = cards.filter { it.providerType == "todo" }.map { card ->
         "local:${card.id}" to "本机待办 · 第 ${card.row + 1} 行 / 第 ${card.column + 1} 列"
     }
+
+    fun todoSourceLabel(source: String?): String =
+        localChoices().firstOrNull { it.first == source }?.second
+            ?: cachedShared?.getOrNull()?.let { view ->
+                val target = source?.let(ProductivityTarget::decode)
+                if (target == null || view.version?.datasetId != target.datasetId) null
+                else view.content.lists.firstOrNull { it.id == target.recordId }?.let { "共享 · ${it.name}" }
+            } ?: "所选清单"
 
     fun switchChoices(): List<Pair<String, String>> {
         if (!backend.ha.connected) return emptyList()
@@ -179,7 +200,12 @@ internal class TodayController(
 
     private fun refresh() {
         if (!active || !watching) return
+        if (configs.isEmpty() && rules.isEmpty() && previewConditions.isEmpty()) {
+            stop()
+            return
+        }
         cancelCallbacks()
+        val conditions = this.conditions + previewConditions
         val now = clock.instant()
         val zone = clock.zone()
         val date = now.atZone(zone).toLocalDate()
@@ -196,22 +222,26 @@ internal class TodayController(
         val showCourses = configs.values.any { TodaySection.COURSES in it.sections }
         val later = if (showCourses && courseIssue == null && courses.none { it.start > now }) nextAfterTomorrow(captured) else null
         val ha = backend.ha.status.state
-        val entities = conditions.filterIsInstance<Condition.Entity>().associate {
+        val entityConditions = conditions.filterIsInstance<Condition.Entity>()
+        entityIds = entityConditions.map { it.id }.toSet()
+        val entities = entityConditions.associate {
             (it.scope to it.id) to if (ha == HaConnectionState.CONNECTED && it.scope == backend.haCards.scope)
                 when (backend.ha.store.entities[it.id]?.value) { "on" -> true; "off" -> false; else -> null }
             else null
         }
         val requiredTodo = (configs.values.filter { TodaySection.TODO in it.sections }.mapNotNull { it.todo } +
-            conditions.filterIsInstance<Condition.Work>().mapNotNull { it.todo }).toSet()
+            conditions.filterIsInstance<Condition.Work>().mapNotNull { it.todo } +
+            conditions.filterIsInstance<Condition.Deadline>().mapNotNull { it.todo }).toSet()
         val needsAcademic = configs.values.any { TodaySection.ACADEMICS in it.sections } ||
-            conditions.any { it is Condition.Work && it.academic }
+            conditions.any { it is Condition.Work && it.academic || it is Condition.Deadline && it.kind != DeadlineKind.TODO }
         observeWork(requiredTodo, needsAcademic)
         val shared = cachedShared?.getOrNull()
         val academics = WorkWindow(shared?.content?.academics.orEmpty().filterNot { it.completed }
             .map { WorkItem("${it.kind.label} · ${it.title}", it.due, academicKind = it.kind) }, sharedIssue(SharedProductivity.ACADEMIC))
         snapshot = TodaySnapshot(now, zone, courseDays.firstOrNull()?.all.orEmpty(), courses + listOfNotNull(later),
             courseIssue, state.dayAdjustments.firstOrNull { it.date == date.toString() },
-            AgendaWindow(emptyList(), emptyList()), requiredTodo.associateWith(::readTodo), academics, ha, entities)
+            AgendaWindow(emptyList(), emptyList()), requiredTodo.associateWith(::readTodo), academics, ha, entities,
+            haScope = backend.haCards.scope)
         val needsAgenda = cards.any { card ->
             configs[card.id]?.sections?.contains(TodaySection.CALENDAR) == true &&
                 (editing || result(card) != Match.NO)
@@ -238,6 +268,7 @@ internal class TodayController(
             summary?.let { nextWeatherMidnight(now, it.zone) } ?: Instant.MAX)
         main.postDelayed(boundary, (next.toEpochMilli() - now.toEpochMilli()).coerceAtLeast(1))
         onChange?.invoke()
+        onPreviewChange?.invoke()
     }
 
     private fun nextAfterTomorrow(snapshot: CourseCardSnapshot): ClassOccurrence? {
@@ -302,10 +333,11 @@ internal class TodayController(
         if (view == null) return WorkWindow(emptyList(), sharedIssue(SharedProductivity.TASK))
         if (target == null || view.version?.datasetId != target.datasetId || view.content.lists.none { it.id == target.recordId })
             return WorkWindow(emptyList(), "所选共享清单不可用")
+        val issue = sharedIssue(SharedProductivity.TASK) ?: sharedIssue(SharedProductivity.PLAN)
         return WorkWindow(view.content.tasks(target.recordId).filterNot { it.completed || view.content.plan(it.id).ended }.map {
             val plan = view.content.plans[it.id] ?: TodoPlan()
             WorkItem(it.text, plan.due(), plan.priority == TodoPriority.HIGH)
-        }, sharedIssue(SharedProductivity.TASK) ?: sharedIssue(SharedProductivity.PLAN))
+        }, issue, sharedIssue(SharedProductivity.LIST))
     }
 
     private fun sharedIssue(type: String): String? = when {
