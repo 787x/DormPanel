@@ -14,7 +14,7 @@ internal class DashboardBackupUi(private val activity: MainActivity, private val
 
     fun show() {
         AlertDialog.Builder(activity).setTitle("桌面布局备份与恢复")
-            .setMessage("备份保存首页卡片的类型、位置、尺寸与显示绑定。恢复会替换当前桌面布局。课程、日程、待办、备忘正文和账号凭据均在布局备份范围之外。")
+            .setMessage("备份保存首页卡片的类型、位置、尺寸、显示绑定与显示条件。恢复会替换当前桌面布局。课程、日程、待办、备忘正文和账号凭据均在布局备份范围之外。")
             .setNeutralButton("关闭", null)
             .setNegativeButton("选择备份文件") { _, _ -> pick() }
             .setPositiveButton("导出备份") { _, _ ->

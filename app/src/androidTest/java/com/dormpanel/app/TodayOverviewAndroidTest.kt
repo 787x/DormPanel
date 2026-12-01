@@ -1,0 +1,257 @@
+package com.dormpanel.app
+
+import android.app.NotificationManager
+import android.graphics.Bitmap
+import android.view.View
+import android.widget.TextView
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.action.ViewActions.scrollTo
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.matcher.ViewMatchers.*
+import androidx.test.platform.app.InstrumentationRegistry
+import com.dormpanel.app.appearance.ThemeMode
+import com.dormpanel.app.dashboard.DashboardViewModel
+import com.dormpanel.app.dashboard.layout.LayoutMutationResult
+import com.dormpanel.app.dashboard.model.CardSize
+import com.dormpanel.app.schedule.*
+import com.dormpanel.app.today.*
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.File
+import java.time.*
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+
+class TodayOverviewAndroidTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+
+    @Test fun overviewAndRulesWorkOnLandscapeAndPersistAcrossActivityRecreation() {
+        requireIsolated()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var vm: DashboardViewModel
+            scenario.onActivity { vm = ViewModelProvider(it)[DashboardViewModel::class.java] }
+            waitFor(scenario) { vm.stateHolder.state.loaded && vm.schedule.ready && vm.productivity.ready }
+            val state = vm.stateHolder
+            val today = vm.schedule.clock.today()
+            val now = vm.schedule.clock.instant()
+            val zone = vm.schedule.clock.zone()
+            val minute = now.atZone(zone).toLocalTime().toSecondOfDay() / 60
+            lateinit var clock: String
+            lateinit var todo: String
+            lateinit var overview: String
+            scenario.onActivity {
+                vm.appearance.setTheme(ThemeMode.DARK)
+                state.state.cards.forEach { card -> state.delete(card.id) }
+                fun add(type: String): String {
+                    assertTrue(state.add(vm.catalog.candidates.first { it.providerType == type }) is LayoutMutationResult.Success)
+                    return state.state.cards.last().id
+                }
+                clock = add("clock")
+                todo = add("todo")
+                assertTrue(state.resize(clock, CardSize(2, 1)) is LayoutMutationResult.Success)
+                state.move(clock, 6, 0)
+                state.move(todo, 6, 3)
+                vm.schedule.saveEntry("操作系统", today.dayOfWeek.value, (minute - 5).coerceIn(0, 1400),
+                    (minute + 35).coerceIn(35, 1440), "教学楼 B204")
+                vm.schedule.saveEvent("项目碰头会", now.plusSeconds(3600).toEpochMilli(), now.plusSeconds(5400).toEpochMilli())
+                vm.schedule.saveEvent("图书归还", now.minusSeconds(600).toEpochMilli(), now.plusSeconds(600).toEpochMilli())
+                vm.productivity.addTodo(todo, "提交实验报告", TodoPlan(ProductivityDate(today.minusDays(1).toString()), TodoPriority.HIGH))
+                vm.productivity.addTodo(todo, "复习第六章", TodoPlan(ProductivityDate(today.toString()), TodoPriority.HIGH))
+            }
+            onView(withId(R.id.dashboard_edit)).perform(click())
+            onView(withId(R.id.dashboard_add)).perform(click())
+            onView(withText("今日概览")).perform(scrollTo(), click())
+            onView(withId(R.id.dashboard_done)).perform(click())
+            scenario.onActivity {
+                overview = state.state.cards.single { it.providerType == TodayCardProvider.TYPE }.id
+                assertTrue(state.move(overview, 0, 0) is LayoutMutationResult.Success)
+                assertTrue(state.resize(overview, CardSize(6, 4)) is LayoutMutationResult.Success)
+            }
+            waitFor(scenario) { runCatching { state.backupCards() }.isSuccess }
+            val done = CompletableFuture<Boolean>()
+            scenario.onActivity {
+                val card = state.state.cards.first { it.id == overview }
+                assertTrue(state.updateTodayConfig(overview, card.configurationJson,
+                    TodayConfig(TodaySection.entries.filterNot { it == TodaySection.ACADEMICS }.toSet(), "local:$todo"), done::complete) is LayoutMutationResult.Success)
+            }
+            assertTrue(done.get(8, TimeUnit.SECONDS))
+            waitFor(scenario) { activity ->
+                activity.window.decorView.findViewWithTag<TodayCardView>(overview)?.let { view ->
+                    view.width > 800 && findText(view, "提交实验报告") && findText(view, "图书归还")
+                } == true
+            }
+            screenshot("x08e-today-overview.png")
+
+            val clockCard = state.state.cards.first { it.id == clock }
+            onView(withId(R.id.dashboard_edit)).perform(click())
+            val configure = onView(org.hamcrest.Matchers.allOf(withContentDescription("显示条件 · 始终显示"),
+                withParent(hasSibling(withTagValue(org.hamcrest.Matchers.equalTo<Any>(clock))))))
+            configure.perform(click())
+            onView(withText("添加显示条件")).perform(click())
+            onView(withText("HA 连接状态")).perform(click())
+            onView(withText("已连接")).perform(click())
+            onView(withText("保存")).perform(click())
+            waitFor(scenario) { state.state.cards.first { it.id == clock }.visibilityRuleJson != null }
+            onView(withContentDescription("显示条件 · 不成立")).perform(click())
+            screenshot("x08e-visibility-rule.png")
+            onView(withText("取消")).perform(click())
+            val exitEdit = onView(withId(R.id.dashboard_done))
+            exitEdit.perform(click())
+            waitFor(scenario) { activity -> cardContainer(activity, clock)?.visibility == View.INVISIBLE }
+            scenario.onActivity { assertEquals(clockCard, state.state.cards.first { it.id == clock }.copy(visibilityRuleJson = null)) }
+
+            var backup: ByteArray? = null
+            scenario.onActivity { backup = vm.layoutBackup.export() }
+            scenario.recreate()
+            scenario.onActivity { vm = ViewModelProvider(it)[DashboardViewModel::class.java] }
+            waitFor(scenario) { activity -> cardContainer(activity, clock)?.visibility == View.INVISIBLE }
+            val bytes = checkNotNull(backup)
+            assertNotNull(vm.layoutBackup.decode(bytes).cards.first { it.id == clock }.visibilityRuleJson)
+            verifyPortalRestore(scenario, vm, bytes, clock)
+
+            onView(withId(R.id.dashboard_edit)).perform(click())
+            onView(withContentDescription("显示条件 · 不成立")).check(matches(isDisplayed()))
+            exitEdit.perform(click())
+            scenario.onActivity { assertTrue(vm.stateHolder.resize(overview, CardSize(3, 2)) is LayoutMutationResult.Success) }
+            waitFor(scenario) { activity ->
+                activity.window.decorView.findViewWithTag<TodayCardView>(overview)?.let { it.width in 400..500 && findText(it, "操作系统") } == true
+            }
+            screenshot("x08e-today-compact.png")
+            onView(withSubstring("项目碰头会")).perform(click())
+            waitFor(scenario) { vm.scheduleSession.mode == ScheduleMode.CALENDAR &&
+                it.window.decorView.findViewWithTag<View>(overview) == null && vm.today.snapshot == null }
+        }
+    }
+
+    @Test fun systemAlarmDeliversAfterActivityFinishesAndNotificationOpensDate() {
+        requireIsolated()
+        val runtime = ReminderRuntime.get(context)
+        val notices = context.getSystemService(NotificationManager::class.java)
+        val title = "日程提醒验证 ${System.currentTimeMillis()}"
+        val old = runtime.settings()
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var vm: DashboardViewModel
+                scenario.onActivity { vm = ViewModelProvider(it)[DashboardViewModel::class.java] }
+                waitFor(scenario) { vm.schedule.ready && vm.stateHolder.state.loaded }
+                scenario.onActivity {
+                    assertTrue(runtime.update(ReminderSettings()))
+                    assertTrue(notices.activeNotifications.none { it.notification.extras.getString("android.title") == title })
+                    val start = Instant.now().plusSeconds(335)
+                    assertTrue(vm.schedule.saveEvent(title, start.toEpochMilli(), start.plusSeconds(3600).toEpochMilli()))
+                    vm.stateHolder.state.cards.forEach { vm.stateHolder.delete(it.id) }
+                }
+                Thread.sleep(1200)
+                scenario.onActivity {
+                    com.dormpanel.app.today.showReminderSettings(it, vm.appearance, runtime) {}
+                }
+                screenshot("x08e-reminder-settings.png")
+                onView(withText("取消")).perform(click())
+                scenario.onActivity { assertTrue(runtime.update(ReminderSettings(true, courseLead = null, calendarLead = 5))) }
+                Thread.sleep(1400)
+            }
+            val deadline = android.os.SystemClock.elapsedRealtime() + 110_000
+            var notification: android.service.notification.StatusBarNotification? = null
+            while (notification == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+                notification = notices.activeNotifications.singleOrNull { it.notification.extras.getString("android.title") == title }
+                if (notification == null) Thread.sleep(500)
+            }
+            assertNotNull("Android did not post the scheduled calendar notification", notification)
+            val monitor = instrumentation.addMonitor(MainActivity::class.java.name, null, false)
+            try {
+                checkNotNull(notification).notification.contentIntent.send()
+                val activity = instrumentation.waitForMonitorWithTimeout(monitor, 8000) as? MainActivity
+                assertNotNull("Notification did not open DormPanel", activity)
+                instrumentation.runOnMainSync {
+                    val vm = ViewModelProvider(checkNotNull(activity))[DashboardViewModel::class.java]
+                    assertEquals(ScheduleMode.CALENDAR, vm.scheduleSession.mode)
+                    assertEquals(LocalDate.now(), vm.scheduleSession.selectedDate)
+                    assertTrue(runtime.update(ReminderSettings()))
+                    activity.finish()
+                }
+            } finally { instrumentation.removeMonitor(monitor) }
+            assertTrue(notices.activeNotifications.none { it.notification.extras.getString("android.title") == title })
+        } finally {
+            instrumentation.runOnMainSync { runtime.update(old.copy(enabled = false)) }
+        }
+    }
+
+    @Test fun prepareColdProcessAlarmProbe() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("coldProbe") == "true")
+        requireIsolated()
+        val runtime = ReminderRuntime.get(context)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var vm: DashboardViewModel
+            scenario.onActivity { vm = ViewModelProvider(it)[DashboardViewModel::class.java] }
+            waitFor(scenario) { vm.schedule.ready }
+            scenario.onActivity {
+                assertTrue(runtime.update(ReminderSettings()))
+                val start = Instant.now().plusSeconds(350)
+                assertTrue(vm.schedule.saveEvent("PR117 cold process probe", start.toEpochMilli(),
+                    start.plusSeconds(900).toEpochMilli()))
+            }
+            Thread.sleep(1200)
+            scenario.onActivity { assertTrue(runtime.update(ReminderSettings(true, courseLead = null, calendarLead = 5))) }
+            Thread.sleep(1400)
+        }
+    }
+
+    private fun verifyPortalRestore(scenario: ActivityScenario<MainActivity>, vm: DashboardViewModel,
+        bytes: ByteArray, id: String) {
+        val confirmed = CompletableFuture<Boolean>()
+        val cleared = CompletableFuture<Boolean>()
+        scenario.onActivity {
+            val card = vm.stateHolder.state.cards.first { it.id == id }
+            vm.stateHolder.updateVisibilityRule(id, card.visibilityRuleJson, null, cleared::complete)
+        }
+        assertTrue(cleared.get(8, TimeUnit.SECONDS))
+        scenario.onActivity {
+            val portal = com.dormpanel.app.lan.LayoutFilePortal(vm.layoutBackup)
+            assertTrue(portal.upload("layout-test", bytes))
+            portal.prepareRestore("layout-test").invoke { result ->
+                val review = result.getOrThrow()
+                assertTrue(review.impact.contains("1 张卡片包含显示条件"))
+                review.execute { success, _ -> portal.close(); confirmed.complete(success == true) }
+            }
+        }
+        assertTrue(confirmed.get(8, TimeUnit.SECONDS))
+        waitFor(scenario) { cardContainer(it, id)?.visibility == View.INVISIBLE }
+    }
+
+    private fun requireIsolated() {
+        check(context.packageName == "com.dormpanel.app.pr117verify" || context.packageName.endsWith(".testbed")) {
+            "This test needs an isolated X08E test package"
+        }
+    }
+
+    private fun cardContainer(activity: MainActivity, card: String) =
+        activity.window.decorView.findViewWithTag<View>(card)?.parent as? View
+
+    private fun findText(view: View, text: String): Boolean =
+        if (view is TextView) view.text.contains(text)
+        else view is android.view.ViewGroup && (0 until view.childCount).any { findText(view.getChildAt(it), text) }
+
+    private fun waitFor(scenario: ActivityScenario<MainActivity>, check: (MainActivity) -> Boolean) {
+        repeat(100) {
+            var ready = false
+            scenario.onActivity { ready = check(it) }
+            if (ready) return
+            Thread.sleep(50)
+        }
+        fail("X08E did not reach the expected state")
+    }
+
+    private fun screenshot(name: String) {
+        instrumentation.waitForIdleSync()
+        Thread.sleep(550)
+        val bitmap = instrumentation.uiAutomation.takeScreenshot()
+        requireNotNull(bitmap)
+        File(context.filesDir, name).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        bitmap.recycle()
+    }
+}

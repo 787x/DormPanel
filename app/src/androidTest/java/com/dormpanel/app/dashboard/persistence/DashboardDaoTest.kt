@@ -206,9 +206,10 @@ class DashboardDaoTest {
                 old.version = 1
             }
             val migrated = Room.databaseBuilder(context, DashboardDatabase::class.java, name)
-                .addMigrations(DashboardDatabase.MIGRATION_1_2).build()
+                .addMigrations(DashboardDatabase.MIGRATION_1_2, DashboardDatabase.MIGRATION_2_3).build()
             try {
                     assertEquals("existing", migrated.dashboardDao().getCards().single().id)
+                    assertNull(migrated.dashboardDao().getCards().single().visibilityRuleJson)
                     assertEquals(42L, migrated.dashboardDao().getState()?.revision)
                     assertEquals(emptyList<DashboardQuarantineEntity>(), migrated.dashboardDao().getQuarantine())
             } finally { migrated.close() }

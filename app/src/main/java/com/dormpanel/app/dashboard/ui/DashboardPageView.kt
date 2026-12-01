@@ -25,6 +25,7 @@ import com.dormpanel.app.ui.PageInteraction
 import com.dormpanel.app.icloud.CardCalendars
 import com.dormpanel.app.icloud.CloudCalendarDialogs
 import com.dormpanel.app.icloud.CloudCalendarService
+import com.dormpanel.app.today.*
 
 class DashboardPageView @JvmOverloads constructor(
     context: Context,
@@ -33,6 +34,20 @@ class DashboardPageView @JvmOverloads constructor(
     private lateinit var stateHolder: DashboardStateHolder
     private lateinit var catalog: CardCatalog
     private lateinit var appearance: AppearanceController
+    private var todaySettings: TodaySettingsUi? = null
+
+    internal fun bindToday(today: TodayController, open: (TodayLink) -> Unit) {
+        todaySettings = TodaySettingsUi(context, appearance, stateHolder, today) {
+            if (backend?.ha?.connected == true) backend?.haCards?.scope.orEmpty() else ""
+        }
+        gridView.bindToday(today, open) { cardId ->
+            if (editing) stateHolder.state.cards.firstOrNull { it.id == cardId }?.let { todaySettings?.rules(it) }
+        }
+    }
+
+    internal fun setTodayActive(active: Boolean) = gridView.setTodayActive(active)
+    internal fun openLocalTodo(owner: String) = gridView.openLocalTodo(owner)
+
     private var backend: com.dormpanel.app.ha.DashboardBackend? = null
     private val haListener: (com.dormpanel.app.ha.HaStatus) -> Unit = { status ->
         findViewById<TextView>(R.id.ha_connection_hint).apply {
@@ -139,6 +154,7 @@ class DashboardPageView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        todaySettings?.close()
         backend?.ha?.removeStatusListener(haListener)
         picker?.dismiss(); picker = null
         switchPicker?.dismiss(); switchPicker = null
@@ -296,6 +312,7 @@ class DashboardPageView @JvmOverloads constructor(
     private fun configureCard(cardId: String) {
         if (!editing) return
         val card = stateHolder.state.cards.firstOrNull { it.id == cardId } ?: return
+        if (card.providerType == TodayCardProvider.TYPE) { todaySettings?.overview(card); return }
         val kind = HaCardKind.forType(card.providerType)
         if (kind != null) {
             val source = backend?.haCards ?: return

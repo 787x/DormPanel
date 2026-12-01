@@ -18,12 +18,13 @@ import com.dormpanel.app.dashboard.DashboardStateHolder
 import com.dormpanel.app.dashboard.card.CardInteractionScope
 import com.dormpanel.app.dashboard.card.DashboardCardRegistry
 import com.dormpanel.app.dashboard.card.isSwitchCard
-import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.layout.LayoutMutationResult
 import com.dormpanel.app.dashboard.model.CardSize
 import com.dormpanel.app.dashboard.model.DashboardGridPolicy
 import com.dormpanel.app.dashboard.model.PlacedCard
 import kotlin.math.roundToInt
+import com.dormpanel.app.data.HaCardKind
+import com.dormpanel.app.today.*
 import com.dormpanel.app.appearance.AppearanceAware
 import com.dormpanel.app.appearance.AppearanceState
 import com.dormpanel.app.appearance.PanelPalette
@@ -50,11 +51,72 @@ class DashboardGridView @JvmOverloads constructor(
     private lateinit var stateHolder: DashboardStateHolder
     private lateinit var registry: DashboardCardRegistry
     private var onWeatherAction: (com.dormpanel.app.dashboard.card.WeatherCardNavigation) -> Unit = {}
+    private var onConfigureRule: (String) -> Unit = {}
     private var onConfigureCard: (String) -> Unit = {}
     private var onEnterEditMode: () -> Unit = {}
     private var onGestureClaimed: () -> Unit = {}
     private var onOperationRejected: (String) -> Unit = {}
+    private var today: TodayController? = null
+    private var openToday: (TodayLink) -> Unit = {}
+    private var pageActive = false
     private var editMode = false
+
+    internal fun bindToday(controller: TodayController, open: (TodayLink) -> Unit, configure: (String) -> Unit) {
+        today = controller
+        openToday = open
+        onConfigureRule = configure
+        submitToday()
+        updateTodayActivity()
+    }
+
+    internal fun setTodayActive(active: Boolean) {
+        pageActive = active
+        updateTodayActivity()
+    }
+
+    private fun updateTodayActivity() {
+        today?.setActive(this, pageActive && isAttachedToWindow && windowVisibility == VISIBLE, editMode)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        submitToday()
+        updateTodayActivity()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        updateTodayActivity()
+    }
+
+    override fun onDetachedFromWindow() {
+        today?.unbind(this)
+        super.onDetachedFromWindow()
+    }
+
+    private fun submitToday() {
+        if (isAttachedToWindow) today?.bind(this, committedCards, ::applyConditions)
+    }
+
+    private fun applyConditions() {
+        val controller = today ?: return
+        displayedCards.forEach { card ->
+            val entry = entries[card.id] ?: return@forEach
+            val result = controller.result(card)
+            entry.container.visibility = if (!editMode && result == Match.NO) INVISIBLE else VISIBLE
+            entry.configureRule?.contentDescription = if (card.visibilityRuleJson == null) "显示条件 · 始终显示"
+                else "显示条件 · ${result.label}"
+            if (entry.content is TodayCardView && entry.container.visibility == VISIBLE) {
+                val provider = registry.provider(card.providerType)
+                provider?.bind(entry.content, card, cardInteractions(resizeSession != null))
+            }
+        }
+    }
+
+    internal fun openLocalTodo(owner: String): Boolean {
+        val view = entries[owner]?.content as? com.dormpanel.app.productivity.ProductivityCardView ?: return false
+        return view.openLocalTodo()
+    }
     private var cellWidth = 0f
     private var cellHeight = 0f
     private var dragSession: DragSession? = null
@@ -89,6 +151,8 @@ class DashboardGridView @JvmOverloads constructor(
         committedCards = cards.toList()
         displayedCards = committedCards
         synchronizeChildren()
+        submitToday()
+        applyConditions()
         requestLayout()
     }
 
@@ -99,6 +163,8 @@ class DashboardGridView @JvmOverloads constructor(
             entry.container.background = cardBackground(editing)
         }
         if (!editing) cancelInteractions() else applyDisplayedCards(committedCards)
+        updateTodayActivity()
+        applyConditions()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -166,6 +232,7 @@ class DashboardGridView @JvmOverloads constructor(
             background = cardBackground(editMode)
         }
         val content = provider.createView(context)
+        if (content is TodayCardView) content.open = { onGestureClaimed(); openToday(it) }
         container.addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         val chrome = FrameLayout(context).apply {
@@ -196,12 +263,14 @@ class DashboardGridView @JvmOverloads constructor(
             },
         )
         val haCard = HaCardKind.forType(card.providerType) != null
-        if (switchCard || haCard || card.providerType == "calendar") {
+        val hasSettings = switchCard || haCard || card.providerType in setOf("calendar", TodayCardProvider.TYPE)
+        if (hasSettings) {
             val configure = editButton("⚙", TextView(context)).apply {
                 contentDescription = when {
                     switchCard -> context.getString(R.string.switch_configure)
                     haCard -> context.getString(R.string.ha_card_configure)
-                    else -> "配置卡片显示的日历"
+                    card.providerType == "calendar" -> "配置卡片显示的日历"
+                    else -> "配置概览分区与来源"
                 }
                 setOnClickListener { onConfigureCard(card.id) }
             }
@@ -211,6 +280,16 @@ class DashboardGridView @JvmOverloads constructor(
                 marginStart = 4.dp
             })
         }
+        val configureRule = if (today != null) editButton("◉", TextView(context)).apply {
+            contentDescription = "显示条件"
+            setOnClickListener { onConfigureRule(card.id) }
+            chrome.addView(this, FrameLayout.LayoutParams(48.dp, 48.dp).apply {
+                gravity = (if (hasSettings) Gravity.BOTTOM else Gravity.TOP) or Gravity.START
+                topMargin = 4.dp
+                bottomMargin = 4.dp
+                marginStart = 4.dp
+            })
+        } else null
         val compactMargin = if (switchCard) 4.dp else 8.dp
         val delete = editButton("×", TextView(context)).apply {
             setOnClickListener {
@@ -242,7 +321,7 @@ class DashboardGridView @JvmOverloads constructor(
             },
         )
         container.addView(chrome, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        return CardEntry(container, content, chrome, delete, resize)
+        return CardEntry(container, content, chrome, delete, resize, configureRule)
     }
 
     private fun handleDragTouch(cardId: String, touchedView: View, event: MotionEvent): Boolean {
@@ -456,6 +535,7 @@ class DashboardGridView @JvmOverloads constructor(
         val chrome: FrameLayout,
         val delete: TextView,
         val resize: TextView,
+        val configureRule: TextView?,
     )
 
     private data class DragSession(

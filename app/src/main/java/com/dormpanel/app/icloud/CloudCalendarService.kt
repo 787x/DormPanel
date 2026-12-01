@@ -37,6 +37,7 @@ class CloudCalendarService internal constructor(
     private val networkAvailable: (() -> Boolean)? = null,
     private val store: CloudCalendarStore = CloudCalendarStore(context),
     private val writeRetryDelay: Long = 15_000,
+    private val cacheOnly: Boolean = false,
 ) : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -120,10 +121,10 @@ class CloudCalendarService internal constructor(
         worker.execute {
             val result = runCatching {
                 val saved = store.settings()
-                runCatching { store.pruneAccounts(saved.account) }
-                saved to maskedAccountFor(saved)
+                if (!cacheOnly) runCatching { store.pruneAccounts(saved.account) }
+                saved to if (cacheOnly) null else maskedAccountFor(saved)
             }
-            val writes = runCatching(store::writes)
+            val writes = if (cacheOnly) Result.success(emptyList()) else runCatching(store::writes)
             main.post {
                 if (!closed) {
                     result.onSuccess { (saved, label) ->
@@ -141,7 +142,7 @@ class CloudCalendarService internal constructor(
     }
 
     fun start() {
-        if (started || closed) return
+        if (started || closed || cacheOnly) return
         started = true
         working = !settingsBusy && !offline
         registered = runCatching { connectivity.registerDefaultNetworkCallback(network) }.isSuccess
@@ -193,6 +194,42 @@ class CloudCalendarService internal constructor(
         return buildSet {
             range.months.forEach { window ->
                 settings.calendars.forEach { if (it.id in selected) add(CalendarCacheKey(it.id, window)) }
+            }
+        }
+    }
+
+    internal var loadingReminderCache = false
+        private set
+
+    internal fun loadReminderCache(range: CloudRange) {
+        if (isBusy) {
+            val load = object : () -> Unit {
+                override fun invoke() {
+                    if (!isBusy) { removeListener(this); loadReminderCache(range) }
+                }
+            }
+            addListener(load)
+            return
+        }
+        loadingReminderCache = true
+        val settings = configured
+        worker.execute {
+            val snapshots = buildMap {
+                var bytes = 0L
+                for (key in keys(range, settings)) {
+                    val view = runCatching { store.snapshot(settings.account, key) }.fold(
+                        onSuccess = { it.toView() }, onFailure = { WindowView(0, null, emptyList(), CalDavProblem.STORAGE) },
+                    )
+                    if (view.bytes + bytes > MAX_VIEW_BYTES) break
+                    put(key, view)
+                    bytes += view.bytes
+                }
+            }
+            main.post {
+                if (closed || started) return@post
+                loadingReminderCache = false
+                visible.putAll(snapshots)
+                publish()
             }
         }
     }

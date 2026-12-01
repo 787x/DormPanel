@@ -105,6 +105,7 @@ data class PlacedCard(
     val row: Int,
     val size: CardSize,
     val configurationJson: String = "{}",
+    val visibilityRuleJson: String? = null,
 )
 
 object DashboardGridPolicy {

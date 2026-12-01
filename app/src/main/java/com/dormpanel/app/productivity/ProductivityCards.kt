@@ -321,6 +321,12 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         describe(heading.text, body.text, detail.text)
     }
 
+    internal fun openLocalTodo(): Boolean {
+        if (kind != "todo" || !isBound || !isAttachedToWindow || !source.writable(card.id)) return false
+        todoDialog()
+        return true
+    }
+
     override fun primaryAction() {
         if (!interactions.enabled || changingSource) return
         if (binding.isFailure) { secondaryAction(); return }

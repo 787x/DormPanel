@@ -610,7 +610,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         body.grid?.clockAllowed = true
     }
 
-    private fun openAcademics() {
+    internal fun openAcademics() {
         fun decorate(dialog: android.app.AlertDialog) {
             dialog.matchActivityBrightness()
             dialog.window?.decorView?.let {

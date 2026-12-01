@@ -141,6 +141,9 @@ class F1CalendarService internal constructor(
         scheduleWakeup(wanted)
     }
 
+    internal fun loadReminderCache(years: IntRange) { if (settings.enabled) years.forEach(::load) }
+    internal fun loadingReminderCache(years: IntRange) = settings.enabled && years.any { it !in loaded }
+
     private fun load(year: Int) {
         if (year in loaded || !loads.add(year)) return
         worker.execute {

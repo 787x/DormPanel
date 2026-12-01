@@ -128,6 +128,11 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
     var candidates = emptyList<CardAddCandidate>(); private set
     private val listeners = linkedSetOf<(DashboardData) -> Unit>()
     private val catalogListeners = linkedSetOf<(List<CardAddCandidate>) -> Unit>()
+    private val observedSwitchValues = linkedSetOf<(String) -> Unit>()
+    internal fun observeSwitchValues(listener: (String) -> Unit): AutoCloseable {
+        observedSwitchValues += listener
+        return AutoCloseable { observedSwitchValues -= listener }
+    }
     private val statusListeners = linkedSetOf<(HaStatus) -> Unit>()
     private val relayReadyListeners = linkedSetOf<() -> Unit>()
     private val relayDisconnectListeners = linkedSetOf<() -> Unit>()
@@ -433,7 +438,10 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
                 val old = store.entities[id]
                 store.event(data)
                 val next = store.entities[id]
-                if (old?.value != next?.value) pendingSwitches.remove(id)?.invoke()
+                if (old?.value != next?.value) {
+                    pendingSwitches.remove(id)?.invoke()
+                    observedSwitchValues.toList().forEach { it(id) }
+                }
                 if (id.startsWith("weather.")) weatherListeners.toList().forEach { it(id) }
                 if (id.startsWith("light.")) store.lightStates(true)["ha:$id"]?.let(memory::observe)
                 fun topology(entity: HaEntity?) = entity?.let { listOf(it.attributes.text("friendly_name"), it.attributes.text("device_class"), it.attributes.optJSONArray("supported_color_modes")?.toString(), it.attributes.text("min_color_temp_kelvin"), it.attributes.text("max_color_temp_kelvin")) }

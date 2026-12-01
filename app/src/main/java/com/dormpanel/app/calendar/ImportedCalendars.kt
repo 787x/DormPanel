@@ -37,9 +37,12 @@ class ImportedCalendars internal constructor(
     private val now: () -> Long = System::currentTimeMillis,
     connectedOverride: (() -> Boolean)? = null,
     elapsed: () -> Long = SystemClock::elapsedRealtime,
+    networkScheduling: Boolean = true,
 ) {
     companion object {
         internal var overrideFactory: ((Context) -> ImportedCalendars)? = null
+        internal fun cacheOnly(context: Context) =
+            ImportedCalendars(ImportedCalendarDatabase.open(context), context.applicationContext, networkScheduling = false)
         fun create(context: Context) = overrideFactory?.invoke(context) ?: ImportedCalendars(ImportedCalendarDatabase.open(context), context.applicationContext)
     }
     private val worker = Executors.newSingleThreadExecutor()
@@ -49,7 +52,7 @@ class ImportedCalendars internal constructor(
     private val pending = hashSetOf<Window>()
     private var generation = 0
     @Volatile private var closed = false
-    internal val subscriptions = if (context != null && webcalDb != null) WebcalSubscriptions(context, this, webcalDb, http, now, connectedOverride, elapsed) else null
+    internal val subscriptions = if (context != null && webcalDb != null && networkScheduling) WebcalSubscriptions(context, this, webcalDb, http, now, connectedOverride, elapsed) else null
     internal var pendingExport: PreparedExport? = null
     internal var pendingImportTarget: CalendarSourceInfo? = null
     // Only accessed on the serial worker.

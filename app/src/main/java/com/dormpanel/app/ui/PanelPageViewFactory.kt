@@ -41,6 +41,9 @@ internal class PanelPageViewFactory(
     private val openLayoutBackup: (() -> Unit)? = null,
     private val diagnostics: ((Boolean) -> String)? = null,
     private val openCalendarSettings: (() -> Unit)? = null,
+    private val today: com.dormpanel.app.today.TodayController? = null,
+    private val openToday: (com.dormpanel.app.today.TodayLink) -> Unit = {},
+    private val openReminders: (() -> Unit)? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
 ) {
     private val portal = if (webDavSettings != null && webDavSync != null)
@@ -72,6 +75,7 @@ internal class PanelPageViewFactory(
             webDavSync = webDavSync,
             showPortal = portal?.let { it::show },
             openLayoutBackup = openLayoutBackup,
+            openReminders = openReminders,
             openCalendarSettings = openCalendarSettings,
             diagnosticReport = diagnostics?.let { report -> { report(portal?.isActive() == true) } },
             closePortal = closePortal,
@@ -83,6 +87,7 @@ internal class PanelPageViewFactory(
             return (inflater.inflate(R.layout.view_home_page, parent, false) as DashboardPageView).apply {
                 setWeatherNavigation { openWeather(com.dormpanel.app.weather.WeatherCenterSelection.fromCard(it)) }
                 bind(dashboardStateHolder, cardRegistry, onPageGestureClaimed, catalog, appearance, backend, cloudCalendar)
+                today?.let { bindToday(it, openToday) }
             }
         }
 

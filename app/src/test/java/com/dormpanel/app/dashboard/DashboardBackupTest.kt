@@ -45,6 +45,31 @@ class DashboardBackupTest {
         assertTrue(decode(json()).cards.isEmpty())
     }
 
+    @Test fun visibilityRulesRoundTripAndUnsafeRuleIsIsolated() {
+        val rule = com.dormpanel.app.today.VisibilityRule(true, listOf(com.dormpanel.app.today.Condition.Course(15)))
+        val configured = switch.copy(visibilityRuleJson = rule.encode().toString())
+        val modern = json(clock, configured)
+        assertEquals(listOf(clock, configured), decode(modern).cards)
+        val old = json(clock, switch).put("version", 2)
+        assertEquals(listOf(clock, switch), decode(old).cards)
+        modern.cards().getJSONObject(1).getJSONObject("visibilityRule").put("future", "fixture-secret")
+        val isolated = decode(modern).isolated.single()
+        assertNull(isolated.raw.visibilityRuleJson)
+        assertEquals("{}", isolated.raw.configurationJson)
+    }
+
+    @Test fun failedRuleWriteLeavesOriginalBindingAndRuleUnchanged() {
+        val store = RestoreStore(switch)
+        val holder = DashboardStateHolder(registry, store)
+        val rule = com.dormpanel.app.today.VisibilityRule(true, listOf(com.dormpanel.app.today.Condition.Course(15)))
+        store.rejectSave = true
+        holder.updateVisibilityRule(switch.id, null, rule) { assertFalse(it) }
+        assertEquals(switch, holder.state.cards.single())
+        store.rejectSave = false
+        holder.updateVisibilityRule(switch.id, null, rule) { assertTrue(it) }
+        assertEquals(switch.copy(visibilityRuleJson = rule.encode().toString()), holder.state.cards.single())
+    }
+
     @Test fun haBindingsPreserveLayoutAndRejectUnlistedOrMistypedConfiguration() {
         val source = "a".repeat(64)
         val kinds = HaCardKind.entries
@@ -74,7 +99,7 @@ class DashboardBackupTest {
             ByteArray(DashboardBackup.MAX_BYTES + 1),
         )) assertThrows(IllegalArgumentException::class.java) { DashboardBackup.decode(bytes, registry) }
         for (candidate in listOf(
-            json(clock).put("version", 3),
+            json(clock).put("version", 4),
             json(clock, weather).apply { cards().getJSONObject(1).put("id", clock.id) },
             json(clock, weather).apply { cards().getJSONObject(1).put("column", 2) },
             json(clock).apply { cards().getJSONObject(0).put("width", 0) },
@@ -189,8 +214,13 @@ class DashboardBackupTest {
         private var revision = initial.revision
         private lateinit var result: (Result<Unit>) -> Unit
         var restoreCalls = 0
+        var rejectSave = false
         override fun load(callback: (Result<StoredDashboard>) -> Unit) = callback(Result.success(initial))
         override fun save(cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit) {
+            if (rejectSave) {
+                callback(Result.failure(IllegalStateException("Injected write failure")))
+                return
+            }
             revision++
             callback(Result.success(Unit))
         }

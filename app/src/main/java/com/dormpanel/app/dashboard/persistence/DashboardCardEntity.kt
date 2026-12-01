@@ -12,4 +12,5 @@ data class DashboardCardEntity(
     val columnSpan: Int,
     val rowSpan: Int,
     val configurationJson: String,
+    val visibilityRuleJson: String? = null,
 )

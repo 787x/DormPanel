@@ -27,7 +27,7 @@ internal object DashboardBackup {
     const val MAX_BYTES = 128 * 1024
     const val FILENAME = "DormPanel-layout.json"
     private const val FORMAT = "DormPanel.dashboard"
-    private const val VERSION = 2
+    private const val VERSION = 3
     private val identifier = Regex("[a-zA-Z0-9_-]{1,100}")
     private val providerType = Regex("[a-zA-Z0-9_.-]{1,100}")
     private val entity = Regex("[a-zA-Z0-9_.:-]{1,200}")
@@ -59,7 +59,9 @@ internal object DashboardBackup {
             JSONObject().put("id", card.id).put("type", card.providerType)
                 .put("column", card.column).put("row", card.row)
                 .put("width", card.size.columnSpan).put("height", card.size.rowSpan)
-                .put("configuration", configuration)
+                .put("configuration", configuration).apply {
+                    card.visibilityRuleJson?.let { put("visibilityRule", visibilityRule(parse(it))) }
+                }
         }
         return JSONObject().put("format", FORMAT).put("version", VERSION).put("cards", JSONArray(entries))
             .toString(2).toByteArray(Charsets.UTF_8).also { require(it.size <= MAX_BYTES) { "布局文件超过 128 KiB" } }
@@ -70,7 +72,7 @@ internal object DashboardBackup {
         val root = runCatching { parse(Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()) }
             .getOrElse { throw IllegalArgumentException("布局文件不是有效的 UTF-8 JSON") }
         val version = root.opt("version") as? Int
-        require(root.opt("format") == FORMAT && (version == 1 || version == VERSION)) { "布局文件格式或版本不受支持" }
+        require(root.opt("format") == FORMAT && (version in 1..VERSION)) { "布局文件格式或版本不受支持" }
         val array = root.optJSONArray("cards") ?: throw IllegalArgumentException("布局文件缺少卡片列表")
         require(array.length() <= grid.columns * grid.rows) { "卡片数量超过网格容量" }
         val ids = mutableSetOf<String>()
@@ -103,19 +105,26 @@ internal object DashboardBackup {
                     if (version == 1 && ProductivityLayoutSource.supports(type)) require(rawConfig.length() == 0)
                     safeConfiguration(type, rawConfig)
                 }.getOrNull()
-            if (configuration == null) {
+            val rule = runCatching {
+                if (version == VERSION && item.has("visibilityRule"))
+                    visibilityRule(item.getJSONObject("visibilityRule")).toString()
+                else null
+            }
+            if (configuration == null || rule.isFailure) {
                 // Unknown fields may contain credentials. Isolate the placement and only retain allowlisted configuration.
                 val reason = if (policy == null) "卡片类型不受支持" else "配置不受支持"
                 warnings += "第 ${index + 1} 张卡片（$type）$reason，位置与尺寸已隔离，未经验证的配置不会保存。"
                 isolated += QuarantinedCard(RawDashboardCard(id, type, column, row, width, height, "{}"),
                     RecoveryReason.BACKUP_ISOLATED)
             } else {
-                cards += PlacedCard(id, type, column, row, size, configuration.toString())
+                cards += PlacedCard(id, type, column, row, size, configuration.toString(), rule.getOrThrow())
             }
         }
         require(cards.isNotEmpty() || isolated.isEmpty()) { warnings.joinToString("\n") + "\n没有可恢复的卡片，无法替换现有布局。" }
         return Layout(cards, isolated, warnings)
     }
+
+    private fun visibilityRule(json: JSONObject) = com.dormpanel.app.today.VisibilityRule.decode(json).encode()
 
     private fun parse(text: String): JSONObject = BackupJson(text).read()
 
@@ -152,6 +161,7 @@ internal object DashboardBackup {
                 return canonical
             }
             ProductivityLayoutSource.supports(type) -> ProductivityLayoutSource.readPortable(json)
+            type == com.dormpanel.app.today.TodayCardProvider.TYPE -> com.dormpanel.app.today.TodayConfig.decode(json)
             type == "calendar" -> {
                 only("icloudCalendars")
                 requireNotNull(CardCalendars.decodeOrNull(json.toString()))
