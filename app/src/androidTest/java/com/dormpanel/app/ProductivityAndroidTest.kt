@@ -155,6 +155,8 @@ class ProductivityAndroidTest {
                         fun textAt(index: Int) = body.text.subSequence(layout.getLineStart(index), layout.getLineEnd(index)).toString()
                         val title = textAt(line)
                         val metadata = textAt(line + 1)
+                        assertTrue(title, title.startsWith("• "))
+                        assertFalse(metadata, metadata.startsWith("• "))
                         assertTrue(title, title.contains("需提交的实验报告") && !title.contains("逾期"))
                         assertTrue(metadata, metadata.contains("逾期") && metadata.contains("16:30") && metadata.contains("高优先级"))
                         assertEquals("Task metadata must be visible", 0, layout.getEllipsisCount(line + 1))

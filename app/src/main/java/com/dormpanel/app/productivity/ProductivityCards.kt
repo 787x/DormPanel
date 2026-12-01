@@ -251,7 +251,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             var remainingLines = if (fitted) body.maxLines else Int.MAX_VALUE
             for ((title, plan) in model.tasks) {
                 val task = if (fitted) {
-                    compactTodo(title, plan, theme, model.now, model.zone, body.paint, previewWidth.toFloat())
+                    compactTodo("• $title", plan, theme, model.now, model.zone, body.paint, previewWidth.toFloat())
                 } else styledTodo("• $title", plan, false, theme, model.now, model.zone, stacked = true)
                 val lines = 1 + task.count { it == '\n' }
                 if (lines > remainingLines) {
