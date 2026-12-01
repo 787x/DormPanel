@@ -20,6 +20,57 @@ async function pageFor(t, f) {
   return { page, errors };
 }
 
+test('网页编辑重复任务、查看并改绑同名课程的作业和考试', async t => {
+  const f = await productivityFixture(t, { proxy:true });
+  const courses = ['manual-a','manual-b'].map(id => ({ id, title:'同名课程', day:1, startMinute:480, endMinute:540, location:'' }));
+  for (const value of courses) {
+    await f.app.db.edit({ kind:'entry', action:'upsert', value }, f.ctx().version);
+  }
+  const listId = randomUUID();
+  assert.equal((await f.edit('todo.createList', { id:listId, name:'月底清单' })).status, 200);
+  const { page, errors } = await pageFor(t, f);
+  const click = name => page.getByRole('button', { name, exact:true }).click();
+  const form = page.locator('.productivity-form');
+  const save = () => click('保存本机');
+  await click('Todo');
+  await click('新增任务');
+  await form.getByLabel(/任务正文/).fill('练习');
+  await form.getByLabel('截止日期', { exact:true }).fill('2024-01-31');
+  await form.getByLabel('优先级', { exact:true }).selectOption('HIGH');
+  await form.getByLabel('重复', { exact:true }).selectOption('MONTHLY');
+  await save();
+  await expect(page.getByText(/2024-01-31.*高优先级.*每月/)).toBeVisible();
+  await click('完成本期');
+  await expect(page.getByText(/2024-02-29.*每月/)).toBeVisible();
+  await click('作业／考试');
+  await click('新增作业／考试');
+  await form.getByLabel(/标题/).fill('第一次作业');
+  await form.getByLabel('日期', { exact:true }).fill('2024-03-01');
+  await form.getByLabel('课程', { exact:true }).selectOption({ label:'同名课程 · manual-a' });
+  await save();
+  await expect(page.getByText(/2024-03-01 · 同名课程 · manual-a/)).toBeVisible();
+  await click('标为完成');
+  await expect(page.getByRole('button', { name:'取消完成' })).toBeVisible();
+  await click('编辑事项');
+  await form.getByLabel('课程', { exact:true }).selectOption({ label:'同名课程 · manual-b' });
+  await save();
+  await expect(page.getByText(/2024-03-01 · 同名课程 · manual-b/)).toBeVisible();
+  await page.locator('#productivity select').selectOption({ label:'同名课程 · manual-a' });
+  await expect(page.getByText('暂无作业或考试')).toBeVisible();
+  await click('新增作业／考试');
+  await form.getByLabel('类型', { exact:true }).selectOption('EXAM');
+  await form.getByLabel(/标题/).fill('期末考试');
+  await form.getByLabel('日期', { exact:true }).fill('2024-03-02');
+  await form.getByLabel('具体时间', { exact:true }).fill('08:00');
+  await form.getByLabel(/UTC 偏移/).fill('+08:00');
+  await save();
+  await expect(page.getByText(/2024-03-02 08:00 UTC\+08:00 · 同名课程 · manual-a/)).toBeVisible();
+  if (process.env.PR116_SCREENSHOTS) await page.screenshot({ path:process.env.PR116_SCREENSHOTS+'/fnos-academic.png' });
+  await click('删除事项'); await page.locator('#feedbackAccept').click();
+  await expect(page.getByText('暂无作业或考试')).toBeVisible();
+  assert.deepEqual(errors, []);
+});
+
 test('Todo/备忘网页真实保存、切换、取消、删除与窄窗口', async t => {
   const f = await productivityFixture(t, { proxy:true }), { page, errors } = await pageFor(t, f);
   const click = name => page.getByRole('button', { name, exact:true }).click();

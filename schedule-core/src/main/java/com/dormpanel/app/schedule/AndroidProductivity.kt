@@ -134,7 +134,7 @@ class LocalProductivity(context: Context, fileName: String = "phone-productivity
         }
         val bytes = java.util.Base64.getDecoder().decode(data.getString("records"))
         val records = SharedRecordCodec.decode(bytes)
-        SharedTypes.registry().validate(records)
+        SharedTypes.registry().validateState(ScheduleState(sharedRecords = records))
         val revision = data.getLong("revision")
         check(revision >= 0) { "本机效率数据版本无效" }
         return Snapshot(revision, bytes, records)
@@ -143,7 +143,8 @@ class LocalProductivity(context: Context, fileName: String = "phone-productivity
     private fun Snapshot.version() = ProductivityVersion(identity, revision,
         java.util.Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
 
-    private fun Snapshot.view() = ProductivityView(SharedProductivity.project(records), version(), null, null, false)
+    private fun Snapshot.view() = ProductivityView(SharedProductivity.project(records), version(),
+        runCatching { SharedTypes.registry().writable(records) }.exceptionOrNull()?.message, null, false)
 
     fun load(callback: (Result<ProductivityView>) -> Unit) = AndroidProductivity.work(callback) { read().view() }
 
@@ -197,9 +198,12 @@ class LocalProductivity(context: Context, fileName: String = "phone-productivity
         val validate = { check(read().version() == source) { "本机导入范围已变化" } }
         val lists = before.records.filter { it.typeId == SharedProductivity.LIST }.map { it.recordId }.toSet()
         val imported = before.records.toSet()
+        val content = SharedProductivity.project(before.records)
         fun checkMembership(snapshot: ProductivityBindingSnapshot) {
-            check(SharedProductivity.project(snapshot.records).tasks.none {
-                it.listId in lists && SharedProductivity.encode(it) !in imported
+            val current = SharedProductivity.project(snapshot.records)
+            check(current.tasks.none {
+                it.listId in lists && (SharedProductivity.encode(it) !in imported ||
+                    it.id in current.plans && current.plan(it.id) != content.plan(it.id))
             }) { "共享清单包含其他任务，请重新核对" }
         }
         val existing = store.readProductivityBindingSnapshot()
@@ -266,6 +270,7 @@ class ProductivityBindings(context: Context, name: String) {
 }
 
 fun ProductivityView.status(local: Boolean, facts: SharedSchedulePresentation? = null): String = when {
+    local && writeBlock != null -> "本机只读 · $writeBlock"
     local -> "仅本机"
     conflict != null -> "共享冲突"
     writeBlock != null -> "共享只读 · $writeBlock"

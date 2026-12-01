@@ -76,7 +76,7 @@ internal object ProductivityWidgets {
     }
 
     internal data class Rows(val binding: String, val version: ProductivityVersion,
-        val tasks: List<ProductivityRecord.Task>, val writable: Boolean)
+        val tasks: List<ProductivityRecord.Task>, val writable: Boolean, val plans: Map<String, TodoPlan> = emptyMap())
 
     // System IDs identify allocated instances. Fence callbacks even while the host still lists a deleted ID.
     private val deleted = ConcurrentHashMap.newKeySet<Pair<ProductivityKind, Int>>()
@@ -272,7 +272,7 @@ internal object ProductivityWidgets {
             ProductivityKind.TODO -> {
                 val ordered = tasks.sortedBy { it.completed }
                 val snapshot = if (record != null && version != null && binding != null) {
-                    Rows(binding.encode(), version, ordered, view.writeBlock == null)
+                    Rows(binding.encode(), version, ordered, view.writeBlock == null, view.content.plans)
                 } else null
                 if (snapshot != null) {
                     rows[id] = snapshot
@@ -306,14 +306,19 @@ internal object ProductivityWidgets {
     }
 
     fun taskRow(app: Context, rows: Rows, task: ProductivityRecord.Task): RemoteViews {
+        val plan = rows.plans[task.id] ?: TodoPlan()
         val action = Intent().putExtra("binding", rows.binding).putExtra("task", task.id)
             .putExtra("revision", rows.version.revision).putExtra("hash", rows.version.businessHash)
         return RemoteViews(app.packageName, R.layout.productivity_task_widget_row).apply {
-            setTextViewText(R.id.productivity_task, task.text)
+            val details = plan.label(task.completed)
+            setTextViewText(R.id.productivity_task, if (details.isEmpty()) task.text else "${task.text}\n$details")
             setTextViewText(R.id.productivity_check, if (task.completed) "☑" else "☐")
-            setContentDescription(R.id.productivity_check, if (task.completed) "取消完成" else "标为完成")
+            setContentDescription(R.id.productivity_check, if (plan.repeat != TodoRepeat.NONE) "完成本期"
+                else if (task.completed) "取消完成" else "标为完成")
             if (rows.writable) setOnClickFillInIntent(R.id.productivity_check,
-                Intent(action).putExtra("completed", !task.completed))
+                Intent(action).putExtra("completed", !task.completed).apply {
+                    if (plan.repeat != TodoRepeat.NONE) putExtra("occurrence", plan.occurrence)
+                })
             setOnClickFillInIntent(R.id.productivity_task, action)
         }
     }
@@ -388,7 +393,8 @@ internal object ProductivityWidgets {
                 finish("内容已更新 · 请重新选择")
                 return@load
             }
-            data.save(version, listOf(ProductivityEdit.SetTaskCompleted(taskId, desired)), {
+            val occurrence = intent.getIntExtra("occurrence", -1).takeIf { it >= 0 }
+            data.save(version, listOf(ProductivityEdit.SetTaskCompleted(taskId, desired, occurrence)), {
                 finish(it.exceptionOrNull()?.message)
             }) { check(bindingStillCurrent()) { "小组件绑定已变化" } }
         }

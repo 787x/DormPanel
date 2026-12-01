@@ -72,6 +72,9 @@ object LegacyProductivityImport {
                 it.getLong(0)
             }
             val openedVersion = version()
+            val dbVersion = db.version
+            check(dbVersion in 1..2) { "本机效率数据版本不受支持" }
+            val planColumn = if (dbVersion == 2) "CASE WHEN length(plan) <= 52 THEN plan END, length(plan)" else "NULL, NULL"
             val memos = linkedMapOf<String, String>()
             val todos = linkedMapOf<String, MutableList<TodoEntity>>()
             val memoErrors = mutableMapOf<String, String>()
@@ -82,11 +85,11 @@ object LegacyProductivityImport {
             db.rawQuery("""
                 SELECT owner, 0 AS kind, '' AS id,
                     CASE WHEN length(CAST(memo AS BLOB)) <= ${SharedProductivity.MAX_MEMO_BYTES} THEN memo END AS text,
-                    0 AS completed, 0 AS position, length(CAST(memo AS BLOB)) AS bytes FROM owners $where
+                    0 AS completed, 0 AS position, length(CAST(memo AS BLOB)) AS bytes, NULL, NULL FROM owners $where
                 UNION ALL
                 SELECT owner, 1 AS kind, id,
                     CASE WHEN length(CAST(text AS BLOB)) <= ${SharedProductivity.MAX_TASK_BYTES} THEN text END,
-                    completed, position, length(CAST(text AS BLOB)) FROM todos $where
+                    completed, position, length(CAST(text AS BLOB)), $planColumn FROM todos $where
                 ORDER BY owner, kind, position, id
             """.trimIndent(), (owners + owners).toTypedArray()).use { rows ->
                 while (rows.moveToNext()) {
@@ -101,7 +104,9 @@ object LegacyProductivityImport {
                         when {
                             rows.isNull(3) -> todoErrors[owner] = "任务正文为 $bytes UTF-8 字节，超过 ${SharedProductivity.MAX_TASK_BYTES}"
                             items.size >= SharedProductivity.MAX_TASKS -> todoErrors[owner] = "任务条数超过共享预算"
-                            else -> items.add(TodoEntity(owner, rows.getString(2), rows.getString(3), rows.getInt(4) != 0, rows.getInt(5)))
+                            rows.isNull(7) && !rows.isNull(8) -> todoErrors[owner] = "本机任务属性版本或大小不受支持"
+                            else -> items.add(TodoEntity(owner, rows.getString(2), rows.getString(3), rows.getInt(4) != 0,
+                                rows.getInt(5), rows.getString(7)))
                         }
                     }
                 }
@@ -136,6 +141,10 @@ object LegacyProductivityImport {
                     out.writeBoolean(task.completed)
                     out.writeInt(task.position)
                 }
+                owner.todos.filter { it.plan != null }.forEach { task ->
+                    text(task.id)
+                    text(requireNotNull(task.plan))
+                }
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
@@ -161,8 +170,13 @@ object LegacyProductivityImport {
                 else if (owner.todos.isNotEmpty()) add(convert(Key(owner.id, Kind.TODO)) { key ->
                     require(owner.todos.size <= SharedProductivity.MAX_TASKS) { "任务条数超过共享预算" }
                     val listId = identity(key)
-                    listOf(ProductivityRecord.TodoList(listId, title(key))) + owner.todos.mapIndexed { position, task ->
-                        ProductivityRecord.Task(identity(key, task.id), listId, task.text, task.completed, position)
+                    buildList {
+                        add(ProductivityRecord.TodoList(listId, title(key)))
+                        owner.todos.forEachIndexed { position, task ->
+                            val id = identity(key, task.id)
+                            add(ProductivityRecord.Task(id, listId, task.text, task.completed, position))
+                            task.plan?.let { add(ProductivityRecord.TaskPlan(id, it.toTodoPlan())) }
+                        }
                     }
                 })
                 if (owner.memoError != null) add(Item(Key(owner.id, Kind.MEMO), emptyList(), owner.memoError))
@@ -180,7 +194,7 @@ object LegacyProductivityImport {
     private fun convert(key: Key, values: (Key) -> List<ProductivityRecord>): Item {
         val result = runCatching {
             val records = values(key).map(SharedProductivity::encode)
-            SharedRecordCodec.encode(records)
+            com.dormpanel.app.schedule.SharedTypes.registry().writable(records)
             records
         }
         return Item(key, result.getOrDefault(emptyList()), result.exceptionOrNull()?.let { it.message ?: "导入数据无效" })
@@ -246,13 +260,15 @@ object LegacyProductivityImport {
         }
         val expected = checked.records.associateBy { it.key }
         val listIds = checked.records.filter { it.typeId == SharedProductivity.LIST }.map { it.recordId }.toSet()
-        val actual = snapshot.records.filter { record ->
-            if (record.key in expected) true
-            else if (record.typeId != SharedProductivity.TASK || listIds.isEmpty()) false
-            else {
+        val actualTasks = snapshot.records.filter { record ->
+            record.typeId == SharedProductivity.TASK && listIds.isNotEmpty() && run {
                 check(SharedProductivity.supports(record)) { "共享任务版本未知，无法核对清单成员" }
                 (SharedProductivity.decode(record) as ProductivityRecord.Task).listId in listIds
             }
+        }.mapTo(hashSetOf()) { it.recordId }
+        val actual = snapshot.records.filter { record ->
+            if (record.key in expected) true
+            else record.typeId in setOf(SharedProductivity.TASK, SharedProductivity.PLAN) && record.recordId in actualTasks
         }.associateBy { it.key }
         val missing = expected.keys - actual.keys
         if (missing.isNotEmpty()) return BindingValidation.TargetMissing(missing)

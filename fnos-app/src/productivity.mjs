@@ -4,11 +4,12 @@ import { Registry, courseColor, durableRecords, wireRecords } from './shared-rec
 import { sharedTypes } from './shared-types.mjs';
 import { records } from './merge.mjs';
 import { decodeSchedule } from './shared-course-schedule.mjs';
-import { LIST, TASK, MEMO, decodeProductivity, encodeProductivity, projectProductivity,
+import { LIST, TASK, MEMO, PLAN, ACADEMIC, decodeProductivity, encodeProductivity, projectProductivity,
   supportedProductivity } from './shared-productivity.mjs';
+import { academicCourses, defaultPlan } from './productivity-dates.mjs';
 
 const conflictSides = ['base','local','remote'];
-const efficiencyTypes = [LIST, TASK, MEMO];
+const efficiencyTypes = [LIST, TASK, MEMO, PLAN, ACADEMIC];
 const scheduleTypes = ['class','event','date','edit','source','term'];
 
 function reviewPages(row) {
@@ -91,6 +92,7 @@ export function productivityView(frame, guard) {
   try { guard?.(); } catch (error) { writeBlock = error.message; }
   return {
     ...projectProductivity(wireRecords(frame.local.sharedRecords ?? [])),
+    courses:academicCourses(frame.local),
     datasetId: frame.v3?.binding?.datasetId ?? null,
     revision: frame.revision, writeBlock, conflict:productivityConflict(frame),
   };
@@ -110,20 +112,62 @@ export function editProductivity(state, edit) {
     read(type, edit.id);
     return registry.remove(rows, type, edit.id);
   };
+  const taskPlan = id => {
+    const row = rows.find(r => r.typeId === PLAN && r.recordId === id);
+    return row ? decodeProductivity(row).plan : defaultPlan;
+  };
+  const taskRows = (row, id) => row.recordId === id && (row.typeId === TASK || row.typeId === PLAN);
+  const writeTask = (task, plan) => {
+    const next = [...rows.filter(row => !taskRows(row, task.id)), encodeProductivity(task)];
+    if (plan.anchor !== null || plan.priority !== 'NORMAL' || plan.repeat !== 'NONE' || plan.occurrence !== 0)
+      next.push(encodeProductivity({ typeId:PLAN, id:task.id, plan }));
+    registry.writable(next);
+    return next;
+  };
+  registry.writable(rows);
   let next;
   switch (edit.action) {
     case 'create': {
       const record = encodeProductivity(edit.value);
       ensure(rows.every(r => r.typeId !== record.typeId || r.recordId !== record.recordId), '创建 ID 已使用，请重新读取');
-      next = registry.replace(rows, record);
+      if (record.typeId === TASK) {
+        const plan = edit.plan ?? defaultPlan;
+        ensure(plan.occurrence === 0, '新任务必须从第一期开始');
+        next = writeTask(edit.value, plan);
+      } else next = registry.replace(rows, record);
       break;
     }
     case 'renameList': next = put({ ...read(LIST, edit.id), name: edit.name }); break;
-    case 'editTask': next = put({ ...read(TASK, edit.id), text: edit.text }); break;
-    case 'setTaskCompleted': next = put({ ...read(TASK, edit.id), completed: edit.completed }); break;
+    case 'editTask': {
+      const task = read(TASK, edit.id), previous = taskPlan(edit.id), proposed = edit.plan ?? previous;
+      const sameAnchor = ['date','time','offset'].every(key => proposed.anchor?.[key] === previous.anchor?.[key]);
+      const plan = { ...proposed, occurrence:sameAnchor && proposed.repeat === previous.repeat ? previous.occurrence : 0 };
+      next = writeTask({ ...task, text:edit.text, completed:task.completed && plan.repeat === 'NONE' }, plan);
+      break;
+    }
+    case 'setTaskCompleted': {
+      const task = read(TASK, edit.id), plan = taskPlan(edit.id);
+      if (plan.repeat === 'NONE') {
+        ensure(edit.occurrence === undefined, '任务已变化，请重新读取');
+        next = put({ ...task, completed:edit.completed });
+      } else {
+        ensure(edit.completed === true && edit.occurrence === plan.occurrence, '重复任务期次已变化，请重新读取');
+        next = writeTask(task, { ...plan, occurrence:plan.occurrence + 1 });
+      }
+      break;
+    }
     case 'renameMemo': next = put({ ...read(MEMO, edit.id), title: edit.title }); break;
     case 'editMemo': next = put({ ...read(MEMO, edit.id), ...(edit.title === undefined ? {} : { title:edit.title }), body: edit.body }); break;
-    case 'deleteTask': next = remove(TASK); break;
+    case 'deleteTask':
+      read(TASK, edit.id);
+      taskPlan(edit.id);
+      next = rows.filter(row => !taskRows(row, edit.id));
+      break;
+    case 'editAcademic':
+      read(ACADEMIC, edit.value.id);
+      next = put(edit.value);
+      break;
+    case 'deleteAcademic': next = remove(ACADEMIC); break;
     case 'deleteMemo': next = remove(MEMO); break;
     case 'deleteList': {
       read(LIST, edit.id);
@@ -133,7 +177,9 @@ export function editProductivity(state, edit) {
       ensure(tasks.every(supportedProductivity), '有未知任务版本，无法验证清单删除范围');
       const actual = new Set(tasks.map(decodeProductivity).filter(v => v.listId === edit.id).map(v => v.id));
       ensure(taskIds.length === actual.size && taskIds.every(id => actual.has(id)), '请明确选择清单下的所有任务');
-      next = rows.filter(r => !(r.typeId === LIST && r.recordId === edit.id) && !(r.typeId === TASK && actual.has(r.recordId)));
+      ensure(rows.every(r => r.typeId !== PLAN || !actual.has(r.recordId) || supportedProductivity(r)), '任务属性版本不受支持');
+      next = rows.filter(r => !(r.typeId === LIST && r.recordId === edit.id) &&
+        !(actual.has(r.recordId) && (r.typeId === TASK || r.typeId === PLAN)));
       registry.writable(next);
       break;
     }

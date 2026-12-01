@@ -11,6 +11,21 @@ const uuid = () => {
 const context = ({ workspaceId, datasetId, version, catalogVersion }) => ({ workspaceId, datasetId, version, catalogVersion });
 const sameContext = (a, b) => a && b && Object.keys(context(a)).every(key => a[key] === b[key]);
 const normalize = text => text.replace(/\r\n?/g, '\n');
+const sameCourse = (left, right) => left?.sourceId === right?.sourceId && left?.seriesId === right?.seriesId;
+const courseIdentity = course => course ? [course.sourceId, course.seriesId].filter(v => v !== null).join(' / ') : '未关联课程';
+const dateText = due => due ? due.date + (due.time ? ` ${due.time} UTC${due.offset}` : '') : '';
+const priorityLabels = { NORMAL:'普通', LOW:'低', HIGH:'高' };
+const repeatLabels = { NONE:'不重复', DAILY:'每天', WEEKLY:'每周', MONTHLY:'每月' };
+const academicLabels = { HOMEWORK:'作业', EXAM:'考试' };
+const editablePlan = ({ anchor = null, priority = 'NORMAL', repeat = 'NONE' } = {}) => ({ anchor, priority, repeat });
+function todoDetails(task, now = new Date()) {
+  if (!task.plan) return '';
+  const { due, plan, completed } = task;
+  const today = [now.getFullYear(), String(now.getMonth()+1).padStart(2,'0'), String(now.getDate()).padStart(2,'0')].join('-');
+  const late = due && !completed && (due.time ? Date.parse(`${due.date}T${due.time}${due.offset}`) < +now : due.date < today);
+  return [dateText(due), late && '逾期', plan.priority !== 'NORMAL' && priorityLabels[plan.priority]+'优先级',
+    plan.repeat !== 'NONE' && repeatLabels[plan.repeat]].filter(Boolean).join(' · ');
+}
 
 // Textarea normalizes newlines. Keep exact raw bytes in untouched regions of each edit.
 function updateBody(raw, next, pasted) {
@@ -45,17 +60,23 @@ export function installProductivity({ host, get, post, el, button, confirmAction
   }
   async function refresh() {
     if (!mode) return;
-    const state = model(), ticket = ++epoch, todo = mode === 'todo';
+    const state = model(), ticket = ++epoch, todo = mode === 'todo', academic = mode === 'academic';
     host.setAttribute('aria-busy', 'true');
     if (!state.draft) host.replaceChildren(el('p', '正在读取…'));
     else for (const b of host.querySelectorAll('button[type=submit]')) b.disabled = true;
     try {
-      const list = await read(todo ? 'todo.lists' : 'memo.list', { offset:state.offset });
+      const filter = state.course ? { seriesId:state.course.seriesId,
+        ...(state.course.sourceId === null ? {} : { sourceId:state.course.sourceId }) } : {};
+      const list = await read(academic ? 'academic.list' : todo ? 'todo.lists' : 'memo.list', { offset:state.offset, ...filter });
       if (ticket !== epoch) return;
       if (!list.rows?.length && state.offset && list.total) { state.offset = 0; return refresh(); }
-      if (list.availability === 'ready' && !state.selected) state.selected = list.rows[0]?.id;
+      if (!academic && list.availability === 'ready' && !state.selected) state.selected = list.rows[0]?.id;
       let detail = null;
-      if (list.availability === 'ready' && state.selected) {
+      if (academic && list.availability === 'ready') {
+        detail = await read('academic.courses', { offset:state.courseOffset ?? 0 });
+        if (!sameContext(list, detail)) throw Error('课程版本已变化，请重新读取');
+        if (detail.offset && !detail.rows.length) { state.courseOffset = 0; return refresh(); }
+      } else if (list.availability === 'ready' && state.selected) {
         if (todo) {
           const selected = await read('todo.get', { id:state.selected });
           if (ticket !== epoch) return;
@@ -135,6 +156,43 @@ export function installProductivity({ host, get, post, el, button, confirmAction
     render();
     host.querySelector('.productivity-form input, .productivity-form textarea')?.focus();
   }
+  function selectField(parent, label, options, value, change) {
+    const field = el('label', label), select = el('select');
+    select.setAttribute('aria-label', label);
+    for (const [key, text] of options) {
+      const option = el('option', text); option.value = key;
+      select.append(option);
+    }
+    select.value = value;
+    select.onchange = () => change(select.value);
+    field.append(select); parent.append(field);
+  }
+  function dateFields(parent, label, value, change, required) {
+    const result = { date:'', time:null, offset:null, ...value };
+    for (const [key, name, type, size] of [['date',label,'date',10], ['time','具体时间','time',5],
+      ['offset','具体时间的 UTC 偏移（如 +08:00）','text',6]]) {
+      const field = el('label', name), control = el('input');
+      control.type = type; control.value = result[key] ?? ''; control.maxLength = size;
+      if (key === 'date') { control.required = required; control.min = '0001-01-01'; control.max = '9999-12-31'; }
+      control.oninput = () => {
+        result[key] = control.value || (key === 'date' ? '' : null);
+        change(result.date || result.time || result.offset ? { ...result } : null);
+      };
+      field.append(control); parent.append(field);
+    }
+  }
+  function courseSelector(parent, state, selected, change, empty) {
+    const page = state.data?.detail;
+    const choices = page?.rows ? [...page.rows] : [];
+    if (selected && !choices.some(row => sameCourse(row.course, selected))) {
+      choices.unshift({ course:selected, title:'当前选择' });
+    }
+    selectField(parent, '课程', [['',empty], ...choices.map(({ title, course }, i) =>
+      [String(i), `${title} · ${courseIdentity(course)}`])],
+    selected ? String(choices.findIndex(row => sameCourse(row.course, selected))) : '',
+    value => change(value === '' ? null : choices[Number(value)].course));
+    if (page?.rows) parent.append(pageButtons(page, 20, offset => { state.courseOffset = offset; return refresh(); }));
+  }
   function editor(state, allowed) {
     const draft = state.draft;
     const form = el('form', null, 'panel productivity-form'), status = el('p', null, 'hint');
@@ -161,9 +219,25 @@ export function installProductivity({ host, get, post, el, button, confirmAction
         statusText();
         countBytes();
       };
-      if (key !== 'body') control.required = true;
+      if (key !== 'body' && key !== 'note') control.required = true;
       countBytes();
       field.append(control, count); form.append(field);
+    }
+    const change = () => { draft.changed = true; statusText(); };
+    if (draft.values.plan) {
+      const plan = draft.values.plan;
+      dateFields(form, '截止日期', plan.anchor, anchor => { plan.anchor = anchor; change(); }, false);
+      selectField(form, '优先级', Object.entries(priorityLabels), plan.priority, value => { plan.priority = value; change(); });
+      selectField(form, '重复', Object.entries(repeatLabels), plan.repeat, value => { plan.repeat = value; change(); });
+    }
+    if (draft.action.startsWith('academic.')) {
+      selectField(form, '类型', Object.entries(academicLabels), draft.values.kind, kind => {
+        draft.values.kind = kind;
+        if (kind === 'EXAM') draft.values.completed = false;
+        change();
+      });
+      dateFields(form, '日期', draft.values.due, due => { draft.values.due = due; change(); }, true);
+      courseSelector(form, state, draft.values.course, course => { draft.values.course = course; change(); }, '未关联课程');
     }
     statusText();
     const error = el('p', draft.error, 'warning'); error.setAttribute('role', 'alert');
@@ -185,7 +259,7 @@ export function installProductivity({ host, get, post, el, button, confirmAction
     const sides = [['base','共同基线'],['local','fnOS 本机'],['remote','远端方案']];
     const types = { 'todo.list':'Todo 清单', 'todo.task':'Todo 任务', 'memo.text':'备忘', 'class':'课程',
       'event':'事件', 'source':'导入来源', 'date':'日期调整', 'edit':'课程覆盖', 'term':'学期',
-      'course.color':'课程颜色', 'course.schedule':'课程时段' };
+      'course.color':'课程颜色', 'course.schedule':'课程时段', 'todo.plan':'Todo 属性', 'academic.item':'作业／考试' };
     const fields = { 'todo.list':[['name','名称']], 'memo.text':[['title','标题'],['body','正文']],
       'todo.task':[['listId','所属清单（listId）'],['position','顺序（position）'],
         ['completed','完成状态（completed）'],['text','任务正文（text）']] };
@@ -268,7 +342,7 @@ export function installProductivity({ host, get, post, el, button, confirmAction
   }
 
   function render() {
-    const state = model(), todo = mode === 'todo';
+    const state = model(), todo = mode === 'todo', academic = mode === 'academic';
     const { list, detail, conflicts } = state.data ?? {};
     const actions = el('nav');
     actions.append(button('重新读取', refresh), button('检查并同步', sync), button('课程表与共享', sources));
@@ -292,6 +366,9 @@ export function installProductivity({ host, get, post, el, button, confirmAction
     ].filter(Boolean);
     host.append(el('p', [...statuses, '其他设备接收情况未知。'].join(' · ')));
     if (list.writeBlock) host.append(el('p', '编辑受限：' + list.writeBlock, 'warning'));
+    const types = academic ? ['academic.item'] : todo ? ['todo.list','todo.task','todo.plan'] : ['memo.text'];
+    const unreadable = list.unreadableTypes?.some(type => types.includes(type));
+    if (unreadable) host.append(el('p', '部分记录版本不受支持，只显示当前可以读取的内容。', 'warning'));
     if (conflicts) host.append(renderConflicts(conflicts, state));
     const allowed = !list.writeBlock && !list.writeInFlight && canWrite();
     if (state.draft) host.append(editor(state, allowed));
@@ -310,10 +387,37 @@ export function installProductivity({ host, get, post, el, button, confirmAction
     }), allowed && !state.draft);
     const listName = ['name','清单名称',256], taskText = ['text','任务正文',4096];
     const memoTitle = ['title','备忘标题',256], memoBody = ['body','备忘正文',32768];
+    if (academic) {
+      courseSelector(sidebar, state, state.course, async course => {
+        const ticket = epoch;
+        if (!await discard(state)) { if (ticket === epoch) render(); return; }
+        if (ticket !== epoch) return;
+        state.course = course; state.offset = 0; await refresh();
+      }, '全部课程');
+      const fields = [['title','标题',256], ['note','备注',4096]];
+      sidebar.append(edit('新增作业／考试', 'academic.create', { id:uuid(), kind:'HOMEWORK', title:'', note:null,
+        due:null, course:state.course ?? null, completed:false }, fields));
+      if (!list.total && !unreadable) content.append(el('p', '暂无作业或考试'));
+      for (const { typeId, courseTitle, ...item } of list.rows) {
+        const row = el('div', null, 'productivity-item');
+        const course = item.course ? `${courseTitle ?? '课程不可用'} · ${courseIdentity(item.course)}` : '未关联课程';
+        row.append(el('h3', academicLabels[item.kind] + ' · ' + item.title),
+          el('p', dateText(item.due) + ' · ' + course));
+        if (item.note) row.append(el('pre', item.note));
+        if (item.kind === 'HOMEWORK') row.append(writable(button(item.completed ? '取消完成' : '标为完成', () =>
+          apply(list, { action:'academic.edit', ...item, completed:!item.completed })), allowed && !state.draft));
+        row.append(edit('编辑事项', 'academic.edit', item, fields),
+          remove('删除事项', `删除「${item.title}」？`, { action:'academic.delete', id:item.id }));
+        content.append(row);
+      }
+      content.append(pageButtons(list, 20, offset => { state.offset = offset; return refresh(); }));
+      layout.append(sidebar, content); host.append(layout);
+      return;
+    }
     sidebar.append(el('h2', todo ? 'Todo 清单' : '备忘列表'), edit(todo ? '新建清单' : '新建备忘',
       todo ? 'todo.createList' : 'memo.create', todo ? { id:uuid(), name:'' } : { id:uuid(), title:'', body:'' },
       todo ? [listName] : [memoTitle, memoBody]));
-    if (!list.total) sidebar.append(el('p', todo ? '还没有清单。' : '还没有备忘。'));
+    if (!list.total && !unreadable) sidebar.append(el('p', todo ? '还没有清单。' : '还没有备忘。'));
     for (const row of list.rows) {
       const item = el('div', null, 'productivity-item'), select = button(row.name ?? row.title, () => choose(row.id));
       select.setAttribute('aria-pressed', String(state.selected === row.id));
@@ -326,14 +430,18 @@ export function installProductivity({ host, get, post, el, button, confirmAction
       const { id, name, remaining, total } = detail.list;
       content.append(el('h2', name), el('p', `${remaining} 项未完成 · 共 ${total} 项`),
         edit('重命名清单', 'todo.renameList', { id, name }, [listName]),
-        edit('新增任务', 'todo.createTask', { id:uuid(), listId:id, text:'' }, [taskText]),
+        edit('新增任务', 'todo.createTask', { id:uuid(), listId:id, text:'', plan:editablePlan() }, [taskText]),
         remove('删除清单', `删除「${name}」及其全部 ${total} 项任务？`, { action:'todo.deleteList', id, taskIds:detail.taskIds }));
-      if (!total) content.append(el('p', '还没有任务。'));
+      if (!total && !unreadable) content.append(el('p', '还没有任务。'));
       for (const task of detail.rows) {
         const row = el('div', null, 'productivity-item');
-        row.append(el('p', task.text), writable(button(task.completed ? '✓ 已完成 · 设为未完成' : '未完成 · 标为完成', () =>
-          apply(list, { action:'todo.setCompleted', id:task.id, completed:!task.completed })), allowed && !state.draft),
-          edit('编辑任务', 'todo.editTask', { id:task.id, text:task.text }, [taskText]),
+        const occurrence = task.plan?.repeat && task.plan.repeat !== 'NONE' ? task.plan.occurrence : undefined;
+        row.append(el('p', task.text));
+        const details = todoDetails(task);
+        if (details) row.append(el('p', details));
+        row.append(writable(button(occurrence !== undefined ? '完成本期' : task.completed ? '✓ 已完成 · 设为未完成' : '未完成 · 标为完成', () =>
+          apply(list, { action:'todo.setCompleted', id:task.id, completed:!task.completed, occurrence })), allowed && !state.draft),
+          edit('编辑任务', 'todo.editTask', { id:task.id, text:task.text, plan:editablePlan(task.plan) }, [taskText]),
           remove('删除任务', '删除这项任务？', { action:'todo.deleteTask', id:task.id }));
         content.append(row);
       }

@@ -105,7 +105,8 @@ internal class ProductivityCardBinding(
                 }
                 val current = kind.records(view.content).firstOrNull { it.id == record.id }
                 val equal = current == record && (kind == ProductivityKind.MEMO ||
-                    view.content.tasks(record.id) == content.tasks(record.id))
+                    view.content.tasks(record.id) == content.tasks(record.id) &&
+                        content.tasks(record.id).all { view.content.plan(it.id) == content.plan(it.id) })
                 val summary = "本地导入预览\n${record.importPreview(content)}"
                 if (current != null && !equal) {
                     existing(record.id, "$summary\n\n共享端已有同身份的不同内容。下方是当前共享内容。")

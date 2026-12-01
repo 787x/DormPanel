@@ -83,7 +83,8 @@ export function same(a, b) {
   );
 }
 export function merge(base, local, remote, choice = null, forced = new Set(), adapters = sharedTypes) {
-  const registry=new Registry(adapters);[base,local,remote].forEach(s=>registry.validate(wireRecords(s.sharedRecords??[])));
+  const registry = new Registry(adapters);
+  for (const state of [base, local, remote]) if (state.sharedRecords !== undefined) registry.validateState(state);
   const b = records(base),
     l = records(local),
     r = records(remote),
@@ -185,7 +186,7 @@ export function merge(base, local, remote, choice = null, forced = new Set(), ad
         }[type]
       ].push(v);
   }
-  registry.validate(wireRecords(state.sharedRecords??[]));
+  if (state.sharedRecords !== undefined) registry.validateState(state);
   return { state, conflicts };
 }
 

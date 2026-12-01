@@ -213,7 +213,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         when (kind) {
             "todo" -> {
                 val incomplete = state.todos.filterNot { it.completed }
-                body.text = incomplete.joinToString("\n") { "• ${it.text}" }.ifEmpty { context.getString(R.string.productivity_todo_empty) }
+                body.text = incomplete.joinToString("\n") { "• ${todoLabel(it.text, it.plan, false)}" }.ifEmpty { context.getString(R.string.productivity_todo_empty) }
                 detail.text = resources.getQuantityString(R.plurals.productivity_remaining, incomplete.size, incomplete.size) + " · 仅本机"
             }
             "memo" -> body.text = state.memo.ifEmpty { context.getString(R.string.productivity_memo_empty) }
@@ -243,7 +243,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         body.textSize = 20f
         if (kind == "memo") body.maxLines = if (card.size.rowSpan == 1) 1 else 3
         body.text = when (record) {
-            is ProductivityRecord.TodoList -> tasks.take(24).joinToString("\n") { "• ${it.text}" }.ifEmpty { "没有待办任务" }
+            is ProductivityRecord.TodoList -> tasks.take(24).joinToString("\n") { "• ${todoLabel(it.text, view.content.plan(it.id), false)}" }.ifEmpty { "没有待办任务" }
             is ProductivityRecord.Memo -> record.body.ifEmpty { "空备忘" }
             else -> ""
         }
@@ -321,22 +321,40 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         show(R.string.productivity_memo, content) { source.saveMemo(card.id, edit.text.toString()) }
     }
     private fun todoDialog() {
-        val content = column(); val edit = input(); edit.setHint(R.string.productivity_task_hint)
+        val content = column()
         val tasks = column()
+        val quick = input().apply { setHint(R.string.productivity_task_hint) }
         content.addView(sourceButton())
-        content.addView(edit); content.addView(button(R.string.productivity_add) { source.addTodo(card.id, edit.text.toString()); edit.setText("") })
+        content.addView(quick)
+        content.addView(row().apply {
+            addView(button(R.string.productivity_add) {
+                runCatching { source.addTodo(card.id, quick.text.toString()) }
+                    .onSuccess { quick.setText("") }.onFailure { quick.error = it.message }
+            })
+            addView(Button(context).apply {
+                text = "添加带日期或优先级的任务"
+                minHeight = 48.dp
+                setOnClickListener { if (interactions.enabled) todoEditor(null) }
+            })
+        })
         content.addView(ScrollView(context).apply { addView(tasks) }, LayoutParams(LayoutParams.MATCH_PARENT, 260.dp))
         val update: () -> Unit = {
             tasks.removeAllViews()
             source.state(card.id).todos.sortedBy { it.completed }.forEach { task ->
                 val line = row()
                 line.addView(CheckBox(context).apply {
-                    text = task.text; textSize = 20f; minHeight = 48.dp; isChecked = task.completed
-                    setOnCheckedChangeListener { _, _ -> if (interactions.enabled) source.toggleTodo(card.id, task.id) }
+                    text = todoLabel(task.text, task.plan, task.completed); textSize = 20f; minHeight = 48.dp; isChecked = task.completed
+                    isEnabled = !source.completingTodo(card.id, task.id)
+                    if (task.plan.repeat != TodoRepeat.NONE) contentDescription = "完成本期 · $text"
+                    setOnCheckedChangeListener { _, _ ->
+                        if (interactions.enabled) runCatching { source.toggleTodo(card.id, task.id, task) }.onFailure {
+                            updateDialog?.invoke()
+                            track(context.productivityMessage("无法完成任务", it.message.orEmpty()))
+                        }
+                    }
                 }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                 line.addView(button(R.string.productivity_edit) {
-                    val taskEdit = input(task.text)
-                    show(R.string.productivity_edit, taskEdit) { source.editTodo(card.id, task.id, taskEdit.text.toString()) }
+                    todoEditor(task)
                 })
                 line.addView(button(R.string.productivity_delete) { source.deleteTodo(card.id, task.id) })
                 tasks.addView(line)
@@ -345,6 +363,31 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         }
         updateDialog = update; update()
         show(R.string.productivity_todo, content).setOnDismissListener { dialog -> dialogs.remove(dialog); updateDialog = null }
+    }
+
+    private fun todoLabel(text: String, plan: TodoPlan, completed: Boolean) =
+        plan.label(completed).takeIf(String::isNotEmpty)?.let { "$text · $it" } ?: text
+
+    private fun todoEditor(task: TodoItem?) {
+        val fields = column()
+        val input = input(task?.text.orEmpty()).apply {
+            setHint(R.string.productivity_task_hint)
+            tag = "productivity-todo-text"
+        }
+        fields.addView(input)
+        val plan = TodoPlanFields(fields, task?.plan ?: TodoPlan())
+        val dialog = show(if (task == null) R.string.productivity_add else R.string.productivity_edit,
+            ScrollView(context).apply { addView(fields) }, save = {})
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (!interactions.enabled) return@setOnClickListener
+            val value = input.text.toString()
+            runCatching {
+                require(value.isNotBlank()) { "任务正文不能为空" }
+                val options = plan.value()
+                if (task == null) source.addTodo(card.id, value, options)
+                else source.editTodo(card.id, task.id, value, options, task)
+            }.onSuccess { dialog.dismiss() }.onFailure { input.error = it.message ?: "无法保存任务" }
+        }
     }
     private fun timerDialog() {
         val content = column()

@@ -30,13 +30,13 @@ object ScheduleMerge {
 
     fun merge(base: ScheduleState, local: ScheduleState, remote: ScheduleState, choice: Choice? = null,
         forceConflicts: Set<String> = emptySet(), maxConflicts: Int = Int.MAX_VALUE, sharedRegistry: SharedTypeRegistry = SharedTypes.registry()): Result {
-        listOf(base,local,remote).forEach { sharedRegistry.validate(it.sharedRecords.orEmpty()) }
+        val states = listOf(base, local, remote)
+        states.filter { it.sharedRecords != null }.forEach(sharedRegistry::validateState)
         val b = records(base); val l = records(local); val r = records(remote)
         val keys = (b.keys + l.keys + r.keys).sorted()
         val parents = keys.associateWith { it }.toMutableMap()
         fun root(key: String): String { var v = key; while (parents.getValue(v) != v) v = parents.getValue(v); return v }
         fun join(a: String, c: String) { if (a in parents && c in parents) parents[root(c)] = root(a) }
-        val states = listOf(base, local, remote)
         states.forEach { state -> state.sharedRecords.orEmpty().forEach { record ->
             sharedRegistry.relatedKeys(record,state).forEach { parent ->
                 if (l[parent] != b[parent] || r[parent] != b[parent]) join(parent,"shared:${record.key}")
@@ -126,7 +126,9 @@ object ScheduleMerge {
             sources = sources.map { it.source }, imported = sources.flatMap { it.occurrences },
             dayAdjustments = values.filterIsInstance<DayAdjustment>(), classOverrides = values.filterIsInstance<ClassOverride>(),
             sharedRecords = if (states.any { it.sharedRecords != null }) values.filterIsInstance<SharedRecord>() else null,
-            profiles = profiles.associate { it.value.termKey to it.value }, customProfileKeys = profiles.filter { it.custom }.map { it.value.termKey }.toSet()), conflicts).also { sharedRegistry.validate(it.state.sharedRecords.orEmpty()) }
+            profiles = profiles.associate { it.value.termKey to it.value }, customProfileKeys = profiles.filter { it.custom }.map { it.value.termKey }.toSet()), conflicts).also {
+            if (it.state.sharedRecords != null) sharedRegistry.validateState(it.state)
+        }
     }
 }
 

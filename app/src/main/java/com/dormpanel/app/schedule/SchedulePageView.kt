@@ -40,6 +40,8 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     private val calendarFiles: CalendarFileUi? = null,
     private val openCalendarPortal: ((LocalDate) -> Unit)? = null) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val editors = ScheduleEditors(context, source, appearance)
+    private val academicsData by lazy { AndroidProductivity(context, source.syncStore) }
+    private var academicsDialog: android.app.AlertDialog? = null
     private val cloudDialogs = CloudCalendarDialogs(context, appearance)
     private val f1Dialogs = F1CalendarDialogs(context, appearance)
     private val birthdays = BirthdayStore(context)
@@ -130,7 +132,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         birthdayDialogs.close()
         cloudDialogs.close()
         resetSyncFeedback()
-        displayCache.clear(); swipeContent?.cancelMotion(); display.visibility(false); settingsDialog?.dismiss(); editors.close()
+        displayCache.clear(); swipeContent?.cancelMotion(); display.visibility(false); settingsDialog?.dismiss(); academicsDialog?.dismiss(); editors.close()
         super.onDetachedFromWindow()
     }
     override fun onVisibilityAggregated(isVisible: Boolean) {
@@ -559,6 +561,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                 .setItems(options) { _, i -> when(i) { 0 -> if (source.editable) editors.entry(); 1 -> if (source.editable) importTimetable(); 2 -> if (source.editable) receiveTimetable(); else -> manageTimetables() } }
                 .setNegativeButton(tr("关闭", "Close"), null).show().also { it.matchActivityBrightness(); applyAppearanceTree(it.window!!.decorView, appearance.state) }
         })
+        actions.addView(actionButton("作业／考试", ::openAcademics).apply { minimumHeight = context.dp(48) })
         syncButton = actionButton(tr("同步", "Sync")) {
             val controller = sharedSchedule ?: return@actionButton
             if (isAttachedToWindow && controller.canSync) controller.sync()
@@ -605,6 +608,24 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         swipe.addView(body, FrameLayout.LayoutParams(-1,-1))
         addView(swipe, LayoutParams(-1,0,1f))
         body.grid?.clockAllowed = true
+    }
+
+    private fun openAcademics() {
+        fun decorate(dialog: android.app.AlertDialog) {
+            dialog.matchActivityBrightness()
+            dialog.window?.decorView?.let {
+                it.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)
+                applyAppearanceTree(it, appearance.state)
+            }
+        }
+        val panel = ProductivityPanel(context, academicsData, ProductivityKind.TODO, null, null,
+            academicsOnly = true, decorate = ::decorate, decorateContent = { applyAppearanceTree(it, appearance.state) })
+        val dialog = android.app.AlertDialog.Builder(context).setTitle("作业／考试").setView(panel.view)
+            .setNegativeButton("关闭", null).show()
+        academicsDialog = dialog
+        decorate(dialog)
+        dialog.setOnDismissListener { panel.close(); academicsDialog = null }
+        panel.start()
     }
     private inner class TimetableBody(val weekStart: LocalDate, val deferred: Boolean) : LinearLayout(context), AppearanceAware, TimetablePreviewContent {
         var active = false

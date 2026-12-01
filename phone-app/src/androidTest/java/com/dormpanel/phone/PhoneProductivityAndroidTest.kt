@@ -31,6 +31,81 @@ class PhoneProductivityAndroidTest {
     private val context = instrument.targetContext
     private val data get() = PhoneProductivity.data
 
+    @Test fun recurringWidgetAdvancesOneOccurrenceAndIgnoresOldClick() {
+        org.junit.Assume.assumeTrue(context.packageName.endsWith(".pr116verify"))
+        val list = ProductivityRecord.TodoList(AndroidProductivity.id(), "每月计划")
+        val task = ProductivityRecord.Task(AndroidProductivity.id(), list.id, "复习本月笔记", false, 0)
+        val plan = TodoPlan(ProductivityDate("2024-01-31"), TodoPriority.HIGH, TodoRepeat.MONTHLY)
+        val initial = load(null).version!!
+        await<Unit> {
+            data.save(initial, listOf(ProductivityEdit.Create(list), ProductivityEdit.Create(task, plan)), it)
+        }.getOrThrow()
+        val manager = AppWidgetManager.getInstance(context)
+        val host = AppWidgetHost(context, 116)
+        val id = host.allocateAppWidgetId()
+        try {
+            assertTrue(manager.bindAppWidgetIdIfAllowed(id, ComponentName(context, TodoWidgetProvider::class.java)))
+            val version = load(null).version!!
+            await<Unit> {
+                ProductivityWidgets.bind(context, id, ProductivityKind.TODO,
+                    ProductivityTarget(PhoneProductivity.LOCAL, list.id), version, it)
+            }.getOrThrow()
+            waitFor { ProductivityWidgets.rows(id)?.plans?.get(task.id) == plan }
+            val before = ProductivityWidgets.rows(id)!!
+            val old = Intent(ProductivityWidgets.ROW, Uri.parse("dormpanel-productivity://row/$id"))
+                .putExtra("binding", before.binding).putExtra("task", task.id)
+                .putExtra("revision", before.version.revision).putExtra("hash", before.version.businessHash)
+                .putExtra("completed", true).putExtra("occurrence", 0)
+            ActivityScenario.launch<ProductivityActivity>(ProductivityActivity.intent(context, ProductivityKind.TODO)).use { scenario ->
+                scenario.onActivity { activity ->
+                    host.startListening()
+                    activity.setContentView(host.createView(activity, id, manager.getAppWidgetInfo(id)))
+                }
+                waitText("${task.text}\n${plan.label(false)}")
+                onView(withId(R.id.productivity_check)).perform(click())
+                waitFor { load(null).content.plan(task.id) == plan.advance() }
+                await<Unit> { callback ->
+                    ProductivityWidgets.rowAction(context, ProductivityKind.TODO, old) { callback(Result.success(Unit)) }
+                }.getOrThrow()
+                assertEquals(plan.advance(), load(null).content.plan(task.id))
+                assertFalse(load(null).content.tasks(list.id).single().completed)
+            }
+        } finally {
+            instrument.runOnMainSync { host.stopListening(); host.deleteAppWidgetId(id) }
+            val latest = load(null).version!!
+            await<Unit> { data.save(latest, listOf(ProductivityEdit.DeleteList(list.id, setOf(task.id))), it) }.getOrThrow()
+        }
+    }
+
+    @Test fun sharedAcademicEditorUsesConcreteCourseIdentity() {
+        val url = InstrumentationRegistry.getArguments().getString("pr116AcademicUrl")
+        assumeNotNull(url)
+        check(context.packageName.endsWith(".pr116verify"))
+        check(Regex("http://127[.]0[.]0[.]1:[0-9]+/pr116-[0-9a-f-]{36}/").matches(requireNotNull(url)))
+        val store = requireNotNull(data.shared)
+        store.prepareV3(url, sharedFormat = true)
+        settle(store, WebDavAccount(url, "fixture", "fixture"))
+        val course = TimetableEntry("pr116-shared-course", "期末复习", 1, 480, 540)
+        await<Unit> { store.put(course, it) }.getOrThrow()
+        val dataset = await(store::loadProductivity).getOrThrow().version!!.datasetId
+        val target = ProductivityTarget(dataset, course.id)
+        val intent = ProductivityActivity.intent(context, ProductivityKind.TODO, target).putExtra("academics", true)
+        ActivityScenario.launch<ProductivityActivity>(intent).use {
+            waitText("新增作业／考试")
+            onView(withText("新增作业／考试")).perform(click())
+            onView(withHint("标题")).perform(replaceText("复习提纲"), closeSoftKeyboard())
+            onView(withHint("日期 YYYY-MM-DD")).perform(scrollTo(), replaceText("2024-03-15"), closeSoftKeyboard())
+            onView(withContentDescription("关联课程")).perform(scrollTo(), click())
+            onView(withText("期末复习 · 人工课程 pr116-shared-course")).perform(click())
+            onView(withText("保存")).perform(click())
+            waitText("作业 · 复习提纲")
+            val item = load(dataset).content.academicFor(AcademicCourse(null, course.id)).single()
+            assertEquals(ProductivityDate("2024-03-15"), item.due)
+            onView(withText("标为完成")).perform(scrollTo(), click())
+            waitFor { load(dataset).content.academics.single().completed }
+        }
+    }
+
     @Test fun localFileVersionsRetainOriginalContentAndRejectStaleDeletes() {
         val name = "pr88-local-${AndroidProductivity.id()}"
         val local = LocalProductivity(context, name)

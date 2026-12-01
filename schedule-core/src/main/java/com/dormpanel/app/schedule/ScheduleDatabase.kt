@@ -992,9 +992,9 @@ class RoomScheduleStore(private var database: ScheduleDatabase,
                 val members = row.optJSONArray("keys")
                 if (members == null) listOf(row.getString("key")) else (0 until members.length()).map(members::getString)
             }.toSet()
-            ProductivityConflict(value.getString("id"), value.getLong("revision"),
-                SharedProductivity.conflictRows(keys, productivityFrameState(value, "base"),
-                    productivityFrameState(value, "local"), productivityFrameState(value, "remote")))
+            val rows = SharedProductivity.conflictRows(keys, productivityFrameState(value, "base"),
+                productivityFrameState(value, "local"), productivityFrameState(value, "remote"))
+            ProductivityConflict(value.getString("id"), value.getLong("revision"), rows, includesOtherRecords = rows.size < keys.size)
         }
         ProductivityView(SharedProductivity.project(state.sharedRecords.orEmpty()), productivityVersion(frame, state),
             productivityBlock(runtime, frame, state), conflict,
@@ -1002,7 +1002,7 @@ class RoomScheduleStore(private var database: ScheduleDatabase,
             frame.optString("baselinePath").takeIf { it.isNotEmpty() }?.let { path ->
                 frame.optJSONObject("receipt")?.optString("path") == path ||
                     frame.optJSONObject("joinReadback")?.optString("path") == path
-            } == true)
+            } == true, state.academicCourses())
     }
 
     /** Worker-only local snapshot for import binding checks. No network or business write. */
