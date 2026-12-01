@@ -4,7 +4,7 @@
 
 `DashboardViewModel` owns one `ProductivitySource`, independent of the HA/dashboard data source and installed-app discovery. Providers and Views use that boundary only. Its commands and owner-scoped listeners run on the main thread; a serial Room worker loads/writes structured content in a separate `productivity.db`。
 
-PR #116 以一条 `ALTER TABLE` 从版本 1 升级到版本 2，为 Todo 新增可空计划属性字段。原有 owner、任务排序、完成标志、Memo、Timer 和卡片布局／绑定均保留。Todo 大卡与详情显示截止日期、逾期、优先级和重复配置。重复任务完成后原 ID 保持待办并推进一期，保存与旧期次核对沿用本机路径，导入共享时携带完整计划及期次。[领域规范与导入流程](sync-v3-productivity.md)
+PR #116 以一条 `ALTER TABLE` 从版本 1 升级到版本 2，为 Todo 新增可空计划属性字段。原有 owner、任务排序、完成标志、Memo、Timer 和卡片布局／绑定均保留。Todo 大卡与详情显示截止日期、逾期、优先级和重复配置。重复任务保留原 ID。完成或跳过时推进当前期次，最后一期进入对应的终止状态。停止重复会保留当前截止日期与正文。保存沿用本机 Room 写入与期次核对，导入共享时携带完整计划。扩展计划使用现有 `plan` 列的 `2:` 版本前缀，旧计划继续按原格式读取。[领域规范与导入流程](sync-v3-productivity.md)
 
 `PlacedCard.id` owns a list of ordered Todo records, one plain-text Memo and one countdown state. The catalog has three stable generic candidates/provider keys: `todo`, `memo`, `timer`. Adding a candidate allocates the ID through the existing dashboard state holder. Moving, resizing, quarantining or deleting layout entries does not delete content. No orphan cleanup is performed. The layout database still stores only layout/configuration.
 
