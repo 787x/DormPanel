@@ -18,6 +18,7 @@ class ProductivityPersistenceTest {
         val path = context.getDatabasePath(name)
         path.parentFile?.mkdirs()
         val plan = TodoPlan(ProductivityDate("2024-01-31"), TodoPriority.HIGH, TodoRepeat.MONTHLY)
+        val extended = plan.copy(rule = TodoRecurrence(interval = 2, monthEnd = true, count = 3))
         fun open() = Room.databaseBuilder(context, ProductivityDatabase::class.java, name)
             .addMigrations(productivityMigration).build()
         try {
@@ -37,6 +38,7 @@ class ProductivityPersistenceTest {
                 assertEquals(setOf("原备忘", "第二备忘"), dao.owners().map { it.memo }.toSet())
                 assertEquals(30000L, dao.owners().single { it.owner == "owner" }.remaining)
                 db.openHelper.writableDatabase.execSQL("UPDATE todos SET plan=? WHERE id='a'", arrayOf(plan.advance().toLocalPayload()))
+                dao.putTodos(listOf(TodoEntity("owner", "c", "新版计划", false, 10, extended.toLocalPayload())))
             } finally { db.close() }
             val reopened = open()
             try { assertEquals(plan.advance(), reopened.dao().todos().first().plan.toTodoPlan()) }
@@ -48,7 +50,8 @@ class ProductivityPersistenceTest {
             assertNull(todo.error)
             val content = SharedProductivity.project(todo.records)
             assertEquals(plan.advance(), content.plan(content.tasks.first().id))
-            assertTrue(content.tasks.last().completed)
+            assertTrue(content.tasks.first { it.text.contains("原任务") }.completed)
+            assertEquals(extended, content.plan(content.tasks.first { it.text == "新版计划" }.id))
             assertEquals(2, preview.items.count { it.key.kind == LegacyProductivityImport.Kind.MEMO })
         } finally { context.deleteDatabase(name) }
     }
@@ -58,7 +61,8 @@ class ProductivityPersistenceTest {
         fun database() = Room.databaseBuilder(context, ProductivityDatabase::class.java, name).build()
         var executor = Executors.newSingleThreadExecutor()
         var store = RoomProductivityStore(database(), executor)
-        val recurring = TodoItem("z", "First", plan = TodoPlan(ProductivityDate("2024-01-31"), repeat = TodoRepeat.MONTHLY))
+        val recurring = TodoItem("z", "First", plan = TodoPlan(ProductivityDate("2024-01-31"), repeat = TodoRepeat.MONTHLY,
+            rule = TodoRecurrence(interval = 2, monthEnd = true, count = 3)))
         val initial = ProductivityState(listOf(recurring, TodoItem("a", "Second", true)), "line 1\nline 2",
             TimerState(60000, 40000, TimerStatus.RUNNING, System.currentTimeMillis() + 40000))
         val expected = initial.copy(todos = listOf(recurring.copy(plan = recurring.plan.advance()), initial.todos.last()))

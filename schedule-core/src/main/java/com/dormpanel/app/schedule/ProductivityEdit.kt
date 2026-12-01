@@ -8,6 +8,8 @@ sealed interface ProductivityEdit {
     data class RenameList(val id: String, val name: String) : ProductivityEdit
     data class EditTask(val id: String, val text: String, val plan: TodoPlan? = null) : ProductivityEdit
     data class SetTaskCompleted(val id: String, val completed: Boolean, val occurrence: Int? = null) : ProductivityEdit
+    data class SkipTask(val id: String, val occurrence: Int) : ProductivityEdit
+    data class StopTaskRepeat(val id: String, val occurrence: Int) : ProductivityEdit
     data class EditAcademic(val value: ProductivityRecord.Academic) : ProductivityEdit
     data class DeleteAcademic(val id: String) : ProductivityEdit
     data class RenameMemo(val id: String, val title: String) : ProductivityEdit
@@ -41,6 +43,16 @@ internal fun ScheduleState.editProductivity(edit: ProductivityEdit): ScheduleSta
             additions).sortedBy { it.key }.also(registry::writable)
     }
 
+    fun act(id: String, occurrence: Int?, complete: Boolean, stop: Boolean = false): List<SharedRecord> {
+        val task = read(SharedProductivity.TASK, id) as ProductivityRecord.Task
+        val plan = taskPlan(id)
+        require(occurrence == plan.occurrence && plan.repeat != TodoRepeat.NONE && (stop || plan.activeRepeat)) {
+            "重复任务期次已变化，请重新读取"
+        }
+        val next = if (stop) plan.stopped() else plan.advance(skip = !complete)
+        return writeTask(task.copy(completed = if (stop) task.completed else complete && next.ended), next)
+    }
+
     registry.writable(rows)
     val next = when (edit) {
         is ProductivityEdit.Create -> {
@@ -48,7 +60,7 @@ internal fun ScheduleState.editProductivity(edit: ProductivityEdit): ScheduleSta
             val record = SharedProductivity.encode(value)
             require(rows.none { it.key == record.key }) { "创建 ID 已使用，请重新读取" }
             if (value is ProductivityRecord.Task) {
-                require(edit.plan.occurrence == 0) { "新任务必须从第一期开始" }
+                require(edit.plan.occurrence == 0 && !edit.plan.ended && edit.plan.occurrenceBase == 0L) { "新任务必须从第一期开始" }
                 writeTask(value, edit.plan)
             } else registry.replace(rows, record)
         }
@@ -57,7 +69,7 @@ internal fun ScheduleState.editProductivity(edit: ProductivityEdit): ScheduleSta
             val task = read(SharedProductivity.TASK, edit.id) as ProductivityRecord.Task
             val previous = taskPlan(edit.id)
             val plan = previous.edited(edit.plan ?: previous)
-            writeTask(task.copy(text = edit.text, completed = task.completed && plan.repeat == TodoRepeat.NONE), plan)
+            writeTask(task.copy(text = edit.text, completed = task.completed && !plan.activeRepeat), plan)
         }
         is ProductivityEdit.SetTaskCompleted -> {
             val task = read(SharedProductivity.TASK, edit.id) as ProductivityRecord.Task
@@ -66,10 +78,12 @@ internal fun ScheduleState.editProductivity(edit: ProductivityEdit): ScheduleSta
                 require(edit.occurrence == null) { "任务已变化，请重新读取" }
                 put(task.copy(completed = edit.completed))
             } else {
-                require(edit.completed && edit.occurrence == plan.occurrence) { "重复任务期次已变化，请重新读取" }
-                writeTask(task, plan.advance())
+                require(edit.completed) { "重复任务只能完成当前期次" }
+                act(edit.id, edit.occurrence, complete = true)
             }
         }
+        is ProductivityEdit.SkipTask -> act(edit.id, edit.occurrence, complete = false)
+        is ProductivityEdit.StopTaskRepeat -> act(edit.id, edit.occurrence, complete = false, stop = true)
         is ProductivityEdit.EditAcademic -> {
             read(SharedProductivity.ACADEMIC, edit.value.id)
             put(edit.value)

@@ -7,7 +7,7 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 
 enum class TodoPriority(val label: String) { NORMAL("普通"), LOW("低"), HIGH("高") }
-enum class TodoRepeat(val label: String) { NONE("不重复"), DAILY("每天"), WEEKLY("每周"), MONTHLY("每月") }
+enum class TodoRepeat(val label: String) { NONE("不重复"), DAILY("每天"), WEEKLY("每周"), MONTHLY("每月"), YEARLY("每年") }
 enum class AcademicKind(val label: String) { HOMEWORK("作业"), EXAM("考试") }
 
 /** Civil date or minute at a fixed UTC offset. An offset is explicit and never changes with device zone or DST. */
@@ -22,7 +22,7 @@ data class ProductivityDate(val date: String, val time: String? = null, val offs
         }
     }
 
-    private fun instant() = LocalDate.parse(date).atTime(LocalTime.parse(requireNotNull(time)))
+    fun instant() = LocalDate.parse(date).atTime(LocalTime.parse(requireNotNull(time)))
         .toInstant(ZoneOffset.of(requireNotNull(offset)))
 
     fun onDate(zone: ZoneId): LocalDate = if (time == null) LocalDate.parse(date) else instant().atZone(zone).toLocalDate()
@@ -42,35 +42,93 @@ data class ProductivityDate(val date: String, val time: String? = null, val offs
     }
 }
 
-data class TodoPlan(val anchor: ProductivityDate? = null, val priority: TodoPriority = TodoPriority.NORMAL,
-    val repeat: TodoRepeat = TodoRepeat.NONE, val occurrence: Int = 0) {
+data class TodoRecurrence(val interval: Int = 1, val weekdays: Int = 0, val monthEnd: Boolean = false,
+    val until: String? = null, val count: Int? = null, val zone: String? = null) {
     init {
-        require(occurrence in 0..3_652_058 && (repeat != TodoRepeat.NONE || occurrence == 0)) { "重复期次无效" }
-        require(repeat == TodoRepeat.NONE || anchor != null) { "重复任务需要截止日期" }
-        due()
+        require(interval in 1..365 && weekdays in 0..127) { "重复间隔或星期无效" }
+        require(count == null || count in 1..3_652_059) { "重复次数无效" }
+        require(until == null || count == null) { "请选择一种结束条件" }
+        until?.let { ProductivityDate(it) }
+        require(zone == null || zone.length <= 64 && (zone == "UTC" || '/' in zone) &&
+            zone in ZoneId.getAvailableZoneIds()) { "请输入 IANA 时区，例如 Asia/Shanghai" }
     }
+}
 
-    fun due(): ProductivityDate? = anchor?.let {
-        val date = LocalDate.parse(it.date)
-        val next = when (repeat) {
-            TodoRepeat.NONE -> date
-            TodoRepeat.DAILY -> date.plusDays(occurrence.toLong())
-            TodoRepeat.WEEKLY -> date.plusWeeks(occurrence.toLong())
-            TodoRepeat.MONTHLY -> date.plusMonths(occurrence.toLong())
+data class TodoPlan(val anchor: ProductivityDate? = null, val priority: TodoPriority = TodoPriority.NORMAL,
+    val repeat: TodoRepeat = TodoRepeat.NONE, val occurrence: Int = 0,
+    val rule: TodoRecurrence = TodoRecurrence(), val ended: Boolean = false, val skippedFinal: Boolean = false, val occurrenceBase: Long = 0) {
+    init {
+        require(occurrenceBase in 0..9_007_199_254_740_991L - occurrence) { "期次标识超限" }
+        require(occurrence in 0..3_652_058) { "重复期次无效" }
+        require(if (repeat == TodoRepeat.NONE) occurrence == 0 && rule == TodoRecurrence() && !ended else anchor != null) {
+            "重复任务需要截止日期"
         }
-        it.copy(date = next.toString())
+        require(rule.weekdays == 0 || repeat == TodoRepeat.WEEKLY)
+        require(!rule.monthEnd || repeat == TodoRepeat.MONTHLY)
+        require(rule.zone == null || anchor?.time != null)
+        require(anchor == null || dueAt(occurrence) != null) { "当前期次超出重复范围" }
+        require(!skippedFinal || ended)
+        require(!ended || dueAt(occurrence + 1) == null) { "尚有后续期次" }
     }
 
-    fun advance() = copy(occurrence = occurrence + 1)
+    val activeRepeat get() = repeat != TodoRepeat.NONE && !ended
+    val occurrenceIdentity get() = occurrenceBase + occurrence
+    val schemaVersion get() = if (repeat == TodoRepeat.YEARLY || rule != TodoRecurrence() || ended || occurrenceBase != 0L) 2 else 1
 
-    fun edited(proposed: TodoPlan) = if (anchor == proposed.anchor && repeat == proposed.repeat)
-        proposed.copy(occurrence = occurrence) else proposed.copy(occurrence = 0)
+    private fun dueAt(index: Int): ProductivityDate? {
+        val start = anchor ?: return null
+        if (index > 3_652_058 || rule.count?.let { index >= it } == true) return null
+        val date = LocalDate.parse(start.date)
+        val step = index.toLong() * rule.interval
+        val nominal = when (repeat) {
+            TodoRepeat.NONE -> date
+            TodoRepeat.DAILY -> date.plusDays(step)
+            TodoRepeat.WEEKLY -> {
+                if (rule.weekdays == 0) date.plusWeeks(step) else {
+                    val days = (1..7).filter { rule.weekdays and (1 shl (it - 1)) != 0 }
+                    val first = days.filter { it >= date.dayOfWeek.value }
+                    val monday = date.minusDays(date.dayOfWeek.value - 1L)
+                    if (index < first.size) monday.plusDays(first[index] - 1L) else {
+                        val rest = index - first.size
+                        monday.plusWeeks((1L + rest / days.size) * rule.interval)
+                            .plusDays(days[rest % days.size] - 1L)
+                    }
+                }
+            }
+            TodoRepeat.MONTHLY -> date.plusMonths(step).let { if (rule.monthEnd) it.withDayOfMonth(it.lengthOfMonth()) else it }
+            TodoRepeat.YEARLY -> date.plusYears(step)
+        }
+        if (nominal.year !in 1..9999 || rule.until?.let { nominal.toString() > it } == true) return null
+        val zone = rule.zone ?: return start.copy(date = nominal.toString())
+        // atZone shifts gaps forward by their length and selects the earlier instant in overlaps.
+        val resolved = nominal.atTime(LocalTime.parse(requireNotNull(start.time))).atZone(ZoneId.of(zone))
+        return ProductivityDate(resolved.toLocalDate().toString(), resolved.toLocalTime().toString(),
+            if (resolved.offset == ZoneOffset.UTC) "+00:00" else resolved.offset.id)
+    }
+
+    fun due(): ProductivityDate? = dueAt(occurrence)
+    fun nextDue(): ProductivityDate? = if (activeRepeat) dueAt(occurrence + 1) else null
+
+    fun advance(skip: Boolean = false): TodoPlan {
+        require(activeRepeat) { "任务已无待处理期次" }
+        return if (nextDue() == null) copy(ended = true, skippedFinal = skip) else copy(occurrence = occurrence + 1)
+    }
+
+    fun stopped() = TodoPlan(due(), priority, occurrenceBase = occurrenceIdentity)
+
+    fun edited(proposed: TodoPlan) =
+        if (anchor == proposed.anchor && repeat == proposed.repeat && rule == proposed.rule)
+            proposed.copy(occurrence = occurrence, ended = ended, skippedFinal = skippedFinal, occurrenceBase = occurrenceBase)
+        else proposed.copy(occurrence = 0, ended = false, skippedFinal = false, occurrenceBase =
+            if (repeat == TodoRepeat.NONE) occurrenceIdentity else occurrenceIdentity + 1)
 
     fun label(completed: Boolean, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault(),
         dateLabel: (ProductivityDate) -> String = ProductivityDate::toString) =
-        listOfNotNull(due()?.let { dateLabel(it) + if (!completed && it.overdue(now, zone)) " · 逾期" else "" },
+        listOfNotNull(due()?.let { dateLabel(it) + if (!completed && !ended && it.overdue(now, zone)) " · 逾期" else "" },
             priority.takeUnless { it == TodoPriority.NORMAL }?.let { "${it.label}优先级" },
-            repeat.takeUnless { it == TodoRepeat.NONE }?.label).joinToString(" · ")
+            repeat.takeUnless { it == TodoRepeat.NONE }?.label,
+            if (ended) if (skippedFinal) "已跳过最后一期" else "重复已结束" else null,
+            nextDue()?.let { "下期 ${dateLabel(it)}" }).joinToString(" · ")
 }
 
 data class AcademicCourse(val sourceId: String?, val seriesId: String) {

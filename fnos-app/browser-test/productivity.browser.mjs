@@ -71,6 +71,36 @@ test('网页编辑重复任务、查看并改绑同名课程的作业和考试',
   assert.deepEqual(errors, []);
 });
 
+test('网页配置多星期及次数，跳过一期后停止重复', async t => {
+  const f = await productivityFixture(t, { proxy:true });
+  const listId = randomUUID();
+  assert.equal((await f.edit('todo.createList', { id:listId, name:'间隔清单' })).status, 200);
+  const { page, errors } = await pageFor(t, f);
+  const click = name => page.getByRole('button', { name, exact:true }).click();
+  const form = page.locator('.productivity-form');
+  await click('Todo');
+  await click('新增任务');
+  await form.getByLabel(/任务正文/).fill('复习外语');
+  await form.getByLabel('截止日期', { exact:true }).fill('2025-01-01');
+  await form.getByLabel('重复', { exact:true }).selectOption('WEEKLY');
+  await form.getByLabel('间隔 N').fill('2');
+  await form.getByLabel('星期一').check();
+  await form.getByLabel('星期五').check();
+  await form.getByLabel('结束次数').fill('3');
+  await click('保存本机');
+  await expect(page.getByText(/2025-01-03.*下期 2025-01-13/)).toBeVisible();
+  await click('跳过本期');
+  await expect(page.getByText(/2025-01-13.*下期 2025-01-17/)).toBeVisible();
+  page.once('dialog', dialog => dialog.accept());
+  await click('停止重复');
+  await expect(page.getByRole('button', { name:'停止重复' })).toHaveCount(0);
+  const task = f.app.db.productivity().tasks[0];
+  assert.equal(task.plan.repeat, 'NONE');
+  assert.equal(task.due.date, '2025-01-13');
+  assert.equal(task.completed, false);
+  assert.deepEqual(errors, []);
+});
+
 test('作业备注保留 null 与空文本，明确移除通过 Workspace 持久化', async t => {
   const f = await productivityFixture(t, { proxy:true });
   const id = randomUUID();

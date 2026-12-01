@@ -352,7 +352,7 @@ class ControlCenterView(
             right.addView(webDavStatus)
             updateWebDavStatus()
         }
-        openReminders?.let { right.heading("课程与日程提醒", action("设置提醒", click = it)) }
+        openReminders?.let { right.heading("系统提醒", action("设置提醒", click = it)) }
         right.heading(context.getString(R.string.system_section))
         right.addView(startAfterBoot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         right.addView(action(context.getString(R.string.open_miui_home)) {

@@ -65,20 +65,21 @@ interface SharedTypeAdapter {
 }
 
 class SharedTypeRegistry(adapters: List<SharedTypeAdapter>) {
-    private val types = adapters.associateBy { it.typeId }
-    init { require(types.size == adapters.size); adapters.forEach { require(it.schemaVersion > 0 && it.maxPayload in 0..65536 && it.maxRecords in 0..4096) } }
-    fun relatedKeys(r: SharedRecord, state: ScheduleState): Set<String> = if (supported(r)) types.getValue(r.typeId).relatedKeys(r,state) else emptySet()
-    fun supported(r: SharedRecord) = types[r.typeId]?.schemaVersion == r.schemaVersion
+    private val versions = adapters.associateBy { it.typeId to it.schemaVersion }
+    private val types = adapters.groupBy { it.typeId }
+    init { require(versions.size == adapters.size); adapters.forEach { require(it.schemaVersion > 0 && it.maxPayload in 0..65536 && it.maxRecords in 0..4096) } }
+    fun relatedKeys(r: SharedRecord, state: ScheduleState): Set<String> = if (supported(r)) versions.getValue(r.typeId to r.schemaVersion).relatedKeys(r,state) else emptySet()
+    fun supported(r: SharedRecord) = versions.containsKey(r.typeId to r.schemaVersion)
     fun validate(records: List<SharedRecord>) {
         SharedRecordCodec.encode(records)
-        types.values.forEach { type -> require(records.count { it.typeId == type.typeId } <= type.maxRecords) }
-        records.filter(::supported).forEach { r -> types.getValue(r.typeId).let {
+        types.forEach { (typeId, schemas) -> require(records.count { it.typeId == typeId } <= schemas.minOf { it.maxRecords }) }
+        records.filter(::supported).forEach { r -> versions.getValue(r.typeId to r.schemaVersion).let {
             require(r.payload.size <= it.maxPayload); it.validate(r, records)
         } }
     }
     fun validateState(state: ScheduleState) {
         validate(state.sharedRecords.orEmpty())
-        types.values.forEach { it.validateState(state) }
+        versions.values.forEach { it.validateState(state) }
     }
     fun writable(records: List<SharedRecord>) {
         validate(records)

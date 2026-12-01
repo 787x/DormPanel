@@ -38,6 +38,8 @@ class ProductivityWebDavAndroidTest {
         assumeTrue("requires isolated WebDAV test endpoint", url != null)
         require(Regex("^https?://[^/]+/pr87-isolated-[0-9a-f-]{36}/$").matches(url!!))
         val storage = "pr87-${url.substringAfterLast("pr87-isolated-").trimEnd('/')}.db"
+        val extendedRepeat = args.getString("extendedRepeat") == "true"
+        val selectedPlan = if (extendedRepeat) plan.copy(rule = TodoRecurrence(interval = 2, monthEnd = true, count = 3)) else plan
         val account = WebDavAccount(url, "fixture", "fixture")
         var worker = Executors.newSingleThreadExecutor()
         fun open(): RoomScheduleStore = RoomScheduleStore(Room.databaseBuilder(context, ScheduleDatabase::class.java, storage).build(),
@@ -67,7 +69,7 @@ class ProductivityWebDavAndroidTest {
                     assertTrue(await<Unit> { store.editProductivity(readVersion(store), ProductivityEdit.Create(task), it) }.isFailure)
                     fault = null
                     assertTrue(read().content.tasks.isEmpty())
-                    save(ProductivityEdit.Create(task, plan))
+                    save(ProductivityEdit.Create(task, selectedPlan))
                     save(ProductivityEdit.Create(memo))
                     save(ProductivityEdit.Create(homework))
                     assertTrue(await<Unit> { store.deleteEntry(course.id, it) }.isFailure)
@@ -100,13 +102,13 @@ class ProductivityWebDavAndroidTest {
                     store = open()
                     assertEquals(task, read().content.tasks.single())
                     assertEquals(memo, read().content.memos.single())
-                    assertEquals(plan, read().content.plan(task.id))
+                    assertEquals(selectedPlan, read().content.plan(task.id))
                     assertEquals(homework, read().content.academics.single())
                     assertEquals(attempted, store.v3Control()!!.getJSONObject("pending").getString("path"))
                     settle(store)
                     assertEquals(attempted, store.v3Control()!!.getJSONObject("receipt").getString("path"))
                     val binding = store.v3Control()!!.getJSONObject("binding")
-                    result("seed", JSONObject().put("binding", binding).put("hash", readVersion(store).businessHash))
+                    result("seed", JSONObject().put("binding", binding).put("hash", readVersion(store).businessHash).put("extendedRepeat", extendedRepeat))
                 }
                 "receive" -> {
                     assertEquals(task, read().content.tasks.single())
@@ -123,7 +125,7 @@ class ProductivityWebDavAndroidTest {
                         assertTrue(received.await(20, TimeUnit.SECONDS))
                         val view = read()
                         assertEquals(task.copy(text = "Node 已编辑"), view.content.tasks.single())
-                        assertEquals(plan.advance(), view.content.plan(task.id))
+                        assertEquals(selectedPlan.advance(), view.content.plan(task.id))
                         assertEquals(homework.copy(completed = true), view.content.academics.single())
                         val stale = await<Unit> {
                             store.editProductivity(view.version!!, ProductivityEdit.SetTaskCompleted(task.id, true, 0), it)

@@ -1,0 +1,450 @@
+[
+  {
+    "name": "legacy daily",
+    "plan": {
+      "anchor": {
+        "date": "2024-12-31",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "DAILY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2025-01-01",
+    "nextDue": "2025-01-02",
+    "schemaVersion": 1,
+    "payloadHex": "0000000a323032342d31322d33310000000000000000020100000001"
+  },
+  {
+    "name": "legacy weekly",
+    "plan": {
+      "anchor": {
+        "date": "2024-12-28",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "WEEKLY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2025-01-04",
+    "nextDue": "2025-01-11",
+    "schemaVersion": 1,
+    "payloadHex": "0000000a323032342d31322d32380000000000000000020200000001"
+  },
+  {
+    "name": "legacy month fixed offset",
+    "plan": {
+      "anchor": {
+        "date": "2024-01-31",
+        "time": "23:30",
+        "offset": "-05:00"
+      },
+      "priority": "HIGH",
+      "repeat": "MONTHLY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2024-02-29 23:30 UTC-05:00",
+    "nextDue": "2024-03-31 23:30 UTC-05:00",
+    "schemaVersion": 1,
+    "payloadHex": "0000000a323032342d30312d33310000000532333a3330000000062d30353a3030020300000001"
+  },
+  {
+    "name": "every 2 days inclusive end",
+    "plan": {
+      "anchor": {
+        "date": "2024-12-30",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "DAILY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 2,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": "2025-01-01",
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2025-01-01",
+    "nextDue": null,
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d31322d33300000000000000000020100000001000200000000000a323032352d30312d30310000000000000000000000000000000000"
+  },
+  {
+    "name": "alternating weeks starts Wed",
+    "plan": {
+      "anchor": {
+        "date": "2025-01-01",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "WEEKLY",
+      "occurrence": 0,
+      "rule": {
+        "interval": 2,
+        "weekdays": 17,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2025-01-03",
+    "nextDue": "2025-01-13",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032352d30312d3031000000000000000002020000000000021100000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "alternating weeks multiple days",
+    "plan": {
+      "anchor": {
+        "date": "2025-01-01",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "WEEKLY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 2,
+        "weekdays": 17,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2025-01-13",
+    "nextDue": "2025-01-17",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032352d30312d3031000000000000000002020000000100021100000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "no selected day in anchor week",
+    "plan": {
+      "anchor": {
+        "date": "2025-01-01",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "WEEKLY",
+      "occurrence": 0,
+      "rule": {
+        "interval": 2,
+        "weekdays": 1,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2025-01-13",
+    "nextDue": "2025-01-27",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032352d30312d3031000000000000000002020000000000020100000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "every 3 months",
+    "plan": {
+      "anchor": {
+        "date": "2024-01-31",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "MONTHLY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 3,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2024-04-30",
+    "nextDue": "2024-07-31",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d30312d3331000000000000000002030000000100030000000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "last day independent of anchor day",
+    "plan": {
+      "anchor": {
+        "date": "2024-01-03",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "MONTHLY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": true,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2024-02-29",
+    "nextDue": "2024-03-31",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d30312d3033000000000000000002030000000100010001000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "last day in April",
+    "plan": {
+      "anchor": {
+        "date": "2024-01-31",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "MONTHLY",
+      "occurrence": 3,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": true,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2024-04-30",
+    "nextDue": "2024-05-31",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d30312d3331000000000000000002030000000300010001000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "year clamps leap day",
+    "plan": {
+      "anchor": {
+        "date": "2024-02-29",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "YEARLY",
+      "occurrence": 3,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2027-02-28",
+    "nextDue": "2028-02-29",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d30322d3239000000000000000002040000000300010000000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "every 2 years",
+    "plan": {
+      "anchor": {
+        "date": "2024-02-29",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "YEARLY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 2,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2026-02-28",
+    "nextDue": "2028-02-29",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d30322d3239000000000000000002040000000100020000000000000000000000000000000000000000000000"
+  },
+  {
+    "name": "final skipped",
+    "plan": {
+      "anchor": {
+        "date": "2024-01-31",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "MONTHLY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": 2,
+        "zone": null
+      },
+      "ended": true,
+      "skippedFinal": true,
+      "occurrenceBase": 0
+    },
+    "due": "2024-02-29",
+    "nextDue": null,
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d30312d3331000000000000000002030000000100010000000000000000000200000000020000000000000000"
+  },
+  {
+    "name": "DST gap shifts by the gap",
+    "plan": {
+      "anchor": {
+        "date": "2024-03-09",
+        "time": "02:30",
+        "offset": "-05:00"
+      },
+      "priority": "HIGH",
+      "repeat": "DAILY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": "America/New_York"
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2024-03-10 03:30 UTC-04:00",
+    "nextDue": "2024-03-11 02:30 UTC-04:00",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d30332d30390000000530323a3330000000062d30353a303002010000000100010000000000000000000000000010416d65726963612f4e65775f596f726b000000000000000000"
+  },
+  {
+    "name": "DST overlap picks earlier instant",
+    "plan": {
+      "anchor": {
+        "date": "2024-11-02",
+        "time": "01:30",
+        "offset": "-04:00"
+      },
+      "priority": "HIGH",
+      "repeat": "DAILY",
+      "occurrence": 1,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": "America/New_York"
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "2024-11-03 01:30 UTC-04:00",
+    "nextDue": "2024-11-04 01:30 UTC-05:00",
+    "schemaVersion": 2,
+    "payloadHex": "0000000a323032342d31312d30320000000530313a3330000000062d30343a303002010000000100010000000000000000000000000010416d65726963612f4e65775f596f726b000000000000000000"
+  },
+  {
+    "name": "far date arithmetic",
+    "plan": {
+      "anchor": {
+        "date": "0001-01-01",
+        "time": null,
+        "offset": null
+      },
+      "priority": "HIGH",
+      "repeat": "DAILY",
+      "occurrence": 3652058,
+      "rule": {
+        "interval": 1,
+        "weekdays": 0,
+        "monthEnd": false,
+        "until": null,
+        "count": null,
+        "zone": null
+      },
+      "ended": false,
+      "skippedFinal": false,
+      "occurrenceBase": 0
+    },
+    "due": "9999-12-31",
+    "nextDue": null,
+    "schemaVersion": 1,
+    "payloadHex": "0000000a303030312d30312d3031000000000000000002010037b9da"
+  }
+]

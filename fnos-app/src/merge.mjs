@@ -98,10 +98,9 @@ export function merge(base, local, remote, choice = null, forced = new Set(), ad
   const join = (a, c) => {
     if (parents.has(a) && parents.has(c)) parents.set(root(c), root(a));
   };
-  const types=new Map(adapters.map(a=>[a.typeId,a]));
-  const prepared=new Map(states.map(state=>[state,new Map(adapters.filter(a=>(state.sharedRecords??[]).some(r=>r.typeId===a.typeId)).map(a=>[a.typeId,a.prepareRelations?.(state)]))]));
-  for(const state of states)for(const record of state.sharedRecords??[]){const adapter=types.get(record.typeId);if(adapter?.schemaVersion!==record.schemaVersion)continue;
-   for(const parent of adapter.relatedKeys?.(wireRecords([record])[0],state,prepared.get(state).get(record.typeId))??[])if(!rowEqual(parent,l.get(parent),b.get(parent))||!rowEqual(parent,r.get(parent),b.get(parent)))join(parent,`shared:${record.typeId}/${record.recordId}`);
+  const prepared=new Map(states.map(state=>[state,new Map(adapters.filter(a=>(state.sharedRecords??[]).some(r=>r.typeId===a.typeId&&r.schemaVersion===a.schemaVersion)).map(a=>[a,a.prepareRelations?.(state)]))]));
+  for(const state of states)for(const record of state.sharedRecords??[]){const adapter=registry.adapter(record);if(adapter?.schemaVersion!==record.schemaVersion)continue;
+   for(const parent of adapter.relatedKeys?.(wireRecords([record])[0],state,prepared.get(state).get(adapter))??[])if(!rowEqual(parent,l.get(parent),b.get(parent))||!rowEqual(parent,r.get(parent),b.get(parent)))join(parent,`shared:${record.typeId}/${record.recordId}`);
   }
   for (const edit of states.flatMap((s) => s.classOverrides)) {
     const p =

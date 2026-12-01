@@ -53,7 +53,7 @@ internal fun styledTodo(
     }
 
     plan.due()?.let { due ->
-        val late = !completed && due.overdue(now, zone)
+        val late = !completed && !plan.ended && due.overdue(now, zone)
         if (late) field("逾期", overdue, badge = true)
         val label = due.panelDeadlineLabel(zone)
         val deadline = if (compact) {
@@ -70,7 +70,8 @@ internal fun styledTodo(
         TodoPriority.LOW -> field("低优先级", palette.secondary)
         TodoPriority.NORMAL -> Unit
     }
-    if (plan.repeat != TodoRepeat.NONE) field(plan.repeat.label, palette.secondary)
+    if (plan.repeat != TodoRepeat.NONE) field(if (plan.skippedFinal) "已跳过最后一期" else if (plan.ended) "重复已结束" else plan.repeat.label, palette.secondary)
+    if (stacked) plan.nextDue()?.let { field("下期 ${it.panelDeadlineLabel(zone)}", palette.secondary) }
     return result
 }
 

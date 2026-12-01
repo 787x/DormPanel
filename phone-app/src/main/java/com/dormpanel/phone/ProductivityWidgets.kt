@@ -270,7 +270,7 @@ internal object ProductivityWidgets {
                     else open(app, kind, id, target, editMemo = true))
             }
             ProductivityKind.TODO -> {
-                val ordered = tasks.sortedBy { it.completed }
+                val ordered = tasks.sortedBy { it.completed || view?.content?.plan(it.id)?.ended == true }
                 val snapshot = if (record != null && version != null && binding != null) {
                     Rows(binding.encode(), version, ordered, view.writeBlock == null, view.content.plans)
                 } else null
@@ -313,9 +313,9 @@ internal object ProductivityWidgets {
             val details = plan.label(task.completed)
             setTextViewText(R.id.productivity_task, if (details.isEmpty()) task.text else "${task.text}\n$details")
             setTextViewText(R.id.productivity_check, if (task.completed) "☑" else "☐")
-            setContentDescription(R.id.productivity_check, if (plan.repeat != TodoRepeat.NONE) "完成本期"
+            setContentDescription(R.id.productivity_check, if (plan.ended) "重复已结束" else if (plan.activeRepeat) "完成本期"
                 else if (task.completed) "取消完成" else "标为完成")
-            if (rows.writable) setOnClickFillInIntent(R.id.productivity_check,
+            if (rows.writable && !plan.ended) setOnClickFillInIntent(R.id.productivity_check,
                 Intent(action).putExtra("completed", !task.completed).apply {
                     if (plan.repeat != TodoRepeat.NONE) putExtra("occurrence", plan.occurrence)
                 })

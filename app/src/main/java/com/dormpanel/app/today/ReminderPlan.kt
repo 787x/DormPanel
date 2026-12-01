@@ -3,7 +3,15 @@ package com.dormpanel.app.today
 import com.dormpanel.app.schedule.*
 import java.time.*
 
-internal enum class ReminderKind(val label: String) { COURSE("课程"), CALENDAR("日程") }
+internal enum class ReminderKind(val label: String) { COURSE("课程"), CALENDAR("日程"), TODO("待办"), HOMEWORK("作业"), EXAM("考试") }
+
+internal data class DeadlineReminder(val enabled: Boolean = false, val lead: Int, val second: Int? = null,
+    val dateAt: LocalTime = LocalTime.of(9, 0)) {
+    init {
+        require(lead in allowed && (second == null || second in allowed && second != lead)) { "提醒阶段需要不同的时间" }
+    }
+    companion object { val allowed = listOf(0, 5, 15, 30, 60, 1440) }
+}
 
 internal data class ReminderSettings(
     val enabled: Boolean = false,
@@ -11,11 +19,16 @@ internal data class ReminderSettings(
     val calendarLead: Int? = 15,
     val allDay: LocalTime? = null,
     val quiet: TimeWindow? = null,
+    val todo: DeadlineReminder = DeadlineReminder(lead = 15),
+    val homework: DeadlineReminder = DeadlineReminder(lead = 1440),
+    val exam: DeadlineReminder = DeadlineReminder(lead = 1440, second = 60),
+    val todoSources: Set<String> = emptySet(),
 ) {
     init {
         require(courseLead in allowedLead || courseLead == null)
         require(calendarLead in allowedLead || calendarLead == null)
     }
+    val productivityEnabled get() = todo.enabled || homework.enabled || exam.enabled
     val calendarEnabled get() = calendarLead != null || allDay != null
 
     companion object { val allowedLead = listOf(5, 15, 30) }
@@ -23,8 +36,53 @@ internal data class ReminderSettings(
 
 internal data class ReminderCandidate(val key: List<String?>, val kind: ReminderKind, val title: String,
     val detail: String, val day: LocalDate, val start: Instant, val trigger: Instant, val allDay: Boolean = false,
-    val legacyKey: List<String?>? = null) {
-    val deliveryDeadline: Instant = minOf(start.plusSeconds(300), trigger.plusSeconds(600))
+    val legacyKey: List<String?>? = null, val target: String? = null,
+    val deliveryDeadline: Instant = minOf(start.plusSeconds(300), trigger.plusSeconds(600)))
+
+internal data class DeadlineItem(val source: String, val id: String, val kind: ReminderKind,
+    val title: String, val due: ProductivityDate, val occurrence: Long = 0)
+
+internal fun deadlineCandidates(settings: ReminderSettings, items: List<DeadlineItem>, now: Instant,
+    zone: ZoneId, through: LocalDate, skipped: (DeadlineItem, String) -> Unit = { _, _ -> }): List<ReminderCandidate> {
+    if (!settings.enabled) return emptyList()
+    return items.flatMap { item ->
+        val option = when (item.kind) {
+            ReminderKind.TODO -> settings.todo.takeIf { item.source in settings.todoSources }
+            ReminderKind.HOMEWORK -> settings.homework
+            ReminderKind.EXAM -> settings.exam
+            else -> null
+        }?.takeIf { it.enabled } ?: return@flatMap emptyList()
+        val day = item.due.onDate(zone)
+        if (day > through) return@flatMap emptyList()
+        val dateOnly = item.due.time == null
+        val start = if (dateOnly) day.atTime(option.dateAt).atZone(zone).toInstant() else item.due.instant()
+        listOfNotNull(option.lead, option.second).mapIndexedNotNull { stage, lead ->
+            val expires = when {
+                dateOnly -> day.plusDays(1).atStartOfDay(zone).toInstant().minusMillis(1)
+                lead == 0 -> start.plusSeconds(60)
+                else -> start
+            }
+            val original = when {
+                lead == 1440 -> start.atZone(zone).minusDays(1).toInstant()
+                dateOnly -> start
+                else -> start.minusSeconds(lead * 60L)
+            }
+            val quiet = settings.quiet
+            val trigger = if (quiet?.contains(original.atZone(zone)) == true)
+                quiet.boundaries(original, zone).sorted().firstOrNull { !quiet.contains(it.atZone(zone)) } else original
+            if (trigger == null || trigger > expires) {
+                if (original <= now && now <= expires.plusSeconds(600)) skipped(item, "静默结束时已过有效期")
+                return@mapIndexedNotNull null
+            }
+            val deadline = minOf(expires, trigger.plusSeconds(600))
+            if (deadline < now) {
+                if (now <= deadline.plusSeconds(600)) skipped(item, "触发窗口已过")
+                return@mapIndexedNotNull null
+            }
+            ReminderCandidate(listOf(item.kind.name, item.source, item.id, item.occurrence.toString(), stage.toString()),
+                item.kind, item.title, "", day, start, trigger, dateOnly, target = item.source, deliveryDeadline = deadline)
+        }.distinctBy { it.trigger }
+    }.sortedBy { it.trigger }
 }
 
 internal fun reminderCandidates(settings: ReminderSettings, state: ScheduleState?, agenda: List<CalendarAgendaItem>,

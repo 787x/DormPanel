@@ -49,7 +49,11 @@ try {
   const memoId = initial.memos[0].id;
   const save = edit => workspace.saveProductivity(edit, workspace.productivity());
   await save({ action: 'editTask', id: taskId, text: 'Node 已编辑' });
-  await save({ action: 'setTaskCompleted', id: taskId, completed: true, occurrence:0 });
+  if (seed.extendedRepeat) {
+    assert.deepEqual(initial.tasks[0].plan.rule, { interval:2, weekdays:0, monthEnd:true, until:null, count:3, zone:null });
+    await save({ action:'skipTask', id:taskId, occurrence:0 });
+    assert.equal(workspace.productivity().tasks[0].due.date, '2024-03-31');
+  } else await save({ action:'setTaskCompleted', id:taskId, completed:true, occurrence:0 });
   await assert.rejects(save({ action:'setTaskCompleted', id:taskId, completed:true, occurrence:0 }), /期次已变化/);
   await save({ action:'editAcademic', value:{ ...initial.academics[0], completed:true } });
   await save({ action: 'editMemo', id: memoId, body: 'Node 正文\n末尾\n' });

@@ -106,6 +106,7 @@ class MainActivity : AppCompatActivity() {
     private val topEdgeSwipeGate by lazy {
         TopEdgeSwipeGate(resources.getDimension(R.dimen.system_top_edge_gesture_zone))
     }
+    private var reminderNavigation: AutoCloseable? = null
     private var currentPage = PanelPage.HOME
     private var weatherReturnPage = PanelPage.HOME
     private var weatherReturnView: View? = null
@@ -318,6 +319,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        reminderNavigation?.close()
         if (::calendarFiles.isInitialized) calendarFiles.close()
         dashboardViewModel.haRelay.detach()
         scheduleImports.close()
@@ -371,7 +373,40 @@ class MainActivity : AppCompatActivity() {
         if (intent.action != ReminderRuntime.OPEN) return
         val day = runCatching { LocalDate.parse(intent.getStringExtra("day")) }.getOrNull() ?: return
         val kind = ReminderKind.entries.firstOrNull { it.name == intent.getStringExtra("kind") } ?: return
-        openTodayLink(TodayLink(if (kind == ReminderKind.COURSE) TodaySection.COURSES else TodaySection.CALENDAR, day))
+        val section = when (kind) {
+            ReminderKind.COURSE -> TodaySection.COURSES
+            ReminderKind.CALENDAR -> TodaySection.CALENDAR
+            ReminderKind.TODO -> TodaySection.TODO
+            ReminderKind.HOMEWORK, ReminderKind.EXAM -> TodaySection.ACADEMICS
+        }
+        reminderNavigation?.close()
+        val target = intent.getStringExtra("target")
+        if (section == TodaySection.TODO && target?.startsWith("local:") == true) {
+            openLocalReminder(target.removePrefix("local:"))
+        } else openTodayLink(TodayLink(section, day, target))
+    }
+
+    private fun openLocalReminder(owner: String) {
+        val dashboard = dashboardViewModel.stateHolder
+        val todos = dashboardViewModel.productivity
+        val run = Runnable {
+            if (!dashboard.state.loaded || !todos.ready && !todos.error) return@Runnable
+            reminderNavigation?.close()
+            reminderNavigation = null
+            if (currentPage != PanelPage.HOME) showPage(PanelPage.HOME, null, false)
+            if ((activePageInteraction as? DashboardPageView)?.openLocalTodo(owner) != true) {
+                android.widget.Toast.makeText(this, "待办来源当前不可用", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+        val refresh = { pageContainer.removeCallbacks(run); pageContainer.post(run); Unit }
+        val layoutChanged: (com.dormpanel.app.dashboard.DashboardUiState) -> Unit = { refresh() }
+        reminderNavigation = AutoCloseable {
+            dashboard.removeListener(layoutChanged)
+            todos.unsubscribe(owner, refresh)
+            pageContainer.removeCallbacks(run)
+        }
+        todos.subscribe(owner, refresh)
+        dashboard.addListener(layoutChanged)
     }
 
     private fun openTodayLink(link: TodayLink) {
@@ -396,6 +431,7 @@ class MainActivity : AppCompatActivity() {
             TodaySection.TODO -> {
                 val source = link.todo ?: return
                 if (source.startsWith("local:")) {
+                    if (currentPage != PanelPage.HOME) showPage(PanelPage.HOME, null, false)
                     (activePageInteraction as? DashboardPageView)?.openLocalTodo(source.removePrefix("local:"))
                 } else {
                     val target = com.dormpanel.app.schedule.ProductivityTarget.decode(source) ?: return

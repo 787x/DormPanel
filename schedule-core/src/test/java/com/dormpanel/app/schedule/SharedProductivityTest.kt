@@ -4,6 +4,7 @@ import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -24,6 +25,55 @@ class SharedProductivityTest {
         "读书笔记 📚", "", ProductivityDate("2024-02-29"), AcademicCourse(null, course.id), true)
     private val exam = ProductivityRecord.Academic("00000000-0000-0000-0000-000000000011", AcademicKind.EXAM,
         "考试", null, ProductivityDate("2024-03-31", "00:30", "+08:00"))
+
+    @Test fun recurrenceDatesAndCanonicalBytesMatchSharedVectors() {
+        val vectors = listOf(File("../test-vectors"), File("test-vectors")).first { it.isDirectory }
+            .resolve("sync-v3-productivity/recurrence.json").readText().let(::JSONArray)
+        fun JSONObject.optional(key: String) = if (isNull(key)) null else getString(key)
+        for (i in 0 until vectors.length()) {
+            val vector = vectors.getJSONObject(i)
+            val name = vector.getString("name")
+            val p = vector.getJSONObject("plan")
+            val a = p.getJSONObject("anchor")
+            val r = p.getJSONObject("rule")
+            val current = TodoPlan(ProductivityDate(a.getString("date"), a.optional("time"), a.optional("offset")),
+                TodoPriority.valueOf(p.getString("priority")), TodoRepeat.valueOf(p.getString("repeat")),
+                p.getInt("occurrence"), TodoRecurrence(r.getInt("interval"), r.getInt("weekdays"), r.getBoolean("monthEnd"),
+                    r.optional("until"), if (r.isNull("count")) null else r.getInt("count"), r.optional("zone")),
+                p.getBoolean("ended"), p.getBoolean("skippedFinal"), p.getLong("occurrenceBase"))
+            assertEquals(name, vector.optional("due"), current.due()?.toString())
+            assertEquals(name, vector.optional("nextDue"), current.nextDue()?.toString())
+            val row = ProductivityRecord.TaskPlan(task.id, current)
+            val encoded = SharedProductivity.encode(row)
+            assertEquals(name, vector.getInt("schemaVersion"), encoded.schemaVersion)
+            assertEquals(name, vector.getString("payloadHex"), hex(encoded.payload.toByteArray()))
+            assertEquals(name, row, SharedProductivity.decode(encoded))
+        }
+    }
+
+    @Test fun finalActionsHaveConsistentStateAndPreserveTheStableTask() {
+        val rule = plan.copy(rule = TodoRecurrence(count = 2))
+        val initial = base.editProductivity(ProductivityEdit.EditTask(task.id, task.text, rule))
+        val first = initial.editProductivity(ProductivityEdit.SkipTask(task.id, 0))
+        assertThrows(IllegalArgumentException::class.java) { first.editProductivity(ProductivityEdit.SkipTask(task.id, 0)) }
+        val renamed = first.editProductivity(ProductivityEdit.EditTask(task.id, "新正文", rule.copy(priority = TodoPriority.LOW)))
+        assertEquals(1, SharedProductivity.project(renamed.sharedRecords!!).plan(task.id).occurrence)
+        val last = first.editProductivity(ProductivityEdit.SetTaskCompleted(task.id, true, 1))
+        val skipped = first.editProductivity(ProductivityEdit.SkipTask(task.id, 1))
+        assertTrue(SharedProductivity.project(last.sharedRecords!!).tasks.single().completed)
+        assertFalse(SharedProductivity.project(skipped.sharedRecords!!).tasks.single().completed)
+        assertTrue(SharedProductivity.project(skipped.sharedRecords).plan(task.id).skippedFinal)
+        assertThrows(IllegalArgumentException::class.java) { skipped.editProductivity(ProductivityEdit.SkipTask(task.id, 1)) }
+        assertFalse(ScheduleMerge.merge(first, last, skipped).conflicts.isEmpty())
+        val stopped = first.editProductivity(ProductivityEdit.StopTaskRepeat(task.id, 1))
+        val stoppedPlan = SharedProductivity.project(stopped.sharedRecords!!).plan(task.id)
+        assertEquals(TodoRepeat.NONE, stoppedPlan.repeat)
+        assertEquals(rule.advance().due(), stoppedPlan.due())
+        assertEquals(rule.advance().occurrenceIdentity, stoppedPlan.occurrenceIdentity)
+        val old = SharedTypeRegistry(SharedTypes.adapters.filter { it.schemaVersion == 1 })
+        assertThrows(IllegalArgumentException::class.java) { old.writable(first.sharedRecords!!) }
+        assertArrayEquals(SyncV3Codec.stateBytes(first), SyncV3Codec.stateBytes(first, old))
+    }
 
     @Test fun extendedCanonicalBytesAndOldWriterProtection() {
         val vector = listOf(File("../test-vectors"), File("test-vectors")).first { it.isDirectory }
@@ -71,7 +121,7 @@ class SharedProductivityTest {
             { ProductivityDate("2023-02-29") }, { ProductivityDate("0000-01-01") },
             { ProductivityDate("2024-02-29", "24:00", "+08:00") }, { ProductivityDate("2024-02-29", "12:00", "Asia/Shanghai") },
             { ProductivityDate("2024-02-29", null, "+08:00") }, { ProductivityDate("2024-02-29", "12:00", "-00:00") },
-            { TodoPlan(repeat = TodoRepeat.WEEKLY) }, { TodoPlan(ProductivityDate("9999-12-31"), repeat = TodoRepeat.DAILY).advance() }
+            { TodoPlan(repeat = TodoRepeat.WEEKLY) }, { TodoPlan(ProductivityDate("9999-12-31"), repeat = TodoRepeat.DAILY, occurrence = 1) }
         )) assertTrue(runCatching(invalid).isFailure)
         val deleted = planned.editProductivity(ProductivityEdit.DeleteTask(task.id))
         val conflict = ScheduleMerge.merge(planned, deleted, february)

@@ -321,7 +321,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         detail.show(kind != "memo")
         when (kind) {
             "todo" -> {
-                val incomplete = state.todos.filterNot { it.completed }
+                val incomplete = state.todos.filterNot { it.completed || it.plan.ended }
                 styleTodoCard()
                 body.text = todoPreview(incomplete.map { it.text to it.plan }, context.getString(R.string.productivity_todo_empty))
                 detail.text = resources.getQuantityString(R.plurals.productivity_remaining, incomplete.size, incomplete.size) + " · 仅本机"
@@ -355,7 +355,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         else resetShared()
         val view = shared?.getOrNull()
         val record = view?.let { productivityKind.records(it.content).firstOrNull { entry -> entry.id == target?.recordId } }
-        val tasks = if (record is ProductivityRecord.TodoList) view.content.tasks(record.id).filterNot { it.completed } else emptyList()
+        val tasks = if (record is ProductivityRecord.TodoList) view.content.tasks(record.id).filterNot { it.completed || view.content.plan(it.id).ended } else emptyList()
         heading.text = record?.title ?: productivityKind.label
         heading.maxLines = 1
         if (kind == "todo") styleTodoCard() else body.textSize = 20f
@@ -381,7 +381,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     }
 
     internal fun openLocalTodo(): Boolean {
-        if (kind != "todo" || !isBound || !isAttachedToWindow || !source.writable(card.id)) return false
+        if (kind != "todo" || !isBound || !isAttachedToWindow || !source.writable(card.id) || binding.isFailure || binding.getOrNull() != null) return false
         todoDialog()
         return true
     }
@@ -487,7 +487,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             if (source.writeFailed(card.id)) tasks.addView(TextView(context).apply { setText(R.string.productivity_error) })
             val now = Instant.ofEpochMilli(todoTiming.nowMillis())
             val zone = todoZone()
-            source.state(card.id).todos.sortedBy { it.completed }.forEach { task ->
+            source.state(card.id).todos.sortedBy { it.completed || it.plan.ended }.forEach { task ->
                 val line = row()
                 line.addView(CheckBox(context).apply {
                     text = styledTodo(task.text, task.plan, task.completed, appearance.state.themeMode, now, zone, stacked = true)
@@ -495,8 +495,8 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
                     setLineSpacing(3.dp.toFloat(), 1f)
                     minHeight = 56.dp
                     isChecked = task.completed
-                    isEnabled = !source.completingTodo(card.id, task.id)
-                    if (task.plan.repeat != TodoRepeat.NONE) contentDescription = "完成本期 · $text"
+                    isEnabled = !task.plan.ended && !source.completingTodo(card.id, task.id)
+                    if (task.plan.activeRepeat) contentDescription = "完成本期 · $text"
                     setOnCheckedChangeListener { _, _ ->
                         if (interactions.enabled) runCatching { source.toggleTodo(card.id, task.id, task) }.onFailure {
                             updateDialog?.invoke()
@@ -509,6 +509,24 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
                 })
                 line.addView(button(R.string.productivity_delete) { source.deleteTodo(card.id, task.id) })
                 tasks.addView(line)
+                if (task.plan.repeat != TodoRepeat.NONE) tasks.addView(row().apply {
+                    if (task.plan.activeRepeat) addView(Button(context).apply {
+                        text = "跳过本期"
+                        isEnabled = !source.completingTodo(card.id, task.id)
+                        setOnClickListener { if (interactions.enabled) source.toggleTodo(card.id, task.id, task, skip = true) }
+                    })
+                    addView(Button(context).apply {
+                        text = "停止重复"
+                        isEnabled = !source.completingTodo(card.id, task.id)
+                        setOnClickListener {
+                            if (interactions.enabled) track(android.app.AlertDialog.Builder(context).setTitle("停止重复")
+                                .setMessage("保留当前截止日期与任务正文，取消后续重复。")
+                                .setNegativeButton("取消", null).setPositiveButton("停止重复") { _, _ ->
+                                    if (interactions.enabled) source.toggleTodo(card.id, task.id, task, stop = true)
+                                }.show())
+                        }
+                    })
+                })
             }
             applyAppearanceTree(tasks, appearance.state)
         }
@@ -530,7 +548,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         }
         fields.addView(input)
         val plan = TodoPlanFields(fields, task?.plan ?: TodoPlan(), ::PanelDateEditor)
-        val inputs = (0 until fields.childCount).map(fields::getChildAt).filter { it is EditText || it is Spinner || it is Button }
+        val inputs = (0 until fields.childCount).map(fields::getChildAt).filter { it is EditText || it is Spinner || it is Button || it is CheckBox }
         val status = localSaveStatus("productivity-todo-save-status")
         val content = column().apply {
             addView(status)

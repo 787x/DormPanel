@@ -18,6 +18,85 @@ class TodayRulesAndReminderTest {
     private fun moment(time: String, date: LocalDate = monday, zone: ZoneId = shanghai) =
         date.atTime(LocalTime.parse(time)).atZone(zone).toInstant()
 
+    @Test fun deadlineStagesRespectCivilDatesQuietHoursSourcesAndReceipts() {
+        val zone = ZoneId.of("America/New_York")
+        val now = Instant.parse("2024-03-09T00:00:00Z")
+        val through = LocalDate.parse("2024-03-11")
+        val exam = DeadlineItem("dataset", "exam", ReminderKind.EXAM, "考试",
+            ProductivityDate("2024-03-10", "09:00", "-04:00"))
+        val task = DeadlineItem("local:today", "todo", ReminderKind.TODO, "待办", ProductivityDate("2024-03-10"))
+        val homework = DeadlineItem("dataset", "hw", ReminderKind.HOMEWORK, "作业", ProductivityDate("2024-03-10"))
+        val options = ReminderSettings(enabled = true, todo = DeadlineReminder(true, 0),
+            homework = DeadlineReminder(true, 1440), exam = DeadlineReminder(true, 1440, 60),
+            todoSources = setOf(task.source))
+        val items = listOf(exam, task, task.copy(source = "local:excluded"), homework)
+        fun candidates(clock: Instant = now, settings: ReminderSettings = options, data: List<DeadlineItem> = items,
+            deviceZone: ZoneId = zone) = deadlineCandidates(settings, data, clock, deviceZone, through)
+        assertTrue(candidates(settings = ReminderSettings(enabled = true)).isEmpty())
+        val scheduled = candidates()
+        assertEquals(4, scheduled.size)
+        val (first, second) = scheduled.filter { it.kind == ReminderKind.EXAM }
+        assertEquals(Instant.parse("2024-03-09T14:00:00Z"), first.trigger)
+        assertEquals(Instant.parse("2024-03-10T12:00:00Z"), second.trigger)
+        assertNotEquals(first.key, second.key)
+        assertEquals(Instant.parse("2024-03-09T14:00:00Z"), scheduled.single { it.kind == ReminderKind.HOMEWORK }.trigger)
+        val todo = scheduled.single { it.kind == ReminderKind.TODO }
+        assertEquals(Instant.parse("2024-03-10T13:00:00Z"), todo.trigger)
+        assertEquals(Instant.parse("2024-03-10T01:00:00Z"),
+            candidates(deviceZone = shanghai).single { it.kind == ReminderKind.TODO }.trigger)
+        assertTrue(planReminders(scheduled, { false }, first.trigger, zone, false).due.isEmpty())
+        assertTrue(planReminders(scheduled, { it.key == first.key }, first.trigger, zone, true).due.none { it.key == first.key })
+        assertTrue(candidates(data = listOf(task.copy(occurrence = 1))).none { it.key == todo.key })
+        assertTrue(candidates(data = emptyList()).isEmpty())
+        assertTrue(candidates(settings = options.copy(todoSources = setOf("local:unknown"))).none { it.kind == ReminderKind.TODO })
+        assertTrue(candidates(Instant.parse("2024-03-11T12:00:00Z")).isEmpty())
+    }
+
+    @Test fun sharedDeadlinesRejectUnavailableDataAndTrackCurrentTodoAndAcademicRows() {
+        val list = ProductivityRecord.TodoList("00000000-0000-0000-0000-000000000001", "共享")
+        val task = ProductivityRecord.Task("00000000-0000-0000-0000-000000000002", list.id, "重复", false, 0)
+        val academic = ProductivityRecord.Academic("00000000-0000-0000-0000-000000000003", AcademicKind.HOMEWORK,
+            "作业", null, ProductivityDate("2027-01-01"))
+        val exam = academic.copy(id = "00000000-0000-0000-0000-000000000004", kind = AcademicKind.EXAM, title = "考试")
+        val dataset = "00000000-0000-0000-0000-000000000005"
+        val course = TimetableEntry("course", "课程", 1, 480, 540, "")
+        val plan = TodoPlan(ProductivityDate("2026-12-31"), repeat = TodoRepeat.DAILY, rule = TodoRecurrence(interval = 2, count = 2))
+        val opts = ReminderSettings(enabled = true, todo = DeadlineReminder(true, 0), todoSources =
+            setOf(ProductivityTarget(dataset, list.id).encode()), homework = DeadlineReminder(true, 0), exam = DeadlineReminder(true, 0))
+        fun snapshot(task: ProductivityRecord.Task, plan: TodoPlan, homework: ProductivityRecord.Academic) =
+            ScheduleState(entries = listOf(course), sync = SnapshotIdentity(dataset, "verified"),
+                sharedRecords = listOf(list, task, ProductivityRecord.TaskPlan(task.id, plan), homework, exam).map(SharedProductivity::encode))
+        val first = snapshot(task, plan, academic)
+        val firstTodo = sharedDeadlineItems(first, opts).single { it.kind == ReminderKind.TODO }
+        val changed = snapshot(task, plan.advance(), academic.copy(course = AcademicCourse(null, course.id)))
+        val current = sharedDeadlineItems(changed, opts)
+        assertEquals(3, current.size)
+        val nextTodo = current.single { it.kind == ReminderKind.TODO }
+        assertEquals(firstTodo.copy(occurrence = 1, due = ProductivityDate("2027-01-02")), nextTodo)
+        assertEquals(academic.id, current.single { it.kind == ReminderKind.HOMEWORK }.id)
+        val final = snapshot(task.copy(completed = true), plan.advance().advance(), academic.copy(completed = true))
+        assertEquals(listOf(ReminderKind.EXAM), sharedDeadlineItems(final, opts).map { it.kind })
+        assertTrue(sharedDeadlineItems(first.copy(invalidRecords = 1), opts).isEmpty())
+        assertTrue(sharedDeadlineItems(null, opts).isEmpty())
+        val deleted = first.copy(sharedRecords = first.sharedRecords!!.filterNot { it.recordId == task.id })
+        assertTrue(sharedDeadlineItems(deleted, opts).none { it.kind == ReminderKind.TODO })
+    }
+
+    @Test fun deadlineQuietAcrossMidnightDefersOnlyWithinValidity() {
+        val options = ReminderSettings(enabled = true, exam = DeadlineReminder(true, 60),
+            quiet = TimeWindow(DayOfWeek.entries.toSet(), LocalTime.of(22, 0), LocalTime.of(7, 0)))
+        val valid = DeadlineItem("dataset", "late", ReminderKind.EXAM, "跨年考试",
+            ProductivityDate("2027-01-01", "07:30", "+08:00"))
+        val invalid = valid.copy(id = "passed", due = ProductivityDate("2026-12-31", "23:30", "+08:00"))
+        val diagnostics = mutableListOf<String>()
+        val wall = LocalDate.of(2026, 12, 31)
+        val result = deadlineCandidates(options, listOf(valid, invalid), moment("22:35", wall), shanghai, wall.plusDays(1)) {
+            item, reason -> diagnostics += "${item.id} $reason"
+        }
+        assertEquals(moment("07:00", wall.plusDays(1)), result.single().trigger)
+        assertEquals(listOf("passed 静默结束时已过有效期"), diagnostics)
+    }
+
     @Test fun overnightBelongsToStartDayAndFindsBothDstOffsets() {
         val rule = TimeWindow(setOf(DayOfWeek.MONDAY), LocalTime.of(22, 0), LocalTime.of(2, 0))
         val tuesday = monday.plusDays(1)

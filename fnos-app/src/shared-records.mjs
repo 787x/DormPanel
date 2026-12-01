@@ -54,11 +54,44 @@ export function merge(base,local,remote){
  encode(records);return {records,conflicts};
 }
 export class Registry{
- constructor(adapters){this.adapters=new Map();for(const a of adapters){check(name(a.typeId)&&integer(a.schemaVersion)&&!this.adapters.has(a.typeId));check(Number.isInteger(a.maxPayload)&&a.maxPayload>=0&&a.maxPayload<=65536);check(Number.isInteger(a.maxRecords??4096)&&(a.maxRecords??4096)>=0&&(a.maxRecords??4096)<=4096);this.adapters.set(a.typeId,a);}}
- supported(r){return this.adapters.get(r.typeId)?.schemaVersion===r.schemaVersion;}
- validate(records){encode(records);for(const a of this.adapters.values())check(records.filter(r=>r.typeId===a.typeId).length<=(a.maxRecords??4096));for(const r of records){if(this.supported(r)){const a=this.adapters.get(r.typeId);check(r.payload.length<=a.maxPayload);a.validate(r,records);}}}
- validateState(state){this.validate(wireRecords(state.sharedRecords??[]));for(const a of this.adapters.values())a.validateState?.(state);}
- writable(records){this.validate(records);for(const r of records){check(!r.required||this.supported(r),'Unsupported required capability');check(r.dependencies.every(t=>this.adapters.has(t)&&records.filter(v=>v.typeId===t).every(v=>this.supported(v))),'Unknown dependency');}}
+ constructor(adapters) {
+  this.adapters = new Map();
+  this.limits = new Map();
+  for (const adapter of adapters) {
+   const { typeId, schemaVersion, maxPayload, maxRecords = 4096 } = adapter;
+   const schema = `${typeId}/${schemaVersion}`;
+   check(name(typeId) && integer(schemaVersion) && !this.adapters.has(schema));
+   check(Number.isInteger(maxPayload) && maxPayload >= 0 && maxPayload <= 65536);
+   check(Number.isInteger(maxRecords) && maxRecords >= 0 && maxRecords <= 4096);
+   this.adapters.set(schema, adapter);
+   this.limits.set(typeId, Math.min(maxRecords, this.limits.get(typeId) ?? 4096));
+  }
+ }
+ adapter(r) { return this.adapters.get(`${r.typeId}/${r.schemaVersion}`); }
+ supported(r) { return !!this.adapter(r); }
+ validate(records) {
+  encode(records);
+  for (const [type, limit] of this.limits) check(records.filter(r => r.typeId === type).length <= limit);
+  for (const r of records) {
+   const adapter = this.adapter(r);
+   if (adapter) {
+    check(r.payload.length <= adapter.maxPayload);
+    adapter.validate(r, records);
+   }
+  }
+ }
+ validateState(state) {
+  this.validate(wireRecords(state.sharedRecords ?? []));
+  for (const adapter of this.adapters.values()) adapter.validateState?.(state);
+ }
+ writable(records) {
+  this.validate(records);
+  for (const r of records) {
+   check(!r.required || this.supported(r), 'Unsupported required capability');
+   check(r.dependencies.every(type => this.limits.has(type) &&
+    records.filter(v => v.typeId === type).every(v => this.supported(v))), 'Unknown dependency');
+  }
+ }
  replace(records,record){this.writable(records);check(records.filter(r=>key(r)===key(record)).every(r=>this.supported(r)),'Unsupported existing schema');check(this.supported(record),'Unregistered business write');const next=[...records.filter(r=>key(r)!==key(record)),record];this.writable(next);return decode(encode(next));}
  remove(records,typeId,recordId){this.writable(records);const r=records.find(r=>r.typeId===typeId&&r.recordId===recordId);check(!r||this.supported(r),'Unregistered business delete');const next=records.filter(v=>v!==r);this.writable(next);return decode(encode(next));}
 }

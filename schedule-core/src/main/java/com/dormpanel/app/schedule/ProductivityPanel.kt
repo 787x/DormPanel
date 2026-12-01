@@ -226,7 +226,7 @@ class ProductivityPanel(
         when (record) {
             is ProductivityRecord.TodoList -> {
                 val tasks = current.content.tasks(record.id)
-                header.label("剩余 ${tasks.count { !it.completed }} 项")
+                header.label("剩余 ${tasks.count { !it.completed && !current.content.plan(it.id).ended }} 项")
                 header.action("添加任务", writable) {
                     val id = AndroidProductivity.id()
                     val position = (tasks.lastOrNull()?.position ?: -1).let { if (it == Int.MAX_VALUE) it else it + 1 }
@@ -252,17 +252,17 @@ class ProductivityPanel(
                         }
                     }
                 }
-                val pending = tasks.filterNot { it.completed }
+                val (ended, pending) = tasks.partition { it.completed || current.content.plan(it.id).ended }
                 pending.take(pendingLimit).forEach { task(it, current.content.plan(it.id), expected, writable) }
                 if (pending.size > pendingLimit) column.action("显示更多待办") { pendingLimit += 24; render() }
-                val completed = tasks.filter { it.completed }
-                if (completed.isNotEmpty()) {
-                    column.action(if (showCompleted) "收起已完成" else "展开已完成（${completed.size}）") {
+                if (ended.isNotEmpty()) {
+                    val label = if (ended.any { !it.completed }) "已处理" else "已完成"
+                    column.action(if (showCompleted) "收起$label" else "展开${label}（${ended.size}）") {
                         showCompleted = !showCompleted; render()
                     }
                     if (showCompleted) {
-                        completed.take(completedLimit).forEach { task(it, current.content.plan(it.id), expected, writable) }
-                        if (completed.size > completedLimit) column.action("显示更多已完成任务") { completedLimit += 24; render() }
+                        ended.take(completedLimit).forEach { task(it, current.content.plan(it.id), expected, writable) }
+                        if (ended.size > completedLimit) column.action("显示更多${label}任务") { completedLimit += 24; render() }
                     }
                 }
                 initialTask?.let { target ->
@@ -305,8 +305,18 @@ class ProductivityPanel(
             }
             val actions = actions()
             val occurrence = plan.occurrence.takeUnless { plan.repeat == TodoRepeat.NONE }
-            actions.action(if (occurrence != null) "完成本期" else if (task.completed) "取消完成" else "标为完成", writable) {
+            if (!plan.ended) actions.action(if (occurrence != null) "完成本期" else if (task.completed) "取消完成" else "标为完成", writable) {
                 save(requireNotNull(expected), listOf(ProductivityEdit.SetTaskCompleted(task.id, !task.completed, occurrence)))
+            }
+            if (occurrence != null) {
+                if (!plan.ended) actions.action("跳过本期", writable) {
+                    save(requireNotNull(expected), listOf(ProductivityEdit.SkipTask(task.id, occurrence)))
+                }
+                actions.action("停止重复", writable) {
+                    confirm("停止重复", "保留当前截止日期与任务正文，取消后续重复。") {
+                        save(requireNotNull(expected), listOf(ProductivityEdit.StopTaskRepeat(task.id, occurrence)))
+                    }
+                }
             }
             actions.action("编辑", writable) { editTask(task, plan, requireNotNull(expected)) }
             actions.action("删除", writable) {
@@ -507,7 +517,11 @@ private fun ProductivityEdit.matches(content: SharedProductivity.Content): Boole
     is ProductivityEdit.RenameList -> content.lists.any { it.id == id && it.name == name }
     is ProductivityEdit.EditTask -> content.tasks.any { it.id == id && it.text == text } && (plan == null || content.plan(id) == plan)
     is ProductivityEdit.SetTaskCompleted -> if (occurrence == null) content.tasks.any { it.id == id && it.completed == completed }
-        else content.plans[id]?.occurrence == occurrence + 1
+        else content.plan(id).let { it.occurrence == occurrence + 1 ||
+            it.ended && it.occurrence == occurrence && content.tasks.any { task -> task.id == id && task.completed } }
+    is ProductivityEdit.SkipTask -> content.plan(id).let { it.occurrence == occurrence + 1 ||
+        it.ended && it.occurrence == occurrence && content.tasks.any { task -> task.id == id && !task.completed } }
+    is ProductivityEdit.StopTaskRepeat -> content.tasks.any { it.id == id } && content.plan(id).repeat == TodoRepeat.NONE
     is ProductivityEdit.EditAcademic -> value in content.academics
     is ProductivityEdit.DeleteAcademic -> content.academics.none { it.id == id }
     is ProductivityEdit.RenameMemo -> content.memos.any { it.id == id && it.title == title }
