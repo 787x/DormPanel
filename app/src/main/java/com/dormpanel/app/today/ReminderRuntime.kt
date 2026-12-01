@@ -157,7 +157,7 @@ internal class ReminderRuntime private constructor(private val context: Context)
         if (live != null && completeBroadcasts.isNotEmpty() && !expiredWait && (feed.schedule.applyingSnapshot || !feed.schedule.ready && !feed.schedule.error)) return
         val candidates = reminderCandidates(settings, data, agenda.items, now, zone, through)
         val canNotify = NotificationManagerCompat.from(context).areNotificationsEnabled()
-        val duePlan = planReminders(candidates, { history.contains(key(it)) }, now, zone, canDeliver = true)
+        val duePlan = planReminders(candidates, ::wasDelivered, now, zone, canDeliver = true)
         val mayNotify = canNotify && settings.quiet?.contains(now.atZone(zone)) != true
         if (mayNotify && duePlan.due.isNotEmpty() && live === feed && checked == null) {
             verifyDelivery(feed)
@@ -166,8 +166,8 @@ internal class ReminderRuntime private constructor(private val context: Context)
         if (mayNotify)
             duePlan.due.forEach { deliver(it, zone) }
         val next = if (mayNotify)
-            planReminders(candidates, { history.contains(key(it)) || it in duePlan.due }, now, zone, false).next
-        else planReminders(candidates.filter { it.trigger > now }, { history.contains(key(it)) }, now, zone, false).next
+            planReminders(candidates, { wasDelivered(it) || it in duePlan.due }, now, zone, false).next
+        else planReminders(candidates.filter { it.trigger > now }, ::wasDelivered, now, zone, false).next
         val day = today.toString()
         val retry = now.plusSeconds(900)
         if ((data == null || agenda.loading) && retry < next && history.getString(RETRY_DAY, null) != day) arm(retry, day)
@@ -250,13 +250,24 @@ internal class ReminderRuntime private constructor(private val context: Context)
         alarm(PendingIntent.FLAG_NO_CREATE)?.let { alarms.cancel(it); it.cancel() }
     }
 
-    private fun key(value: ReminderCandidate) = "event:" + MessageDigest.getInstance("SHA-256")
-        .digest(JSONArray(value.key).toString().toByteArray()).joinToString("") { "%02x".format(it) }
+    private fun wasDelivered(value: ReminderCandidate): Boolean {
+        val current = key(value.key)
+        if (history.contains(current)) return true
+        val legacy = value.legacyKey?.let(::key) ?: return false
+        if (!history.contains(legacy)) return false
+        // Pin the old receipt once. Later edits can reorder siblings within the same series and date.
+        val sequence = history.getLong(legacy, 0)
+        history.edit().putLong(current, sequence).remove(legacy).commit()
+        return true
+    }
+
+    private fun key(identity: List<String?>) = "event:" + MessageDigest.getInstance("SHA-256")
+        .digest(JSONArray(identity).toString().toByteArray()).joinToString("") { "%02x".format(it) }
 
     private fun deliver(value: ReminderCandidate, zone: ZoneId) {
         val channel = channel(value.kind)
         if (notices.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return
-        val key = key(value)
+        val key = key(value.key)
         // Persist the receipt first so a process exit cannot duplicate a delivered instance.
         val sequence = history.getLong(RECEIPT_SEQUENCE, 0) + 1
         val receipt = history.edit().putLong(RECEIPT_SEQUENCE, sequence).putLong(key, sequence)

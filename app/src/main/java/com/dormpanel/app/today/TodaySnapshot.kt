@@ -22,6 +22,7 @@ internal data class TodaySnapshot(
     val academics: WorkWindow,
     val ha: HaConnectionState,
     val entities: Map<Pair<String, String>, Boolean?>,
+    val weather: TodayWeather? = null,
 ) {
     val date: LocalDate get() = now.atZone(zone).toLocalDate()
     val currentCourse get() = courses.firstOrNull { it.start <= now && now < it.end }

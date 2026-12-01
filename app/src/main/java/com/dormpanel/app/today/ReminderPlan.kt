@@ -22,7 +22,8 @@ internal data class ReminderSettings(
 }
 
 internal data class ReminderCandidate(val key: List<String?>, val kind: ReminderKind, val title: String,
-    val detail: String, val day: LocalDate, val start: Instant, val trigger: Instant, val allDay: Boolean = false) {
+    val detail: String, val day: LocalDate, val start: Instant, val trigger: Instant, val allDay: Boolean = false,
+    val legacyKey: List<String?>? = null) {
     val deliveryDeadline: Instant = minOf(start.plusSeconds(300), trigger.plusSeconds(600))
 }
 
@@ -33,12 +34,15 @@ internal fun reminderCandidates(settings: ReminderSettings, state: ScheduleState
     val from = today.atStartOfDay(zone).toInstant()
     val until = through.plusDays(1).atStartOfDay(zone).toInstant()
     val courses = if (settings.courseLead != null && state != null) {
+        val legacyWinners = hashSetOf<List<String?>>()
         generateSequence(today.minusDays((today.dayOfWeek.value - 1).toLong())) { it.plusWeeks(1) }
             .takeWhile { it <= through }.flatMap { ScheduleProjection.week(state, it, zone) }
             .filter { it.start >= from && it.start < until }.map { course ->
-                ReminderCandidate(listOf("course", state.sync?.datasetId, course.sourceId, course.seriesId, course.anchorDate.toString()),
-                    ReminderKind.COURSE, course.entry.title, course.entry.location, course.start.atZone(zone).toLocalDate(),
-                    course.start, course.start.minusSeconds(settings.courseLead * 60L))
+                val legacy = listOf("course", state.sync?.datasetId, course.sourceId, course.seriesId, course.anchorDate.toString())
+                ReminderCandidate(legacy + course.entry.id, ReminderKind.COURSE, course.entry.title, course.entry.location,
+                    course.start.atZone(zone).toLocalDate(), course.start, course.start.minusSeconds(settings.courseLead * 60L),
+                    // Older receipts could suppress only the first projection with this key.
+                    legacyKey = legacy.takeIf { legacyWinners.add(it) })
             }.toList()
     } else emptyList()
 

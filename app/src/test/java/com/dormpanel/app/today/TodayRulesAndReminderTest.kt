@@ -108,6 +108,33 @@ class TodayRulesAndReminderTest {
         assertTrue(reminderCandidates(quiet, state, listOf(event), before, shanghai, monday).isEmpty())
     }
 
+    @Test fun sameSeriesAndAnchorKeepDifferentEntriesAcrossOverlappingWeekProjections() {
+        val sunday = monday.minusDays(1)
+        fun instance(id: String, start: Instant, end: Instant) = ImportedClassOccurrence(id, "import", "series", "uid",
+            start.toEpochMilli(), "课名", start.toEpochMilli(), end.toEpochMilli(), shanghai.id, "教室", "", null)
+        val first = instance("first", moment("23:00", sunday), moment("00:30"))
+        val second = instance("second", moment("23:15", sunday), moment("23:50", sunday))
+        val state = ScheduleState(imported = listOf(first, second))
+        val projections = listOf(sunday.minusDays(6), monday).flatMap { ScheduleProjection.week(state, it, shanghai) }
+        assertEquals(2, projections.count { it.entry.id == first.id })
+        assertEquals(1, projections.map { it.anchorDate }.distinct().size)
+
+        val options = ReminderSettings(enabled = true, calendarLead = null)
+        val now = moment("22:30", sunday)
+        fun plans(state: ScheduleState) = reminderCandidates(options, state, emptyList(), now, shanghai, monday)
+        val original = plans(state)
+        assertEquals(listOf("first", "second"), original.map { it.key.last() })
+        val previousFormat = original.first().key.dropLast(1)
+        assertEquals(listOf(previousFormat, null), original.map { it.legacyKey })
+        val afterEdit = plans(state.copy(imported = listOf(
+            first.copy(title = "调课", location = "新教室", start = moment("23:05", sunday).toEpochMilli()), second)))
+        assertEquals(original.map { it.key }, afterEdit.map { it.key })
+        assertEquals(moment("22:50", sunday), afterEdit.first().trigger)
+        val due = planReminders(afterEdit, { it.key == original.first().key }, moment("23:01", sunday), shanghai, true)
+        assertEquals(listOf("second"), due.due.map { it.key.last() })
+        assertEquals(listOf("second"), plans(state.copy(imported = listOf(second))).map { it.key.last() })
+    }
+
     @Test fun aliasesTimeZonesAndAllDayPlanningKeepOneEventIdentity() {
         val timed = CalendarAgendaItem.Local(CalendarEvent("evt", "交接", moment("16:00").toEpochMilli(),
             moment("17:00").toEpochMilli()))

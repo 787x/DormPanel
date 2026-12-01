@@ -19,7 +19,8 @@ import java.time.format.DateTimeFormatter
 internal class TodayCardProvider(private val appearance: AppearanceController, private val today: TodayController) : DashboardCardProvider {
     companion object { const val TYPE = "today_overview" }
     override val typeKey = TYPE
-    override val displayMetadata = CardDisplayMetadata("今日概览", "课程、日程、重点待办与家居状态")
+    override val displayMetadata = CardDisplayMetadata("今日概览", "课程、日程、重点待办、天气与家居状态")
+    override val defaultConfigurationJson = TodayConfig().encode().toString()
     override val defaultSize = CardSize(4, 3)
     override val sizePolicy = ExplicitCardSizePolicy(listOf(CardSize(3, 2), defaultSize, CardSize(6, 3), CardSize(6, 4), CardSize(8, 6)))
 
@@ -43,7 +44,7 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
     private data class Row(val section: TodaySection, val tag: String, val title: String, val date: LocalDate,
         val rank: Int, val at: Instant? = null, val whenLabel: String? = null, val detail: String? = null)
     private data class Render(val date: LocalDate, val rows: List<Row>, val notes: List<String>,
-        val size: CardSize, val todo: String?, val enabled: Boolean)
+        val size: CardSize, val todo: String?, val enabled: Boolean, val weather: TodayWeather?)
     private var previous: Render? = null
     private val time = DateTimeFormatter.ofPattern("HH:mm")
     private val labels = mutableListOf<LabelStyle>()
@@ -151,10 +152,11 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
             }
         }.sortedWith(compareBy<Row> { it.rank }.thenBy { it.at })
         val interesting = rows.any { it.section != TodaySection.HOME }
-        val empty = if (!interesting && snapshot != null && config.sections.any { it != TodaySection.HOME })
+        val empty = if (!interesting && snapshot != null && config.sections.any { it != TodaySection.HOME && it != TodaySection.WEATHER })
             listOf(if (notes.isEmpty()) "暂无重点安排" else "当前没有可显示的安排 · 部分数据未就绪")
         else emptyList()
-        val model = Render(date, rows, empty + notes.distinct(), card.size, config.todo, enabled)
+        val weather = snapshot?.weather?.takeIf { TodaySection.WEATHER in config.sections }
+        val model = Render(date, rows, empty + notes.distinct(), card.size, config.todo, enabled, weather)
         if (model == previous) return
         previous = model
         draw(model)
@@ -171,7 +173,14 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
 
         val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
         header.addView(label("今日概览", if (compact) 25f else if (expanded) 34f else 29f, bold = true),
-            LayoutParams(0, -2, 1f))
+            if (model.weather == null) LayoutParams(0, -2, 1f) else LayoutParams(-2, -2))
+        model.weather?.let { summary ->
+            val abbreviated = compact || !wide
+            header.addView(label(summary.label(abbreviated), if (compact) 15f else 18f, secondary = true).apply {
+                gravity = Gravity.CENTER
+                contentDescription = "天气，${summary.label(compact = false)}"
+            }, LayoutParams(0, -1, 1f).apply { marginStart = dp(8); marginEnd = dp(8) })
+        }
         val day = "${model.date.monthValue}月${model.date.dayOfMonth}日"
         val weekday = model.date.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.SIMPLIFIED_CHINESE)
         header.addView(label("$day  $weekday", if (compact) 16f else 19f, secondary = true))

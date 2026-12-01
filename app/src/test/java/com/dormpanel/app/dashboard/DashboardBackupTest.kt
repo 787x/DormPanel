@@ -12,6 +12,9 @@ import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.data.HistoryRange
 import com.dormpanel.app.data.SwitchIdentity
 import com.dormpanel.app.weather.WeatherSourceRef
+import com.dormpanel.app.today.TodayCardProvider
+import com.dormpanel.app.today.TodayConfig
+import com.dormpanel.app.today.TodaySection
 import com.dormpanel.app.productivity.ProductivityLayoutSource
 import com.dormpanel.app.schedule.*
 import org.json.JSONArray
@@ -43,6 +46,26 @@ class DashboardBackupTest {
         assertEquals(listOf(clock, weather, switch), layout.cards)
         assertTrue(layout.warnings.isEmpty())
         assertTrue(decode(json()).cards.isEmpty())
+    }
+
+    @Test fun todayWeatherSelectionSurvivesBackupAndHistoricalDefaults() {
+        val clockProvider = requireNotNull(registry.provider("clock"))
+        val overview = object : DashboardCardProvider by clockProvider {
+            override val typeKey = TodayCardProvider.TYPE
+        }
+        val overviewRegistry = DashboardCardRegistry(registry.providers + overview)
+        val old = clock.copy(providerType = TodayCardProvider.TYPE)
+        fun restored(card: PlacedCard, version: Int): TodayConfig {
+            val payload = json(card).put("version", version).toString().toByteArray()
+            val restored = DashboardBackup.decode(payload, overviewRegistry).cards.single()
+            return TodayConfig.decode(JSONObject(restored.configurationJson))
+        }
+        for (version in 1..3) assertFalse(TodaySection.WEATHER in restored(old, version).sections)
+        val disabled = TodayConfig(setOf(TodaySection.COURSES))
+        val enabled = disabled.copy(sections = disabled.sections + TodaySection.WEATHER)
+        for (config in listOf(disabled, enabled)) {
+            assertEquals(config, restored(old.copy(configurationJson = config.encode().toString()), 3))
+        }
     }
 
     @Test fun visibilityRulesRoundTripAndUnsafeRuleIsIsolated() {

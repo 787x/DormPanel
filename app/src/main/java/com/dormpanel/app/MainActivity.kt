@@ -391,6 +391,7 @@ class MainActivity : AppCompatActivity() {
                 showPage(PanelPage.CALENDAR, null, false)
                 (activePageInteraction as? SchedulePageView)?.openAcademics()
             }
+            TodaySection.WEATHER -> Unit
             TodaySection.HOME -> showPage(PanelPage.HOME_CONTROL, null, false)
             TodaySection.TODO -> {
                 val source = link.todo ?: return

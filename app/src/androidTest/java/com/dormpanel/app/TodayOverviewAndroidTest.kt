@@ -82,10 +82,28 @@ class TodayOverviewAndroidTest {
             assertTrue(done.get(8, TimeUnit.SECONDS))
             waitFor(scenario) { activity ->
                 activity.window.decorView.findViewWithTag<TodayCardView>(overview)?.let { view ->
-                    view.width > 800 && findText(view, "提交实验报告") && findText(view, "图书归还")
+                    view.width > 800 && findText(view, "提交实验报告") && findText(view, "图书归还") &&
+                        findText(view, "24°C") && findText(view, "19–27°C")
                 } == true
             }
             screenshot("x08e-today-overview.png")
+
+            onView(withId(R.id.dashboard_edit)).perform(click())
+            onView(withContentDescription("配置概览分区与来源")).perform(click())
+            onView(withText("天气")).perform(scrollTo(), click())
+            onView(withText("保存")).perform(click())
+            waitFor(scenario) { activity ->
+                val view = activity.window.decorView.findViewWithTag<TodayCardView>(overview)
+                view != null && !findText(view, "24°C") &&
+                    state.state.cards.single { it.id == overview }.let { TodaySection.WEATHER !in vm.today.config(it).sections }
+            }
+            onView(withContentDescription("配置概览分区与来源")).perform(click())
+            onView(withText("天气")).perform(scrollTo(), click())
+            onView(withText("保存")).perform(click())
+            waitFor(scenario) { activity ->
+                activity.window.decorView.findViewWithTag<TodayCardView>(overview)?.let { findText(it, "24°C") } == true
+            }
+            onView(withId(R.id.dashboard_done)).perform(click())
 
             val clockCard = state.state.cards.first { it.id == clock }
             onView(withId(R.id.dashboard_edit)).perform(click())
@@ -112,6 +130,8 @@ class TodayOverviewAndroidTest {
             waitFor(scenario) { activity -> cardContainer(activity, clock)?.visibility == View.INVISIBLE }
             val bytes = checkNotNull(backup)
             assertNotNull(vm.layoutBackup.decode(bytes).cards.first { it.id == clock }.visibilityRuleJson)
+            val backupOverview = vm.layoutBackup.decode(bytes).cards.first { it.id == overview }
+            assertTrue(TodaySection.WEATHER in TodayConfig.decode(org.json.JSONObject(backupOverview.configurationJson)).sections)
             verifyPortalRestore(scenario, vm, bytes, clock)
 
             onView(withId(R.id.dashboard_edit)).perform(click())
@@ -119,7 +139,7 @@ class TodayOverviewAndroidTest {
             exitEdit.perform(click())
             scenario.onActivity { assertTrue(vm.stateHolder.resize(overview, CardSize(3, 2)) is LayoutMutationResult.Success) }
             waitFor(scenario) { activity ->
-                activity.window.decorView.findViewWithTag<TodayCardView>(overview)?.let { it.width in 400..500 && findText(it, "操作系统") } == true
+                activity.window.decorView.findViewWithTag<TodayCardView>(overview)?.let { it.width in 400..500 && findText(it, "操作系统") && findText(it, "24°C") && !findText(it, "19–27°C") } == true
             }
             screenshot("x08e-today-compact.png")
             onView(withSubstring("项目碰头会")).perform(click())

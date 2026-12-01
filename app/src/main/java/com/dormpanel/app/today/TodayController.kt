@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.dormpanel.app.dashboard.model.PlacedCard
+import com.dormpanel.app.dashboard.card.nextWeatherMidnight
 import com.dormpanel.app.ha.*
 import com.dormpanel.app.icloud.CloudRange
 import com.dormpanel.app.productivity.*
@@ -25,6 +26,7 @@ internal class TodayController(
     private var queued = false
     private val render = Runnable { queued = false; refresh() }
     private val change: () -> Unit = { if (active && !queued) { queued = true; main.post(render) } }
+    private val weather = TodayWeatherFeed(backend, backend.weatherRepository, change)
     private var entitySubscription: AutoCloseable? = null
     private var entityIds = emptySet<String>()
     private val statusChange: (HaStatus) -> Unit = { change() }
@@ -134,6 +136,7 @@ internal class TodayController(
         localOwners.forEach { productivity.unsubscribe(it, change) }
         localOwners = emptySet()
         stopShared()
+        weather.close()
         lookahead = null
         snapshot = null
         cancelCallbacks()
@@ -222,7 +225,17 @@ internal class TodayController(
             calendarObservation = null
             agenda.watch(this, null)
         }
-        val next = checkNotNull(snapshot).nextBoundary(conditions)
+        val weatherCards = cards.filter { card ->
+            configs[card.id]?.sections?.contains(TodaySection.WEATHER) == true && result(card) != Match.NO
+        }
+        val summary = if (weatherCards.isEmpty()) {
+            weather.close()
+            null
+        } else weather.read(now, zone, forecast = weatherCards.any { it.size.rowSpan >= 3 })
+        val current = checkNotNull(snapshot).copy(weather = summary)
+        snapshot = current
+        val next = minOf(current.nextBoundary(conditions),
+            summary?.let { nextWeatherMidnight(now, it.zone) } ?: Instant.MAX)
         main.postDelayed(boundary, (next.toEpochMilli() - now.toEpochMilli()).coerceAtLeast(1))
         onChange?.invoke()
     }
