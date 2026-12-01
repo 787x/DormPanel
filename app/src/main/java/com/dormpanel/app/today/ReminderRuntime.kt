@@ -5,6 +5,9 @@ import android.content.*
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.AtomicFile
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.dormpanel.app.MainActivity
@@ -15,6 +18,7 @@ import com.dormpanel.app.icloud.CloudCalendarService
 import com.dormpanel.app.icloud.CloudRange
 import com.dormpanel.app.schedule.*
 import org.json.JSONArray
+import java.io.File
 import java.security.MessageDigest
 import java.time.*
 
@@ -29,12 +33,62 @@ internal class ReminderRuntime private constructor(private val context: Context)
     private var observation: AutoCloseable? = null
     private var cold: ColdFeed? = null
     private var completeBroadcasts = mutableListOf<() -> Unit>()
+    private var playingForBroadcast = false
+    private val finishAfterAudio = mutableListOf<() -> Unit>()
     private var alarmFailure = false
     private var armed: Pair<Instant, String?>? = null
     private var verifyingDelivery: Any? = null
     private var readingLocal: Any? = null
     private var generation = 0L
     private val sources = ReminderSources(context)
+    private val journal = ReminderJournal(AtomicFile(File(context.filesDir, "reminder-journal.json"))) {
+        history.all.mapNotNull { (id, value) ->
+            if (id.startsWith("event:") && value is Long) id to value else null
+        }.toMap()
+    }
+    private val audio = ReminderAudio(context)
+    private val recordListeners = linkedSetOf<() -> Unit>()
+    private var popup: ((List<ReminderEvent>) -> Boolean)? = null
+    private var blackout = false
+    private var lastAudioBatch: Long? = null
+
+    fun setPopup(listener: ((List<ReminderEvent>) -> Boolean)?) { popup = listener }
+
+    fun setBlackout(value: Boolean) {
+        blackout = value
+        if (value && !presentation().blackoutSound) audio.stop()
+    }
+
+    fun previewSound(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) = audio.play(options, done)
+
+    fun observeRecords(listener: () -> Unit): AutoCloseable {
+        recordListeners.add(listener)
+        return AutoCloseable { recordListeners.remove(listener) }
+    }
+
+    fun records() = runCatching { journal.records() }.onFailure(::logJournalFailure).getOrNull()
+
+    fun acknowledge(ids: Set<String>) = updateRecords(ids) { it.copy(read = true) }
+    fun clearRecords(ids: Set<String>) = updateRecords(ids) { null }
+
+    private fun updateRecords(ids: Set<String>, update: (ReminderEvent) -> ReminderEvent?): Boolean {
+        val saved = runCatching { journal.update(ids, update) }.onFailure(::logJournalFailure).isSuccess
+        if (saved) recordsChanged()
+        return saved
+    }
+
+    private fun recordsChanged() = recordListeners.toList().forEach { listener ->
+        runCatching(listener).onFailure { Log.w(TAG, "刷新提醒记录失败", it) }
+    }
+
+    private fun logJournalFailure(error: Throwable) { Log.w(TAG, "提醒记录暂不可用", error) }
+
+    fun presentation() = ReminderPresentation(
+        prefs.getBoolean("visual", true), prefs.getBoolean("sound", true),
+        ReminderTone.entries.firstOrNull { it.name == prefs.getString("tone", null) } ?: ReminderTone.SOFT,
+        ReminderVolume.entries.firstOrNull { it.name == prefs.getString("volume", null) } ?: ReminderVolume.LOW,
+        prefs.getBoolean("blackoutSound", false), prefs.getBoolean("mixMedia", false),
+    )
 
     fun todoChoices(selected: Set<String>, done: (List<TodoReminderSource>) -> Unit) {
         val schedule = live?.schedule
@@ -96,7 +150,7 @@ internal class ReminderRuntime private constructor(private val context: Context)
         }.getOrDefault(ReminderSettings())
     }
 
-    fun update(settings: ReminderSettings): Boolean {
+    fun update(settings: ReminderSettings, presentation: ReminderPresentation = presentation()): Boolean {
         val editor = prefs.edit()
         fun saveDeadline(key: String, value: DeadlineReminder) {
             editor.putBoolean("$key.enabled", value.enabled).putInt("$key.lead", value.lead)
@@ -105,17 +159,23 @@ internal class ReminderRuntime private constructor(private val context: Context)
         saveDeadline("todo", settings.todo)
         saveDeadline("homework", settings.homework)
         saveDeadline("exam", settings.exam)
-        val saved = editor.putStringSet("todo.sources", settings.todoSources).putBoolean("enabled", settings.enabled)
+        val saved = editor.putBoolean("visual", presentation.visual).putBoolean("sound", presentation.sound)
+            .putString("tone", presentation.tone.name).putString("volume", presentation.volume.name)
+            .putBoolean("blackoutSound", presentation.blackoutSound).putBoolean("mixMedia", presentation.mixMedia)
+            .putStringSet("todo.sources", settings.todoSources).putBoolean("enabled", settings.enabled)
             .putInt("course", settings.courseLead ?: -1).putInt("calendar", settings.calendarLead ?: -1)
             .putString("allDay", settings.allDay?.toString())
             .putString("quietStart", settings.quiet?.start?.toString()).putString("quietEnd", settings.quiet?.end?.toString()).commit()
         if (saved) {
+            if (!settings.enabled || !presentation.sound || blackout && !presentation.blackoutSound ||
+                settings.quiet?.contains(ZonedDateTime.now()) == true) audio.stop()
             cancelAlarm()
             if (!settings.enabled) {
+                lastAudioBatch = null
                 main.removeCallbacks(request)
                 finishCold()
             }
-            cancelDisabled(settings)
+            runCatching { cancelDisabled(settings) }.onFailure { Log.w(TAG, "取消系统通知失败", it) }
             updateObservation()
             changed()
         }
@@ -176,7 +236,18 @@ internal class ReminderRuntime private constructor(private val context: Context)
         }
         if (!settings().enabled) { cancelAlarm(); done(); return }
         if (completeBroadcasts.isEmpty()) main.postDelayed(timeout, 6500)
-        completeBroadcasts += done
+        var finished = false
+        val hardLimit = Runnable {
+            if (!finished) {
+                finished = true
+                done()
+            }
+        }
+        main.postDelayed(hardLimit, 8500)
+        completeBroadcasts += {
+            main.removeCallbacks(hardLimit)
+            hardLimit.run()
+        }
         val schedule = live?.schedule
         if (schedule != null && !schedule.applyingSnapshot) schedule.reload { changed() }
         changed()
@@ -227,21 +298,21 @@ internal class ReminderRuntime private constructor(private val context: Context)
             deadlineCandidates(settings, dueItems, now, zone, through) { item, reason ->
                 android.util.Log.i("DormPanelReminder", "${item.kind.name}: $reason")
             }).sortedBy { it.trigger }
-        val canNotify = NotificationManagerCompat.from(context).areNotificationsEnabled()
-        val available = candidates.filter {
-            notices.getNotificationChannel(channel(it.kind))?.importance != NotificationManager.IMPORTANCE_NONE
+        val mayDeliver = settings.quiet?.contains(now.atZone(zone)) != true
+        val eligible = if (mayDeliver) candidates else candidates.filter { it.trigger > now }
+        val duePlan = runCatching { planReminders(eligible, ::wasDelivered, now, zone, canDeliver = mayDeliver) }
+            .onFailure(::logJournalFailure).getOrNull()
+        if (duePlan == null) {
+            arm(now.plusSeconds(60))
+            finishCold()
+            return
         }
-        val duePlan = planReminders(available, ::wasDelivered, now, zone, canDeliver = true)
-        val mayNotify = canNotify && settings.quiet?.contains(now.atZone(zone)) != true
-        if (mayNotify && duePlan.due.isNotEmpty() && live === feed && checked == null) {
+        if (duePlan.due.isNotEmpty() && live === feed && checked == null) {
             verifyDelivery(feed, local)
             return
         }
-        if (mayNotify)
-            duePlan.due.forEach { deliver(it, zone) }
-        val next = if (mayNotify)
-            planReminders(available, { wasDelivered(it) || it in duePlan.due }, now, zone, false).next
-        else planReminders(available.filter { it.trigger > now }, ::wasDelivered, now, zone, false).next
+        val next = if (duePlan.due.isEmpty() || deliver(duePlan.due, now, zone)) duePlan.next
+            else now.plusSeconds(60)
         val day = today.toString()
         val retry = now.plusSeconds(900)
         if ((data == null || agenda.loading || localUnavailable) && retry < next && history.getString(RETRY_DAY, null) != day) arm(retry, day)
@@ -302,7 +373,8 @@ internal class ReminderRuntime private constructor(private val context: Context)
         cold = null
         val pending = completeBroadcasts
         completeBroadcasts = mutableListOf()
-        pending.forEach { it() }
+        if (playingForBroadcast) finishAfterAudio += pending
+        else pending.forEach { it() }
     }
 
     private fun alarm(flags: Int, retryDay: String? = null) = PendingIntent.getBroadcast(context, 0,
@@ -333,48 +405,92 @@ internal class ReminderRuntime private constructor(private val context: Context)
     }
 
     private fun wasDelivered(value: ReminderCandidate): Boolean {
-        val current = key(value.key)
-        if (history.contains(current)) return true
-        val legacy = value.legacyKey?.let(::key) ?: return false
-        if (!history.contains(legacy)) return false
-        // Pin the old receipt once. Later edits can reorder siblings within the same series and date.
-        val sequence = history.getLong(legacy, 0)
-        history.edit().putLong(current, sequence).remove(legacy).commit()
-        return true
+        return journal.delivered(key(value.key), value.legacyKey?.let(::key))
     }
 
     private fun key(identity: List<String?>) = "event:" + MessageDigest.getInstance("SHA-256")
         .digest(JSONArray(identity).toString().toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private fun deliver(value: ReminderCandidate, zone: ZoneId) {
-        val channel = channel(value.kind)
-        if (notices.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return
-        val key = key(value.key)
-        // Persist the receipt first so a process exit cannot duplicate a delivered instance.
-        val sequence = history.getLong(RECEIPT_SEQUENCE, 0) + 1
-        val receipt = history.edit().putLong(RECEIPT_SEQUENCE, sequence).putLong(key, sequence)
-        val events = history.all.filterKeys { it.startsWith("event:") }
-        if (events.size >= MAX_RECEIPTS) {
-            events.entries.sortedBy { it.value as? Long ?: 0 }.take(events.size - MAX_RECEIPTS + 1)
-                .forEach { receipt.remove(it.key) }
+    internal fun deliver(
+        values: List<ReminderCandidate>,
+        now: Instant,
+        zone: ZoneId,
+        postNotice: (ReminderEvent, ZoneId, Boolean) -> Boolean = ::notify,
+        playSound: (ReminderPresentation, (ReminderAudioResult) -> Unit) -> Unit = audio::play,
+    ): Boolean {
+        val incoming = values.map { value ->
+            val identity = value.key
+            val (item, dataset) = when (value.kind) {
+                ReminderKind.COURSE -> identity.lastOrNull() to identity.getOrNull(1)
+                ReminderKind.CALENDAR -> JSONArray(identity.drop(1).take(4)).toString() to null
+                ReminderKind.TODO -> identity.getOrNull(3) to null
+                ReminderKind.HOMEWORK, ReminderKind.EXAM -> identity.getOrNull(3) to value.target
+            }
+            ReminderEvent(key(identity), value.kind, value.title.take(240), value.detail.take(240), value.day,
+                value.start, value.trigger, now, value.allDay, value.target, item, dataset)
         }
-        if (!receipt.commit()) return
+        val events = runCatching { journal.append(incoming) }.onFailure(::logJournalFailure).getOrNull() ?: return false
+        if (events.isEmpty()) return true
+        val options = presentation()
+        val visible = options.visual && !blackout && runCatching { popup?.invoke(events) == true }.getOrDefault(false)
+        val elapsed = SystemClock.elapsedRealtime()
+        val grouped = lastAudioBatch?.let { elapsed - it < 10_000 } == true
+        var audibleNotice = false
+        val notified = events.filter { event ->
+            val silent = options.sound || blackout || grouped || audibleNotice
+            runCatching { postNotice(event, zone, silent) }
+                .onFailure { Log.w(TAG, "系统通知投递失败", it) }.getOrDefault(false)
+                .also { if (it && !silent) audibleNotice = true }
+        }.mapTo(hashSetOf()) { it.id }
+        val ids = events.mapTo(hashSetOf()) { it.id }
+        updateRecords(ids) { it.copy(visual = visible, notification = it.id in notified) }
+        fun audioResult(result: ReminderAudioResult) { updateRecords(ids) { it.copy(audio = result.name) } }
+        if (audibleNotice) lastAudioBatch = elapsed
+        when {
+            !options.sound || blackout && !options.blackoutSound -> audioResult(ReminderAudioResult.MUTED)
+            grouped -> audioResult(ReminderAudioResult.GROUPED)
+            else -> {
+                lastAudioBatch = elapsed
+                // Keep an alarm-started process alive for this short cue. The broadcast also
+                // has an independent deadline, including time already spent loading the feed.
+                playingForBroadcast = popup == null && completeBroadcasts.isNotEmpty()
+                fun completeAudio(result: ReminderAudioResult) {
+                    try {
+                        audioResult(result)
+                    } finally {
+                        playingForBroadcast = false
+                        val waiting = finishAfterAudio.toList()
+                        finishAfterAudio.clear()
+                        waiting.forEach { it() }
+                    }
+                }
+                runCatching { playSound(options, ::completeAudio) }
+                    .onFailure { completeAudio(ReminderAudioResult.FAILED) }
+            }
+        }
+        return true
+    }
+
+    private fun notify(value: ReminderEvent, zone: ZoneId, silent: Boolean): Boolean {
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+        val channel = channel(value.kind)
+        if (notices.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
         val target = Intent(context, MainActivity::class.java)
             .setAction(OPEN)
-            .setData(android.net.Uri.Builder().scheme("dormpanel-reminder").authority("event").appendPath(key).build())
+            .setData(android.net.Uri.Builder().scheme("dormpanel-reminder").authority("event").appendPath(value.id).build())
             .putExtra("kind", value.kind.name).putExtra("day", value.day.toString()).putExtra("target", value.target)
+            .putExtra("item", value.itemId).putExtra("dataset", value.dataset)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val action = PendingIntent.getActivity(context, 0, target, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val time = value.start.atZone(zone).toLocalTime().withSecond(0).withNano(0)
-        val dateOnly = value.allDay && value.kind !in setOf(ReminderKind.COURSE, ReminderKind.CALENDAR)
-        val detail = listOf("${value.kind.label} · ${if (dateOnly) value.day else time}", value.detail).filter { it.isNotBlank() }.joinToString("  ")
         val notification = NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_schedule_reminder)
-            .setContentTitle(value.title).setContentText(detail).setContentIntent(action).setAutoCancel(true)
+            .setContentTitle(value.title).setContentText(value.timing(zone)).setContentIntent(action).setAutoCancel(true)
+            .setSilent(silent)
             .setWhen(value.start.toEpochMilli()).setTimeoutAfter(3_600_000L)
             .setExtras(android.os.Bundle().apply { putBoolean(ALL_DAY, value.allDay) })
             .build()
-        runCatching { notices.notify(key, 0, notification) }
+        notices.notify(value.id, 0, notification)
+        return true
     }
 
     private fun cancelDisabled(settings: ReminderSettings) {
@@ -393,15 +509,16 @@ internal class ReminderRuntime private constructor(private val context: Context)
     }
 
     fun ensureChannels() {
-        for (kind in ReminderKind.entries) notices.createNotificationChannel(
-            NotificationChannel(channel(kind), "${kind.label}提醒", NotificationManager.IMPORTANCE_DEFAULT))
+        runCatching {
+            for (kind in ReminderKind.entries) notices.createNotificationChannel(
+                NotificationChannel(channel(kind), "${kind.label}提醒", NotificationManager.IMPORTANCE_DEFAULT))
+        }.onFailure { Log.w(TAG, "建立系统通知渠道失败", it) }
     }
 
     private fun channel(kind: ReminderKind) = "schedule-reminders-${kind.name.lowercase(java.util.Locale.ROOT)}"
 
     companion object {
-        private const val RECEIPT_SEQUENCE = "deliverySequence"
-        private const val MAX_RECEIPTS = 2048
+        private const val TAG = "DormPanelReminder"
         private const val ALL_DAY = "scheduleAllDay"
         private const val RETRY_DAY = "retryDay"
         const val ALARM = "com.dormpanel.app.SCHEDULE_REMINDER"

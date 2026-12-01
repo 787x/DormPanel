@@ -234,7 +234,7 @@ class TodayOverviewAndroidTest {
             scenario.onActivity { runtime.todoChoices(emptySet()) { choices -> done.complete(choices.single { it.id == "local:$owner" }.label) } }
             val option = done.get(5, TimeUnit.SECONDS)
             scenario.onActivity { showReminderSettings(it, vm.appearance, runtime) {} }
-            onView(withText("启用系统提醒")).perform(scrollTo(), click())
+            onView(withText("启用提醒")).perform(scrollTo(), click())
             onView(withText("待办提醒")).perform(scrollTo(), click())
             onView(withText("选择待办提醒来源")).perform(scrollTo(), click())
             Thread.sleep(650)
@@ -388,9 +388,10 @@ class TodayOverviewAndroidTest {
             scenario.onActivity { vm = ViewModelProvider(it)[DashboardViewModel::class.java] }
             waitFor(scenario) { vm.schedule.ready }
             scenario.onActivity {
-                assertTrue(runtime.update(ReminderSettings()))
+                assertTrue(runtime.update(ReminderSettings(), ReminderPresentation()))
                 val start = Instant.now().plusSeconds(350)
-                assertTrue(vm.schedule.saveEvent("PR117 cold process probe", start.toEpochMilli(),
+                val title = InstrumentationRegistry.getArguments().getString("coldProbeTitle") ?: "PR117 cold process probe"
+                assertTrue(vm.schedule.saveEvent(title, start.toEpochMilli(),
                     start.plusSeconds(900).toEpochMilli()))
             }
             Thread.sleep(1200)
@@ -422,7 +423,8 @@ class TodayOverviewAndroidTest {
     }
 
     private fun requireIsolated() {
-        check(context.packageName in setOf("com.dormpanel.app.pr117verify", "com.dormpanel.app.pr118verify", "com.dormpanel.app.pr118review") || context.packageName.endsWith(".testbed")) {
+        check(context.packageName in setOf("com.dormpanel.app.pr117verify", "com.dormpanel.app.pr118verify",
+            "com.dormpanel.app.pr118review", "com.dormpanel.app.pr119verify") || context.packageName.endsWith(".testbed")) {
             "This test needs an isolated X08E test package"
         }
     }

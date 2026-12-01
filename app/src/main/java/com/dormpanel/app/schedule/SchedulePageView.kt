@@ -613,7 +613,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         body.grid?.clockAllowed = true
     }
 
-    internal fun openAcademics() {
+    internal fun openAcademics(dataset: String? = null) {
         fun decorate(dialog: android.app.AlertDialog) {
             dialog.matchActivityBrightness()
             dialog.window?.decorView?.let {
@@ -621,7 +621,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                 applyAppearanceTree(it, appearance.state)
             }
         }
-        val panel = ProductivityPanel(context, academicsData, ProductivityKind.TODO, null, null,
+        val panel = ProductivityPanel(context, academicsData, ProductivityKind.TODO, dataset, null,
             academicsOnly = true, dateEditor = ::PanelDateEditor, dateLabel = { it.panelDeadlineLabel() }, decorate = ::decorate, decorateContent = { applyAppearanceTree(it, appearance.state) })
         val dialog = android.app.AlertDialog.Builder(context).setTitle("作业／考试").setView(panel.view)
             .setNegativeButton("关闭", null).show()

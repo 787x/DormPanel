@@ -61,6 +61,9 @@ class ControlCenterView(
     private val closePortal: () -> Unit = {},
     private val onReturnHome: () -> Unit,
     private val openReminders: (() -> Unit)? = null,
+    private val openReminderRecords: (() -> Unit)? = null,
+    private val reminderUnread: () -> Int = { 0 },
+    private val observeReminderRecords: ((() -> Unit) -> AutoCloseable)? = null,
     private val openLayoutBackup: (() -> Unit)? = null,
     private val openCalendarSettings: (() -> Unit)? = null,
     private val diagnosticReport: (() -> String)? = null,
@@ -116,6 +119,12 @@ class ControlCenterView(
     private val mute = action(context.getString(R.string.control_center_mute)) { device.toggleMute() }
     private val haStatus = secondaryLabel()
     private val webDavStatus = secondaryLabel()
+    private val reminderRecords = openReminderRecords?.let { action("提醒记录", click = it) }
+    private var reminderRecordUpdates: AutoCloseable? = null
+    private fun refreshReminderCount() {
+        val count = reminderUnread()
+        reminderRecords?.text = if (count == 0) "提醒记录" else "提醒记录 · $count 未读"
+    }
     private val startAfterBoot = toggle(context.getString(R.string.start_after_boot)).apply { id = R.id.start_after_boot }
     private val homeStatus = secondaryLabel().apply { visibility = GONE }
     private val bootPreferenceListener = CompoundButton.OnCheckedChangeListener { _, enabled ->
@@ -352,7 +361,7 @@ class ControlCenterView(
             right.addView(webDavStatus)
             updateWebDavStatus()
         }
-        openReminders?.let { right.heading("系统提醒", action("设置提醒", click = it)) }
+        openReminders?.let { right.heading("提醒", *listOfNotNull(action("设置提醒", click = it), reminderRecords).toTypedArray()) }
         right.heading(context.getString(R.string.system_section))
         right.addView(startAfterBoot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         right.addView(action(context.getString(R.string.open_miui_home)) {
@@ -384,6 +393,8 @@ class ControlCenterView(
     }
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        refreshReminderCount()
+        reminderRecordUpdates = observeReminderRecords?.invoke(::refreshReminderCount)
         showBootPreference()
         device.refreshAudio()
         device.refreshSystemBrightness()
@@ -394,6 +405,8 @@ class ControlCenterView(
         backend?.ha?.addStatusListener(haListener)
     }
     override fun onDetachedFromWindow() {
+        reminderRecordUpdates?.close()
+        reminderRecordUpdates = null
         returnSwipe = false
         closePortal()
         backend?.ha?.removeStatusListener(haListener)
