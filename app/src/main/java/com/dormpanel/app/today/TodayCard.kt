@@ -41,12 +41,12 @@ internal data class TodayLink(val section: TodaySection, val date: LocalDate, va
 internal class TodayCardView(context: Context, private val appearance: AppearanceController) : LinearLayout(context), AppearanceAware {
     var open: (TodayLink) -> Unit = {}
     private data class Row(val section: TodaySection, val tag: String, val title: String, val date: LocalDate,
-        val rank: Int, val at: Instant? = null)
+        val rank: Int, val at: Instant? = null, val whenLabel: String? = null, val detail: String? = null)
     private data class Render(val date: LocalDate, val rows: List<Row>, val notes: List<String>,
         val size: CardSize, val todo: String?, val enabled: Boolean)
     private var previous: Render? = null
     private val time = DateTimeFormatter.ofPattern("HH:mm")
-    private val labels = mutableListOf<Pair<TextView, Int>>()
+    private val labels = mutableListOf<LabelStyle>()
 
     init { orientation = VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(8)) }
     private fun dp(value: Int) = (resources.displayMetrics.density * value).toInt()
@@ -79,7 +79,7 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
                         item.academicKind == com.dormpanel.app.schedule.AcademicKind.EXAM -> "考试"
                         else -> if (section == TodaySection.TODO) "待办" else "截止"
                     }
-                    add(Row(section, badge, listOfNotNull(deadline, item.title).joinToString("  "), date, if (late) 20 else 50))
+                    add(Row(section, badge, item.title, date, if (late) 20 else 50, whenLabel = deadline))
                 }
             }
             val nextCalendar = if (TodaySection.CALENDAR in config.sections)
@@ -109,9 +109,9 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
                         next -> "下一节"
                         else -> "课程"
                     }
-                    val location = course.entry.location.takeIf(String::isNotBlank)?.let { "  ·  $it" }.orEmpty()
-                    val changed = if (course.thisWeekEdited || course.copiedFrom != null) "  ·  已调整" else ""
-                    add(Row(TodaySection.COURSES, badge, "$start  ${course.entry.title}$location$changed", course.date,
+                    val detail = listOfNotNull(course.entry.location.takeIf(String::isNotBlank),
+                        "已调整".takeIf { course.thisWeekEdited || course.copiedFrom != null }).joinToString(" · ").ifBlank { null }
+                    add(Row(TodaySection.COURSES, badge, course.entry.title, course.date,
                         when {
                             current -> 0
                             next && day == date && courseIsNext -> 10
@@ -119,7 +119,7 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
                             next -> 35
                             course.end > snapshot.now -> 40
                             else -> 80
-                        }, course.start))
+                        }, course.start, start, detail))
                 }
             }
             if (TodaySection.CALENDAR in config.sections) {
@@ -128,12 +128,12 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
                     val current = !event.allDay && event.hasStartTime && event.start <= snapshot.now && event.end?.let { it > snapshot.now } == true
                     val label = event.label(context, date, snapshot.zone, compact = true)
                     add(Row(TodaySection.CALENDAR, if (current) "进行中" else if (event == nextCalendar && !courseIsNext) "下一项" else "日程",
-                        "$label  ${event.title}", date, when {
+                        event.title, date, when {
                             current -> if (snapshot.currentCourse == null) 5 else 25
                             event == nextCalendar -> if (courseIsNext) 24 else 10
                             event.allDay -> 55
                             else -> 75
-                        }, event.start))
+                        }, event.start, label, event.source))
                 }
             }
             if (TodaySection.TODO in config.sections)
@@ -141,10 +141,10 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
             if (TodaySection.ACADEMICS in config.sections) addWork(snapshot.academics, TodaySection.ACADEMICS, 3)
             if (TodaySection.HOME in config.sections) {
                 val label = when (snapshot.ha) {
-                    HaConnectionState.CONNECTED -> "Home Assistant 已连接"
-                    HaConnectionState.NOT_CONFIGURED -> "Home Assistant 未配置"
-                    HaConnectionState.CONNECTING, HaConnectionState.SYNCING -> "Home Assistant 正在连接"
-                    else -> "Home Assistant 离线"
+                    HaConnectionState.CONNECTED -> "HA 已连接"
+                    HaConnectionState.NOT_CONFIGURED -> "HA 未配置"
+                    HaConnectionState.CONNECTING, HaConnectionState.SYNCING -> "HA 正在连接"
+                    else -> "HA 离线"
                 }
                 if (snapshot.ha !in setOf(HaConnectionState.NOT_CONFIGURED, HaConnectionState.CONNECTED)) status(label)
                 add(Row(TodaySection.HOME, "家居", label, date, 90))
@@ -163,71 +163,154 @@ internal class TodayCardView(context: Context, private val appearance: Appearanc
     private fun draw(model: Render) {
         removeAllViews()
         labels.clear()
+        blocks.clear()
+        val compact = model.size.rowSpan == 2
+        val wide = model.size.columnSpan >= 6
+        val expanded = model.size.rowSpan >= 4
+        setPadding(dp(if (compact) 12 else 18), dp(10), dp(if (compact) 12 else 18), dp(10))
+
         val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(text("今日概览", 22f, 0).apply { typeface = Typeface.DEFAULT_BOLD }, LayoutParams(0, -2, 1f))
-        header.addView(text("${model.date.monthValue}月${model.date.dayOfMonth}日", 15f, 1))
-        addView(header, LayoutParams(-1, dp(34)))
-        val columns = if (model.size.columnSpan >= 6) 2 else 1
-        val rowCount = when (model.size.rowSpan) { 2 -> if (model.notes.isEmpty()) 3 else 2; 3 -> 4; 4 -> 6; else -> 10 }
-        val limit = rowCount
-        if (model.notes.isNotEmpty()) addView(text(model.notes.joinToString(" · "), 14f, 1).apply {
-            contentDescription = model.notes.joinToString("，")
-            if (model.enabled) setOnClickListener {
-                androidx.appcompat.app.AlertDialog.Builder(context).setTitle("今日信息状态")
-                    .setMessage(model.notes.joinToString("\n")).setPositiveButton("关闭", null).show()
-            }
-        }, LayoutParams(-1, dp(48)))
+        header.addView(label("今日概览", if (compact) 25f else if (expanded) 34f else 29f, bold = true),
+            LayoutParams(0, -2, 1f))
+        val day = "${model.date.monthValue}月${model.date.dayOfMonth}日"
+        val weekday = model.date.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.SIMPLIFIED_CHINESE)
+        header.addView(label("$day  $weekday", if (compact) 16f else 19f, secondary = true))
+        addView(header, LayoutParams(-1, dp(if (compact) 34 else 47)))
+
         val body = LinearLayout(context).apply { orientation = HORIZONTAL; isBaselineAligned = false }
         addView(body, LayoutParams(-1, 0, 1f))
-        val (agenda, tasks) = model.rows.partition { it.section == TodaySection.COURSES || it.section == TodaySection.CALENDAR }
-        val grouped = columns == 2 && agenda.isNotEmpty() && tasks.isNotEmpty()
-        val selected = model.rows.take(limit * columns)
-        for (columnIndex in 0 until columns) {
+        val (agenda, work) = model.rows.partition { it.section == TodaySection.COURSES || it.section == TodaySection.CALENDAR }
+        val grouped = wide && agenda.isNotEmpty() && work.any { it.section != TodaySection.HOME }
+        val limit = when {
+            compact -> if (model.notes.isEmpty()) 3 else 2
+            model.size.rowSpan == 3 -> 4
+            model.size.rowSpan == 4 -> 5
+            else -> 8
+        }
+        val columns = when {
+            grouped -> listOf(agenda.take(limit), work.take(limit))
+            wide && model.rows.size > 3 -> model.rows.take(limit * 2).chunked((model.rows.size.coerceAtMost(limit * 2) + 1) / 2)
+            else -> listOf(model.rows.take(limit))
+        }
+        columns.forEachIndexed { index, rows ->
             val column = LinearLayout(context).apply {
                 orientation = VERTICAL
-                if (columnIndex > 0) setPadding(dp(16), 0, 0, 0)
+                if (index > 0) setPadding(dp(12), 0, 0, 0)
             }
-            body.addView(column, LayoutParams(0, -1, 1f))
-            val rows = if (grouped) {
-                val heading = if (columnIndex == 0) "课程与日程" else "待办、学业与家居"
-                column.addView(text(heading, 15f, 1).apply { typeface = Typeface.DEFAULT_BOLD },
-                    LayoutParams(-1, dp(28)))
-                (if (columnIndex == 0) agenda else tasks).take(limit)
-            } else selected.filterIndexed { index, _ -> index % columns == columnIndex }
+            val weight = if (grouped && index == 0) 1.12f else 1f
+            body.addView(column, LayoutParams(0, -1, weight))
+            if (grouped) {
+                val heading = if (index == 0) "课程与日程" else "待办与学业"
+                column.addView(label(heading, 17f, secondary = true, bold = true), LayoutParams(-1, dp(26)))
+            }
             rows.forEach { row ->
-                val view = LinearLayout(context).apply {
-                    orientation = HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    if (model.enabled) {
-                        val value = android.util.TypedValue()
-                        context.theme.resolveAttribute(android.R.attr.selectableItemBackground, value, true)
-                        setBackgroundResource(value.resourceId)
-                        setOnClickListener { open(TodayLink(row.section, row.date, model.todo)) }
-                    }
-                    contentDescription = "${row.tag}，${row.title}"
-                }
-                view.addView(text(row.tag, 14f, if (row.rank <= 20) 2 else 1).apply {
-                    if (row.rank <= 20) typeface = Typeface.DEFAULT_BOLD
-                },
-                    LayoutParams(dp(78), -2))
-                view.addView(text(row.title, 17f, 0), LayoutParams(0, -2, 1f))
-                column.addView(view, LayoutParams(-1, dp(48)))
+                column.addView(itemView(row, model, compact, expanded),
+                    LayoutParams(-1, 0, 1f).apply { topMargin = dp(if (compact) 4 else 6) })
             }
+            if (rows.size == 1 && !compact) column.addView(View(context), LayoutParams(-1, 0, 0.8f))
+        }
+        if (model.notes.isNotEmpty()) {
+            val message = model.notes.first() + if (model.notes.size > 1) "  ·  另有 ${model.notes.size - 1} 条状态 ›" else ""
+            addView(label(message, if (compact) 16f else 17f, secondary = true).apply {
+                contentDescription = model.notes.joinToString("，")
+                if (model.enabled) setOnClickListener {
+                    androidx.appcompat.app.AlertDialog.Builder(context).setTitle("今日信息状态")
+                        .setMessage(model.notes.joinToString("\n")).setPositiveButton("关闭", null).show()
+                }
+            }, LayoutParams(-1, dp(48)))
         }
         applyAppearance(appearance.state)
     }
 
-    private fun text(value: String, size: Float, tone: Int) = TextView(context).apply {
-        text = value
-        textSize = size
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        gravity = Gravity.CENTER_VERTICAL
-        labels += this to tone
+    private fun itemView(row: Row, model: Render, compact: Boolean, expanded: Boolean): LinearLayout {
+        val tone = when {
+            row.tag == "逾期" -> Tone.LATE
+            row.tag == "正在上课" || row.tag == "进行中" -> Tone.ACTIVE
+            row.tag == "高优先级" -> Tone.PRIORITY
+            row.section == TodaySection.COURSES -> Tone.COURSE
+            row.section == TodaySection.CALENDAR -> Tone.CALENDAR
+            row.section == TodaySection.TODO || row.section == TodaySection.ACADEMICS -> Tone.WORK
+            else -> Tone.HOME
+        }
+        val titleSize = when {
+            compact -> 22f
+            expanded && row.rank <= 20 -> 30f
+            expanded -> 27f
+            row.rank <= 20 -> 27f
+            else -> 24f
+        }
+        val view = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(if (compact) 8 else 12), 0, dp(8), 0)
+            contentDescription = listOfNotNull(row.tag, row.title, row.whenLabel, row.detail).joinToString("，")
+            if (model.enabled) {
+                isFocusable = true
+                setOnClickListener { open(TodayLink(row.section, row.date, model.todo)) }
+            }
+        }
+        blocks += Triple(view, tone, model.enabled)
+        val badge = label(row.tag, if (compact) 15f else 17f, tone = tone, bold = true)
+        val timing = LinearLayout(context).apply { orientation = VERTICAL; gravity = Gravity.CENTER_VERTICAL }
+        timing.addView(badge)
+        if (row.whenLabel != null) timing.addView(label(row.whenLabel,
+            if (compact) 16f else if (expanded) 20f else 18f, secondary = true, bold = true))
+        view.addView(timing, LayoutParams(dp(if (compact) 88 else if (expanded) 109 else 95), -1))
+        val content = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(5), 0, 0, 0)
+        }
+        content.addView(label(row.title, titleSize, bold = row.rank <= 20))
+        if (!compact && row.detail != null)
+            content.addView(label(row.detail, if (expanded) 19f else 16f, secondary = true))
+        view.addView(content, LayoutParams(0, -1, 1f))
+        return view
     }
+
+    private enum class Tone(val light: Int, val dark: Int) {
+        ACTIVE(0xff007257.toInt(), 0xff80dec0.toInt()),
+        COURSE(0xff205f9e.toInt(), 0xff9bc5ff.toInt()),
+        CALENDAR(0xff6244a1.toInt(), 0xffcfb7ff.toInt()),
+        WORK(0xff6a500d.toInt(), 0xffebcb81.toInt()),
+        PRIORITY(0xff8b4c08.toInt(), 0xffffbd80.toInt()),
+        LATE(0xff9e3338.toInt(), 0xffffa5aa.toInt()),
+        HOME(0xff47575b.toInt(), 0xffb5c6c9.toInt());
+
+        fun color(darkMode: Boolean) = if (darkMode) dark else light
+    }
+
+    private data class LabelStyle(val view: TextView, val secondary: Boolean, val tone: Tone?)
+    private val blocks = mutableListOf<Triple<View, Tone, Boolean>>()
+
+    private fun label(value: String, size: Float, secondary: Boolean = false, tone: Tone? = null, bold: Boolean = false) =
+        TextView(context).apply {
+            text = value
+            textSize = size
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            labels += LabelStyle(this, secondary, tone)
+        }
 
     override fun applyAppearance(state: AppearanceState) {
         val palette = PanelPalette.forMode(state.themeMode)
-        labels.forEach { (view, tone) -> view.setTextColor(when (tone) { 2 -> palette.accent; 1 -> palette.secondary; else -> palette.text }) }
+        val dark = state.themeMode == ThemeMode.DARK
+        labels.forEach { (view, secondary, tone) ->
+            view.setTextColor(tone?.color(dark) ?: if (secondary) palette.secondary else palette.text)
+        }
+        blocks.forEach { (view, tone, enabled) ->
+            val color = tone.color(dark)
+            val fill = androidx.core.graphics.ColorUtils.blendARGB(palette.surface, color, if (dark) 0.12f else 0.09f)
+            val surface = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(fill)
+            }
+            view.background = if (enabled) android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(androidx.core.graphics.ColorUtils.setAlphaComponent(color, 46)),
+                surface, null
+            ) else surface
+        }
     }
 }

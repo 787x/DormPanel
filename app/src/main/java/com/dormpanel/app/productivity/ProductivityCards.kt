@@ -334,7 +334,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         if (target != null) {
             val reference = ProductivityLayoutSource.binding(card)
             val panel = ProductivityPanel(context, data, productivityKind, target.datasetId, target.recordId,
-                fixed = true, sourceAction = ::secondaryAction, decorate = ::decorateShared,
+                fixed = true, dateEditor = ::PanelDateEditor, dateLabel = { it.panelDeadlineLabel() }, sourceAction = ::secondaryAction, decorate = ::decorateShared,
                 decorateContent = { applyAppearanceTree(it, appearance.state) },
                 validate = { check(reference.read(bindings) == target.encode()) { "卡片数据来源已变化" } })
             val dialog = android.app.AlertDialog.Builder(context).setTitle(productivityKind.label)
@@ -449,7 +449,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
 
     private fun todoLabel(text: String, plan: TodoPlan, completed: Boolean,
         now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()) =
-        plan.label(completed, now, zone).takeIf(String::isNotEmpty)?.let { "$text · $it" } ?: text
+        plan.label(completed, now, zone) { it.panelDeadlineLabel(zone) }.takeIf(String::isNotEmpty)?.let { "$text · $it" } ?: text
 
     private fun todoEditor(task: TodoItem?) {
         val fields = column()
@@ -458,8 +458,8 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             tag = "productivity-todo-text"
         }
         fields.addView(input)
-        val plan = TodoPlanFields(fields, task?.plan ?: TodoPlan())
-        val inputs = (0 until fields.childCount).map(fields::getChildAt).filter { it is EditText || it is Spinner }
+        val plan = TodoPlanFields(fields, task?.plan ?: TodoPlan(), ::PanelDateEditor)
+        val inputs = (0 until fields.childCount).map(fields::getChildAt).filter { it is EditText || it is Spinner || it is Button }
         val status = localSaveStatus("productivity-todo-save-status")
         val content = column().apply {
             addView(status)

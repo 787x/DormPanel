@@ -1,5 +1,8 @@
 package com.dormpanel.app.schedule
 
+import com.dormpanel.app.productivity.PanelDateEditor
+import com.dormpanel.app.productivity.panelDeadlineLabel
+
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
@@ -619,7 +622,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             }
         }
         val panel = ProductivityPanel(context, academicsData, ProductivityKind.TODO, null, null,
-            academicsOnly = true, decorate = ::decorate, decorateContent = { applyAppearanceTree(it, appearance.state) })
+            academicsOnly = true, dateEditor = ::PanelDateEditor, dateLabel = { it.panelDeadlineLabel() }, decorate = ::decorate, decorateContent = { applyAppearanceTree(it, appearance.state) })
         val dialog = android.app.AlertDialog.Builder(context).setTitle("作业／考试").setView(panel.view)
             .setNegativeButton("关闭", null).show()
         academicsDialog = dialog

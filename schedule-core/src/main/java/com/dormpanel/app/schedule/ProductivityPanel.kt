@@ -50,7 +50,9 @@ class ProductivityPanel(
     private val decorate: (AlertDialog) -> Unit = {},
     private val decorateContent: (View) -> Unit = {},
     private val validate: () -> Unit = {},
-    private val academicsOnly: Boolean = false
+    private val academicsOnly: Boolean = false,
+    private val dateEditor: ProductivityDateEditorFactory = ::ProductivityDateFields,
+    private val dateLabel: (ProductivityDate) -> String = ProductivityDate::toString
 ) : AutoCloseable {
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
     private val column = column()
@@ -229,7 +231,7 @@ class ProductivityPanel(
                     val position = (tasks.lastOrNull()?.position ?: -1).let { if (it == Int.MAX_VALUE) it else it + 1 }
                     var fields: TodoPlanFields? = null
                     form("添加任务", "任务正文", "", null, true, requireNotNull(expected),
-                        extra = { fields = TodoPlanFields(it, TodoPlan()) }) { text, _ ->
+                        extra = { fields = TodoPlanFields(it, TodoPlan(), dateEditor) }) { text, _ ->
                         listOf(ProductivityEdit.Create(ProductivityRecord.Task(id, record.id, text, false, position), requireNotNull(fields).value()))
                     }
                 }
@@ -295,7 +297,7 @@ class ProductivityPanel(
         column.section().apply {
             tag = task.id
             label(task.text, 17f)
-            plan.label(task.completed).takeIf(String::isNotEmpty)?.let { label(it) }
+            plan.label(task.completed, dateLabel = dateLabel).takeIf(String::isNotEmpty)?.let { label(it) }
             val actions = actions()
             val occurrence = plan.occurrence.takeUnless { plan.repeat == TodoRepeat.NONE }
             actions.action(if (occurrence != null) "完成本期" else if (task.completed) "取消完成" else "标为完成", writable) {
@@ -312,7 +314,7 @@ class ProductivityPanel(
 
     private fun editTask(task: ProductivityRecord.Task, plan: TodoPlan, expected: ProductivityVersion) {
         var fields: TodoPlanFields? = null
-        form("编辑任务", "任务正文", task.text, null, true, expected, extra = { fields = TodoPlanFields(it, plan) }) { text, _ ->
+        form("编辑任务", "任务正文", task.text, null, true, expected, extra = { fields = TodoPlanFields(it, plan, dateEditor) }) { text, _ ->
             SharedProductivity.encode(task.copy(text = text))
             listOf(ProductivityEdit.EditTask(task.id, text, plan.edited(requireNotNull(fields).value())))
         }
@@ -341,7 +343,7 @@ class ProductivityPanel(
         filtered.take(academicLimit).forEach { item ->
             column.section().apply {
                 label("${item.kind.label} · ${item.title}", 17f, true)
-                label("${item.due} · ${item.course?.let { labels[it] ?: "课程关联不可用" } ?: "未关联课程"}")
+                label("${dateLabel(item.due)} · ${item.course?.let { labels[it] ?: "课程关联不可用" } ?: "未关联课程"}")
                 item.note?.takeIf(String::isNotEmpty)?.let { label(it) }
                 actions().apply {
                     if (item.kind == AcademicKind.HOMEWORK) action(if (item.completed) "取消完成" else "标为完成", writable) {
@@ -358,14 +360,14 @@ class ProductivityPanel(
     }
 
     private fun academicForm(item: ProductivityRecord.Academic?, courses: List<AcademicCourseChoice>, expected: ProductivityVersion) {
-        lateinit var dates: ProductivityDateFields
+        lateinit var dates: ProductivityDateEditor
         lateinit var kind: Spinner
         lateinit var course: Spinner
         val id = item?.id ?: AndroidProductivity.id()
         form(if (item == null) "新增作业／考试" else "编辑作业／考试", "标题", item?.title.orEmpty(),
             item?.note.orEmpty(), false, expected, bodyHint = "备注（可留空）", extra = {
                 kind = it.productivitySelect("类型", AcademicKind.entries.map { type -> type.label }, item?.kind?.ordinal ?: 0)
-                dates = ProductivityDateFields(it, item?.due, required = true)
+                dates = dateEditor(it, item?.due, true)
                 course = it.productivitySelect("关联课程", listOf("未关联课程") + courses.map(::courseLabel),
                     courses.indexOfFirst { choice -> choice.course == (if (item == null) academicFilter else item.course) } + 1)
             }) { title, body ->

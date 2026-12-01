@@ -125,6 +125,10 @@ class TodayOverviewAndroidTest {
             onView(withSubstring("项目碰头会")).perform(click())
             waitFor(scenario) { vm.scheduleSession.mode == ScheduleMode.CALENDAR &&
                 it.window.decorView.findViewWithTag<View>(overview) == null && vm.today.snapshot == null }
+            scenario.onActivity {
+                assertTrue(vm.stateHolder.resize(overview, CardSize(6, 4)) is LayoutMutationResult.Success)
+            }
+            waitFor(scenario) { runCatching { vm.stateHolder.backupCards() }.isSuccess }
         }
     }
 

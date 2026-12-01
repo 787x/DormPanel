@@ -1,6 +1,10 @@
 package com.dormpanel.app
 
 import android.view.View
+import android.widget.DatePicker
+import android.widget.TimePicker
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.lifecycle.ViewModelProvider
 import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
@@ -254,6 +258,52 @@ class ProductivityAndroidTest {
         }
     }
 
+    private fun selectDeadlineDate(year: Int, month: Int, day: Int) {
+        onView(withContentDescription(startsWith("截止日期"))).perform(scrollTo(), click())
+        onView(isAssignableFrom(DatePicker::class.java)).perform(object : ViewAction {
+            override fun getConstraints() = isAssignableFrom(DatePicker::class.java)
+            override fun getDescription() = "select a date in the system picker"
+            override fun perform(controller: UiController, view: View) {
+                (view as DatePicker).updateDate(year, month - 1, day)
+                controller.loopMainThreadUntilIdle()
+            }
+        })
+        onView(withId(android.R.id.button1)).perform(click())
+    }
+
+    @Test fun todoDeadlineTimeUsesLocalPickerAndCanReturnToDateOnly() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            onView(card(id)).perform(click())
+            onView(withText("添加带日期或优先级的任务")).perform(click())
+            onView(withTagValue(equalTo("productivity-todo-text"))).perform(replaceText("选时测试"), closeSoftKeyboard())
+            selectDeadlineDate(2027, 1, 15)
+            onView(withContentDescription(startsWith("截止时间"))).perform(scrollTo(), click())
+            onView(isAssignableFrom(TimePicker::class.java)).perform(object : ViewAction {
+                override fun getConstraints() = isAssignableFrom(TimePicker::class.java)
+                override fun getDescription() = "select 19:30 in the system picker"
+                override fun perform(controller: UiController, view: View) {
+                    (view as TimePicker).apply { hour = 19; minute = 30 }
+                    controller.loopMainThreadUntilIdle()
+                }
+            })
+            onView(withId(android.R.id.button1)).perform(click())
+            onView(withText("时间  19:30")).check(matches(isDisplayed()))
+            screenshot("pr117-todo-deadline")
+            onView(withText(R.string.productivity_save)).perform(click())
+            val local = java.time.LocalDateTime.of(2027, 1, 15, 19, 30)
+            val expected = local.atZone(ZoneId.systemDefault()).toInstant().plusMillis(1)
+            awaitProductivity(scenario) {
+                it.state(id).todos.singleOrNull()?.plan?.due()?.overdueBoundary(ZoneId.systemDefault()) == expected
+            }
+            onView(allOf(withText(R.string.productivity_edit), hasSibling(withSubstring("选时测试")))).perform(click())
+            onView(withText("仅保留日期")).perform(scrollTo(), click())
+            onView(withText(R.string.productivity_save)).perform(click())
+            awaitProductivity(scenario) { it.state(id).todos.singleOrNull()?.plan?.due() == ProductivityDate("2027-01-15") }
+        }
+    }
+
     @Test fun todoPlanEditorAndAdvanceAt1280By800() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             ready(scenario)
@@ -262,7 +312,7 @@ class ProductivityAndroidTest {
             onView(withText("添加带日期或优先级的任务")).perform(click())
             onView(withTagValue(equalTo("productivity-todo-text")))
                 .perform(replaceText("月底作业"), closeSoftKeyboard())
-            onView(withHint("截止日期 YYYY-MM-DD（可留空）")).perform(replaceText("2024-01-31"), closeSoftKeyboard())
+            selectDeadlineDate(2024, 1, 31)
             onView(withContentDescription("优先级")).perform(scrollTo(), click())
             onView(withText("高")).perform(click())
             onView(withContentDescription("重复")).perform(scrollTo(), click())
@@ -345,7 +395,7 @@ class ProductivityAndroidTest {
             }
             val quick = onView(withHint(R.string.productivity_task_hint))
             val draft = onView(withTagValue(equalTo("productivity-todo-text")))
-            val day = onView(withHint("截止日期 YYYY-MM-DD（可留空）"))
+            val day = onView(withContentDescription(startsWith("截止日期")))
             val save = onView(withText(R.string.productivity_save))
             val status = onView(withTagValue(equalTo("productivity-todo-save-status")))
             fun advanced() = onView(withText("添加带日期或优先级的任务")).perform(click())
@@ -367,7 +417,7 @@ class ProductivityAndroidTest {
 
             advanced()
             draft.perform(replaceText("日期草稿"), closeSoftKeyboard())
-            day.perform(replaceText("2026-12-31"), closeSoftKeyboard())
+            selectDeadlineDate(2026, 12, 31)
             onView(withContentDescription("优先级")).perform(scrollTo(), click())
             onView(withText("高")).perform(click())
             onView(withContentDescription("重复")).perform(scrollTo(), click())
@@ -377,7 +427,7 @@ class ProductivityAndroidTest {
             draft.check(matches(withText("日期草稿")))
             release()
             status.check(matches(withSubstring("保存失败")))
-            day.check(matches(withText("2026-12-31")))
+            day.check(matches(withSubstring("2026-12-31")))
             save.check(matches(isEnabled()))
             hold()
             save.perform(click())
@@ -394,7 +444,7 @@ class ProductivityAndroidTest {
             hold()
             save.perform(click())
             draft.check(matches(withText("日期修改")))
-            day.check(matches(withText("2026-12-31")))
+            day.check(matches(withSubstring("2026-12-31")))
             release()
             awaitProductivity(scenario) { it.state(id).todos.any { task -> task.text == "日期修改" } }
             draft.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())

@@ -7,7 +7,13 @@ import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
 
-class ProductivityDateFields(private val parent: LinearLayout, date: ProductivityDate?, required: Boolean = false) {
+fun interface ProductivityDateEditor {
+    fun value(): ProductivityDate?
+}
+
+typealias ProductivityDateEditorFactory = (LinearLayout, ProductivityDate?, Boolean) -> ProductivityDateEditor
+
+class ProductivityDateFields(private val parent: LinearLayout, date: ProductivityDate?, required: Boolean = false) : ProductivityDateEditor {
     private val day = input(if (required) "日期 YYYY-MM-DD" else "截止日期 YYYY-MM-DD（可留空）", date?.date)
     private val time = input("具体时间 HH:mm（可留空）", date?.time)
     private val offset = input("具体时间的 UTC 偏移，例如 +08:00", date?.offset)
@@ -20,7 +26,7 @@ class ProductivityDateFields(private val parent: LinearLayout, date: Productivit
         this@ProductivityDateFields.parent.addView(this)
     }
 
-    fun value(): ProductivityDate? {
+    override fun value(): ProductivityDate? {
         val day = day.text.toString().trim()
         val time = time.text.toString().trim().ifEmpty { null }
         val offset = offset.text.toString().trim().ifEmpty { null }
@@ -29,8 +35,9 @@ class ProductivityDateFields(private val parent: LinearLayout, date: Productivit
     }
 }
 
-class TodoPlanFields(parent: LinearLayout, plan: TodoPlan) {
-    private val date = ProductivityDateFields(parent, plan.anchor)
+class TodoPlanFields(parent: LinearLayout, plan: TodoPlan,
+    dateEditor: ProductivityDateEditorFactory = ::ProductivityDateFields) {
+    private val date = dateEditor(parent, plan.anchor, false)
     private val priority = parent.productivitySelect("优先级", TodoPriority.entries.map { it.label }, plan.priority.ordinal)
     private val repeat = parent.productivitySelect("重复", TodoRepeat.entries.map { it.label }, plan.repeat.ordinal)
 
