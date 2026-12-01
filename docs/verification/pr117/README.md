@@ -20,6 +20,8 @@
 
 - [今日概览 6×4](x08e-today-overview.png)
 - [今日概览 3×2 与隐藏时钟](x08e-today-compact.png)
+- [Todo 卡片](x08e-todo-card.png)
+- [Todo 清单](x08e-todo-list.png)
 - [Todo 截止日期与时间](x08e-todo-deadline.png)
 - [显示条件与判断结果](x08e-visibility-rule.png)
 - [课程与日程提醒设置](x08e-reminder-settings.png)

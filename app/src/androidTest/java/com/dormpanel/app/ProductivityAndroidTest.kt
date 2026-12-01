@@ -89,6 +89,43 @@ class ProductivityAndroidTest {
         }
         bitmap.recycle()
     }
+    @Test fun todoCardAndListDistinguishTitlesDatesAndPriority() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            scenario.onActivity {
+                val vm = model(it)
+                vm.appearance.setTheme(ThemeMode.DARK)
+                vm.stateHolder.resize(id, CardSize(3, 3))
+                val date = java.time.LocalDate.now()
+                vm.productivity.addTodo(id, "交实验报告", TodoPlan(ProductivityDate(date.minusDays(1).toString()), TodoPriority.HIGH))
+                vm.productivity.addTodo(id, "预习本周习题", TodoPlan(ProductivityDate(date.plusDays(1).toString())))
+                vm.productivity.addTodo(id, "整理资料", TodoPlan(priority = TodoPriority.LOW))
+            }
+            awaitProductivity(scenario) { it.state(id).todos.size == 3 }
+            scenario.onActivity { activity ->
+                val view = activity.window.decorView.findViewWithTag<ProductivityCardView>(id)
+                val body = view.getChildAt(1) as android.widget.TextView
+                val text = body.text as android.text.Spanned
+                fun color(word: String): Int {
+                    val start = text.indexOf(word)
+                    assertTrue(start >= 0)
+                    return text.getSpans(start, start + word.length, android.text.style.ForegroundColorSpan::class.java)
+                        .single().foregroundColor
+                }
+                assertTrue(text.toString().startsWith("• 交实验报告\n"))
+                assertNotEquals(color("逾期"), color("高优先级"))
+                assertNotEquals(color("高优先级"), color("低优先级"))
+                assertTrue(text.getSpans(0, text.length, android.text.style.RelativeSizeSpan::class.java)
+                    .all { it.sizeChange < 1f })
+            }
+            screenshot("pr117-todo-card")
+            onView(card(id)).perform(click())
+            onView(allOf(withSubstring("交实验报告"), withSubstring("高优先级"))).check(matches(isDisplayed()))
+            screenshot("pr117-todo-list")
+        }
+    }
+
     @Test fun todoTallSizesUseAvailableHeightAndSurviveRestore() {
         var id = ""
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -363,10 +400,10 @@ class ProductivityAndroidTest {
                 }
                 assertFalse(body.text.contains("逾期"))
                 step(500)
-                assertTrue(body.text.lineSequence().first().contains("逾期"))
-                assertFalse(body.text.lineSequence().last().contains("逾期"))
+                assertTrue(body.text.lineSequence().filter { "截止" in it }.first().contains("逾期"))
+                assertFalse(body.text.lineSequence().filter { "截止" in it }.last().contains("逾期"))
                 step(60_001)
-                assertTrue(body.text.lineSequence().all { it.contains("逾期") })
+                assertTrue(body.text.lineSequence().filter { "截止" in it }.all { it.contains("逾期") })
                 assertTrue(pending.isEmpty())
                 assertEquals(original, source.state(id))
             }

@@ -52,7 +52,8 @@ class ProductivityPanel(
     private val validate: () -> Unit = {},
     private val academicsOnly: Boolean = false,
     private val dateEditor: ProductivityDateEditorFactory = ::ProductivityDateFields,
-    private val dateLabel: (ProductivityDate) -> String = ProductivityDate::toString
+    private val dateLabel: (ProductivityDate) -> String = ProductivityDate::toString,
+    private val todoText: ((String, TodoPlan, Boolean) -> CharSequence)? = null
 ) : AutoCloseable {
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
     private val column = column()
@@ -105,7 +106,7 @@ class ProductivityPanel(
         setPadding(dp(16), dp(10), dp(16), dp(10))
     }
 
-    private fun LinearLayout.label(text: String, size: Float = 16f, bold: Boolean = false) {
+    private fun LinearLayout.label(text: CharSequence, size: Float = 16f, bold: Boolean = false) {
         addView(TextView(context).apply {
             this.text = text
             textSize = size
@@ -296,8 +297,12 @@ class ProductivityPanel(
     private fun task(task: ProductivityRecord.Task, plan: TodoPlan, expected: ProductivityVersion?, writable: Boolean) {
         column.section().apply {
             tag = task.id
-            label(task.text, 17f)
-            plan.label(task.completed, dateLabel = dateLabel).takeIf(String::isNotEmpty)?.let { label(it) }
+            if (todoText != null) {
+                label(todoText.invoke(task.text, plan, task.completed), 22f)
+            } else {
+                label(task.text, 17f)
+                plan.label(task.completed, dateLabel = dateLabel).takeIf(String::isNotEmpty)?.let { label(it) }
+            }
             val actions = actions()
             val occurrence = plan.occurrence.takeUnless { plan.repeat == TodoRepeat.NONE }
             actions.action(if (occurrence != null) "完成本期" else if (task.completed) "取消完成" else "标为完成", writable) {

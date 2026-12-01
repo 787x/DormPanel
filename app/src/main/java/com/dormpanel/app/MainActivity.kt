@@ -3,6 +3,7 @@ package com.dormpanel.app
 import android.os.Bundle
 import com.dormpanel.app.productivity.PanelDateEditor
 import com.dormpanel.app.productivity.panelDeadlineLabel
+import com.dormpanel.app.productivity.styledTodo
 import android.content.Intent
 import android.Manifest
 import java.time.LocalDate
@@ -401,6 +402,10 @@ class MainActivity : AppCompatActivity() {
                         target.datasetId, target.recordId, fixed = true,
                         dateEditor = ::PanelDateEditor,
                         dateLabel = { it.panelDeadlineLabel() },
+                        todoText = { title, plan, completed ->
+                            styledTodo(title, plan, completed, dashboardViewModel.appearance.state.themeMode,
+                                java.time.Instant.now(), java.time.ZoneId.systemDefault(), stacked = true)
+                        },
                         decorateContent = { applyAppearanceTree(it, dashboardViewModel.appearance.state) })
                     val dialog = android.app.AlertDialog.Builder(this).setTitle("共享待办").setView(panel.view)
                         .setNegativeButton("关闭", null).show()
