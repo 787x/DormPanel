@@ -459,6 +459,101 @@ class ProductivityAndroidTest {
         }
     }
 
+    @Test fun memoDraftAndClearAwaitTheirOwnSaveReceipts() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "memo").single()
+            val receipts = LinkedBlockingQueue<() -> Unit>()
+            val edit = onView(isAssignableFrom(android.widget.EditText::class.java))
+            val save = onView(withText(R.string.productivity_save))
+            fun hold() = scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt -> receipts.add { deliver(receipt) } }
+                }
+            }
+            fun release() {
+                val deliver = requireNotNull(receipts.poll(8, TimeUnit.SECONDS))
+                instrumentation.runOnMainSync(deliver)
+            }
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("原始备忘\n第二行"), closeSoftKeyboard())
+            hold()
+            save.perform(click())
+            edit.check(matches(withText("原始备忘\n第二行")))
+            onView(withText("正在保存…")).check(matches(not(isEnabled())))
+            onView(withText(R.string.productivity_clear)).check(matches(not(isEnabled())))
+            release()
+            awaitProductivity(scenario) { it.state(id).memo == "原始备忘\n第二行" }
+            edit.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+
+            onView(card(id)).perform(click())
+            onView(withText(R.string.productivity_clear)).perform(click())
+            scenario.onActivity { activity ->
+                val state = model(activity).productivity.state(id)
+                persistence.interceptNextProductivityEdit = { _, deliver ->
+                    receipts.add { deliver(ProductivityWrite(state, IllegalStateException("test write rejection"))) }
+                }
+            }
+            save.perform(click())
+            release()
+            onView(withTagValue(equalTo("productivity-memo-save-status"))).check(matches(withSubstring("保存失败")))
+            edit.check(matches(withText("")))
+            scenario.onActivity { assertEquals("原始备忘\n第二行", model(it).productivity.state(id).memo) }
+            hold()
+            save.perform(click())
+            edit.check(matches(withText("")))
+            release()
+            awaitProductivity(scenario) { it.state(id).memo.isEmpty() }
+            edit.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+        }
+    }
+
+    @Test fun memoUntrustedSaveSurvivesRenderAndLateReceiptLeavesNewDraftUntouched() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "memo").single()
+            val receipts = LinkedBlockingQueue<() -> Unit>()
+            val edit = onView(isAssignableFrom(android.widget.EditText::class.java))
+            val save = onView(withText(R.string.productivity_save))
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("已提交待核对\n原样保留"), closeSoftKeyboard())
+            scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt ->
+                        assertNull(receipt.failure)
+                        deliver(ProductivityWrite(null, IllegalStateException("test lost receipt")))
+                    }
+                }
+            }
+            save.perform(click())
+            awaitProductivity(scenario) { !it.writable(id) }
+            edit.check(matches(withText("已提交待核对\n原样保留")))
+            onView(withText("核对保存结果")).perform(click())
+            awaitProductivity(scenario) { it.state(id).memo == "已提交待核对\n原样保留" }
+            edit.check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
+
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("旧编辑器提交"), closeSoftKeyboard())
+            scenario.onActivity {
+                persistence.interceptNextProductivityEdit = { write, deliver ->
+                    write { receipt -> receipts.add { deliver(receipt) } }
+                }
+            }
+            save.perform(click())
+            onView(withText(android.R.string.cancel)).perform(click())
+            onView(card(id)).perform(click())
+            edit.perform(replaceText("新编辑器草稿"), closeSoftKeyboard())
+            val deliver = requireNotNull(receipts.poll(8, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync(deliver)
+            edit.check(matches(withText("新编辑器草稿")))
+            awaitProductivity(scenario) { it.state(id).memo == "旧编辑器提交" }
+            save.perform(click())
+            awaitProductivity(scenario) { it.writeFailed(id) }
+            onView(withTagValue(equalTo("productivity-memo-save-status"))).check(matches(withSubstring("其他操作修改")))
+            edit.check(matches(withText("新编辑器草稿")))
+        }
+    }
+
     @Test fun timetableShowsAndCompletesLinkedHomework() {
         val url = InstrumentationRegistry.getArguments().getString("pr116AcademicUrl")
         Assume.assumeNotNull(url)

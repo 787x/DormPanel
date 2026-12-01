@@ -15,14 +15,18 @@ data class ProductivityState(val todos: List<TodoItem> = emptyList(), val memo: 
 data class ProductivityWrite(val state: ProductivityState?, val failure: Throwable? = null)
 
 internal data class TodoSaveRequest(val owner: String, val before: TodoItem?, val after: TodoItem)
-internal sealed interface TodoSaveResult {
-    data object Saved : TodoSaveResult
-    data class Failed(val message: String) : TodoSaveResult
-    data object Uncertain : TodoSaveResult
+internal data class MemoSaveRequest(val owner: String, val before: String, val after: String)
+internal sealed interface LocalSaveResult {
+    data object Saved : LocalSaveResult
+    data class Failed(val message: String) : LocalSaveResult
+    data object Uncertain : LocalSaveResult
 }
 
-private class TodoSaveRejected(message: String) : IllegalStateException(message)
+private class LocalSaveRejected(message: String) : IllegalStateException(message)
 private const val TODO_CHANGED = "任务已变化。请先复制草稿，再取消并重新打开任务核对。"
+private const val MEMO_CHANGED = "备忘已由其他操作修改。请先复制草稿，再重新打开并核对当前正文。"
+private const val SAVE_FAILED = "保存失败，草稿已保留。请重试。"
+private const val SAVE_MISSING = "已核对，本次修改尚未保存。草稿已保留，可以重新保存。"
 
 interface ProductivityStore {
     fun load(callback: (Result<Map<String, ProductivityState>>) -> Unit)
@@ -160,43 +164,35 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
         return TodoSaveRequest(owner, before, after)
     }
 
-    internal fun saveTodo(request: TodoSaveRequest, received: (TodoSaveResult) -> Unit): Boolean =
+    internal fun saveTodo(request: TodoSaveRequest, received: (LocalSaveResult) -> Unit): Boolean =
         update(request.owner, completed = { result ->
-            val rejection = result.failure as? TodoSaveRejected
-            val outcome = when {
-                result.state == null -> TodoSaveResult.Uncertain
-                rejection != null -> TodoSaveResult.Failed(rejection.message.orEmpty())
-                result.failure == null -> TodoSaveResult.Saved
-                else -> inspectTodo(request, result.state, "保存失败，草稿已保留。请重试。")
-            }
-            if (outcome == TodoSaveResult.Saved) writeErrors.remove(request.owner)
-            received(outcome)
+            received(saveResult(request.owner, result) { inspectTodo(request, it, SAVE_FAILED) })
         }) { state ->
             val before = request.before
             val after = request.after
             val current = state.todos.firstOrNull { it.id == after.id }
             if (before == null && current == after) return@update state
-            if (current != before) throw TodoSaveRejected(TODO_CHANGED)
+            if (current != before) throw LocalSaveRejected(TODO_CHANGED)
             if (before != null) state.copy(todos = state.todos.map { if (it.id == after.id) after else it })
             else {
                 if (state.todos.size >= SharedProductivity.MAX_TASKS)
-                    throw TodoSaveRejected("任务数量已达到上限（${SharedProductivity.MAX_TASKS} 项）。草稿已保留。")
+                    throw LocalSaveRejected("任务数量已达到上限（${SharedProductivity.MAX_TASKS} 项）。草稿已保留。")
                 state.copy(todos = state.todos + after)
             }
         }
 
-    internal fun checkTodo(request: TodoSaveRequest, received: (TodoSaveResult) -> Unit): Boolean =
+    internal fun checkTodo(request: TodoSaveRequest, received: (LocalSaveResult) -> Unit): Boolean =
         readOwner(request.owner) { state ->
-            received(if (state == null) TodoSaveResult.Uncertain else
-                inspectTodo(request, state, "已核对，本次修改尚未保存。草稿已保留，可以重新保存。"))
+            received(if (state == null) LocalSaveResult.Uncertain else
+                inspectTodo(request, state, SAVE_MISSING))
         }
 
-    private fun inspectTodo(request: TodoSaveRequest, state: ProductivityState, missing: String): TodoSaveResult {
+    private fun inspectTodo(request: TodoSaveRequest, state: ProductivityState, missing: String): LocalSaveResult {
         val current = state.todos.firstOrNull { it.id == request.after.id }
         return when (current) {
-            request.after -> TodoSaveResult.Saved
-            request.before -> TodoSaveResult.Failed(missing)
-            else -> TodoSaveResult.Failed(TODO_CHANGED)
+            request.after -> LocalSaveResult.Saved
+            request.before -> LocalSaveResult.Failed(missing)
+            else -> LocalSaveResult.Failed(TODO_CHANGED)
         }
     }
     fun completingTodo(owner: String, id: String) = (owner to id) in completing
@@ -228,6 +224,39 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
     }
     fun deleteTodo(owner: String, id: String) { update(owner) { it.copy(todos = it.todos.filterNot { task -> task.id == id }) } }
     fun saveMemo(owner: String, text: String) { update(owner) { it.copy(memo = text) } }
+
+    internal fun saveMemo(request: MemoSaveRequest, received: (LocalSaveResult) -> Unit): Boolean =
+        update(request.owner, completed = { result ->
+            received(saveResult(request.owner, result) { inspectMemo(request, it.memo, SAVE_FAILED) })
+        }) { state ->
+            if (state.memo == request.after) return@update state
+            if (state.memo != request.before) throw LocalSaveRejected(MEMO_CHANGED)
+            state.copy(memo = request.after)
+        }
+
+    internal fun checkMemo(request: MemoSaveRequest, received: (LocalSaveResult) -> Unit): Boolean =
+        readOwner(request.owner) { state ->
+            received(if (state == null) LocalSaveResult.Uncertain else inspectMemo(request, state.memo, SAVE_MISSING))
+        }
+
+    private fun inspectMemo(request: MemoSaveRequest, current: String, missing: String): LocalSaveResult = when (current) {
+        request.after -> LocalSaveResult.Saved
+        request.before -> LocalSaveResult.Failed(missing)
+        else -> LocalSaveResult.Failed(MEMO_CHANGED)
+    }
+
+    private fun saveResult(owner: String, result: ProductivityWrite, inspect: (ProductivityState) -> LocalSaveResult): LocalSaveResult {
+        val rejection = result.failure as? LocalSaveRejected
+        val outcome = when {
+            result.state == null -> LocalSaveResult.Uncertain
+            rejection != null -> LocalSaveResult.Failed(rejection.message.orEmpty())
+            result.failure == null -> LocalSaveResult.Saved
+            else -> inspect(result.state)
+        }
+        if (outcome == LocalSaveResult.Saved) writeErrors.remove(owner)
+        return outcome
+    }
+
     fun configureTimer(owner: String, duration: Long) {
         if (duration !in 1_000..86_400_000) return
         update(owner) { it.copy(timer = TimerState(duration)) }

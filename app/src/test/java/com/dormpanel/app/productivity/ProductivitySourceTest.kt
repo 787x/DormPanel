@@ -57,7 +57,7 @@ class ProductivitySourceTest {
             delayEdits = true
         }
         val source = ProductivitySource(store, Clock())
-        val results = mutableListOf<Pair<String, TodoSaveResult>>()
+        val results = mutableListOf<Pair<String, LocalSaveResult>>()
         fun save(request: TodoSaveRequest, key: String) = source.saveTodo(request) { results += key to it }
         val add = source.prepareTodo("a", "新增")
         assertTrue(save(add, "add"))
@@ -68,10 +68,10 @@ class ProductivitySourceTest {
         assertEquals(listOf(existing), source.state("a").todos)
         repeat(4) { store.finish() }
         assertEquals(listOf("add", "limit", "new-edit", "old-edit"), results.map { it.first })
-        assertEquals(TodoSaveResult.Saved, results[0].second)
-        assertTrue((results[1].second as TodoSaveResult.Failed).message.contains("$max"))
-        assertEquals(TodoSaveResult.Saved, results[2].second)
-        assertTrue((results[3].second as TodoSaveResult.Failed).message.contains("任务已变化"))
+        assertEquals(LocalSaveResult.Saved, results[0].second)
+        assertTrue((results[1].second as LocalSaveResult.Failed).message.contains("$max"))
+        assertEquals(LocalSaveResult.Saved, results[2].second)
+        assertTrue((results[3].second as LocalSaveResult.Failed).message.contains("任务已变化"))
         assertEquals(listOf("新版本", "新增"), store.row("a").todos.map { it.text })
     }
 
@@ -79,25 +79,25 @@ class ProductivitySourceTest {
         val store = Store().apply { delayEdits = true; ownerReadFails = true }
         val source = ProductivitySource(store, Clock())
         val request = source.prepareTodo("a", "需核对", TodoPlan(ProductivityDate("2024-01-31"), repeat = TodoRepeat.MONTHLY))
-        val results = mutableListOf<TodoSaveResult>()
+        val results = mutableListOf<LocalSaveResult>()
         assertTrue(source.saveTodo(request, results::add))
         store.finish(commit = true, reportFailure = true)
-        assertEquals(listOf(TodoSaveResult.Uncertain), results)
+        assertEquals(listOf(LocalSaveResult.Uncertain), results)
         assertFalse(source.saveTodo(request, results::add))
         assertTrue(store.pending.isEmpty())
         assertTrue(source.checkTodo(request, results::add))
-        assertEquals(TodoSaveResult.Uncertain, results.last())
+        assertEquals(LocalSaveResult.Uncertain, results.last())
         store.ownerReadFails = false
         assertTrue(source.checkTodo(request, results::add))
-        assertEquals(TodoSaveResult.Saved, results.last())
+        assertEquals(LocalSaveResult.Saved, results.last())
         assertTrue(source.saveTodo(request, results::add))
         store.finish()
         assertEquals(listOf(request.after), store.row("a").todos)
-        assertEquals(TodoSaveResult.Saved, results.last())
+        assertEquals(LocalSaveResult.Saved, results.last())
         val recovered = source.prepareTodo("b", "首次回读确认")
         assertTrue(source.saveTodo(recovered, results::add))
         store.finish(commit = true, reportFailure = true)
-        assertEquals(TodoSaveResult.Saved, results.last())
+        assertEquals(LocalSaveResult.Saved, results.last())
         assertFalse(source.writeFailed("b"))
     }
 
@@ -105,13 +105,13 @@ class ProductivitySourceTest {
         val store = Store().apply { delayEdits = true; ownerReadFails = true }
         val source = ProductivitySource(store, Clock())
         val request = source.prepareTodo("a", "未保存")
-        val results = mutableListOf<TodoSaveResult>()
+        val results = mutableListOf<LocalSaveResult>()
         assertTrue(source.saveTodo(request, results::add))
         store.finish(commit = false)
-        assertEquals(TodoSaveResult.Uncertain, results.single())
+        assertEquals(LocalSaveResult.Uncertain, results.single())
         store.ownerReadFails = false
         assertTrue(source.checkTodo(request, results::add))
-        assertTrue(results.last() is TodoSaveResult.Failed)
+        assertTrue(results.last() is LocalSaveResult.Failed)
         assertTrue(source.saveTodo(request, results::add))
         val late = store.finish(notify = false)
         source.close()
@@ -147,6 +147,84 @@ class ProductivitySourceTest {
         assertEquals("line 1\nline 2", restored.state("a").memo)
         restored.saveMemo("a", ""); assertEquals("", restored.state("a").memo)
         assertEquals("other", restored.state("b").memo)
+    }
+
+    @Test fun memoClearPublishesOnlyAfterSuccessfulReceiptAndKeepsOriginalOnFailure() {
+        val before = "原文\n第二行"
+        val store = Store().apply { rows["a"] = ProductivityState(memo = before); delayEdits = true }
+        val source = ProductivitySource(store, Clock())
+        val request = MemoSaveRequest("a", before, "")
+        val results = mutableListOf<LocalSaveResult>()
+        assertTrue(source.saveMemo(request, results::add))
+        assertTrue(results.isEmpty())
+        store.finish(commit = false)
+        assertTrue(results.single() is LocalSaveResult.Failed)
+        assertEquals(before, source.state("a").memo)
+        assertEquals(before, store.row("a").memo)
+        assertTrue(source.saveMemo(request, results::add))
+        val receipt = store.finish(notify = false)
+        assertEquals("", store.row("a").memo)
+        assertEquals(before, source.state("a").memo)
+        receipt()
+        assertEquals(LocalSaveResult.Saved, results.last())
+        assertEquals("", source.state("a").memo)
+    }
+
+    @Test fun memoUncertainWriteUsesReadbackAndRejectsAnInterveningEdit() {
+        val request = MemoSaveRequest("a", "旧正文", "准备保存\n第二行")
+        for (current in listOf(request.after, request.before, "其他操作的正文")) {
+            val store = Store().apply {
+                rows["a"] = ProductivityState(memo = request.before)
+                delayEdits = true
+                ownerReadFails = true
+            }
+            val source = ProductivitySource(store, Clock())
+            val results = mutableListOf<LocalSaveResult>()
+            assertTrue(source.saveMemo(request, results::add))
+            store.finish(commit = current == request.after, reportFailure = true)
+            assertEquals(LocalSaveResult.Uncertain, results.single())
+            assertFalse(source.saveMemo(request, results::add))
+            assertTrue(store.pending.isEmpty())
+            assertTrue(source.checkMemo(request, results::add))
+            assertEquals(LocalSaveResult.Uncertain, results.last())
+            assertFalse(source.writable("a"))
+            store.rows["a"] = ProductivityState(memo = current)
+            store.ownerReadFails = false
+            val writes = store.writes
+            assertTrue(source.checkMemo(request, results::add))
+            assertEquals(writes, store.writes)
+            assertEquals(current, source.state("a").memo)
+            when (current) {
+                request.after -> assertEquals(LocalSaveResult.Saved, results.last())
+                request.before -> {
+                    assertTrue((results.last() as LocalSaveResult.Failed).message.contains("尚未保存"))
+                    assertTrue(source.saveMemo(request, results::add))
+                    store.finish()
+                    assertEquals(LocalSaveResult.Saved, results.last())
+                    assertEquals(request.after, store.row("a").memo)
+                }
+                else -> {
+                    assertTrue((results.last() as LocalSaveResult.Failed).message.contains("其他操作修改"))
+                    assertTrue(source.saveMemo(request, results::add))
+                    store.finish()
+                    assertTrue(results.last() is LocalSaveResult.Failed)
+                    assertEquals(current, store.row("a").memo)
+                }
+            }
+        }
+    }
+
+    @Test fun memoLateReceiptAfterCloseLeavesTheReplacementSourceInCharge() {
+        val store = Store().apply { delayEdits = true }
+        val source = ProductivitySource(store, Clock())
+        val results = mutableListOf<LocalSaveResult>()
+        assertTrue(source.saveMemo(MemoSaveRequest("a", "", "保存的正文"), results::add))
+        val receipt = store.finish(notify = false)
+        source.close()
+        receipt()
+        assertTrue(results.isEmpty())
+        assertEquals("", source.state("a").memo)
+        assertEquals("保存的正文", ProductivitySource(store, Clock()).state("a").memo)
     }
     @Test fun timerPauseResumeResetExpiryAndIndependentOwners() {
         val clock = Clock(); val store = Store(); val source = ProductivitySource(store, clock)
