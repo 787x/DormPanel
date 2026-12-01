@@ -44,6 +44,9 @@ internal class PanelPageViewFactory(
     private val today: com.dormpanel.app.today.TodayController? = null,
     private val openToday: (com.dormpanel.app.today.TodayLink) -> Unit = {},
     private val openReminders: (() -> Unit)? = null,
+    private val openReminderRecords: (() -> Unit)? = null,
+    private val reminderUnread: () -> Int? = { 0 },
+    private val observeReminderRecords: ((() -> Unit) -> AutoCloseable)? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
 ) {
     private val portal = if (webDavSettings != null && webDavSync != null)
@@ -76,6 +79,9 @@ internal class PanelPageViewFactory(
             showPortal = portal?.let { it::show },
             openLayoutBackup = openLayoutBackup,
             openReminders = openReminders,
+            openReminderRecords = openReminderRecords,
+            reminderUnread = reminderUnread,
+            observeReminderRecords = observeReminderRecords,
             openCalendarSettings = openCalendarSettings,
             diagnosticReport = diagnostics?.let { report -> { report(portal?.isActive() == true) } },
             closePortal = closePortal,

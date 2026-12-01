@@ -108,6 +108,9 @@ class MainActivity : AppCompatActivity() {
         TopEdgeSwipeGate(resources.getDimension(R.dimen.system_top_edge_gesture_zone))
     }
     private var reminderNavigation: AutoCloseable? = null
+    private var reminderDialog: androidx.appcompat.app.AlertDialog? = null
+    private lateinit var reminderCard: ReminderCard
+    private var reminderTouch = false
     private var currentPage = PanelPage.HOME
     private var weatherReturnPage = PanelPage.HOME
     private var weatherReturnView: View? = null
@@ -132,6 +135,11 @@ class MainActivity : AppCompatActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         dashboardViewModel.dataSource.weatherRepository.setForeground(!state.blackout && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
         blackoutView.visibility = if (state.blackout) View.VISIBLE else View.GONE
+        dashboardViewModel.reminders.setBlackout(state.blackout)
+        if (state.blackout) {
+            reminderCard.hide()
+            closeReminderDialog()
+        }
         (activePageInteraction as? DashboardPageView)?.setTodayActive(resumed && !state.blackout)
         (activePageInteraction as? WeatherCenterView)?.setActive(!state.blackout &&
             lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
@@ -163,6 +171,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         pageContainer = findViewById(R.id.page_container)
+        reminderCard = ReminderCard(findViewById(R.id.reminder_layer), dashboardViewModel.appearance,
+            viewEvents = { events ->
+                if (events.size == 1) {
+                    if (!dashboardViewModel.reminders.acknowledge(setOf(events.single().id))) return@ReminderCard false
+                    openReminderEvent(events.single())
+                } else openReminderRecords(events.mapTo(hashSetOf()) { it.id })
+                true
+            }, dismissEvents = { events -> dashboardViewModel.reminders.acknowledge(events.mapTo(hashSetOf()) { it.id }) })
         blackoutView = findViewById<View>(R.id.blackout_surface).apply {
             setOnClickListener { dashboardViewModel.deviceControls.exitBlackout() }
             setOnTouchListener { view, event ->
@@ -223,6 +239,13 @@ class MainActivity : AppCompatActivity() {
             today = dashboardViewModel.today,
             openToday = ::openTodayLink,
             openReminders = ::openReminderSettings,
+            openReminderRecords = { openReminderRecords() },
+            reminderUnread = {
+                val reminders = dashboardViewModel.reminders
+                val count = reminders.records()?.count { !it.read }
+                count.takeIf { reminders.journalWarning() == null }
+            },
+            observeReminderRecords = dashboardViewModel.reminders::observeRecords,
             openCalendarSettings = { showPage(PanelPage.CALENDAR, null, false) },
             onReturnHome = ::returnHome,
             onPageGestureClaimed = {
@@ -260,6 +283,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (dashboardViewModel.deviceControls.state.blackout) return super.dispatchTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            reminderTouch = reminderCard.contains(event.rawX, event.rawY)
+            if (reminderTouch) swipeGestureDetector.cancel()
+        }
+        if (reminderTouch) return super.dispatchTouchEvent(event)
         if (!topEdgeSwipeGate.shouldObserve(event.actionMasked, event.rawY)) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) swipeGestureDetector.cancel()
             return super.dispatchTouchEvent(event)
@@ -275,6 +303,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        dashboardViewModel.reminders.setPopup { reminderCard.show(it) }
+        dashboardViewModel.reminders.retryJournal()
         (activePageInteraction as? DashboardPageView)?.setTodayActive(blackoutView.visibility != View.VISIBLE)
         dashboardViewModel.reminders.changed()
         dashboardViewModel.importedCalendars.subscriptions?.schedule()
@@ -292,6 +322,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         resumed = false
+        dashboardViewModel.reminders.setPopup(null)
+        reminderCard.hide()
         (activePageInteraction as? DashboardPageView)?.setTodayActive(false)
         contentResolver.unregisterContentObserver(volumeObserver)
         contentResolver.unregisterContentObserver(brightnessObserver)
@@ -316,6 +348,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        closeReminderDialog()
         reminderNavigation?.close()
         if (::calendarFiles.isInitialized) calendarFiles.close()
         dashboardViewModel.haRelay.detach()
@@ -370,6 +403,29 @@ class MainActivity : AppCompatActivity() {
         if (intent.action != ReminderRuntime.OPEN) return
         val day = runCatching { LocalDate.parse(intent.getStringExtra("day")) }.getOrNull() ?: return
         val kind = ReminderKind.entries.firstOrNull { it.name == intent.getStringExtra("kind") } ?: return
+        if (intent.data?.scheme == "dormpanel-reminder") intent.data?.lastPathSegment?.let {
+            if (!dashboardViewModel.reminders.acknowledge(setOf(it))) {
+                openReminderRecords(setOf(it))
+                return
+            }
+        }
+        openReminderTarget(kind, day, intent.getStringExtra("target"), intent.getStringExtra("item"), intent.getStringExtra("dataset"))
+    }
+
+    private fun openReminderEvent(event: ReminderEvent) =
+        openReminderTarget(event.kind, event.day, event.target, event.itemId, event.dataset)
+
+    private fun openReminderRecords(ids: Set<String>? = null) {
+        closeReminderDialog()
+        reminderDialog = showReminderRecords(this, dashboardViewModel.appearance, dashboardViewModel.reminders, ids, ::openReminderEvent)
+    }
+
+    private fun closeReminderDialog() {
+        reminderDialog?.dismiss()
+        reminderDialog = null
+    }
+
+    private fun openReminderTarget(kind: ReminderKind, day: LocalDate, target: String?, item: String?, dataset: String?) {
         val section = when (kind) {
             ReminderKind.COURSE -> TodaySection.COURSES
             ReminderKind.CALENDAR -> TodaySection.CALENDAR
@@ -377,25 +433,71 @@ class MainActivity : AppCompatActivity() {
             ReminderKind.HOMEWORK, ReminderKind.EXAM -> TodaySection.ACADEMICS
         }
         reminderNavigation?.close()
-        val target = intent.getStringExtra("target")
         if (section == TodaySection.TODO && target?.startsWith("local:") == true) {
-            openLocalReminder(target.removePrefix("local:"))
-        } else openTodayLink(TodayLink(section, day, target))
+            openLocalReminder(target.removePrefix("local:"), item)
+        } else if (item != null && section in setOf(TodaySection.TODO, TodaySection.ACADEMICS)) {
+            val list = com.dormpanel.app.schedule.ProductivityTarget.decode(target)
+            val cancelled = java.util.concurrent.atomic.AtomicBoolean()
+            reminderNavigation = AutoCloseable { cancelled.set(true) }
+            dashboardViewModel.productivityData.load(list?.datasetId ?: dataset) { result ->
+                if (cancelled.get() || isFinishing || isDestroyed) return@load
+                val content = result.getOrNull()?.content
+                val readable = if (section == TodaySection.TODO)
+                    content?.tasks?.any { it.id == item && it.listId == list?.recordId } == true
+                else content?.academics?.any { it.id == item } == true
+                if (!readable) reminderUnavailable()
+                else if (section == TodaySection.ACADEMICS) openAcademicPage(day, dataset)
+                else openTodayLink(TodayLink(section, day, target))
+            }
+        } else {
+            openTodayLink(TodayLink(section, day, target))
+            if (item != null) checkScheduleReminder(section, day, item, dataset)
+        }
+    }
+
+    private fun reminderUnavailable() {
+        android.widget.Toast.makeText(this, "原事项已删除、已改期或暂不可读取", android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    private fun checkScheduleReminder(section: TodaySection, day: LocalDate, item: String, dataset: String?) {
+        val source = dashboardViewModel.schedule
+        val zone = java.time.ZoneId.systemDefault()
+        val state = source.state
+        if (source.error) {
+            reminderUnavailable()
+            return
+        }
+        if (!source.ready || source.applyingSnapshot) return
+        val exists = if (section == TodaySection.COURSES) {
+            state.sync?.datasetId == dataset &&
+                com.dormpanel.app.schedule.ScheduleProjection.week(state, day.minusDays(day.dayOfWeek.value - 1L), zone)
+                    .any { it.entry.id == item && it.start.atZone(zone).toLocalDate() == day }
+        } else {
+            val window = dashboardViewModel.todayAgenda.read(day, day, zone, java.time.Instant.now())
+            if (window.loading) return
+            window.items.any { reminderCalendarTarget(it.identity) == item }
+        }
+        if (!exists) reminderUnavailable()
     }
 
     private fun openReminderSettings() {
-        showReminderSettings(this, dashboardViewModel.appearance, dashboardViewModel.reminders) {
+        closeReminderDialog()
+        reminderDialog = showReminderSettings(this, dashboardViewModel.appearance, dashboardViewModel.reminders) {
             reminderPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
-    private fun openLocalReminder(owner: String) {
+    private fun openLocalReminder(owner: String, item: String?) {
         val dashboard = dashboardViewModel.stateHolder
         val todos = dashboardViewModel.productivity
         val run = Runnable {
             if (!dashboard.state.loaded || !todos.ready && !todos.error) return@Runnable
             reminderNavigation?.close()
             reminderNavigation = null
+            if (item != null && (todos.error || todos.state(owner).todos.none { it.id == item })) {
+                reminderUnavailable()
+                return@Runnable
+            }
             if (currentPage != PanelPage.HOME) showPage(PanelPage.HOME, null, false)
             if ((activePageInteraction as? DashboardPageView)?.openLocalTodo(owner) != true) {
                 val dialog = showSavedLocalTodo(this, owner, dashboardViewModel.appearance, ::openReminderSettings)
@@ -425,11 +527,7 @@ class MainActivity : AppCompatActivity() {
                 session.mode = ScheduleMode.CALENDAR
                 showPage(PanelPage.CALENDAR, null, false)
             }
-            TodaySection.ACADEMICS -> {
-                session.openTimetableDate(link.date)
-                showPage(PanelPage.CALENDAR, null, false)
-                (activePageInteraction as? SchedulePageView)?.openAcademics()
-            }
+            TodaySection.ACADEMICS -> openAcademicPage(link.date)
             TodaySection.WEATHER -> Unit
             TodaySection.HOME -> showPage(PanelPage.HOME_CONTROL, null, false)
             TodaySection.TODO -> {
@@ -455,6 +553,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun openAcademicPage(day: LocalDate, dataset: String? = null) {
+        dashboardViewModel.scheduleSession.openTimetableDate(day)
+        showPage(PanelPage.CALENDAR, null, false)
+        (activePageInteraction as? SchedulePageView)?.openAcademics(dataset)
     }
 
     private fun showPage(page: PanelPage, direction: SwipeDirection?, animate: Boolean, restored: View? = null) {

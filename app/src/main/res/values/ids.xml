@@ -7,4 +7,5 @@
     <item name="apps_header" type="id" />
     <item name="tag_claims_page_gesture" type="id" />
     <item name="control_center_scroll" type="id" />
+    <item name="reminder_card" type="id" />
 </resources>

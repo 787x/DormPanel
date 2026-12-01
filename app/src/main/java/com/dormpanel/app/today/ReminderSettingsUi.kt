@@ -15,9 +15,21 @@ import java.time.*
 internal const val TODO_UNAVAILABLE_WARNING = "当前无法提供待办提醒，已选来源均不可读取。"
 
 internal fun showReminderSettings(context: Context, appearance: AppearanceController,
-    runtime: ReminderRuntime, requestPermission: () -> Unit) {
+    runtime: ReminderRuntime, requestPermission: () -> Unit): AlertDialog {
     val settings = runtime.settings()
+    val presentation = runtime.presentation()
     val panel = context.scheduleColumn().apply { setPadding(context.dp(24), 0, context.dp(24), context.dp(8)) }
+    val storageWarning = context.scheduleLabel("", 18f)
+    val retryStorage = context.scheduleButton("重试提醒存储") { runtime.retryJournal() }
+    panel.addView(storageWarning)
+    panel.addView(retryStorage)
+    fun refreshStorage() {
+        runtime.records()
+        val warning = runtime.journalWarning()
+        storageWarning.text = warning
+        storageWarning.visibility = if (warning == null) View.GONE else View.VISIBLE
+        retryStorage.visibility = storageWarning.visibility
+    }
     fun toggle(label: String, initial: Boolean) = Switch(context).apply {
         text = label
         textSize = 18f
@@ -48,7 +60,40 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
             row.addView(this, LinearLayout.LayoutParams(context.dp(176), -2))
         }
     }
-    val enabled = toggle("启用系统提醒", settings.enabled)
+    val enabled = toggle("启用提醒", settings.enabled)
+    val visual = toggle("显示应用内提醒卡片", presentation.visual)
+    val sound = toggle("启用提醒声音", presentation.sound)
+    fun options(label: String, labels: List<String>, index: Int): Spinner {
+        val row = LinearLayout(context).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+        panel.addView(row)
+        row.addView(context.scheduleLabel(label, 18f), LinearLayout.LayoutParams(0, -2, 1f))
+        return Spinner(context).apply {
+            contentDescription = label
+            minimumHeight = context.dp(48)
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, labels)
+            setSelection(index)
+            row.addView(this, LinearLayout.LayoutParams(context.dp(176), -2))
+        }
+    }
+    val tone = options("提示音效", ReminderTone.entries.map { it.label }, presentation.tone.ordinal)
+    val volume = options("提示音量", ReminderVolume.entries.map { it.label }, presentation.volume.ordinal)
+    val blackout = toggle("黑屏模式允许声音提醒", presentation.blackoutSound)
+    val mixing = toggle("播放媒体时也允许提示音", presentation.mixMedia)
+    fun presentationOptions() = ReminderPresentation(visual.isChecked, sound.isChecked,
+        ReminderTone.entries[tone.selectedItemPosition], ReminderVolume.entries[volume.selectedItemPosition],
+        blackout.isChecked, mixing.isChecked)
+    lateinit var preview: ReminderCard
+    panel.addView(context.scheduleButton("预览提醒卡片") {
+        val now = Instant.now()
+        preview.show(listOf(ReminderEvent("preview", ReminderKind.COURSE, "高等数学",
+            "教学楼 203", LocalDate.now(), now.plusSeconds(900), now, now, false, null, null, null)), preview = true)
+    })
+    val playback = context.scheduleLabel("", 15f)
+    panel.addView(context.scheduleButton("试听提示音") {
+        playback.text = "正在尝试播放…"
+        runtime.previewSound(presentationOptions()) { playback.text = it.label }
+    })
+    panel.addView(playback)
     val course = lead("课程提醒", settings.courseLead)
     val calendar = lead("有开始时间的日程", settings.calendarLead)
     val allDay = field("全天提醒时间 HH:mm（留空关闭）", settings.allDay?.toString().orEmpty())
@@ -134,9 +179,11 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     quiet.setOnCheckedChangeListener { _, isChecked -> quietRow.visibility = if (isChecked) View.VISIBLE else View.GONE }
     val allowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
     val disabled = runtime.disabledChannels()
-    panel.addView(context.scheduleLabel(if (allowed) "系统已允许通知。" else "系统通知已关闭，允许通知后才能接收提醒。", 16f))
+    panel.addView(context.scheduleLabel(if (allowed) "系统通知可用。应用音效异常时，允许发声的通知渠道可提供声音。关闭提醒声音后，辅助通知也会静音。" else
+        "系统通知不可用。应用内卡片和提示音仍按上述设置运行。", 16f))
     if (disabled.isNotEmpty()) panel.addView(context.scheduleLabel("关闭的通知类别：${disabled.joinToString("、")}", 16f))
     if (!allowed || disabled.isNotEmpty()) {
+        if (!allowed && Build.VERSION.SDK_INT >= 33) panel.addView(context.scheduleButton("申请系统通知权限", requestPermission))
         panel.addView(context.scheduleButton("打开系统通知设置") {
             context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
@@ -147,10 +194,15 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     panel.addView(context.scheduleLabel("提醒时间可能因设备休眠和系统省电策略延后。过期提醒会自动跳过。", 15f))
     val error = context.scheduleLabel("", 16f)
     panel.addView(error)
-    val dialog = AlertDialog.Builder(context).setTitle("系统提醒")
+    val dialog = AlertDialog.Builder(context).setTitle("提醒设置")
         .setView(ScrollView(context).apply { addView(panel) }).setNegativeButton("取消", null)
         .setPositiveButton("保存", null).show()
     dialog.matchActivityBrightness()
+    val previewLayer = FrameLayout(context)
+    dialog.addContentView(previewLayer, android.view.ViewGroup.LayoutParams(-1, -1))
+    preview = ReminderCard(previewLayer, appearance, { true }, { true })
+    refreshStorage()
+    val storageUpdates = runtime.observeRecords(::refreshStorage)
     dialog.window?.decorView?.let {
         it.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)
         applyAppearanceTree(it, appearance.state)
@@ -161,17 +213,18 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
         sourceLabel.postDelayed(refresh, 250)
     }
     dialog.setOnDismissListener {
+        preview.hide()
+        storageUpdates.close()
         subscription.close()
         sourceLabel.removeCallbacks(refresh)
     }
     sourceLabel.post(refresh)
     fun save(next: ReminderSettings) {
-        if (!runtime.update(next)) {
+        if (!runtime.update(next, presentationOptions())) {
             error.text = "保存失败，请重试"
             return
         }
         dialog.dismiss()
-        if (next.enabled && Build.VERSION.SDK_INT >= 33 && !allowed) requestPermission()
     }
     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
         runCatching {
@@ -194,4 +247,5 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
             } else save(it)
         }
     }
+    return dialog
 }
