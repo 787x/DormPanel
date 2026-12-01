@@ -4,6 +4,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import android.widget.ScrollView
 import com.dormpanel.app.appearance.AppearanceController
+import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.appearance.applyAppearanceTree
 import com.dormpanel.app.appearance.matchActivityBrightness
 import com.dormpanel.app.schedule.scheduleColumn
@@ -19,6 +20,10 @@ internal fun showSavedLocalTodo(activity: AppCompatActivity, owner: String, appe
         .setView(ScrollView(activity).apply { addView(list) })
         .setNegativeButton("关闭", null).setNeutralButton("提醒设置") { _, _ -> openSettings() }.show()
     dialog.matchActivityBrightness()
+    dialog.window?.decorView?.let {
+        it.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)
+        applyAppearanceTree(it, appearance.state)
+    }
     val store = ProductivityStores.create(activity)
     dialog.setOnDismissListener { store.close() }
     store.readReminderTodos(setOf(owner), discover = false) { result ->
