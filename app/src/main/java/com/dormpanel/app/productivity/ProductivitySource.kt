@@ -30,6 +30,14 @@ private const val SAVE_MISSING = "已核对，本次修改尚未保存。草稿�
 
 interface ProductivityStore {
     fun load(callback: (Result<Map<String, ProductivityState>>) -> Unit)
+    /** Null result for a particular owner means the persisted identity no longer exists. */
+    fun readReminderTodos(selected: Set<String>, discover: Boolean,
+        callback: (Result<Map<String, Result<List<TodoItem>?>>>) -> Unit) = load { result ->
+        callback(result.map { states ->
+            val owners = if (discover) selected + states.filterValues { it.todos.isNotEmpty() }.keys else selected
+            owners.associateWith { Result.success(states[it]?.todos) }
+        })
+    }
     fun loadOwner(owner: String, callback: (Result<ProductivityState>) -> Unit)
     // Apply edits to trusted storage in admission order. Deliver outcomes in the same order on the main thread.
     fun edit(owner: String, change: (ProductivityState) -> ProductivityState, callback: (ProductivityWrite) -> Unit)
@@ -159,7 +167,7 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
             TodoItem(UUID.randomUUID().toString(), normalized, plan = plan.copy(occurrence = 0))
         } else {
             val updated = before.plan.edited(plan)
-            before.copy(text = normalized, completed = before.completed && updated.repeat == TodoRepeat.NONE, plan = updated)
+            before.copy(text = normalized, completed = before.completed && !updated.activeRepeat, plan = updated)
         }
         return TodoSaveRequest(owner, before, after)
     }
@@ -197,13 +205,17 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
     }
     fun completingTodo(owner: String, id: String) = (owner to id) in completing
 
-    fun toggleTodo(owner: String, id: String, expected: TodoItem? = null) {
+    fun toggleTodo(owner: String, id: String, expected: TodoItem? = null, skip: Boolean = false, stop: Boolean = false) {
         if (!writable(owner)) return
         val task = state(owner).todos.firstOrNull { it.id == id } ?: return
         if (expected != null && task != expected || completingTodo(owner, id)) return
         val repeats = task.plan.repeat != TodoRepeat.NONE
-        if (repeats && expected == null) return
-        val next = if (repeats) task.copy(plan = task.plan.advance()) else task.copy(completed = !task.completed)
+        if (repeats && (expected == null || task.plan.ended && !stop) || !repeats && (skip || stop)) return
+        val next = when {
+            stop -> task.copy(plan = task.plan.stopped())
+            repeats -> task.plan.advance(skip).let { task.copy(plan = it, completed = it.ended && !skip) }
+            else -> task.copy(completed = !task.completed)
+        }
         val key = owner to id
         if (repeats) completing.add(key)
         update(owner, completed = if (repeats) ({ completing.remove(key) }) else null) {

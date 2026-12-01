@@ -71,6 +71,17 @@ object SharedProductivity {
                     out.writeByte(value.plan.priority.ordinal)
                     out.writeByte(value.plan.repeat.ordinal)
                     out.writeInt(value.plan.occurrence)
+                    if (value.plan.schemaVersion == 2) {
+                        val rule = value.plan.rule
+                        out.writeShort(rule.interval)
+                        out.writeByte(rule.weekdays)
+                        out.writeBoolean(rule.monthEnd)
+                        field(rule.until.orEmpty(), 10, false)
+                        out.writeInt(rule.count ?: 0)
+                        field(rule.zone.orEmpty(), 64, false)
+                        out.writeByte(if (value.plan.skippedFinal) 2 else if (value.plan.ended) 1 else 0)
+                        out.writeLong(value.plan.occurrenceBase)
+                    }
                     PLAN
                 }
                 is ProductivityRecord.Academic -> {
@@ -87,13 +98,13 @@ object SharedProductivity {
                 }
             }
         }
-        return SharedRecord(type, identity(value.id), 1, required = type != MEMO,
+        return SharedRecord(type, identity(value.id), (value as? ProductivityRecord.TaskPlan)?.plan?.schemaVersion ?: 1, required = type != MEMO,
             dependencies = when (type) { TASK -> listOf(LIST); PLAN -> listOf(TASK); else -> emptyList() },
             payload = bytes.toByteArray().toList())
     }
 
     private val types = setOf(LIST, TASK, MEMO, PLAN, ACADEMIC)
-    fun supports(record: SharedRecord) = record.schemaVersion == 1 && record.typeId in types
+    fun supports(record: SharedRecord) = record.schemaVersion == 1 && record.typeId in types || record.typeId == PLAN && record.schemaVersion == 2
 
     fun decode(record: SharedRecord): ProductivityRecord {
         require(supports(record))
@@ -126,8 +137,20 @@ object SharedProductivity {
                     ProductivityRecord.Task(id, listId, field(MAX_TASK_BYTES), flag == 1, position)
                 }
                 MEMO -> ProductivityRecord.Memo(id, field(TITLE_BYTES), field(MAX_MEMO_BYTES))
-                PLAN -> ProductivityRecord.TaskPlan(id, TodoPlan(date(), TodoPriority.entries[input.readUnsignedByte()],
-                    TodoRepeat.entries[input.readUnsignedByte()], input.readInt()))
+                PLAN -> {
+                    val anchor = date()
+                    val priority = TodoPriority.entries[input.readUnsignedByte()]
+                    val repeat = TodoRepeat.entries[input.readUnsignedByte()]
+                    val occurrence = input.readInt()
+                    val rule = if (record.schemaVersion == 2) TodoRecurrence(input.readUnsignedShort(),
+                        input.readUnsignedByte(), flag(), field(10).ifEmpty { null }, input.readInt().takeUnless { it == 0 },
+                        field(64).ifEmpty { null }) else TodoRecurrence()
+                    val terminal = if (record.schemaVersion == 2) input.readUnsignedByte() else 0
+                    require(terminal in 0..2)
+                    ProductivityRecord.TaskPlan(id, TodoPlan(anchor, priority, repeat, occurrence, rule,
+                        ended = terminal != 0, skippedFinal = terminal == 2,
+                        occurrenceBase = if (record.schemaVersion == 2) input.readLong() else 0))
+                }
                 else -> {
                     val kind = AcademicKind.entries[input.readUnsignedByte()]
                     val completed = flag()
@@ -152,12 +175,13 @@ object SharedProductivity {
         adapter(TASK, MAX_TASKS, 45 + MAX_TASK_BYTES),
         adapter(MEMO, 256, 8 + TITLE_BYTES + MAX_MEMO_BYTES),
         adapter(PLAN, MAX_TASKS, 39),
+        adapter(PLAN, MAX_TASKS, 138, 2),
         adapter(ACADEMIC, 2048, 4804)
     )
 
-    private fun adapter(type: String, count: Int, bytes: Int) = object : SharedTypeAdapter {
+    private fun adapter(type: String, count: Int, bytes: Int, version: Int = 1) = object : SharedTypeAdapter {
         override val typeId = type
-        override val schemaVersion = 1
+        override val schemaVersion = version
         override val maxRecords = count
         override val maxPayload = bytes
         override fun validate(record: SharedRecord, records: List<SharedRecord>) {
@@ -170,8 +194,9 @@ object SharedProductivity {
             if (value is ProductivityRecord.TaskPlan) {
                 val task = records.find { it.typeId == TASK && it.recordId == value.id && it.schemaVersion == 1 }
                 require(task != null) { "任务属性引用的 Todo 不存在" }
-                require(value.plan.repeat == TodoRepeat.NONE || !(decode(task) as ProductivityRecord.Task).completed) {
-                    "重复任务必须保持待完成"
+                if (value.plan.repeat != TodoRepeat.NONE) {
+                    val completed = (decode(task) as ProductivityRecord.Task).completed
+                    require(completed == (value.plan.ended && !value.plan.skippedFinal)) { "重复任务的完成状态无效" }
                 }
             }
         }

@@ -6,7 +6,7 @@ import { records } from './merge.mjs';
 import { decodeSchedule } from './shared-course-schedule.mjs';
 import { LIST, TASK, MEMO, PLAN, ACADEMIC, decodeProductivity, encodeProductivity, projectProductivity,
   supportedProductivity } from './shared-productivity.mjs';
-import { academicCourses, defaultPlan } from './productivity-dates.mjs';
+import { academicCourses, defaultPlan, ruleOf, planVersion, taskDue, nextTaskDue } from './productivity-dates.mjs';
 
 const conflictSides = ['base','local','remote'];
 const efficiencyTypes = [LIST, TASK, MEMO, PLAN, ACADEMIC];
@@ -118,11 +118,21 @@ export function editProductivity(state, edit) {
   };
   const taskRows = (row, id) => row.recordId === id && (row.typeId === TASK || row.typeId === PLAN);
   const writeTask = (task, plan) => {
+    taskDue(plan);
     const next = [...rows.filter(row => !taskRows(row, task.id)), encodeProductivity(task)];
-    if (plan.anchor !== null || plan.priority !== 'NORMAL' || plan.repeat !== 'NONE' || plan.occurrence !== 0)
+    if (plan.anchor !== null || plan.priority !== 'NORMAL' || plan.repeat !== 'NONE' || plan.occurrence !== 0 || plan.occurrenceBase)
       next.push(encodeProductivity({ typeId:PLAN, id:task.id, plan }));
     registry.writable(next);
     return next;
+  };
+  const act = (task, plan, complete, stop = false) => {
+    ensure(edit.occurrence === plan.occurrence && plan.repeat !== 'NONE' && (stop || !plan.ended),
+      '重复任务期次已变化，请重新读取');
+    if (stop) return writeTask(task, { ...defaultPlan, anchor:taskDue(plan), priority:plan.priority,
+      occurrenceBase:(plan.occurrenceBase ?? 0) + plan.occurrence });
+    const ended = nextTaskDue(plan) === null;
+    return writeTask({ ...task, completed:complete && ended }, { ...plan, ended, skippedFinal:ended && !complete,
+      occurrence:ended ? plan.occurrence : plan.occurrence + 1 });
   };
   registry.writable(rows);
   let next;
@@ -132,7 +142,7 @@ export function editProductivity(state, edit) {
       ensure(rows.every(r => r.typeId !== record.typeId || r.recordId !== record.recordId), '创建 ID 已使用，请重新读取');
       if (record.typeId === TASK) {
         const plan = edit.plan ?? defaultPlan;
-        ensure(plan.occurrence === 0, '新任务必须从第一期开始');
+        ensure(plan.occurrence === 0 && !plan.ended && !plan.occurrenceBase, '新任务必须从第一期开始');
         next = writeTask(edit.value, plan);
       } else next = registry.replace(rows, record);
       break;
@@ -141,8 +151,13 @@ export function editProductivity(state, edit) {
     case 'editTask': {
       const task = read(TASK, edit.id), previous = taskPlan(edit.id), proposed = edit.plan ?? previous;
       const sameAnchor = ['date','time','offset'].every(key => proposed.anchor?.[key] === previous.anchor?.[key]);
-      const plan = { ...proposed, occurrence:sameAnchor && proposed.repeat === previous.repeat ? previous.occurrence : 0 };
-      next = writeTask({ ...task, text:edit.text, completed:task.completed && plan.repeat === 'NONE' }, plan);
+      ensure(!edit.plan || planVersion(previous) === 1 || edit.plan.rule, '请使用支持新版重复规则的客户端');
+      const sameRule = sameAnchor && proposed.repeat === previous.repeat &&
+        Object.keys(ruleOf(previous)).every(key => ruleOf(previous)[key] === ruleOf(proposed)[key]);
+      const plan = { ...proposed, occurrence:sameRule ? previous.occurrence : 0, ended:sameRule && !!previous.ended,
+        skippedFinal:sameRule && !!previous.skippedFinal,
+        occurrenceBase:(previous.occurrenceBase ?? 0) + (sameRule || previous.repeat === 'NONE' ? 0 : previous.occurrence + 1) };
+      next = writeTask({ ...task, text:edit.text, completed:task.completed && (plan.repeat === 'NONE' || plan.ended) }, plan);
       break;
     }
     case 'setTaskCompleted': {
@@ -151,11 +166,15 @@ export function editProductivity(state, edit) {
         ensure(edit.occurrence === undefined, '任务已变化，请重新读取');
         next = put({ ...task, completed:edit.completed });
       } else {
-        ensure(edit.completed === true && edit.occurrence === plan.occurrence, '重复任务期次已变化，请重新读取');
-        next = writeTask(task, { ...plan, occurrence:plan.occurrence + 1 });
+        ensure(edit.completed === true, '重复任务只能完成当前期次');
+        next = act(task, plan, true);
       }
       break;
     }
+    case 'skipTask':
+    case 'stopTaskRepeat':
+      next = act(read(TASK, edit.id), taskPlan(edit.id), false, edit.action === 'stopTaskRepeat');
+      break;
     case 'renameMemo': next = put({ ...read(MEMO, edit.id), title: edit.title }); break;
     case 'editMemo': next = put({ ...read(MEMO, edit.id), ...(edit.title === undefined ? {} : { title:edit.title }), body: edit.body }); break;
     case 'deleteTask':

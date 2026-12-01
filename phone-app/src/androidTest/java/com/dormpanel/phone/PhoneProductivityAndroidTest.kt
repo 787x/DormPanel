@@ -32,10 +32,11 @@ class PhoneProductivityAndroidTest {
     private val data get() = PhoneProductivity.data
 
     @Test fun recurringWidgetAdvancesOneOccurrenceAndIgnoresOldClick() {
-        org.junit.Assume.assumeTrue(context.packageName.endsWith(".pr116verify"))
+        org.junit.Assume.assumeTrue(context.packageName.endsWith(".pr116verify") || context.packageName.endsWith(".pr118verify"))
         val list = ProductivityRecord.TodoList(AndroidProductivity.id(), "每月计划")
         val task = ProductivityRecord.Task(AndroidProductivity.id(), list.id, "复习本月笔记", false, 0)
-        val plan = TodoPlan(ProductivityDate("2024-01-31"), TodoPriority.HIGH, TodoRepeat.MONTHLY)
+        val plan = TodoPlan(ProductivityDate("2024-01-31"), TodoPriority.HIGH, TodoRepeat.MONTHLY,
+            rule = TodoRecurrence(interval = 2, monthEnd = true, count = 3))
         val initial = load(null).version!!
         await<Unit> {
             data.save(initial, listOf(ProductivityEdit.Create(list), ProductivityEdit.Create(task, plan)), it)
@@ -74,6 +75,43 @@ class PhoneProductivityAndroidTest {
             instrument.runOnMainSync { host.stopListening(); host.deleteAppWidgetId(id) }
             val latest = load(null).version!!
             await<Unit> { data.save(latest, listOf(ProductivityEdit.DeleteList(list.id, setOf(task.id))), it) }.getOrThrow()
+        }
+    }
+
+    @Test fun extendedRecurrenceEditorSkipsAndStopsWithStableIdentity() {
+        org.junit.Assume.assumeTrue(context.packageName.endsWith(".pr118verify"))
+        val list = ProductivityRecord.TodoList(AndroidProductivity.id(), "间隔规则")
+        val initialVersion = load(null).version!!
+        await<Unit> { data.save(initialVersion, listOf(ProductivityEdit.Create(list)), it) }.getOrThrow()
+        try {
+            val intent = ProductivityActivity.intent(context, ProductivityKind.TODO, ProductivityTarget(PhoneProductivity.LOCAL, list.id))
+            ActivityScenario.launch<ProductivityActivity>(intent).use {
+                waitText("添加任务")
+                onView(withText("添加任务")).perform(click())
+                onView(withHint("任务正文")).perform(replaceText("每两周复习"), closeSoftKeyboard())
+                onView(withHint("截止日期 YYYY-MM-DD（可留空）")).perform(scrollTo(), replaceText("2025-01-01"), closeSoftKeyboard())
+                onView(withContentDescription("重复")).perform(scrollTo(), click())
+                onView(withText("每周")).perform(click())
+                onView(withContentDescription("间隔 N（1–365）")).perform(scrollTo(), replaceText("2"), closeSoftKeyboard())
+                onView(withText("星期一")).perform(scrollTo(), click())
+                onView(withText("星期五")).perform(scrollTo(), click())
+                onView(withText("保存")).perform(click())
+                waitFor { load(null).content.tasks(list.id).isNotEmpty() }
+                val id = load(null).content.tasks(list.id).single().id
+                assertEquals("2025-01-03", load(null).content.plan(id).due()?.date)
+                onView(withText("跳过本期")).perform(scrollTo(), click())
+                waitFor { load(null).content.plan(id).occurrence == 1 }
+                assertEquals("2025-01-13", load(null).content.plan(id).due()?.date)
+                onView(withText("停止重复")).perform(scrollTo(), click())
+                onView(allOf(withText("确认"), withId(android.R.id.button1))).perform(click())
+                waitFor { load(null).content.plan(id).repeat == TodoRepeat.NONE }
+                assertEquals("2025-01-13", load(null).content.plan(id).due()?.date)
+                assertFalse(load(null).content.tasks(list.id).single().completed)
+            }
+        } finally {
+            val current = load(null)
+            val ids = current.content.tasks(list.id).map { it.id }.toSet()
+            await<Unit> { data.save(current.version!!, listOf(ProductivityEdit.DeleteList(list.id, ids)), it) }.getOrThrow()
         }
     }
 

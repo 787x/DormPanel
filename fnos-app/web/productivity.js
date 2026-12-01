@@ -15,16 +15,18 @@ const sameCourse = (left, right) => left?.sourceId === right?.sourceId && left?.
 const courseIdentity = course => course ? [course.sourceId, course.seriesId].filter(v => v !== null).join(' / ') : '未关联课程';
 const dateText = due => due ? due.date + (due.time ? ` ${due.time} UTC${due.offset}` : '') : '';
 const priorityLabels = { NORMAL:'普通', LOW:'低', HIGH:'高' };
-const repeatLabels = { NONE:'不重复', DAILY:'每天', WEEKLY:'每周', MONTHLY:'每月' };
+const repeatLabels = { NONE:'不重复', DAILY:'每天', WEEKLY:'每周', MONTHLY:'每月', YEARLY:'每年' };
 const academicLabels = { HOMEWORK:'作业', EXAM:'考试' };
-const editablePlan = ({ anchor = null, priority = 'NORMAL', repeat = 'NONE' } = {}) => ({ anchor, priority, repeat });
+const editablePlan = ({ anchor = null, priority = 'NORMAL', repeat = 'NONE', rule } = {}) => ({ anchor, priority, repeat,
+  rule:{ interval:1, weekdays:0, monthEnd:false, until:null, count:null, zone:null, ...rule } });
 function todoDetails(task, now = new Date()) {
   if (!task.plan) return '';
   const { due, plan, completed } = task;
   const today = [now.getFullYear(), String(now.getMonth()+1).padStart(2,'0'), String(now.getDate()).padStart(2,'0')].join('-');
-  const late = due && !completed && (due.time ? Date.parse(`${due.date}T${due.time}${due.offset}`) < +now : due.date < today);
+  const late = due && !completed && !plan.ended && (due.time ? Date.parse(`${due.date}T${due.time}${due.offset}`) < +now : due.date < today);
   return [dateText(due), late && '逾期', plan.priority !== 'NORMAL' && priorityLabels[plan.priority]+'优先级',
-    plan.repeat !== 'NONE' && repeatLabels[plan.repeat]].filter(Boolean).join(' · ');
+    plan.repeat !== 'NONE' && repeatLabels[plan.repeat], plan.ended && (plan.skippedFinal ? '已跳过最后一期' : '重复已结束'),
+    task.nextDue && '下期 ' + dateText(task.nextDue)].filter(Boolean).join(' · ');
 }
 
 // Textarea normalizes newlines. Keep exact raw bytes in untouched regions of each edit.
@@ -244,7 +246,50 @@ export function installProductivity({ host, get, post, el, button, confirmAction
       const plan = draft.values.plan;
       dateFields(form, '截止日期', plan.anchor, anchor => { plan.anchor = anchor; change(); }, false);
       selectField(form, '优先级', Object.entries(priorityLabels), plan.priority, value => { plan.priority = value; change(); });
-      selectField(form, '重复', Object.entries(repeatLabels), plan.repeat, value => { plan.repeat = value; change(); });
+      const options = el('fieldset'), weekly = el('div'), monthly = el('div');
+      const visibility = () => {
+        options.disabled = options.hidden = plan.repeat === 'NONE';
+        weekly.hidden = plan.repeat !== 'WEEKLY';
+        monthly.hidden = plan.repeat !== 'MONTHLY';
+      };
+      selectField(form, '重复', Object.entries(repeatLabels), plan.repeat, value => {
+        plan.repeat = value;
+        visibility(); change();
+      });
+      function ruleInput(container, label, key, type, min, max) {
+        const field = el('label', label), input = el('input');
+        input.type = type;
+        if (type === 'checkbox') input.checked = plan.rule[key];
+        else input.value = plan.rule[key] ?? '';
+        if (min) input.min = min;
+        if (max) input.max = max;
+        input.oninput = () => {
+          plan.rule[key] = type === 'checkbox' ? input.checked :
+            input.value === '' ? null : type === 'number' ? input.valueAsNumber : input.value.trim() || null;
+          change();
+        };
+        if (key === 'interval') input.required = true;
+        field.append(input); container.append(field);
+      }
+      ruleInput(options, '间隔 N', 'interval', 'number', 1, 365);
+      for (const [index, name] of Array.from('一二三四五六日').entries()) {
+        const field = el('label', '星期' + name), input = el('input'), bit = 1 << index;
+        input.type = 'checkbox';
+        input.checked = !!(plan.rule.weekdays & bit);
+        input.onchange = () => {
+          if (input.checked) plan.rule.weekdays |= bit;
+          else plan.rule.weekdays &= ~bit;
+          change();
+        };
+        field.append(input); weekly.append(field);
+      }
+      options.append(weekly, monthly);
+      ruleInput(monthly, '每月最后一天', 'monthEnd', 'checkbox');
+      ruleInput(options, '截至日期（含当天）', 'until', 'date');
+      ruleInput(options, '结束次数', 'count', 'number', 1, 3652059);
+      ruleInput(options, 'IANA 时区（留空沿用固定 UTC 偏移）', 'zone', 'text');
+      options.append(el('p', '结束日期和次数任选一项，均留空时永不结束。修改重复规则或日期后从第一期开始。'));
+      form.append(options); visibility();
     }
     if (draft.action.startsWith('academic.')) {
       selectField(form, '类型', Object.entries(academicLabels), draft.values.kind, kind => {
@@ -265,7 +310,13 @@ export function installProductivity({ host, get, post, el, button, confirmAction
       event.preventDefault();
       if (save.disabled) return;
       save.disabled = true;
-      await apply(draft.snapshot, { action:draft.action, ...draft.values }, draft);
+      const values = { ...draft.values };
+      if (values.plan) {
+        const { repeat, rule } = values.plan;
+        values.plan = { ...values.plan, rule:repeat === 'NONE' ? editablePlan().rule : { ...rule,
+          weekdays:repeat === 'WEEKLY' ? rule.weekdays : 0, monthEnd:repeat === 'MONTHLY' && rule.monthEnd } };
+      }
+      await apply(draft.snapshot, { action:draft.action, ...values }, draft);
       if (save.isConnected) save.disabled = !sameContext(draft.snapshot, state.data?.list) || !canWrite();
     };
     return form;
@@ -455,8 +506,16 @@ export function installProductivity({ host, get, post, el, button, confirmAction
         row.append(el('p', task.text));
         const details = todoDetails(task);
         if (details) row.append(el('p', details));
-        row.append(writable(button(occurrence !== undefined ? '完成本期' : task.completed ? '✓ 已完成 · 设为未完成' : '未完成 · 标为完成', () =>
-          apply(list, { action:'todo.setCompleted', id:task.id, completed:!task.completed, occurrence })), allowed && !state.draft),
+        if (occurrence !== undefined) {
+          if (!task.plan.ended) row.append(writable(button('跳过本期', () =>
+            apply(list, { action:'todo.skipTask', id:task.id, occurrence })), allowed && !state.draft));
+          row.append(writable(button('停止重复', () => {
+            if (window.confirm('停止重复并保留当前任务和截止日期？'))
+              apply(list, { action:'todo.stopRepeat', id:task.id, occurrence });
+          }), allowed && !state.draft));
+        }
+        row.append(writable(button(task.plan?.ended ? '重复已结束' : occurrence !== undefined ? '完成本期' : task.completed ? '✓ 已完成 · 设为未完成' : '未完成 · 标为完成', () =>
+          apply(list, { action:'todo.setCompleted', id:task.id, completed:!task.completed, occurrence })), allowed && !state.draft && !task.plan?.ended),
           edit('编辑任务', 'todo.editTask', { id:task.id, text:task.text, plan:editablePlan(task.plan) }, [taskText]),
           remove('删除任务', '删除这项任务？', { action:'todo.deleteTask', id:task.id }));
         content.append(row);

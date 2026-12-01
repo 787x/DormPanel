@@ -209,7 +209,14 @@ export async function createApp({
         if (path === productivityCheckRoute) {
           // Read-only POST keeps the original text and check data out of URLs.
           if (!Object.hasOwn(rawInput, 'expectation')) {
-            send(200, productivityExpectation(rawInput)); return;
+            const input = parseProductivityWrite(rawInput);
+            if (input.plan || input.occurrence !== undefined) {
+              ensure(!catalog.maintenance, '正在备份恢复；请稍后重试');
+              const db = await catalog.load(input.workspaceId);
+              validateProductivityContext(catalog, db, input);
+              send(200, productivityExpectation(input, db)); return;
+            }
+            send(200, productivityExpectation(input)); return;
           }
           const { workspaceId, datasetId, expectation } = parseProductivityCheck(rawInput);
           ensure(!catalog.maintenance, '正在备份恢复；请稍后重试');

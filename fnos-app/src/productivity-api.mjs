@@ -5,7 +5,7 @@ import { json } from './store.mjs';
 import { LIST, TASK, MEMO, PLAN, ACADEMIC, decodeProductivity } from './shared-productivity.mjs';
 import { priorities, repeats, academicKinds, defaultPlan } from './productivity-dates.mjs';
 import { wireRecords } from './shared-records.mjs';
-import { productivityBlock, productivityConflict } from './productivity.mjs';
+import { productivityBlock, productivityConflict, editProductivity } from './productivity.mjs';
 
 export const productivityRoute = '/api/productivity';
 export const productivityEditRoute = '/api/productivity/edit';
@@ -25,7 +25,10 @@ const title = plain(256), task = plain(4096), memo = plain(32768, true);
 const courseId = plain(200);
 const date = z.strictObject({ date:z.string().length(10), time:z.string().length(5).nullable(),
   offset:z.string().length(6).nullable() });
-const plan = z.strictObject({ anchor:date.nullable(), priority:z.enum(priorities), repeat:z.enum(repeats) });
+const rule = z.strictObject({ interval:revision.min(1).max(365), weekdays:revision.max(127),
+  monthEnd:z.boolean(), until:z.string().length(10).nullable(), count:revision.min(1).max(3652059).nullable(),
+  zone:z.string().max(64).nullable() });
+const plan = z.strictObject({ anchor:date.nullable(), priority:z.enum(priorities), repeat:z.enum(repeats), rule:rule.optional() });
 const occurrence = revision.max(3652058);
 const academic = { id, kind:z.enum(academicKinds), title, note:plain(4096, true).nullable(), due:date,
   course:z.strictObject({ sourceId:courseId.nullable(), seriesId:courseId }).nullable(), completed:z.boolean() };
@@ -52,6 +55,8 @@ export const productivityWrites = {
   'todo.createTask': { id, listId:id, text:task, plan:plan.optional() },
   'todo.editTask': { id, text:task, plan:plan.optional() },
   'todo.setCompleted': { id, completed:z.boolean(), occurrence:occurrence.optional() },
+  'todo.skipTask': { id, occurrence },
+  'todo.stopRepeat': { id, occurrence },
   'todo.deleteTask': { id },
   'memo.create': { id, title, body:memo },
   'memo.rename': { id, title },
@@ -197,18 +202,25 @@ export function readProductivity(catalog, db, input, reviewKey) {
 const expectedFields = {
   'todo.createList':['name'], 'todo.renameList':['name'],
   'todo.createTask':['listId','text','completed','plan'], 'todo.editTask':['text','plan'], 'todo.setCompleted':['completed','occurrence'],
+  'todo.skipTask':['occurrence'], 'todo.stopRepeat':['occurrence'],
   'memo.create':['title','body'], 'memo.rename':['title'], 'memo.edit':['title','body'],
   'academic.create':['kind','title','note','due','course','completed'], 'academic.edit':['kind','title','note','due','course','completed'],
 };
-const optionalEvidence = (action, key) => key === 'plan' || key === 'occurrence' || action === 'memo.edit' && key === 'title';
+const optionalEvidence = (action, key) => ['plan','occurrence','ended','completed'].includes(key) || action === 'memo.edit' && key === 'title';
+const encodeCheckRow = row => [row.typeId, row.schemaVersion, row.payload.toString('hex')];
 const digest = (salt, value) => createHash('sha256').update(salt).update(JSON.stringify(value)).digest('hex');
 
-export function productivityExpectation(rawInput) {
+export function productivityExpectation(rawInput, db = null) {
   const input = parseProductivityWrite(rawInput);
   const { action, id, taskIds, token, choice, version } = input;
   if (token) return { action, token, choice, version };
   if (!expectedFields[action]) return { action, id, ...(taskIds ? { taskIds } : {}) };
   const salt = randomBytes(16).toString('hex');
+  if (db && action.startsWith('todo.') && !action.endsWith('List')) {
+    const next = editProductivity(db.frame.local, productivityEdit(db, input));
+    const records = next.sharedRecords.filter(row => row.recordId === id && (row.typeId === TASK || row.typeId === PLAN));
+    return { action, id, salt, taskHash:digest(salt, wireRecords(records).map(row => encodeCheckRow(row))) };
+  }
   const values = action === 'todo.createTask' ? { ...input, completed:false }
     : input.occurrence !== undefined ? { ...input, completed:false, occurrence:input.occurrence + 1 } : input;
   const fields = Object.fromEntries(expectedFields[action].filter(key => values[key] !== undefined)
@@ -231,6 +243,12 @@ export function checkProductivityExpectation(frame, workspaceId, expected) {
     return { match, decisionState, recordedChoice:decision?.id === original ? decision.choice : null };
   }
   ensure(Object.hasOwn(productivityWrites, action), '未知共享效率操作');
+  if ('taskHash' in expected) {
+    const target = z.strictObject({ action:z.literal(action), id, salt:hex(32), taskHash:hex(64) }).parse(expected);
+    ensure(action.startsWith('todo.') && !action.endsWith('List'), '任务核对操作无效');
+    const records = frame.local.sharedRecords.filter(row => row.recordId === target.id && (row.typeId === TASK || row.typeId === PLAN));
+    return { match:digest(target.salt, wireRecords(records).map(row => encodeCheckRow(row))) === target.taskHash, exists:records.some(row => row.typeId === TASK) };
+  }
   const fields = expectedFields[action];
   const isListDelete = action === 'todo.deleteList';
   const shape = { action:z.literal(action), id,
@@ -298,6 +316,8 @@ export function productivityEdit(db, input) {
     case 'todo.renameList': return { action:'renameList', id, name };
     case 'todo.deleteList': return { action:'deleteList', id, taskIds };
     case 'todo.editTask': return { action:'editTask', id, text, plan:input.plan };
+    case 'todo.skipTask': return { action:'skipTask', id, occurrence:input.occurrence };
+    case 'todo.stopRepeat': return { action:'stopTaskRepeat', id, occurrence:input.occurrence };
     case 'todo.setCompleted': return { action:'setTaskCompleted', id, completed, occurrence:input.occurrence };
     case 'todo.deleteTask': return { action:'deleteTask', id };
     case 'memo.rename': return { action:'renameMemo', id, title };

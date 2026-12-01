@@ -1,5 +1,5 @@
 import { TextDecoder } from 'node:util';
-import { priorities, repeats, academicKinds, defaultPlan, taskDue, validateDate } from './productivity-dates.mjs';
+import { priorities, repeats, academicKinds, defaultPlan, planVersion, ruleOf, nextTaskDue, taskDue, validateDate } from './productivity-dates.mjs';
 
 export const LIST = 'todo.list';
 export const TASK = 'todo.task';
@@ -16,6 +16,7 @@ const identity = value => {
     value !== '00000000-0000-0000-0000-000000000000', '共享效率记录 ID 无效');
   return value;
 };
+const long = value => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64BE(BigInt(value)); return bytes; };
 const int = value => { const bytes = Buffer.alloc(4); bytes.writeInt32BE(value); return bytes; };
 function field(text, limit, nonBlank = true) {
   check(typeof text === 'string' && text.length <= limit, `文本超过 ${limit} UTF-8 字节`);
@@ -30,7 +31,7 @@ const dateBytes = value => Buffer.concat([field(value?.date ?? '', 10, false),
 
 export function encodeProductivity(value) {
   const { typeId, id } = value;
-  let payload;
+  let payload, schemaVersion = 1;
   switch (typeId) {
     case LIST: payload = field(value.name, 256); break;
     case TASK:
@@ -43,9 +44,16 @@ export function encodeProductivity(value) {
     case PLAN: {
       const plan = value.plan;
       taskDue(plan);
-      check(plan.anchor !== null || plan.priority !== 'NORMAL', '默认任务属性应省略');
+      check(plan.anchor !== null || plan.priority !== 'NORMAL' || plan.occurrenceBase, '默认任务属性应省略');
+      schemaVersion = planVersion(plan);
+      const rule = ruleOf(plan);
+      const extras = schemaVersion === 2 ? [
+        Buffer.from([rule.interval >> 8, rule.interval & 255, rule.weekdays, Number(rule.monthEnd)]),
+        field(rule.until ?? '', 10, false), int(rule.count ?? 0), field(rule.zone ?? '', 64, false),
+        Buffer.from([plan.skippedFinal ? 2 : Number(plan.ended ?? false)]), long(plan.occurrenceBase ?? 0),
+      ] : [];
       payload = Buffer.concat([dateBytes(plan.anchor), Buffer.from([priorities.indexOf(plan.priority),
-        repeats.indexOf(plan.repeat)]), int(plan.occurrence)]);
+        repeats.indexOf(plan.repeat)]), int(plan.occurrence), ...extras]);
       break;
     }
     case ACADEMIC: {
@@ -65,10 +73,10 @@ export function encodeProductivity(value) {
     }
     default: throw new Error('未知共享效率类型');
   }
-  return { typeId, recordId: identity(id), schemaVersion: 1, required: typeId !== MEMO,
+  return { typeId, recordId: identity(id), schemaVersion, required: typeId !== MEMO,
     dependencies: typeId === TASK ? [LIST] : typeId === PLAN ? [TASK] : [], payload };
 }
-export const supportedProductivity = r => r.schemaVersion === 1 && Object.hasOwn(limits, r.typeId);
+export const supportedProductivity = r => r.schemaVersion === 1 && Object.hasOwn(limits, r.typeId) || r.typeId === PLAN && r.schemaVersion === 2;
 export function decodeProductivity(record) {
   check(supportedProductivity(record));
   const { typeId, recordId: id, payload } = record;
@@ -103,7 +111,17 @@ export function decodeProductivity(record) {
     }
     case MEMO: value = { typeId, id, title: read(256), body: read(32768) }; break;
     case PLAN: value = { typeId, id, plan:{ anchor:readDate(), priority:priorities[take(1)[0]],
-      repeat:repeats[take(1)[0]], occurrence:take(4).readInt32BE() } }; break;
+      repeat:repeats[take(1)[0]], occurrence:take(4).readInt32BE() } };
+      if (record.schemaVersion === 2) {
+        value.plan.rule = { interval:take(2).readUInt16BE(), weekdays:take(1)[0], monthEnd:flag(),
+          until:read(10) || null, count:take(4).readInt32BE() || null, zone:read(64) || null };
+        const terminal = take(1)[0];
+        check(terminal <= 2);
+        value.plan.ended = terminal !== 0;
+        value.plan.skippedFinal = terminal === 2;
+        value.plan.occurrenceBase = Number(take(8).readBigUInt64BE());
+      }
+      break;
     case ACADEMIC: {
       const kind = academicKinds[take(1)[0]], completed = flag(), title = read(256);
       const note = flag() ? read(4096) : null, due = readDate();
@@ -114,13 +132,13 @@ export function decodeProductivity(record) {
     }
   }
   const canonical = encodeProductivity(value);
-  check(position === payload.length && canonical.payload.equals(payload) && canonical.required === record.required &&
+  check(position === payload.length && canonical.schemaVersion === record.schemaVersion && canonical.payload.equals(payload) && canonical.required === record.required &&
     canonical.dependencies.length === record.dependencies.length &&
     canonical.dependencies.every((type, index) => type === record.dependencies[index]), '共享效率记录编码不规范');
   return value;
 }
-export const productivityAdapters = Object.entries(limits).map(([typeId, [maxRecords, maxPayload]]) => ({
-  typeId, schemaVersion: 1, maxRecords, maxPayload,
+export const productivityAdapters = [...Object.entries(limits), [PLAN, [2048, 138], 2]].map(([typeId, [maxRecords, maxPayload], schemaVersion = 1]) => ({
+  typeId, schemaVersion, maxRecords, maxPayload,
   validate(record, records) {
     const value = decodeProductivity(record);
     if (typeId === TASK) check(records.some(r => r.typeId === LIST && r.schemaVersion === 1 && r.recordId === value.listId),
@@ -128,7 +146,8 @@ export const productivityAdapters = Object.entries(limits).map(([typeId, [maxRec
     if (typeId === PLAN) {
       const task = records.find(r => r.typeId === TASK && r.recordId === value.id && r.schemaVersion === 1);
       check(task, '任务属性引用的 Todo 不存在');
-      check(value.plan.repeat === 'NONE' || !decodeProductivity(task).completed, '重复任务必须保持待完成');
+      check(value.plan.repeat === 'NONE' ||
+        decodeProductivity(task).completed === Boolean(value.plan.ended && !value.plan.skippedFinal), '重复任务的完成状态无效');
     }
   },
   relatedKeys(record) {
@@ -165,7 +184,7 @@ export function projectProductivity(records) {
     tasks: values.filter(v => v.typeId === TASK).sort((a, b) =>
       compare(a.listId, b.listId) || a.position - b.position || byId(a, b)).map(task => {
       const plan = plans.get(task.id) ?? defaultPlan;
-      return plan === defaultPlan ? task : { ...task, plan, due:taskDue(plan) };
+      return plan === defaultPlan ? task : { ...task, plan, due:taskDue(plan), ...(plan.repeat === 'NONE' ? {} : { nextDue:nextTaskDue(plan) }) };
     }),
     memos: values.filter(v => v.typeId === MEMO).sort(byId),
     academics: values.filter(v => v.typeId === ACADEMIC).sort((a, b) =>

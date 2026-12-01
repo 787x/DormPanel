@@ -294,7 +294,7 @@ internal class TodayController(
             val owner = value.removePrefix("local:")
             if (owner !in localOwners) return WorkWindow(emptyList(), "所选本机待办卡片不可用")
             if (!productivity.writable(owner)) return WorkWindow(emptyList(), if (productivity.error) "本机待办读取失败" else "本机待办暂不可用")
-            return WorkWindow(productivity.state(owner).todos.filterNot { it.completed }
+            return WorkWindow(productivity.state(owner).todos.filterNot { it.completed || it.plan.ended }
                 .map { WorkItem(it.text, it.plan.due(), it.plan.priority == TodoPriority.HIGH) })
         }
         val target = ProductivityTarget.decode(value)
@@ -302,7 +302,7 @@ internal class TodayController(
         if (view == null) return WorkWindow(emptyList(), sharedIssue(SharedProductivity.TASK))
         if (target == null || view.version?.datasetId != target.datasetId || view.content.lists.none { it.id == target.recordId })
             return WorkWindow(emptyList(), "所选共享清单不可用")
-        return WorkWindow(view.content.tasks(target.recordId).filterNot { it.completed }.map {
+        return WorkWindow(view.content.tasks(target.recordId).filterNot { it.completed || view.content.plan(it.id).ended }.map {
             val plan = view.content.plans[it.id] ?: TodoPlan()
             WorkItem(it.text, plan.due(), plan.priority == TodoPriority.HIGH)
         }, sharedIssue(SharedProductivity.TASK) ?: sharedIssue(SharedProductivity.PLAN))

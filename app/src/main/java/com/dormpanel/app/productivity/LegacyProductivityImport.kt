@@ -74,7 +74,7 @@ object LegacyProductivityImport {
             val openedVersion = version()
             val dbVersion = db.version
             check(dbVersion in 1..2) { "本机效率数据版本不受支持" }
-            val planColumn = if (dbVersion == 2) "CASE WHEN length(plan) <= 52 THEN plan END, length(plan)" else "NULL, NULL"
+            val planColumn = if (dbVersion == 2) "CASE WHEN length(plan) <= $LOCAL_PLAN_MAX_LENGTH THEN plan END, length(plan)" else "NULL, NULL"
             val memos = linkedMapOf<String, String>()
             val todos = linkedMapOf<String, MutableList<TodoEntity>>()
             val memoErrors = mutableMapOf<String, String>()
