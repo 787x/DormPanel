@@ -1,18 +1,24 @@
 package com.dormpanel.app.productivity
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.ContextCompat
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.dashboard.card.*
 import com.dormpanel.app.dashboard.catalog.*
 import com.dormpanel.app.dashboard.model.*
 import com.dormpanel.app.schedule.*
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 
 class ProductivityCatalog(context: Context) : CardCatalog {
@@ -154,6 +160,17 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     private var updateDialog: (() -> Unit)? = null
     private val listener: () -> Unit = { refresh(); updateDialog?.invoke() }
     private val ticker = CountdownDisplayTicker({ task, delay -> postDelayed(task, delay) }, { removeCallbacks(it) }) { refresh(); updateDialog?.invoke() }
+    private var todoTiming: ClockTiming = DeviceClockTiming
+    private var todoZone: () -> ZoneId = ZoneId::systemDefault
+    private val todoRefresh = TodoDisplayRefresh(
+        { task, delay -> todoTiming.schedule(this, task, delay) },
+        { todoTiming.cancel(this, it) }, listener)
+    private var watchingTodoClock = false
+    private val todoClockChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (watchingTodoClock) listener()
+        }
+    }
     init {
         addView(heading); addView(body); addView(detail); addView(controls)
         controls.addView(start, LayoutParams(0, 48.dp, 1f)); controls.addView(reset, LayoutParams(0, 48.dp, 1f))
@@ -178,12 +195,46 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     override fun onAttachedToWindow() { super.onAttachedToWindow(); if (isBound) readBinding(); subscribe(); refresh() }
     override fun onDetachedFromWindow() {
         resetShared(); sharedDialogs.toList().forEach { it.dismiss() }
-        ticker.stop(); subscribedOwner?.let { source.unsubscribe(it, listener) }; subscribedOwner = null
+        ticker.stop(); stopTodoRefresh(); subscribedOwner?.let { source.unsubscribe(it, listener) }; subscribedOwner = null
         dialogs.toList().forEach { it.dismiss() }; updateDialog = null
         super.onDetachedFromWindow()
     }
     override fun onVisibilityAggregated(isVisible: Boolean) { super.onVisibilityAggregated(isVisible); visible = isVisible; if (isBound) refresh() }
     override fun onWindowVisibilityChanged(visibility: Int) { super.onWindowVisibilityChanged(visibility); if (isBound) refresh() }
+
+    internal fun replaceTodoTimingForTest(timing: ClockTiming, zone: () -> ZoneId) {
+        todoRefresh.stop()
+        todoTiming = timing
+        todoZone = zone
+        refresh()
+    }
+
+    private fun stopTodoRefresh() {
+        todoRefresh.stop()
+        watchTodoClock(false)
+    }
+
+    private fun watchTodoClock(watch: Boolean) {
+        if (watchingTodoClock == watch) return
+        watchingTodoClock = watch
+        if (watch) ContextCompat.registerReceiver(context, todoClockChanges, IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        else context.unregisterReceiver(todoClockChanges)
+    }
+
+    private fun todoPreview(tasks: List<Pair<String, TodoPlan>>, empty: String): String {
+        val now = Instant.ofEpochMilli(todoTiming.nowMillis())
+        val zone = todoZone()
+        val dates = tasks.mapNotNull { (_, plan) -> plan.due() }
+        val shown = visible && isAttachedToWindow && windowVisibility == VISIBLE
+        watchTodoClock(shown && dates.isNotEmpty())
+        todoRefresh.update(shown, dates, now, zone)
+        return tasks.joinToString("\n") { (text, plan) -> "• ${todoLabel(text, plan, false, now, zone)}" }.ifEmpty { empty }
+    }
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (kind == "todo" && MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.UNSPECIFIED) {
             measureChild(heading, widthMeasureSpec, heightMeasureSpec)
@@ -213,7 +264,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         when (kind) {
             "todo" -> {
                 val incomplete = state.todos.filterNot { it.completed }
-                body.text = incomplete.joinToString("\n") { "• ${todoLabel(it.text, it.plan, false)}" }.ifEmpty { context.getString(R.string.productivity_todo_empty) }
+                body.text = todoPreview(incomplete.map { it.text to it.plan }, context.getString(R.string.productivity_todo_empty))
                 detail.text = resources.getQuantityString(R.plurals.productivity_remaining, incomplete.size, incomplete.size) + " · 仅本机"
             }
             "memo" -> body.text = state.memo.ifEmpty { context.getString(R.string.productivity_memo_empty) }
@@ -223,11 +274,18 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
                 ticker.update(visible && isAttachedToWindow && windowVisibility == VISIBLE, state.timer.status, state.timer.remaining)
             }
         }
-        if (!source.ready || source.error) { detail.show(true); detail.setText(if (source.error) R.string.productivity_error else R.string.productivity_loading) }
+        if (!source.ready || source.writeFailed(card.id)) {
+            detail.show(true)
+            detail.setText(when {
+                source.ready && !source.writable(card.id) -> R.string.productivity_readback_retry
+                source.error || source.writeFailed(card.id) -> R.string.productivity_error
+                else -> R.string.productivity_loading
+            })
+        }
         controls.show(kind == "timer" && large)
         start.setText(if (state.timer.status == TimerStatus.RUNNING) R.string.productivity_pause else if (state.timer.status == TimerStatus.PAUSED) R.string.productivity_resume else R.string.productivity_start)
-        listOf(start, reset).forEach { it.isEnabled = interactions.enabled && source.ready; interactions.claimFromDown(it) }
-        if (!interactions.enabled) dialogs.toList().forEach { it.dismiss() }
+        listOf(start, reset).forEach { it.isEnabled = interactions.enabled && source.writable(card.id); interactions.claimFromDown(it) }
+        if (!interactions.enabled || source.ready && !source.writable(card.id)) dialogs.toList().forEach { it.dismiss() }
         applyAppearanceTree(controls, appearance.state)
         describe(heading.text, body.text, detail.text)
     }
@@ -242,8 +300,9 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         heading.maxLines = 1
         body.textSize = 20f
         if (kind == "memo") body.maxLines = if (card.size.rowSpan == 1) 1 else 3
+        if (kind == "todo" && record !is ProductivityRecord.TodoList) stopTodoRefresh()
         body.text = when (record) {
-            is ProductivityRecord.TodoList -> tasks.take(24).joinToString("\n") { "• ${todoLabel(it.text, view.content.plan(it.id), false)}" }.ifEmpty { "没有待办任务" }
+            is ProductivityRecord.TodoList -> todoPreview(tasks.take(24).map { it.text to view.content.plan(it.id) }, "没有待办任务")
             is ProductivityRecord.Memo -> record.body.ifEmpty { "空备忘" }
             else -> ""
         }
@@ -280,7 +339,10 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
             return
         }
         if (binding.getOrNull() != null) { secondaryAction(); return }
-        if (!source.ready) return
+        if (!source.writable(card.id)) {
+            if (source.ready) source.reloadOwner(card.id)
+            return
+        }
         when (kind) { "todo" -> todoDialog(); "memo" -> memoDialog(); else -> timerDialog() }
     }
     override fun applyAppearance(state: AppearanceState) { super.applyAppearance(state); applyAppearanceTree(controls, state) }
@@ -340,6 +402,7 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         content.addView(ScrollView(context).apply { addView(tasks) }, LayoutParams(LayoutParams.MATCH_PARENT, 260.dp))
         val update: () -> Unit = {
             tasks.removeAllViews()
+            if (source.writeFailed(card.id)) tasks.addView(TextView(context).apply { setText(R.string.productivity_error) })
             source.state(card.id).todos.sortedBy { it.completed }.forEach { task ->
                 val line = row()
                 line.addView(CheckBox(context).apply {
@@ -365,8 +428,9 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
         show(R.string.productivity_todo, content).setOnDismissListener { dialog -> dialogs.remove(dialog); updateDialog = null }
     }
 
-    private fun todoLabel(text: String, plan: TodoPlan, completed: Boolean) =
-        plan.label(completed).takeIf(String::isNotEmpty)?.let { "$text · $it" } ?: text
+    private fun todoLabel(text: String, plan: TodoPlan, completed: Boolean,
+        now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()) =
+        plan.label(completed, now, zone).takeIf(String::isNotEmpty)?.let { "$text · $it" } ?: text
 
     private fun todoEditor(task: TodoItem?) {
         val fields = column()

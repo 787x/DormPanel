@@ -29,6 +29,10 @@ data class ProductivityDate(val date: String, val time: String? = null, val offs
     fun overdue(now: Instant, zone: ZoneId): Boolean =
         if (time == null) onDate(zone) < now.atZone(zone).toLocalDate() else instant() < now
 
+    /** First overdue instant at wall-clock millisecond precision. */
+    fun overdueBoundary(zone: ZoneId): Instant = if (time == null)
+        LocalDate.parse(date).plusDays(1).atStartOfDay(zone).toInstant() else instant().plusMillis(1)
+
     override fun toString() = if (time == null) date else "$date $time UTC$offset"
 
     companion object {

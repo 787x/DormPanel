@@ -58,11 +58,25 @@ class ProductivityPersistenceTest {
         fun database() = Room.databaseBuilder(context, ProductivityDatabase::class.java, name).build()
         var executor = Executors.newSingleThreadExecutor()
         var store = RoomProductivityStore(database(), executor)
-        val expected = ProductivityState(listOf(TodoItem("z", "First"), TodoItem("a", "Second", true)), "line 1\nline 2",
+        val recurring = TodoItem("z", "First", plan = TodoPlan(ProductivityDate("2024-01-31"), repeat = TodoRepeat.MONTHLY))
+        val initial = ProductivityState(listOf(recurring, TodoItem("a", "Second", true)), "line 1\nline 2",
             TimerState(60000, 40000, TimerStatus.RUNNING, System.currentTimeMillis() + 40000))
+        val expected = initial.copy(todos = listOf(recurring.copy(plan = recurring.plan.advance()), initial.todos.last()))
         try {
             val saved = CountDownLatch(1)
-            instrumentation.runOnMainSync { store.save("owner", expected) { assertTrue(it.isSuccess); assertEquals(Looper.getMainLooper(), Looper.myLooper()); saved.countDown() } }
+            instrumentation.runOnMainSync {
+                store.edit("owner", { initial }) { assertNull(it.failure) }
+                store.edit("owner", { current ->
+                    check(current == initial)
+                    current.copy(todos = listOf(current.todos.first().copy(plan = current.todos.first().plan.advance()),
+                        current.todos.last()))
+                }) {
+                    assertNull(it.failure)
+                    assertEquals(expected, it.state)
+                    assertEquals(Looper.getMainLooper(), Looper.myLooper())
+                    saved.countDown()
+                }
+            }
             assertTrue(saved.await(5, TimeUnit.SECONDS))
             instrumentation.runOnMainSync { store.close() }
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
@@ -86,9 +100,9 @@ class ProductivityPersistenceTest {
         var callbacks = 0
         instrumentation.runOnMainSync {
             store.load { callbacks++ }
-            store.save("owner", ProductivityState(memo = "drained")) { callbacks++ }
+            store.edit("owner", { it.copy(memo = "drained") }) { callbacks++ }
             store.close()
-            store.save("ignored", ProductivityState()) { callbacks++ }
+            store.edit("ignored", { ProductivityState() }) { callbacks++ }
         }
         gate.countDown()
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))

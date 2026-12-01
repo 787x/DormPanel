@@ -38,6 +38,8 @@ internal fun String?.toTodoPlan(): TodoPlan = this?.let {
 interface ProductivityDao {
     @Query("SELECT * FROM owners") fun owners(): List<ProductivityEntity>
     @Query("SELECT * FROM todos ORDER BY position, id") fun todos(): List<TodoEntity>
+    @Query("SELECT * FROM owners WHERE owner = :owner") fun owner(owner: String): ProductivityEntity?
+    @Query("SELECT * FROM todos WHERE owner = :owner ORDER BY position, id") fun todos(owner: String): List<TodoEntity>
     @Insert(onConflict = OnConflictStrategy.REPLACE) fun putOwner(owner: ProductivityEntity)
     @Query("DELETE FROM todos WHERE owner = :owner") fun deleteTodos(owner: String)
     @Insert fun putTodos(todos: List<TodoEntity>)
@@ -83,21 +85,47 @@ class RoomProductivityStore(private val database: ProductivityDatabase,
         database.runInTransaction<Map<String, ProductivityState>> {
             val dao = database.dao()
             val todos = dao.todos().groupBy { it.owner }
-            dao.owners().associate { entity -> entity.owner to ProductivityState(
-                todos[entity.owner].orEmpty().map { TodoItem(it.id, it.text, it.completed, it.plan.toTodoPlan()) }, entity.memo,
-                TimerState(entity.duration, entity.remaining, TimerStatus.valueOf(entity.status), entity.wallDeadline)) }
+            dao.owners().associate { entity -> entity.owner to entity.state(todos[entity.owner].orEmpty()) }
         }
     }
-    override fun save(owner: String, state: ProductivityState, callback: (Result<Unit>) -> Unit) = submit(callback) {
-        database.runInTransaction {
-            val dao = database.dao(); val timer = state.timer
-            dao.putOwner(ProductivityEntity(owner, state.memo, timer.duration, timer.remaining, timer.status.name, timer.wallDeadline))
-            dao.deleteTodos(owner)
-            dao.putTodos(state.todos.mapIndexed { index, item ->
-                TodoEntity(owner, item.id, item.text, item.completed, index, item.plan.toLocalPayload())
+
+    private fun ProductivityEntity.state(todos: List<TodoEntity>) = ProductivityState(
+        todos.map { TodoItem(it.id, it.text, it.completed, it.plan.toTodoPlan()) }, memo,
+        TimerState(duration, remaining, TimerStatus.valueOf(status), wallDeadline))
+
+    private fun ProductivityDao.readOwner(owner: String) =
+        owner(owner)?.state(todos(owner)) ?: ProductivityState()
+
+    private fun readOwner(owner: String) =
+        database.runInTransaction<ProductivityState> { database.dao().readOwner(owner) }
+
+    override fun loadOwner(owner: String, callback: (Result<ProductivityState>) -> Unit) = submit(callback) { readOwner(owner) }
+
+    // Read, apply and commit within one admitted operation, including across Source replacement.
+    override fun edit(owner: String, change: (ProductivityState) -> ProductivityState, callback: (ProductivityWrite) -> Unit) =
+        submit({ callback(it.getOrElse { error -> ProductivityWrite(null, error) }) }) {
+            val result = runCatching {
+                database.runInTransaction<ProductivityState> {
+                    val dao = database.dao()
+                    val before = dao.readOwner(owner)
+                    val state = change(before)
+                    if (state != before) {
+                        val timer = state.timer
+                        dao.putOwner(ProductivityEntity(owner, state.memo, timer.duration, timer.remaining, timer.status.name, timer.wallDeadline))
+                        if (state.todos != before.todos) {
+                            dao.deleteTodos(owner)
+                            dao.putTodos(state.todos.mapIndexed { index, item ->
+                                TodoEntity(owner, item.id, item.text, item.completed, index, item.plan.toLocalPayload())
+                            })
+                        }
+                    }
+                    state
+                }
+            }
+            result.fold({ ProductivityWrite(it) }, { error ->
+                ProductivityWrite(runCatching { readOwner(owner) }.getOrNull(), error)
             })
         }
-    }
     @Synchronized override fun close() {
         if (closed) return
         closed = true

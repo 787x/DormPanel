@@ -221,6 +221,22 @@ export function installProductivity({ host, get, post, el, button, confirmAction
       };
       if (key !== 'body' && key !== 'note') control.required = true;
       countBytes();
+      if (key === 'note') {
+        const presence = el('input');
+        presence.type = 'checkbox';
+        presence.checked = draft.values.note !== null;
+        control.disabled = !presence.checked;
+        presence.onchange = () => {
+          draft.values.note = presence.checked ? '' : null;
+          control.value = '';
+          control.disabled = !presence.checked;
+          change();
+          countBytes();
+        };
+        const choice = el('label');
+        choice.append(presence, ' 包含备注');
+        form.append(choice);
+      }
       field.append(control, count); form.append(field);
     }
     const change = () => { draft.changed = true; statusText(); };
@@ -403,7 +419,7 @@ export function installProductivity({ host, get, post, el, button, confirmAction
         const course = item.course ? `${courseTitle ?? '课程不可用'} · ${courseIdentity(item.course)}` : '未关联课程';
         row.append(el('h3', academicLabels[item.kind] + ' · ' + item.title),
           el('p', dateText(item.due) + ' · ' + course));
-        if (item.note) row.append(el('pre', item.note));
+        if (item.note !== null) row.append(item.note ? el('pre', item.note) : el('small', '空备注'));
         if (item.kind === 'HOMEWORK') row.append(writable(button(item.completed ? '取消完成' : '标为完成', () =>
           apply(list, { action:'academic.edit', ...item, completed:!item.completed })), allowed && !state.draft));
         row.append(edit('编辑事项', 'academic.edit', item, fields),

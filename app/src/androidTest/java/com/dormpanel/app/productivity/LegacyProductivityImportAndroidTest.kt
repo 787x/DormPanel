@@ -122,7 +122,7 @@ class LegacyProductivityImportAndroidTest {
                 val localWriter = RoomProductivityStore(openLegacy(), ProductivityStores.legacyQueue, ownsExecutor = false)
                 try {
                     ProductivityStores.legacyQueue.execute { check(gate.await(10, TimeUnit.SECONDS)) }
-                    localWriter.save("a", ProductivityState(todos = listOf(TodoItem("queued", "已排队")), memo = owners.first().memo)) {}
+                    localWriter.edit("a", { it.copy(todos = listOf(TodoItem("queued", "已排队")), memo = owners.first().memo) }) {}
                     val observed = await<LegacyProductivityImport.Confirmed> { callback ->
                         LegacyProductivityImport.confirm(store, queuedCandidate, callback)
                         gate.countDown()

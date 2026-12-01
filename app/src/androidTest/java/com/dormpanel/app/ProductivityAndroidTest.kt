@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.card.CardInteractionScope
+import com.dormpanel.app.dashboard.card.ClockTiming
 import com.dormpanel.app.dashboard.catalog.CardCategory
 import com.dormpanel.app.dashboard.layout.*
 import com.dormpanel.app.dashboard.model.*
@@ -21,6 +22,8 @@ import com.dormpanel.app.schedule.*
 import org.hamcrest.Matchers.*
 import org.junit.*
 import org.junit.Assert.*
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -49,6 +52,16 @@ class ProductivityAndroidTest {
             if (!ready) Thread.sleep(30)
         }
         assertTrue(ready)
+    }
+    private fun awaitProductivity(scenario: ActivityScenario<MainActivity>, condition: (ProductivitySource) -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        do {
+            var received = false
+            scenario.onActivity { received = condition(model(it).productivity) }
+            if (received) return
+            Thread.sleep(20)
+        } while (System.nanoTime() < deadline)
+        fail("Room 回执超时")
     }
     private fun card(id: String) = allOf(withTagValue(equalTo(id)), isAssignableFrom(ProductivityCardView::class.java))
     private fun add(scenario: ActivityScenario<MainActivity>, vararg types: String): List<String> {
@@ -266,6 +279,47 @@ class ProductivityAndroidTest {
                 assertEquals("2024-01-31", task.plan.anchor?.date)
             }
             screenshot("pr116-advanced")
+        }
+    }
+
+    @Test fun visibleTodoCardRefreshesAtCivilAndTimedBoundaries() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            ready(scenario)
+            val id = add(scenario, "todo").single()
+            scenario.onActivity {
+                val source = model(it).productivity
+                source.addTodo(id, "日期", TodoPlan(ProductivityDate("2026-04-01")))
+                source.addTodo(id, "定时", TodoPlan(ProductivityDate("2026-04-02", "08:01", "+08:00")))
+            }
+            awaitProductivity(scenario) { it.state(id).todos.size == 2 }
+            scenario.onActivity { activity ->
+                val source = model(activity).productivity
+                val original = source.state(id)
+                val view = activity.window.decorView.findViewWithTag<ProductivityCardView>(id)
+                val body = view.getChildAt(1) as android.widget.TextView
+                var now = Instant.parse("2026-04-01T23:59:59.500Z").toEpochMilli()
+                val pending = linkedMapOf<Runnable, Long>()
+                view.replaceTodoTimingForTest(object : ClockTiming {
+                    override fun nowMillis() = now
+                    override fun schedule(view: View, callback: Runnable, delayMillis: Long) { pending[callback] = delayMillis }
+                    override fun cancel(view: View, callback: Runnable) { pending.remove(callback) }
+                }) { ZoneId.of("UTC") }
+                fun step(expectedDelay: Long) {
+                    val (callback, delay) = pending.entries.single()
+                    assertEquals(expectedDelay, delay)
+                    pending.remove(callback)
+                    now += delay
+                    callback.run()
+                }
+                assertFalse(body.text.contains("逾期"))
+                step(500)
+                assertTrue(body.text.lineSequence().first().contains("逾期"))
+                assertFalse(body.text.lineSequence().last().contains("逾期"))
+                step(60_001)
+                assertTrue(body.text.lineSequence().all { it.contains("逾期") })
+                assertTrue(pending.isEmpty())
+                assertEquals(original, source.state(id))
+            }
         }
     }
 

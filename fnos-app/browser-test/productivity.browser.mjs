@@ -71,6 +71,53 @@ test('网页编辑重复任务、查看并改绑同名课程的作业和考试',
   assert.deepEqual(errors, []);
 });
 
+test('作业备注保留 null 与空文本，明确移除通过 Workspace 持久化', async t => {
+  const f = await productivityFixture(t, { proxy:true });
+  const id = randomUUID();
+  const item = { id, title:'备注语义', kind:'HOMEWORK', completed:false, course:null,
+    due:{ date:'2026-12-03', time:null, offset:null }, note:null };
+  assert.equal((await f.edit('academic.create', item)).status, 200);
+  const { page, errors } = await pageFor(t, f);
+  const click = name => page.getByRole('button', { name, exact:true }).click();
+  const presence = page.getByRole('checkbox', { name:'包含备注' });
+  const textarea = page.locator('.productivity-form').getByRole('textbox', { name:/备注/ });
+  const read = async () => (await f.read('academic.get', { id })).data.item.note;
+  const save = async expected => {
+    await click('保存本机');
+    await expect(page.locator('.productivity-form')).toHaveCount(0);
+    assert.equal(await read(), expected);
+  };
+  await click('作业／考试');
+  await click('编辑事项');
+  await expect(presence).not.toBeChecked();
+  await expect(textarea).toBeDisabled();
+  await save(null);
+  await click('编辑事项');
+  await presence.check();
+  await save('');
+  await expect(page.getByText('空备注')).toBeVisible();
+  await click('编辑事项');
+  await expect(presence).toBeChecked();
+  await save('');
+  await click('编辑事项');
+  await textarea.fill('原有备注');
+  await save('原有备注');
+  await click('编辑事项');
+  await presence.uncheck();
+  await click('取消编辑');
+  assert.equal(await read(), '原有备注');
+  await click('编辑事项');
+  await textarea.fill('');
+  await save('');
+  await click('编辑事项');
+  await textarea.fill('待移除备注');
+  await save('待移除备注');
+  await click('编辑事项');
+  await presence.uncheck();
+  await save(null);
+  assert.deepEqual(errors, []);
+});
+
 test('Todo/备忘网页真实保存、切换、取消、删除与窄窗口', async t => {
   const f = await productivityFixture(t, { proxy:true }), { page, errors } = await pageFor(t, f);
   const click = name => page.getByRole('button', { name, exact:true }).click();

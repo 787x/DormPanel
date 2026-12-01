@@ -1,5 +1,8 @@
 package com.dormpanel.app.productivity
 
+import com.dormpanel.app.schedule.ProductivityDate
+import com.dormpanel.app.schedule.TodoPlan
+import com.dormpanel.app.schedule.TodoRepeat
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -13,13 +16,33 @@ class ProductivitySourceTest {
         val rows = mutableMapOf<String, ProductivityState>()
         var writes = 0
         var loadCallback: ((Result<Map<String, ProductivityState>>) -> Unit)? = null
-        var saveCallback: ((Result<Unit>) -> Unit)? = null
+        data class Edit(val owner: String, val change: (ProductivityState) -> ProductivityState,
+            val callback: (ProductivityWrite) -> Unit)
+        val pending = ArrayDeque<Edit>()
+        var delayEdits = false
         var delayLoad = false
+        var ownerReadFails = false
         override fun load(callback: (Result<Map<String, ProductivityState>>) -> Unit) {
             if (delayLoad) loadCallback = callback else callback(Result.success(rows.toMap()))
         }
-        override fun save(owner: String, state: ProductivityState, callback: (Result<Unit>) -> Unit) {
-            rows[owner] = state; writes++; saveCallback = callback
+        override fun loadOwner(owner: String, callback: (Result<ProductivityState>) -> Unit) {
+            callback(if (ownerReadFails) Result.failure(IllegalStateException("read")) else Result.success(row(owner)))
+        }
+        fun row(owner: String) = rows[owner] ?: ProductivityState()
+        override fun edit(owner: String, change: (ProductivityState) -> ProductivityState, callback: (ProductivityWrite) -> Unit) {
+            pending.addLast(Edit(owner, change, callback))
+            if (!delayEdits) finish()
+        }
+        fun finish(commit: Boolean = true, reportFailure: Boolean = !commit, notify: Boolean = true): () -> Unit {
+            val (owner, change, callback) = pending.removeFirst()
+            if (commit) {
+                val before = row(owner)
+                val next = change(before)
+                if (next != before) { rows[owner] = next; writes++ }
+            }
+            val failure = if (reportFailure) IllegalStateException("write") else null
+            val result = ProductivityWrite(row(owner).takeUnless { reportFailure && ownerReadFails }, failure)
+            return { callback(result) }.also { if (notify) it() }
         }
         override fun close() = Unit
     }
@@ -86,12 +109,92 @@ class ProductivitySourceTest {
         var a = 0; var b = 0
         source.subscribe("a") { a++ }; source.subscribe("b") { b++ }
         source.saveMemo("a", "note"); assertEquals(1, a); assertEquals(0, b)
-        source.close(); store.saveCallback!!(Result.failure(Exception("late")))
+        store.delayEdits = true
+        source.saveMemo("a", "admitted")
+        val late = store.finish(notify = false)
+        source.close(); late()
         source.saveMemo("a", "closed"); assertEquals(1, a); assertFalse(source.error)
         val delayed = Store().apply { delayLoad = true }
         val closed = ProductivitySource(delayed, Clock()); closed.subscribe("a") { a++ }; closed.close()
         delayed.loadCallback!!(Result.success(mapOf("a" to ProductivityState(memo = "late"))))
         assertFalse(closed.ready); assertEquals(1, a)
+    }
+
+    private val recurring = TodoItem("repeat", "月末", plan = TodoPlan(ProductivityDate("2024-01-31"), repeat = TodoRepeat.MONTHLY))
+
+    @Test fun repeatingTodoPublishesOnlyAfterCommitAndRejectsOldClick() {
+        val store = Store().apply { rows["a"] = ProductivityState(listOf(recurring)); delayEdits = true }
+        val source = ProductivitySource(store, Clock())
+        source.toggleTodo("a", recurring.id, recurring)
+        source.toggleTodo("a", recurring.id, recurring)
+        assertTrue(source.completingTodo("a", recurring.id))
+        assertEquals(1, store.pending.size)
+        val receipt = store.finish(notify = false)
+        assertEquals(1, store.row("a").todos.single().plan.occurrence)
+        assertEquals(recurring, source.state("a").todos.single())
+        receipt()
+        assertFalse(source.completingTodo("a", recurring.id))
+        assertEquals(1, source.state("a").todos.single().plan.occurrence)
+        source.toggleTodo("a", recurring.id, recurring)
+        assertTrue(store.pending.isEmpty())
+        source.close()
+        assertEquals(store.row("a"), ProductivitySource(store, Clock()).state("a"))
+    }
+
+    @Test fun failedRepeatCannotLeakIntoQueuedEditsAndOtherOwnersRemainIndependent() {
+        val store = Store().apply { rows["a"] = ProductivityState(listOf(recurring)); delayEdits = true }
+        val source = ProductivitySource(store, Clock())
+        source.toggleTodo("a", recurring.id, recurring)
+        source.saveMemo("b", "second owner")
+        source.saveMemo("a", "durable memo")
+        source.addTodo("a", "independent task")
+        source.configureTimer("a", 20_000)
+        val failed = store.finish(commit = false, notify = false)
+        val other = store.finish(notify = false)
+        val memo = store.finish(notify = false)
+        assertEquals("durable memo", store.row("a").memo)
+        failed()
+        assertEquals(recurring, source.state("a").todos.single())
+        assertTrue(source.writeFailed("a"))
+        assertFalse(source.writeFailed("b"))
+        other()
+        memo()
+        repeat(2) { store.finish() }
+        assertEquals(recurring, store.row("a").todos.first())
+        assertEquals(listOf("月末", "independent task"), source.state("a").todos.map { it.text })
+        assertEquals("durable memo", source.state("a").memo)
+        assertEquals(20_000L, source.state("a").timer.duration)
+        assertEquals("second owner", source.state("b").memo)
+        source.toggleTodo("a", recurring.id, recurring)
+        store.finish()
+        source.close()
+        val reopened = ProductivitySource(store, Clock())
+        assertEquals(1, reopened.state("a").todos.first().plan.occurrence)
+        assertEquals("durable memo", reopened.state("a").memo)
+    }
+
+    @Test fun uncertainWriteBlocksUntilReadbackAndLateReceiptCannotChangeClosedSource() {
+        val store = Store().apply { rows["a"] = ProductivityState(listOf(recurring)); delayEdits = true; ownerReadFails = true }
+        val source = ProductivitySource(store, Clock())
+        source.toggleTodo("a", recurring.id, recurring)
+        store.finish(commit = true, reportFailure = true)
+        assertEquals(recurring, source.state("a").todos.single())
+        assertFalse(source.writable("a"))
+        source.reloadOwner("a")
+        source.toggleTodo("a", recurring.id, recurring)
+        assertTrue(store.pending.isEmpty())
+        store.ownerReadFails = false
+        source.reloadOwner("a")
+        assertTrue(source.writable("a"))
+        val actual = source.state("a").todos.single()
+        assertEquals(1, actual.plan.occurrence)
+        source.toggleTodo("a", recurring.id, actual)
+        val late = store.finish(notify = false)
+        source.close()
+        val replacement = ProductivitySource(store, Clock())
+        late()
+        assertEquals(1, source.state("a").todos.single().plan.occurrence)
+        assertEquals(2, replacement.state("a").todos.single().plan.occurrence)
     }
     @Test fun displayTickerNeverSchedulesIdleAndCancelsHiddenOrDetachedWork() {
         val pending = mutableSetOf<Runnable>(); var renders = 0; var delay = 0L
