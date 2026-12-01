@@ -27,10 +27,14 @@ internal data class ReminderPresentation(
 )
 
 internal enum class ReminderAudioResult(val label: String) {
+    PREPARING("正在准备提示音。"),
+    PLAYING("正在播放提示音。"),
     COMPLETED("播放器已完成，请以实际听到的声音为准。"),
     OCCUPIED("媒体或语音正在播放，提示音已跳过。"),
     NO_FOCUS("未取得音频焦点，提示音已跳过。"),
     FAILED("提示音播放失败。"),
+    TIMED_OUT("提示音播放超时。"),
+    BLACKOUT("黑屏模式已静音。"),
     STOPPED("提示音已停止。"),
     MUTED("当前提醒设置为静音。"),
     GROUPED("已归入同一批提示音。"),
@@ -48,7 +52,7 @@ internal class ReminderAudio(private val context: Context) {
     ) {
         var focus: AudioFocusRequest? = null
         var player: MediaPlayer? = null
-        val timeout = Runnable { close(ReminderAudioResult.FAILED) }
+        val timeout = Runnable { close(ReminderAudioResult.TIMED_OUT) }
 
         fun close(result: ReminderAudioResult) {
             if (active !== this) return
@@ -62,7 +66,14 @@ internal class ReminderAudio(private val context: Context) {
 
     fun stop() { active?.close(ReminderAudioResult.STOPPED) }
 
-    fun play(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) {
+    fun canAlertSafely() = runCatching {
+        active == null && manager.mode == AudioManager.MODE_NORMAL && !manager.isMusicActive &&
+            manager.activePlaybackConfigurations.isEmpty()
+    }.getOrDefault(false)
+
+    fun play(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) = play(options, {}, done)
+
+    fun play(options: ReminderPresentation, started: () -> Unit, done: (ReminderAudioResult) -> Unit) {
         if (active != null) {
             done(ReminderAudioResult.OCCUPIED)
             return
@@ -81,7 +92,9 @@ internal class ReminderAudio(private val context: Context) {
                     .setAudioAttributes(attributes).setOnAudioFocusChangeListener({ change ->
                         if (change < 0) playback.close(ReminderAudioResult.STOPPED)
                     }, handler).build()
-                if (manager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                val granted = runCatching { manager.requestAudioFocus(focus) }
+                    .getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                if (!granted) {
                     playback.close(ReminderAudioResult.NO_FOCUS)
                     return
                 }
@@ -98,7 +111,10 @@ internal class ReminderAudio(private val context: Context) {
                 runCatching {
                     if (manager.mode != AudioManager.MODE_NORMAL || manager.isMusicActive && !options.mixMedia)
                         playback.close(ReminderAudioResult.OCCUPIED)
-                    else it.start()
+                    else {
+                        it.start()
+                        started()
+                    }
                 }.onFailure { playback.close(ReminderAudioResult.FAILED) }
             } }
             player.setOnCompletionListener { playback.close(ReminderAudioResult.COMPLETED) }

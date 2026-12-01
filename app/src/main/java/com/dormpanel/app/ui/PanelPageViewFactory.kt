@@ -45,7 +45,7 @@ internal class PanelPageViewFactory(
     private val openToday: (com.dormpanel.app.today.TodayLink) -> Unit = {},
     private val openReminders: (() -> Unit)? = null,
     private val openReminderRecords: (() -> Unit)? = null,
-    private val reminderUnread: () -> Int = { 0 },
+    private val reminderUnread: () -> Int? = { 0 },
     private val observeReminderRecords: ((() -> Unit) -> AutoCloseable)? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
 ) {

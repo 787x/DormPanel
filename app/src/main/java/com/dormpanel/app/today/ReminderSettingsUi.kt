@@ -19,6 +19,17 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     val settings = runtime.settings()
     val presentation = runtime.presentation()
     val panel = context.scheduleColumn().apply { setPadding(context.dp(24), 0, context.dp(24), context.dp(8)) }
+    val storageWarning = context.scheduleLabel("", 18f)
+    val retryStorage = context.scheduleButton("重试提醒存储") { runtime.retryJournal() }
+    panel.addView(storageWarning)
+    panel.addView(retryStorage)
+    fun refreshStorage() {
+        runtime.records()
+        val warning = runtime.journalWarning()
+        storageWarning.text = warning
+        storageWarning.visibility = if (warning == null) View.GONE else View.VISIBLE
+        retryStorage.visibility = storageWarning.visibility
+    }
     fun toggle(label: String, initial: Boolean) = Switch(context).apply {
         text = label
         textSize = 18f
@@ -51,7 +62,7 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     }
     val enabled = toggle("启用提醒", settings.enabled)
     val visual = toggle("显示应用内提醒卡片", presentation.visual)
-    val sound = toggle("播放 DormPanel 提示音", presentation.sound)
+    val sound = toggle("启用提醒声音", presentation.sound)
     fun options(label: String, labels: List<String>, index: Int): Spinner {
         val row = LinearLayout(context).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
         panel.addView(row)
@@ -168,7 +179,7 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     quiet.setOnCheckedChangeListener { _, isChecked -> quietRow.visibility = if (isChecked) View.VISIBLE else View.GONE }
     val allowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
     val disabled = runtime.disabledChannels()
-    panel.addView(context.scheduleLabel(if (allowed) "系统通知可用。启用 DormPanel 提示音时，辅助通知静音投递。" else
+    panel.addView(context.scheduleLabel(if (allowed) "系统通知可用。应用音效异常时，允许发声的通知渠道可提供声音。关闭提醒声音后，辅助通知也会静音。" else
         "系统通知不可用。应用内卡片和提示音仍按上述设置运行。", 16f))
     if (disabled.isNotEmpty()) panel.addView(context.scheduleLabel("关闭的通知类别：${disabled.joinToString("、")}", 16f))
     if (!allowed || disabled.isNotEmpty()) {
@@ -189,7 +200,9 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     dialog.matchActivityBrightness()
     val previewLayer = FrameLayout(context)
     dialog.addContentView(previewLayer, android.view.ViewGroup.LayoutParams(-1, -1))
-    preview = ReminderCard(previewLayer, appearance, {}, { true })
+    preview = ReminderCard(previewLayer, appearance, { true }, { true })
+    refreshStorage()
+    val storageUpdates = runtime.observeRecords(::refreshStorage)
     dialog.window?.decorView?.let {
         it.setBackgroundColor(PanelPalette.forMode(appearance.state.themeMode).surface)
         applyAppearanceTree(it, appearance.state)
@@ -201,6 +214,7 @@ internal fun showReminderSettings(context: Context, appearance: AppearanceContro
     }
     dialog.setOnDismissListener {
         preview.hide()
+        storageUpdates.close()
         subscription.close()
         sourceLabel.removeCallbacks(refresh)
     }

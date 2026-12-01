@@ -62,7 +62,7 @@ class ControlCenterView(
     private val onReturnHome: () -> Unit,
     private val openReminders: (() -> Unit)? = null,
     private val openReminderRecords: (() -> Unit)? = null,
-    private val reminderUnread: () -> Int = { 0 },
+    private val reminderUnread: () -> Int? = { 0 },
     private val observeReminderRecords: ((() -> Unit) -> AutoCloseable)? = null,
     private val openLayoutBackup: (() -> Unit)? = null,
     private val openCalendarSettings: (() -> Unit)? = null,
@@ -123,7 +123,11 @@ class ControlCenterView(
     private var reminderRecordUpdates: AutoCloseable? = null
     private fun refreshReminderCount() {
         val count = reminderUnread()
-        reminderRecords?.text = if (count == 0) "提醒记录" else "提醒记录 · $count 未读"
+        reminderRecords?.text = when (count) {
+            null -> "提醒记录 · 存储异常"
+            0 -> "提醒记录"
+            else -> "提醒记录 · $count 未读"
+        }
     }
     private val startAfterBoot = toggle(context.getString(R.string.start_after_boot)).apply { id = R.id.start_after_boot }
     private val homeStatus = secondaryLabel().apply { visibility = GONE }

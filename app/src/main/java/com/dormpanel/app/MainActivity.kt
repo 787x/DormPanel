@@ -174,9 +174,10 @@ class MainActivity : AppCompatActivity() {
         reminderCard = ReminderCard(findViewById(R.id.reminder_layer), dashboardViewModel.appearance,
             viewEvents = { events ->
                 if (events.size == 1) {
-                    dashboardViewModel.reminders.acknowledge(setOf(events.single().id))
+                    if (!dashboardViewModel.reminders.acknowledge(setOf(events.single().id))) return@ReminderCard false
                     openReminderEvent(events.single())
                 } else openReminderRecords(events.mapTo(hashSetOf()) { it.id })
+                true
             }, dismissEvents = { events -> dashboardViewModel.reminders.acknowledge(events.mapTo(hashSetOf()) { it.id }) })
         blackoutView = findViewById<View>(R.id.blackout_surface).apply {
             setOnClickListener { dashboardViewModel.deviceControls.exitBlackout() }
@@ -239,7 +240,11 @@ class MainActivity : AppCompatActivity() {
             openToday = ::openTodayLink,
             openReminders = ::openReminderSettings,
             openReminderRecords = { openReminderRecords() },
-            reminderUnread = { dashboardViewModel.reminders.records()?.count { !it.read } ?: 0 },
+            reminderUnread = {
+                val reminders = dashboardViewModel.reminders
+                val count = reminders.records()?.count { !it.read }
+                count.takeIf { reminders.journalWarning() == null }
+            },
             observeReminderRecords = dashboardViewModel.reminders::observeRecords,
             openCalendarSettings = { showPage(PanelPage.CALENDAR, null, false) },
             onReturnHome = ::returnHome,
@@ -299,6 +304,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         resumed = true
         dashboardViewModel.reminders.setPopup { reminderCard.show(it) }
+        dashboardViewModel.reminders.retryJournal()
         (activePageInteraction as? DashboardPageView)?.setTodayActive(blackoutView.visibility != View.VISIBLE)
         dashboardViewModel.reminders.changed()
         dashboardViewModel.importedCalendars.subscriptions?.schedule()
@@ -398,7 +404,10 @@ class MainActivity : AppCompatActivity() {
         val day = runCatching { LocalDate.parse(intent.getStringExtra("day")) }.getOrNull() ?: return
         val kind = ReminderKind.entries.firstOrNull { it.name == intent.getStringExtra("kind") } ?: return
         if (intent.data?.scheme == "dormpanel-reminder") intent.data?.lastPathSegment?.let {
-            dashboardViewModel.reminders.acknowledge(setOf(it))
+            if (!dashboardViewModel.reminders.acknowledge(setOf(it))) {
+                openReminderRecords(setOf(it))
+                return
+            }
         }
         openReminderTarget(kind, day, intent.getStringExtra("target"), intent.getStringExtra("item"), intent.getStringExtra("dataset"))
     }

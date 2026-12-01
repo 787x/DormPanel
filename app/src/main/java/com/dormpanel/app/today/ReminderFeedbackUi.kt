@@ -28,7 +28,7 @@ import java.time.ZoneId
 internal class ReminderCard(
     private val layer: FrameLayout,
     private val appearance: AppearanceController,
-    private val viewEvents: (List<ReminderEvent>) -> Unit,
+    private val viewEvents: (List<ReminderEvent>) -> Boolean,
     private val dismissEvents: (List<ReminderEvent>) -> Boolean,
 ) {
     private val context = layer.context
@@ -99,8 +99,8 @@ internal class ReminderCard(
         }.apply { setTextColor(palette.text); backgroundTintList = ColorStateList.valueOf(palette.surface) })
         actions.addView(context.scheduleButton(if (multiple) "查看记录" else "查看") {
             if (events !== group) return@scheduleButton
-            hide(animate = true)
-            if (!preview) viewEvents(group)
+            if (preview || viewEvents(group)) hide(animate = true)
+            else Toast.makeText(context, "保存已读状态失败，请重试", Toast.LENGTH_SHORT).show()
         }.apply { setTextColor(palette.surface); backgroundTintList = ColorStateList.valueOf(palette.accent) })
         root.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = context.dp(5) })
         if (newCard) {
@@ -164,10 +164,26 @@ internal fun showReminderRecords(
     dialog.matchActivityBrightness()
     var limit = 20
     var selected = ids
-    fun error() = Toast.makeText(context, "提醒记录保存失败，请重试", Toast.LENGTH_SHORT).show()
+    val error = context.scheduleLabel("", 17f).apply {
+        accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+    fun showError() {
+        error.text = "操作保存失败，请重试"
+        Toast.makeText(context, error.text, Toast.LENGTH_SHORT).show()
+    }
     fun render() {
         content.removeAllViews()
         val records = runtime.records()
+        val warning = runtime.journalWarning()
+        if (warning != null) {
+            content.addView(context.scheduleLabel(warning, 18f))
+            content.addView(context.scheduleButton("重试提醒存储") {
+                runtime.retryJournal()
+                if (runtime.journalWarning() == null) error.text = ""
+                render()
+            })
+        }
+        content.addView(error)
         val filtered = records.orEmpty().filter { selected?.contains(it.id) != false }
         val unread = records.orEmpty().count { !it.read }
         content.addView(context.scheduleLabel(
@@ -194,12 +210,15 @@ internal fun showReminderRecords(
             })
             val actions = LinearLayout(context)
             actions.addView(context.scheduleButton("查看事项") {
-                if (!runtime.acknowledge(setOf(event.id))) error()
-                dialog.dismiss()
-                open(event)
+                if (!runtime.acknowledge(setOf(event.id))) showError()
+                else {
+                    dialog.dismiss()
+                    open(event)
+                }
             })
             if (!event.read) actions.addView(context.scheduleButton("标为已读") {
-                if (!runtime.acknowledge(setOf(event.id))) error()
+                error.text = ""
+                if (!runtime.acknowledge(setOf(event.id))) showError()
             })
             content.addView(actions)
         }
@@ -216,7 +235,7 @@ internal fun showReminderRecords(
         AlertDialog.Builder(context).setTitle("清理提醒记录")
             .setMessage("清理当前保存的提醒记录。已经触发的提醒仍会去重。")
             .setNegativeButton("取消", null).setPositiveButton("清理") { _, _ ->
-                if (!runtime.clearRecords(clear)) error()
+                if (!runtime.clearRecords(clear)) showError()
             }.show().matchActivityBrightness()
     }
     render()

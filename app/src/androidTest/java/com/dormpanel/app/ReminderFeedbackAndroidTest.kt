@@ -80,21 +80,23 @@ class ReminderFeedbackAndroidTest {
 
     @Test fun foregroundAggregatesAcrossKindsAndKeepsRecordsWhenOutputsFail() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            val items = ReminderKind.entries.map { candidate(it) }
+            val items = ReminderKind.entries.mapIndexed { index, kind ->
+                candidate(kind).let { if (index < 3) it else it.copy(trigger = now.plusSeconds(2)) }
+            }
             var audioCalls = 0
             scenario.onActivity {
                 assertTrue(runtime.update(ReminderSettings(), ReminderPresentation()))
                 assertTrue(runtime.deliver(items.take(3), now, zone,
-                    postNotice = { _, _, silent -> assertTrue(silent); error("通知服务故障") },
-                    playSound = { _, _ -> audioCalls++; error("播放初始化失败") }))
+                    postNotice = { _, _, _ -> error("通知服务故障") },
+                    playSound = { _, _, _ -> audioCalls++; error("播放初始化失败") }))
                 assertTrue(runtime.deliver(items.drop(3), now, zone, postNotice = { _, _, _ -> false },
-                    playSound = { _, _ -> audioCalls++ }))
-                assertEquals(1, audioCalls)
+                    playSound = { _, _, done -> audioCalls++; done(ReminderAudioResult.COMPLETED) }))
+                assertEquals(2, audioCalls)
                 val records = matching(items)
                 assertEquals(5, records.size)
                 assertTrue(records.all { it.visual && !it.read && !it.notification })
                 assertEquals(3, records.count { it.audio == ReminderAudioResult.FAILED.name })
-                assertEquals(2, records.count { it.audio == ReminderAudioResult.GROUPED.name })
+                assertEquals(2, records.count { it.audio == ReminderAudioResult.COMPLETED.name })
             }
             onView(withText("你有 5 项新提醒")).check(matches(isDisplayed()))
             if (InstrumentationRegistry.getArguments().getString("capture") == "true") {
@@ -111,10 +113,248 @@ class ReminderFeedbackAndroidTest {
             scenario.onActivity {
                 assertTrue(runtime.deliver(items, now, zone,
                     postNotice = { _, _, _ -> fail("duplicate notification"); false },
-                    playSound = { _, _ -> fail("duplicate audio") }))
+                    playSound = { _, _, _ -> fail("duplicate audio") }))
                 assertNull(it.findViewById<View>(R.id.reminder_card))
                 assertTrue(runtime.acknowledge(matching(items).mapTo(hashSetOf()) { it.id }))
                 assertTrue(matching(items).all { it.read })
+            }
+        }
+    }
+
+    @Test fun notificationSoundFollowsTheActualPlaybackResult() {
+        val settings = ReminderSettings()
+        val options = ReminderPresentation()
+        instrumentation.runOnMainSync {
+            val sent = mutableListOf<Boolean>()
+            var attempts = 0
+            var offset = 0L
+            fun batch(size: Int = 1, sameTrigger: Boolean = false, result: ReminderAudioResult? = null,
+                permission: Boolean = true, safe: Boolean = true): List<ReminderEvent> {
+                if (!sameTrigger) offset++
+                val items = List(size) { candidate(ReminderKind.CALENDAR).copy(trigger = now.plusSeconds(offset)) }
+                sent.clear()
+                assertTrue(runtime.deliver(items, now, zone,
+                    postNotice = { _, _, silent -> sent.add(silent); permission },
+                    playSound = { _, started, done ->
+                        attempts++
+                        if (result == ReminderAudioResult.COMPLETED) started()
+                        done(checkNotNull(result))
+                    }, safeToAlert = { safe }, channelCanAlert = { true }))
+                return matching(items)
+            }
+
+            assertTrue(runtime.update(settings, options))
+            val failed = batch(size = 3, result = ReminderAudioResult.FAILED)
+            assertEquals(listOf(false, true, true), sent)
+            assertTrue(failed.all { it.audio == "FAILED" && it.notification })
+            assertEquals(1, attempts)
+
+            assertEquals("GROUPED", batch(sameTrigger = true).single().audio)
+            assertEquals(listOf(true), sent)
+            assertEquals(1, attempts)
+
+            val timeout = batch(result = ReminderAudioResult.TIMED_OUT, permission = false).single()
+            assertEquals(listOf(false), sent)
+            assertEquals("TIMED_OUT", timeout.audio)
+            assertFalse(timeout.notification)
+
+            for (result in listOf(ReminderAudioResult.NO_FOCUS, ReminderAudioResult.OCCUPIED,
+                ReminderAudioResult.STOPPED, ReminderAudioResult.FAILED)) {
+                assertEquals(result.name, batch(result = result, safe = result != ReminderAudioResult.FAILED).single().audio)
+                assertEquals(listOf(true), sent)
+            }
+            assertEquals("COMPLETED", batch(result = ReminderAudioResult.COMPLETED).single().audio)
+            assertEquals(listOf(true), sent)
+            assertEquals("GROUPED", batch().single().audio)
+            assertEquals(7, attempts)
+
+            assertTrue(runtime.update(settings, options.copy(sound = false)))
+            assertEquals("MUTED", batch().single().audio)
+            assertEquals(listOf(true), sent)
+            assertTrue(runtime.update(settings, options))
+            runtime.setBlackout(true)
+            try {
+                assertEquals("BLACKOUT", batch().single().audio)
+                assertEquals(listOf(true), sent)
+            } finally { runtime.setBlackout(false) }
+            val time = now.atZone(zone).toLocalTime()
+            assertTrue(runtime.update(settings.copy(
+                quiet = TimeWindow(java.time.DayOfWeek.entries.toSet(), time.minusMinutes(1), time.plusMinutes(1))), options))
+            try {
+                assertTrue(batch().isEmpty())
+                assertTrue(sent.isEmpty())
+                assertEquals(7, attempts)
+            } finally { runtime.update(settings, options) }
+        }
+    }
+
+    @Test fun olderAudioCallbacksCannotOverrideANewerAttempt() {
+        instrumentation.runOnMainSync {
+            assertTrue(runtime.update(ReminderSettings(), ReminderPresentation()))
+            val items = (0L..2L).map { candidate(ReminderKind.CALENDAR).copy(trigger = now.plusSeconds(it)) }
+            lateinit var old: (ReminderAudioResult) -> Unit
+            lateinit var new: (ReminderAudioResult) -> Unit
+            val sent = mutableListOf<Pair<String, Boolean>>()
+            val post: (ReminderEvent, ZoneId, Boolean) -> Boolean = { item, _, silent ->
+                sent.add(item.title to silent)
+                false
+            }
+            assertTrue(runtime.deliver(listOf(items[0]), now, zone, post, { _, _, done -> old = done }, { true }, { true }))
+            assertEquals("PREPARING", matching(listOf(items[0])).single().audio)
+            assertTrue(runtime.deliver(listOf(items[1]), now, zone, post, { _, _, _ -> fail("overlapping audio") }))
+            assertEquals("GROUPED", matching(listOf(items[1])).single().audio)
+            old(ReminderAudioResult.FAILED)
+            assertTrue(runtime.deliver(listOf(items[2]), now, zone, post, { _, started, done ->
+                new = done
+                started()
+            }))
+            old(ReminderAudioResult.COMPLETED)
+            assertEquals("PLAYING", matching(listOf(items[2])).single().audio)
+            new(ReminderAudioResult.COMPLETED)
+            assertEquals(listOf(items[1].title to true, items[0].title to false, items[2].title to true), sent)
+        }
+    }
+
+    @Test fun atomicBackupAndCorruptRecordsRecoverWithoutResettingReceipts() {
+        val folder = File(context.cacheDir, UUID.randomUUID().toString()).apply { mkdir() }
+        try {
+            val base = File(folder, "journal.json")
+            val backup = File(folder, "journal.json.bak")
+            val journal = ReminderJournal(AtomicFile(base)) { emptyMap() }
+            val event = ReminderEvent("existing", ReminderKind.CALENDAR, "事件", "", day, now, now, now,
+                false, null, null, null)
+            assertEquals(listOf(event), journal.append(listOf(event)))
+            val good = base.readText()
+            backup.writeText(good)
+            base.writeText("[")
+            journal.verify()
+            assertTrue(journal.delivered(event.id, null))
+            assertEquals(good, base.readText())
+            backup.writeText("[")
+            assertTrue(runCatching { journal.verify() }.exceptionOrNull() is ReminderJournal.ReadFailure)
+            assertEquals(good, base.readText())
+            assertEquals("[", backup.readText())
+            assertTrue(backup.delete())
+            for (malformed in listOf("[", """[["existing","1",null]]""", """[["existing",1,{}]]""",
+                """[["existing",1,["existing"]]]""", "[] trailing")) {
+                base.writeText(malformed)
+                assertTrue(runCatching { journal.verify() }.exceptionOrNull() is ReminderJournal.ReadFailure)
+                assertTrue(runCatching { journal.append(listOf(event)) }.isFailure)
+                assertEquals(malformed, base.readText())
+            }
+            assertTrue(base.delete())
+            assertTrue(runCatching { journal.verify() }.isFailure)
+            base.writeText(good)
+            journal.verify()
+            journal.update(setOf(event.id)) { null }
+            assertTrue(journal.records().isEmpty())
+            assertTrue(journal.append(listOf(event)).isEmpty())
+            val orphan = File(folder, "orphan.json")
+            val staged = File(folder, "orphan.json.new").apply { writeText(good) }
+            assertTrue(runCatching { ReminderJournal(AtomicFile(orphan)) { emptyMap() }.verify() }
+                .exceptionOrNull() is ReminderJournal.ReadFailure)
+            assertEquals(good, staged.readText())
+        } finally { folder.deleteRecursively() }
+    }
+
+    @Test fun failedReadActionsKeepHistoryAndRetryUntilTheCommitSucceeds() {
+        val folder = File(context.cacheDir, UUID.randomUUID().toString()).apply { mkdir() }
+        var failWrites = false
+        val base = File(folder, "journal.json")
+        val fixture = ReminderRuntime(context, object : AtomicFile(base) {
+            override fun startWrite(): java.io.FileOutputStream {
+                if (failWrites) throw java.io.IOException("Injected write failure")
+                return super.startWrite()
+            }
+        })
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val item = candidate(ReminderKind.CALENDAR)
+                var opened = false
+                scenario.onActivity {
+                    assertTrue(fixture.update(ReminderSettings(), ReminderPresentation(sound = false)))
+                    assertTrue(fixture.deliver(listOf(item), now, zone, postNotice = { _, _, _ -> false }))
+                    failWrites = true
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    showReminderRecords(it, vm.appearance, fixture) { opened = true }
+                }
+                onView(withText("标为已读")).perform(click())
+                onView(withText("操作保存失败，请重试")).check(matches(isDisplayed()))
+                onView(withText("未读 1 项 · 最近 1 项")).check(matches(isDisplayed()))
+                onView(withText("查看事项")).perform(click())
+                onView(withText("操作保存失败，请重试")).check(matches(isDisplayed()))
+                scenario.onActivity {
+                    assertFalse(opened)
+                    assertFalse(fixture.records()!!.single().read)
+                    failWrites = false
+                }
+                onView(withText("标为已读")).perform(click())
+                onView(withText("未读 0 项 · 最近 1 项")).check(matches(isDisplayed()))
+                onView(withText("查看事项")).perform(click())
+                scenario.onActivity {
+                    assertTrue(opened)
+                    assertTrue(ReminderJournal(AtomicFile(base)) { emptyMap() }.records().single().read)
+                    assertNull(fixture.journalWarning())
+                }
+            }
+        } finally { folder.deleteRecursively() }
+    }
+
+    @Test fun corruptStoreIsVisibleAndRequiresVerifiedRecovery() {
+        val folder = File(context.cacheDir, UUID.randomUUID().toString()).apply { mkdir() }
+        val base = File(folder, "journal.json")
+        val saved = ReminderEvent("saved", ReminderKind.CALENDAR, "仍在的提醒", "", day, now, now, now,
+            false, null, null, null)
+        ReminderJournal(AtomicFile(base)) { emptyMap() }.append(listOf(saved))
+        val good = base.readText()
+        base.writeText("[")
+        val fixture = ReminderRuntime(context, AtomicFile(base))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity {
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    showReminderRecords(it, vm.appearance, fixture) {}
+                    assertNull(fixture.records())
+                    assertFalse(fixture.deliver(listOf(candidate(ReminderKind.CALENDAR)), now, zone))
+                    assertEquals("[", base.readText())
+                }
+                onView(withText("提醒记录读取失败，提醒暂不可用。")).check(matches(isDisplayed()))
+                onView(withText("重试提醒存储")).perform(click())
+                onView(withText("提醒记录读取失败，提醒暂不可用。")).check(matches(isDisplayed()))
+                base.writeText(good)
+                onView(withText("重试提醒存储")).perform(click())
+                onView(withText("未读 1 项 · 最近 1 项")).check(matches(isDisplayed()))
+                scenario.onActivity {
+                    assertNull(fixture.journalWarning())
+                    val fresh = candidate(ReminderKind.CALENDAR)
+                    assertTrue(fixture.deliver(listOf(fresh), now, zone,
+                        postNotice = { _, _, _ -> false }, playSound = { _, _, done -> done(ReminderAudioResult.NO_FOCUS) }))
+                    assertEquals(setOf(saved.title, fresh.title), fixture.records()!!.map { it.title }.toSet())
+                }
+            }
+        } finally { folder.deleteRecursively() }
+    }
+
+    @Test fun configuredChannelPostsAnAlertOnlyForPlaybackFailure() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("notificationMode") == "fallback")
+        val sound = android.net.Uri.parse("android.resource://${context.packageName}/${R.raw.reminder_standard}")
+        val channel = NotificationChannel("schedule-reminders-exam", "考试提醒", NotificationManager.IMPORTANCE_DEFAULT)
+        channel.setSound(sound, android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION).build())
+        notices.createNotificationChannel(channel)
+        assertEquals(sound, notices.getNotificationChannel(channel.id).sound)
+        val items = listOf(candidate(ReminderKind.EXAM), candidate(ReminderKind.EXAM).copy(trigger = now.plusSeconds(2)))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity {
+                assertTrue(runtime.update(ReminderSettings(), ReminderPresentation()))
+                assertTrue(runtime.deliver(listOf(items.first()), now, zone,
+                    playSound = { _, _, done -> done(ReminderAudioResult.FAILED) }))
+                assertTrue(runtime.deliver(listOf(items.last()), now, zone,
+                    playSound = { _, started, done -> started(); done(ReminderAudioResult.COMPLETED) }))
+                val active = notices.activeNotifications.associateBy { it.notification.extras.getString("android.title") }
+                assertEquals(android.app.Notification.GROUP_ALERT_ALL, active.getValue(items.first().title).notification.groupAlertBehavior)
+                assertEquals(android.app.Notification.GROUP_ALERT_SUMMARY, active.getValue(items.last().title).notification.groupAlertBehavior)
+                assertEquals(sound, notices.getNotificationChannel(channel.id).sound)
             }
         }
     }
@@ -130,7 +370,7 @@ class ReminderFeedbackAndroidTest {
             scenario.onActivity {
                 assertTrue(runtime.update(ReminderSettings(), ReminderPresentation()))
                 assertTrue(runtime.deliver(listOf(item), now, zone,
-                    playSound = { _, done -> audio++; done(ReminderAudioResult.COMPLETED) }))
+                    playSound = { _, _, done -> audio++; done(ReminderAudioResult.COMPLETED) }))
                 assertEquals(1, audio)
                 assertFalse(matching(listOf(item)).single().notification)
             }
@@ -169,11 +409,11 @@ class ReminderFeedbackAndroidTest {
                     assertTrue(runtime.deliver(listOf(blocked), now, zone, postNotice = { _, _, silent ->
                         assertTrue(silent)
                         false
-                    }, playSound = { _, _ -> fail("blackout played sound") }))
+                    }, playSound = { _, _, _ -> fail("blackout played sound") }))
                     assertTrue(vm.deviceControls.state.blackout)
                     assertEquals(brightness, activity.window.attributes.screenBrightness, 0f)
                     assertNull(activity.findViewById<View>(R.id.reminder_card))
-                    assertEquals("MUTED", matching(listOf(blocked)).single().audio)
+                    assertEquals("BLACKOUT", matching(listOf(blocked)).single().audio)
                 } finally { vm.deviceControls.exitBlackout(remote = true) }
                 assertNull(activity.findViewById<View>(R.id.reminder_card))
             }
@@ -220,6 +460,7 @@ class ReminderFeedbackAndroidTest {
             val deadline = android.os.SystemClock.elapsedRealtime() + 4000
             while (!manager.isMusicActive && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
             assertTrue(manager.isMusicActive)
+            assertFalse(audio.canAlertSafely())
             instrumentation.runOnMainSync { audio.play(ReminderPresentation(), result::complete) }
             assertEquals(ReminderAudioResult.OCCUPIED, result.get(4, TimeUnit.SECONDS))
         } finally {
@@ -357,7 +598,12 @@ class ReminderFeedbackAndroidTest {
         val result = CompletableFuture<String>()
         val subscription = arrayOfNulls<AutoCloseable>(1)
         instrumentation.runOnMainSync {
-            val check = { matching(listOf(item)).single().audio.takeIf { it.isNotEmpty() }?.let { result.complete(it) }; Unit }
+            val check = {
+                val status = matching(listOf(item)).single().audio
+                if (status.isNotEmpty() && status != ReminderAudioResult.PREPARING.name &&
+                    status != ReminderAudioResult.PLAYING.name) result.complete(status)
+                Unit
+            }
             subscription[0] = runtime.observeRecords(check)
             check()
         }

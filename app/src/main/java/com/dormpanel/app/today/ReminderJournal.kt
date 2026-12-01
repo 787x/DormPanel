@@ -3,10 +3,26 @@ package com.dormpanel.app.today
 import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 import java.io.FileNotFoundException
 import java.time.Instant
 import java.time.LocalDate
+
+private inline fun <reified T> JSONArray.field(index: Int): T {
+    val value = get(index)
+    require(value is T) { "Invalid reminder field $index" }
+    return value
+}
+
+private fun JSONArray.longField(index: Int): Long = when (val value = get(index)) {
+    is Int -> value.toLong()
+    is Long -> value
+    else -> error("Invalid reminder integer $index")
+}
+
+private fun JSONArray.optionalString(index: Int) =
+    if (get(index) === JSONObject.NULL) null else field<String>(index)
 
 internal data class ReminderEvent(
     val id: String,
@@ -46,36 +62,81 @@ internal data class ReminderEvent(
         .put(read).put(visual).put(audio).put(notification)
 
     companion object {
-        fun decode(row: JSONArray) = ReminderEvent(
-            row.getString(0), ReminderKind.valueOf(row.getString(1)), row.getString(2), row.getString(3),
-            LocalDate.parse(row.getString(4)), Instant.ofEpochMilli(row.getLong(5)),
-            Instant.ofEpochMilli(row.getLong(6)), Instant.ofEpochMilli(row.getLong(7)), row.getBoolean(8),
-            if (row.isNull(9)) null else row.getString(9), if (row.isNull(10)) null else row.getString(10),
-            if (row.isNull(11)) null else row.getString(11), row.getBoolean(12), row.getBoolean(13),
-            row.getString(14), row.getBoolean(15),
-        )
+        fun decode(row: JSONArray): ReminderEvent {
+            require(row.length() == 16)
+            return ReminderEvent(
+                row.field(0), ReminderKind.valueOf(row.field(1)), row.field(2), row.field(3),
+                LocalDate.parse(row.field<String>(4)), Instant.ofEpochMilli(row.longField(5)),
+                Instant.ofEpochMilli(row.longField(6)), Instant.ofEpochMilli(row.longField(7)), row.field(8),
+                row.optionalString(9), row.optionalString(10), row.optionalString(11), row.field(12),
+                row.field(13), row.field(14), row.field(15),
+            )
+        }
     }
 }
 
 /** One durable transaction for new receipts and their display records. Main-thread owned. */
 internal class ReminderJournal(private val file: AtomicFile, private val legacy: () -> Map<String, Long>) {
+    class ReadFailure(cause: Exception) : Exception(cause)
+
     private data class Entry(val id: String, val sequence: Long, val event: ReminderEvent? = null)
     private var snapshot: List<Entry>? = null
+    private var knownJournal = false
 
     private fun entries(): List<Entry> {
         snapshot?.let { return it }
-        val data = try {
-            val rows = JSONArray(file.readFully().toString(Charsets.UTF_8))
-            List(rows.length()) { index ->
-                val row = rows.getJSONArray(index)
-                Entry(row.getString(0), row.getLong(1), row.optJSONArray(2)?.let(ReminderEvent::decode))
-            }
+        return try {
+            load().also { snapshot = it }
+        } catch (error: Exception) {
+            throw ReadFailure(error)
+        }
+    }
+
+    private fun load(): List<Entry> {
+        val base = file.baseFile
+        val backup = File(base.path + ".bak")
+        val staging = File(base.path + ".new")
+        if (base.exists() || backup.exists() || staging.exists()) knownJournal = true
+        // AtomicFile can restore its rollback backup. A lone staging file proves neither commit nor absence.
+        check(base.exists() || backup.exists() || !staging.exists())
+        // Validate the rollback source before AtomicFile can replace the primary with it.
+        if (backup.exists()) decode(backup.readBytes())
+        else if (staging.exists()) decode(base.readBytes())
+        return try {
+            val bytes = file.readFully()
+            knownJournal = true
+            decode(bytes)
         } catch (missing: FileNotFoundException) {
-            if (File(file.baseFile.path + ".bak").exists() || file.baseFile.exists()) throw missing
+            // A directory must be enumerable before a missing file can be treated as an initial install.
+            val siblings = base.parentFile?.list() ?: throw missing
+            if (knownJournal || siblings.any { it == base.name || it == backup.name || it == staging.name }) throw missing
             legacy().entries.sortedBy { it.value }.map { Entry(it.key, it.value) }
         }
-        snapshot = data
-        return data
+    }
+
+    private fun decode(bytes: ByteArray): List<Entry> {
+        val json = JSONTokener(Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString())
+        val rows = json.nextValue() as? JSONArray ?: error("Invalid reminder journal")
+        require(json.nextClean() == '\u0000' && rows.length() <= MAX_RECEIPTS)
+        val ids = hashSetOf<String>()
+        var previous = 0L
+        return List(rows.length()) { index ->
+            val row = rows.getJSONArray(index)
+            require(row.length() == 3)
+            val id = row.field<String>(0)
+            val sequence = row.longField(1)
+            val event = if (row.get(2) === JSONObject.NULL) null else ReminderEvent.decode(row.field(2))
+            require(id.isNotBlank() && ids.add(id) && sequence >= previous && sequence < Long.MAX_VALUE &&
+                (event == null || event.id == id))
+            previous = sequence
+            Entry(id, sequence, event)
+        }
+    }
+
+    fun verify(writable: Boolean = false) {
+        snapshot = null
+        val rows = entries()
+        if (writable) save(rows)
     }
 
     private fun save(next: List<Entry>) {
@@ -95,6 +156,7 @@ internal class ReminderJournal(private val file: AtomicFile, private val legacy:
         file.finishWrite(stream)
         // AtomicFile logs rename failures. Verify the committed generation before changing memory.
         check(file.readFully().contentEquals(bytes)) { "提醒记录未成功提交" }
+        knownJournal = true
         snapshot = next
     }
 
@@ -123,12 +185,14 @@ internal class ReminderJournal(private val file: AtomicFile, private val legacy:
 
     fun records() = entries().asReversed().mapNotNull { it.event }
 
-    fun update(ids: Set<String>, change: (ReminderEvent) -> ReminderEvent?) {
+    fun update(ids: Set<String>, change: (ReminderEvent) -> ReminderEvent?): Boolean {
         val rows = entries()
         val next = rows.map { entry ->
             if (entry.id in ids && entry.event != null) entry.copy(event = change(entry.event)) else entry
         }
-        if (next != rows) save(next)
+        if (next == rows) return false
+        save(next)
+        return true
     }
 
     companion object {
