@@ -7,6 +7,7 @@ import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.Espresso.pressBack
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.matcher.ViewMatchers.*
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.equalTo
@@ -34,6 +35,119 @@ import java.util.concurrent.TimeUnit
 class DashboardReviewAndroidTest {
     @get:Rule val isolation = IsolatedDashboardRule()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun deferredTodoSourceReadsRespectTypeChangesLatestRequestAndReopenedEditor() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val vm = model(scenario)
+            waitFor(scenario) { canExport(vm.layoutBackup) }
+            val reads = mutableListOf<(List<Pair<String, String>>) -> Unit>()
+            val initial = "local:original"
+            val latest = "local:latest" to "新清单"
+            val old = "local:old" to "旧清单"
+            lateinit var ui: TodaySettingsUi
+            lateinit var cardId: String
+            fun saved() = vm.stateHolder.state.cards.first { it.id == cardId }
+            scenario.onActivity {
+                vm.stateHolder.state.cards.forEach { vm.stateHolder.delete(it.id) }
+                vm.stateHolder.add(vm.catalog.candidates.first { it.providerType == "clock" })
+                cardId = vm.stateHolder.state.cards.single().id
+                ui = TodaySettingsUi(it, vm.appearance, vm.stateHolder, vm.today, { done -> reads += done }) { "" }
+            }
+            waitFor(scenario) { canExport(vm.layoutBackup) }
+            await<Unit> { done ->
+                scenario.onActivity {
+                    val rule = VisibilityRule(true, listOf(Condition.Deadline(DeadlineKind.TODO, DeadlineRange.THREE, initial)))
+                    vm.stateHolder.updateVisibilityRule(cardId, null, rule) {
+                        done(if (it) Result.success(Unit) else Result.failure(AssertionError("Fixture save failed")))
+                    }
+                }
+            }
+            fun tap(text: String) = onView(withText(text)).perform(click())
+            fun openDeadline() = onView(withText(startsWith("未来 3 天（含逾期） · 待办"))).perform(click())
+            fun openRule() {
+                scenario.onActivity { ui.rules(saved()) }
+                openDeadline()
+            }
+            fun read() = onView(withText(startsWith("待办来源 ·"))).perform(click())
+            fun complete(index: Int, vararg options: Pair<String, String>) {
+                scenario.onActivity { reads[index](options.toList()) }
+            }
+            fun noPicker() {
+                onView(withText("选择待办来源")).check(doesNotExist())
+                onView(withSubstring("没有可用清单")).check(doesNotExist())
+            }
+            fun switch(from: String, to: String) {
+                tap("事项类型 · $from")
+                tap(to)
+            }
+
+            openRule()
+            read()
+            switch("待办", "作业")
+            complete(0, old)
+            noPicker()
+            tap("保存")
+            onView(withText("未来 3 天（含逾期） · 作业")).check(matches(isDisplayed()))
+            tap("取消")
+
+            openRule()
+            read()
+            switch("待办", "作业")
+            switch("作业", "待办")
+            complete(1)
+            noPicker()
+            onView(withText("待办来源 · 请选择清单")).check(matches(isDisplayed()))
+
+            read()
+            read()
+            complete(3, latest)
+            tap(latest.second)
+            complete(2, old)
+            noPicker()
+            // The selected synthetic source has no live list name.
+            onView(withText("待办来源 · 原本机待办")).check(matches(isDisplayed()))
+            scenario.onActivity { assertTrue(saved().visibilityRuleJson!!.contains(initial)) }
+            tap("保存")
+            tap("保存")
+            waitFor(scenario) { saved().visibilityRuleJson?.contains(latest.first) == true }
+
+            openRule()
+            read()
+            scenario.onActivity {
+                ui.close()
+                ui.rules(saved())
+            }
+            openDeadline()
+            read()
+            complete(4, old)
+            noPicker()
+            complete(5, old)
+            tap(old.second)
+            waitFor(scenario) { vm.today.snapshot?.todos?.keys == setOf(latest.first, old.first) }
+            tap("取消")
+            waitFor(scenario) { vm.today.snapshot?.todos?.keys == setOf(latest.first) }
+            tap("取消")
+            waitFor(scenario) { vm.today.snapshot?.todos?.keys == setOf(latest.first) }
+
+            scenario.onActivity { ui.rules(saved()) }
+            tap("添加显示条件")
+            tap("今日有相关待办")
+            complete(6, latest)
+            tap(latest.second)
+            onView(withText(startsWith("今日有待办 ·"))).check(matches(isDisplayed()))
+            tap("取消")
+
+            scenario.onActivity {
+                vm.stateHolder.add(vm.catalog.candidates.first { it.providerType == TodayCardProvider.TYPE })
+                ui.overview(vm.stateHolder.state.cards.first { it.providerType == TodayCardProvider.TYPE })
+            }
+            tap("选择待办来源")
+            complete(7, latest)
+            tap("不选择待办来源")
+            onView(withText("不选择待办来源")).check(matches(isDisplayed()))
+            tap("取消")
+        }
+    }
 
     @Test fun deadlineEditorKeepsSharedIdentityWhileUnboundAndReadsRecoveredSource() {
         V3UiFixture(context).use { fixture ->
