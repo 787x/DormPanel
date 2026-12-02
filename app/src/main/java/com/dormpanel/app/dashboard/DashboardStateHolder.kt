@@ -142,6 +142,14 @@ class DashboardStateHolder(
     fun add(candidate: CardAddCandidate): LayoutMutationResult = add(candidate, UUID.randomUUID().toString())
 
     internal fun add(candidate: CardAddCandidate, cardId: String): LayoutMutationResult {
+        val placement = previewAdd(candidate, cardId)
+        if (!closed && !restoring && placement is LayoutMutationResult.Success && candidate.providerType.isSwitchCard()) {
+            beginConfigurationSave(cardId, waitForLatest = true)
+        }
+        return commit(placement)
+    }
+
+    internal fun previewAdd(candidate: CardAddCandidate, cardId: String): LayoutMutationResult {
         val provider = registry.provider(candidate.providerType)
             ?: return LayoutMutationResult.Failure(LayoutFailureReason.UNKNOWN_PROVIDER, state.cards)
         if (!validConfiguration(provider.typeKey, candidate.configurationJson, editing = false)) {
@@ -155,11 +163,66 @@ class DashboardStateHolder(
             size = provider.defaultSize,
             configurationJson = candidate.configurationJson,
         )
-        val placement = engine.addBestFit(state.cards, newCard)
-        if (!closed && !restoring && placement is LayoutMutationResult.Success && provider.typeKey.isSwitchCard()) {
-            beginConfigurationSave(cardId, waitForLatest = true)
+        return engine.addBestFit(state.cards, newCard)
+    }
+
+    internal val editVersion: String? get() = if (canRestore()) "$storedRevision:$writeAttempt" else null
+
+    internal fun previewCardEdit(cardId: String, change: (PlacedCard) -> PlacedCard?): LayoutMutationResult {
+        val old = state.cards.firstOrNull { it.id == cardId }
+            ?: return LayoutMutationResult.Failure(LayoutFailureReason.CARD_NOT_FOUND, state.cards)
+        val replacement = change(old)
+        if (replacement != null && (replacement.id != old.id || replacement.providerType != old.providerType ||
+                replacement.configurationJson != old.configurationJson &&
+                !validConfiguration(old.providerType, replacement.configurationJson, editing = true))) {
+            return LayoutMutationResult.Failure(LayoutFailureReason.INVALID_CONFIGURATION, state.cards)
         }
-        return commit(placement)
+        val cards = state.cards.mapNotNull { if (it.id == cardId) replacement else it }
+        val failure = engine.validate(cards)
+        return if (failure == null) LayoutMutationResult.Success(cards) else LayoutMutationResult.Failure(failure, state.cards)
+    }
+
+    internal fun savePortalEdit(expected: String, cards: List<PlacedCard>, done: (Result<Unit>) -> Unit) {
+        if (editVersion != expected || engine.validate(cards) != null) {
+            done(Result.failure(DashboardRevisionConflict()))
+            return
+        }
+        restoring = true
+        val attempt = ++writeAttempt
+        fun complete(result: Result<Unit>) {
+            restoring = false
+            completedAttempt = attempt
+            if (result.isSuccess && !closed) {
+                storedRevision++
+                state = state.copy(cards = cards)
+                notifyListeners()
+            }
+            done(result)
+        }
+        try {
+            store.saveAtRevision(storedRevision, cards, ::complete)
+        } catch (error: IllegalStateException) {
+            complete(Result.failure(error))
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            complete(Result.failure(error))
+        }
+    }
+
+    internal fun guardPortalBinding(expected: String, work: ((Result<Unit>) -> Unit) -> Unit,
+        done: (Result<Unit>) -> Unit) {
+        if (editVersion != expected) {
+            done(Result.failure(DashboardRevisionConflict()))
+            return
+        }
+        restoring = true
+        val attempt = ++writeAttempt
+        val complete: (Result<Unit>) -> Unit = { result ->
+            restoring = false
+            completedAttempt = attempt
+            if (result.isSuccess && !closed) notifyListeners()
+            done(result)
+        }
+        try { work(complete) } catch (error: Exception) { complete(Result.failure(error)) }
     }
 
     fun updateConfiguration(cardId: String, configurationJson: String): LayoutMutationResult {

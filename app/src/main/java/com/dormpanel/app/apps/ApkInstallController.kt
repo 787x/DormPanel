@@ -65,6 +65,50 @@ class ApkInstallController(
     fun stopLan() { lanServer?.close(); lanServer = null; notifyChanged() }
     fun stageIncoming(input: InputStream, filename: String, source: String, size: Long): ApkMetadata =
         stage.validate(stage.stage(input, filename, source, size))
+
+    internal fun acceptReviewedPortalApk(metadata: ApkMetadata, enteredAndroid: () -> Unit, completed: (String) -> Unit) {
+        fun available() = !busy && candidate == null && allowed() && pendingStore.read() == null
+        if (!available()) {
+            metadata.staged.file.delete()
+            completed("unavailable")
+            return
+        }
+        busy = true
+        val reviewedGeneration = ++generation
+        worker.execute {
+            val verified = runCatching { stage.validate(metadata.staged) }.getOrNull()
+            main.post {
+                if (reviewedGeneration != generation) {
+                    metadata.staged.file.delete()
+                    completed("dismissed")
+                    return@post
+                }
+                busy = false
+                if (verified == null || verified.signatureMatches == false || verified != metadata || !available()) {
+                    metadata.staged.file.delete()
+                    completed("changed")
+                } else {
+                    lateinit var observed: () -> Unit
+                    var finished = false
+                    fun finish(outcome: String) {
+                        if (finished) return
+                        finished = true
+                        unobserve(observed)
+                        completed(outcome)
+                    }
+                    observed = { if (installState == "Installation result unknown") finish("unknown") }
+                    acceptIncoming(verified, completion = {
+                        finish(if (it == "dismissed" && installState == "Installation cancelled") "cancelled" else it)
+                    })
+                    observe(observed)
+                    if (!install(enteredAndroid)) {
+                        finish("unavailable")
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
     fun acceptIncoming(metadata: ApkMetadata, haTransferId: String? = null, completion: (String) -> Unit) {
         candidate?.staged?.file?.delete()
         relayCompletion?.invoke("dismissed")
@@ -119,7 +163,7 @@ class ApkInstallController(
         error = null; installState = ""; busy = false; notifyChanged()
     }
 
-    fun install(): Boolean {
+    fun install(onAndroidCommit: () -> Unit = {}): Boolean {
         val metadata = candidate ?: return false
         if (gate() != ApkInstallGate.READY) return false
         busy = true; installState = "Preparing Android installer"; notifyChanged()
@@ -185,8 +229,11 @@ class ApkInstallController(
                 outcome.onFailure {
                     result(PackageInstaller.STATUS_FAILURE, it.message ?: "Installer could not start.")
                 }
-                if (outcome.isSuccess && installState == "Preparing Android installer") {
-                    installState = "Waiting for Android confirmation"; notifyChanged()
+                if (outcome.isSuccess) {
+                    onAndroidCommit()
+                    if (installState == "Preparing Android installer") {
+                        installState = "Waiting for Android confirmation"; notifyChanged()
+                    }
                 }
             }
         }

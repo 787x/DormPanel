@@ -20,6 +20,12 @@ internal class ReviewedPortalOperations(
         val title: String,
         val impact: String,
         val onCancelled: (() -> Unit)? = null,
+        val unknownOnNull: Boolean = false,
+        val pendingOnSuccess: Boolean = false,
+        val confirmLabel: String = "确认",
+        val alternativeLabel: String? = null,
+        val executeAlternative: (((Boolean?, String) -> Unit) -> (() -> Unit)?)? = null,
+        val resultState: ((Boolean?, String) -> String?)? = null,
         val execute: ((Boolean?, String) -> Unit) -> (() -> Unit)?,
     )
 
@@ -70,25 +76,35 @@ internal class ReviewedPortalOperations(
             cancelReview = null
             finish("pending", "cancelled", "已在 X08E 取消")
         }
+        fun confirmed(execute: ((Boolean?, String) -> Unit) -> (() -> Unit)?) {
+            if (!active() || !slot.run(revision)) return
+            cancelReview = null
+            try {
+                val cleanup = execute { success, message ->
+                    val state = operation.resultState?.invoke(success, message) ?: when (success) {
+                        true -> if (operation.pendingOnSuccess) "saved_pending" else "success"
+                        false -> "failed"
+                        null -> if (operation.unknownOnNull) "unknown" else "cancelled"
+                    }
+                    finish("running", state, message)
+                }
+                if (slot.current.revision == revision && slot.current.busy) stop = cleanup
+                else cleanup?.invoke()
+            } catch (error: SettingsEntryError) {
+                finish("running", "failed", error.message.orEmpty())
+            } catch (_: Exception) {
+                finish("running", "failed", "设备无法完成此操作，请读取设备状态后重试")
+            }
+        }
         try {
             cancelReview = operation.onCancelled
             val review = AlertDialog.Builder(context).setTitle(operation.title).setMessage(operation.impact)
                 .setNegativeButton("取消") { _, _ -> cancel() }
                 .setOnCancelListener { cancel() }
-                .setPositiveButton("确认") { _, _ ->
-                    if (active() && slot.run(revision)) {
-                        cancelReview = null
-                        try {
-                            val cleanup = operation.execute { success, message ->
-                                finish("running", when (success) { true -> "success"; false -> "failed"; null -> "cancelled" }, message)
-                            }
-                            if (slot.current.revision == revision && slot.current.busy) stop = cleanup
-                            else cleanup?.invoke()
-                        } catch (error: SettingsEntryError) {
-                            finish("running", "failed", error.message.orEmpty())
-                        } catch (_: Exception) {
-                            finish("running", "failed", "设备无法完成此操作，请读取设备状态后重试")
-                        }
+                .setPositiveButton(operation.confirmLabel) { _, _ -> confirmed(operation.execute) }
+                .apply {
+                    operation.executeAlternative?.let { alternative ->
+                        setNeutralButton(operation.alternativeLabel) { _, _ -> confirmed(alternative) }
                     }
                 }.create()
             dialog = review

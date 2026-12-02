@@ -54,6 +54,11 @@ class IsolatedDashboardRule : ExternalResource() {
             executors += executor
             val store = RoomDashboardStore(database, executor)
             object : DashboardStore by store {
+                override fun saveAtRevision(expectedRevision: Long, cards: List<com.dormpanel.app.dashboard.model.PlacedCard>,
+                    callback: (Result<Unit>) -> Unit) {
+                    store.saveAtRevision(expectedRevision, cards, callback)
+                }
+
                 override fun restore(expectedRevision: Long, cards: List<com.dormpanel.app.dashboard.model.PlacedCard>,
                     isolated: List<QuarantinedCard>, callback: (Result<Unit>) -> Unit) {
                     val failure = failNextRestore

@@ -22,6 +22,9 @@ data class StoredDashboard(
 interface DashboardStore {
     fun load(callback: (Result<StoredDashboard>) -> Unit)
     fun save(cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit = {})
+    fun saveAtRevision(expectedRevision: Long, cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit) {
+        callback(Result.failure(UnsupportedOperationException("Revision-guarded edits unavailable")))
+    }
     /** Atomically replaces active and recovery snapshots after compatibility repair. */
     fun saveRepair(cards: List<PlacedCard>, quarantine: List<QuarantinedCard>, callback: (Result<Unit>) -> Unit)
     fun restore(expectedRevision: Long, cards: List<PlacedCard>, isolated: List<QuarantinedCard>,
@@ -63,6 +66,10 @@ class RoomDashboardStore(
 
     override fun save(cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit) {
         write(cards, null, callback)
+    }
+
+    override fun saveAtRevision(expectedRevision: Long, cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit) {
+        write(cards, null, callback, expectedRevision)
     }
 
     override fun saveRepair(cards: List<PlacedCard>, quarantine: List<QuarantinedCard>, callback: (Result<Unit>) -> Unit) {

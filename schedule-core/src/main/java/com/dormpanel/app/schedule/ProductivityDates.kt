@@ -135,12 +135,12 @@ data class AcademicCourse(val sourceId: String?, val seriesId: String) {
     val parentKey get() = sourceId?.let { "source:$it" } ?: "class:$seriesId"
 }
 
-data class AcademicCourseChoice(val course: AcademicCourse, val title: String)
+data class AcademicCourseChoice(val course: AcademicCourse, val title: String, val context: String = "")
 
 fun ScheduleState.academicCourses(): List<AcademicCourseChoice> {
-    fun choice(course: AcademicCourse, title: String): AcademicCourseChoice {
+    fun choice(course: AcademicCourse, title: String, context: String): AcademicCourseChoice {
         val edit = editsByKey[ClassOverride.key(course.sourceId, course.seriesId, null)]
-        return AcademicCourseChoice(course, edit?.title?.takeIf(String::isNotBlank) ?: title)
+        return AcademicCourseChoice(course, edit?.title?.takeIf(String::isNotBlank) ?: title, context)
     }
     val series = mutableMapOf<AcademicCourse, ImportedClassOccurrence>()
     for (row in imported) {
@@ -148,7 +148,11 @@ fun ScheduleState.academicCourses(): List<AcademicCourseChoice> {
         val current = series[course]
         if (current == null || row.id < current.id) series[course] = row
     }
-    return (entries.map { choice(AcademicCourse(null, it.id), it.title) } +
-        series.map { (course, row) -> choice(course, row.title) })
+    return (entries.map { choice(AcademicCourse(null, it.id), it.title, "手动课程") } +
+        series.map { (course, row) ->
+            val source = sources.firstOrNull { it.id == course.sourceId }
+            choice(course, row.title, listOfNotNull(source?.displayName, source?.resolvedTermKey())
+                .joinToString(" · ").ifBlank { "导入课程" })
+        })
         .sortedWith(compareBy<AcademicCourseChoice> { it.title }.thenBy { it.course.sourceId }.thenBy { it.course.seriesId })
 }

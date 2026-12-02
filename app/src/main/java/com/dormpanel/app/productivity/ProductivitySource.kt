@@ -211,11 +211,7 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
         if (expected != null && task != expected || completingTodo(owner, id)) return
         val repeats = task.plan.repeat != TodoRepeat.NONE
         if (repeats && (expected == null || task.plan.ended && !stop) || !repeats && (skip || stop)) return
-        val next = when {
-            stop -> task.copy(plan = task.plan.stopped())
-            repeats -> task.plan.advance(skip).let { task.copy(plan = it, completed = it.ended && !skip) }
-            else -> task.copy(completed = !task.completed)
-        }
+        val next = nextTodo(task, skip, stop)
         val key = owner to id
         if (repeats) completing.add(key)
         update(owner, completed = if (repeats) ({ completing.remove(key) }) else null) {
@@ -226,6 +222,36 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
             })
         }
         if (key in completing) notify(owner)
+    }
+
+    private fun nextTodo(task: TodoItem, skip: Boolean, stop: Boolean) = when {
+        stop -> task.copy(plan = task.plan.stopped())
+        task.plan.repeat != TodoRepeat.NONE -> task.plan.advance(skip).let { task.copy(plan = it, completed = it.ended && !skip) }
+        else -> task.copy(completed = !task.completed)
+    }
+
+    internal fun changeTodo(owner: String, before: TodoItem, action: String,
+        received: (LocalSaveResult) -> Unit): Boolean {
+        val after = when (action) {
+            "delete" -> null
+            "toggle" -> nextTodo(before, skip = false, stop = false)
+            "skip" -> nextTodo(before, skip = true, stop = false)
+            "stop" -> nextTodo(before, skip = false, stop = true)
+            else -> error("Unknown task action")
+        }
+        return update(owner, completed = { result ->
+            received(saveResult(owner, result) { checked ->
+                val current = checked.todos.firstOrNull { it.id == before.id }
+                when (current) {
+                    after -> LocalSaveResult.Saved
+                    before -> LocalSaveResult.Failed(SAVE_FAILED)
+                    else -> LocalSaveResult.Failed(TODO_CHANGED)
+                }
+            })
+        }) { state ->
+            if (state.todos.firstOrNull { it.id == before.id } != before) throw LocalSaveRejected(TODO_CHANGED)
+            state.copy(todos = state.todos.mapNotNull { if (it.id == before.id) after else it })
+        }
     }
 
     private fun checkedTodoText(text: String) = text.also {

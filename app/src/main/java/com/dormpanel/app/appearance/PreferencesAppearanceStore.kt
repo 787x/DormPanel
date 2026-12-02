@@ -18,4 +18,6 @@ class PreferencesAppearanceStore(context: Context) : AppearanceStore {
             putFloat("card_opacity", state.cardSurfaceOpacity)
         }
     }
+    override fun writeVerified(state: AppearanceState): Boolean =
+        preferences.edit().putString("theme", state.themeMode.name).putFloat("card_opacity", state.cardSurfaceOpacity).commit()
 }

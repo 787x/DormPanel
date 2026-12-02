@@ -30,6 +30,8 @@ internal class PhoneEntryUi(private val context: Context, private val localAddre
               onClosed: () -> Unit = {},
               files: SettingsEntryFiles? = null,
               layouts: SettingsEntryFiles? = null,
+              streams: SettingsEntryStreams? = null,
+              configs: SettingsEntryFiles? = null,
               onFinished: (Map<String, String>) -> Unit) {
         close()
         val address = localAddress()
@@ -51,7 +53,7 @@ internal class PhoneEntryUi(private val context: Context, private val localAddre
                         close()
                         toast("扫码会话已过期，请重新打开。")
                     }
-                } }, files = files, layouts = layouts)
+                } }, files = files, layouts = layouts, streams = streams, configs = configs)
         }.getOrElse {
             toast("无法打开扫码配置，请检查局域网后重试。")
             return
@@ -82,7 +84,7 @@ internal class PhoneEntryUi(private val context: Context, private val localAddre
             addView(qr, LinearLayout.LayoutParams(dp(280), dp(280)))
             addView(details, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        val dialog = AlertDialog.Builder(context).setTitle("DormPanel · 扫码配置").setView(row)
+        val dialog = AlertDialog.Builder(context).setTitle("DormPanel · 手机网页管理").setView(row)
             .setNegativeButton("关闭扫码会话", null).create()
         qrDialog = dialog
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)

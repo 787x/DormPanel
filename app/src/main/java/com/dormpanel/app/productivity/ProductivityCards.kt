@@ -73,7 +73,8 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
     private val sharedDialogs = linkedSetOf<android.app.AlertDialog>()
 
     override fun onBound(previous: PlacedCard?) {
-        val sourceChanged = previous?.id != card.id || previous.configurationJson != card.configurationJson
+        val sourceChanged = previous?.id != card.id || previous.configurationJson != card.configurationJson ||
+            kind != "timer" && runCatching { ProductivityLayoutSource.binding(card).read(bindings) }.getOrNull() != binding.getOrNull()
         if (sourceChanged) {
             changingSource = false
             readBinding()

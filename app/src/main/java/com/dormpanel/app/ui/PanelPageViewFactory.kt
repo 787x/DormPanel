@@ -49,11 +49,15 @@ internal class PanelPageViewFactory(
     private val reminderUnread: () -> Int? = { 0 },
     private val observeReminderRecords: ((() -> Unit) -> AutoCloseable)? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
+    private val management: com.dormpanel.app.lan.ManagementPortal? = null,
+    private val incomingFiles: (() -> com.dormpanel.app.lan.IncomingManagementFiles)? = null,
 ) {
     private val portal = if (webDavSettings != null && webDavSync != null)
         com.dormpanel.app.lan.SettingsPortal(inflater.context, backend, webDavSettings, webDavSync,
             cloudCalendar = cloudCalendar, importedCalendars = importedCalendars, f1Calendar = f1Calendar,
-            localCalendar = schedule, backup = layoutBackup, diagnostics = diagnostics?.let { it::report }) else null
+            localCalendar = schedule, backup = layoutBackup,
+            diagnosticSnapshot = diagnostics?.let { source -> { source.snapshot(true, refresh = true) } },
+            management = management, incomingFiles = incomingFiles) else null
     private val openPortal: (() -> Unit)? = portal?.let { shared -> { shared.show() } }
     private val closePortal: () -> Unit = { portal?.close() }
 

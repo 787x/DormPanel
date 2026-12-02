@@ -6,7 +6,12 @@ import {join} from 'node:path';
 import http from 'node:http';
 import {crc32} from 'node:zlib';
 
-const raw = readFileSync(new URL('../src/main/assets/settings-portal.html', import.meta.url),'utf8');
+const asset = name => readFileSync(new URL('../src/main/assets/' + name, import.meta.url), 'utf8');
+const scripts = asset('settings-console.js').replace('{{MANAGEMENT_SCRIPT}}', ['management','productivity','dashboard','files','courses'].map(name => asset('settings-' + name + '.js')).join('\n'))
+  .replace('{{CALENDAR_SCRIPT}}', asset('settings-calendar.js'))
+  .replace('{{LAYOUT_SCRIPT}}', asset('settings-layout-files.js'));
+const raw = asset('settings-portal.html').replace('{{PORTAL_SCRIPT}}', scripts)
+  .replace('{{EXTRA_SECTIONS}}', asset('settings-management.html'));
 const cloud = {connected:true, status:'iCloud · 已连接', pending:true, retained:false, minutes:30, intervals:[15,30,60],
   version:'cloud-1', cachedWindows:2, lastCheck:Date.now(), busy:true, account:'w***@icloud.com', selected:['a','missing'],
   calendars:[{id:'a', name:'<img src=x onerror="window.xss=true">', access:'可写', color:-16711165, create:true}]};
@@ -38,7 +43,11 @@ let downloads = 0;
 let rejectFinal = false;
 const step = {revision:0,state:'ready',message:''};
 const qw = {budget:20, keys:[], modes:{AUTO:'自动'}, mode:'AUTO', status:'未配置', host:'', auth:'KEY', keyId:'', kid:'', iss:'', sub:'', guide:'https://example.invalid', configured:false};
-const model = {ha:{url:'',mode:'',weather:''}, dav:{url:'',username:''}, places:[], qw, step, calendarOperation:operation, initialTab:'calendar'};
+const model = {ha:{url:'',mode:'',weather:''}, dav:{url:'',username:''}, places:[], qw, step, calendarOperation:operation,
+  initialTab:'home',configVersion:0,bases:{include_ha:0,include_dav:0,include_qw:0,include_refresh:0,places:0}};
+let volume = 'LOW', managementPost, apkPhase;
+const sourceReads = [];
+const sourceOptions = ['A','B','C'].map(id => ({id,label:'来源 '+id}));
 const app = http.createServer(async (req,res) => {
   if (req.url.includes('/ics-download/')) {
     const file = calendar.ics.download;
@@ -79,7 +88,39 @@ const app = http.createServer(async (req,res) => {
       res.writeHead(422, {'content-type':'application/json'}).end(JSON.stringify({message:'配置需要修正'}));
       return;
     }
-    closed = true;
+    operation = {revision:operation.revision+1,state:'pending',id:fields._operation,message:'请在 X08E 上核对并确认'};
+  }
+  if (action === 'management_state') {
+    if (['memo','todo'].includes(fields.module)) {
+      const [target,page,status,priority] = fields.target.split('~');
+      sourceReads.push({target,page,status,priority});
+      await new Promise(resolve => setTimeout(resolve,target === 'B' ? 350 : 50));
+      if (target === 'B') {
+        res.writeHead(422, {'content-type':'application/json'}).end(JSON.stringify({message:'来源已失效'}));
+        return;
+      }
+      const items = [{id:'task-'+target,text:'任务 '+target,completed:false,occurrence:'0',plan:{
+        priority:'HIGH',repeat:'NONE',anchor:{date:'2026-12-02',time:'20:00',offset:'+08:00'}
+      }}];
+      const body = target ? {target,page:Number(page),total:priority ? 1 : 60,writable:true,zone:'Asia/Shanghai',
+        version:'version-'+target,body:'备忘 '+target,items} : {sources:sourceOptions};
+      res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({sourced:true,calendarOperation:operation,...body}));
+      return;
+    }
+    res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({calendarOperation:operation,
+      version:'reminders-1', fields:[
+        {key:'enabled',label:'提醒总开关',type:'checkbox',value:'false',enabled:true},
+        {key:'tone',label:'音效',type:'select',value:'SOFT',enabled:true,options:[{value:'SOFT',label:'轻柔'}]},
+        {key:'volume',label:'音量',type:'select',value:volume,enabled:true,
+          options:[{value:'LOW',label:'低'},{value:'HIGH',label:'高'}]}],
+      detail:'系统辅助通知已授权',unread:1,
+      todoSources:sourceOptions.map(row => ({...row,selected:row.id==='A',available:true,status:'可用'})),
+      records:[{id:'record-a',kind:'课程',title:'提醒样本',detail:'',time:Date.now(),read:false}]}));
+    return;
+  }
+  if (action === 'management_submit' || action === 'transfer_submit') {
+    managementPost = fields;
+    operation = {revision:operation.revision+1,state:'pending',id:fields._operation,message:'请在 X08E 上核对并确认'};
   }
   if (action === 'calendar_submit') {
     lastPost = fields;
@@ -113,7 +154,9 @@ const app = http.createServer(async (req,res) => {
   const reply = JSON.stringify({qw,step,calendarOperation:operation, webcalPreview,
     ...(action === 'calendar_state' ? {calendar} : {}),
     ...(closed ? {message:'已关闭扫码会话'} : {}),
-    ...(fields._operation ? {calendarReceipt:operation} : {})});
+    ...(fields._operation ? {calendarReceipt:operation} : {}),
+    ...(['submit','config_status'].includes(action) ? {configReceipt:operation, config:{...model, configVersion:1}} : {}),
+    ...(['management_submit','management_status','transfer_submit','transfer_status'].includes(action) ? {receipt:operation,apkPhase} : {})});
   responses.push(reply);
   res.end(reply);
 });
@@ -183,12 +226,8 @@ try {
     assert.equal(stateReads,before);
   }
   async function cancelDiscard(checkIdle = false) {
-    const before = await evalJs('window.confirmations.length');
     await category('ha');
     await waitFor("!$('submit').disabled");
-    await click('submit');
-    assert.equal(await evalJs('window.confirmations.length'),before + 1);
-    assert.match(await evalJs('window.confirmations.at(-1)'), /尚未完成的日历草稿/);
     assert.equal(finalPosts.length,0);
     if (checkIdle) await stopsReading();
     await category('calendar');
@@ -210,6 +249,12 @@ try {
   await call('Emulation.setDeviceMetricsOverride',{width:360,height:800,deviceScaleFactor:1,mobile:true});
   await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]});
   await call('Page.navigate',{url:'http://127.0.0.1:'+app.address().port+'/fixture/'});
+  await waitFor("!$('home').hidden && $('nav').hidden");
+  await category('ha');
+  await waitFor("!$('ha').hidden");
+  await evalJs('history.back()');
+  await waitFor("!$('home').hidden");
+  await category('calendar');
   await until(()=>evalJs("document.getElementById('calendar_content')?.hidden === false"));
   await tab('icloud');
   await until(()=>evalJs("document.querySelectorAll('#icloud_choices input').length === 2"));
@@ -466,10 +511,118 @@ try {
   await evalJs('window.allowDiscard = true');
   rejectFinal = false;
   await click('submit');
-  await waitFor("ended && !$('webcal_url').value");
-  assert.equal(await evalJs('window.confirmations.length'),beforeFinal + 1);
+  await waitFor("configPending && calendarOperation.state === 'pending'");
+  await type('dav_url','http://draft.invalid/');
+  model.ha.url = 'http://fixture.invalid:8123';
+  model.bases.include_ha = 1;
+  model.dav.url = 'http://device-change.invalid/';
+  model.bases.include_dav = 2;
+  operation = {...operation,state:'success',message:'Home Assistant · 已保存'};
+  await waitFor("!configPending && $('feedback').textContent.includes('已保存')");
+  assert.equal(await evalJs('window.confirmations.length'),beforeFinal);
   assert.equal(finalPosts.length,2);
   assert.equal(finalPosts[1].ha_url,'http://fixture.invalid:8123');
+  assert.equal(await evalJs("model.bases.include_dav"),0);
+  assert.equal(await evalJs("$('dav_url').value"),'http://draft.invalid/');
+  assert.match(await evalJs("$('feedback').textContent"),/设备基准已变化/);
+
+  const choose = (module,value) => evalJs('(() => { const select = $(' + JSON.stringify(module + '_source') +
+    '); select.value = ' + JSON.stringify(value) + '; select.dispatchEvent(new Event("change")); })()');
+  const buttonText = (parent,label) => evalJs('[...$(' + JSON.stringify(parent) +
+    ').querySelectorAll("button")].find(x => x.textContent === ' + JSON.stringify(label) + ').click()');
+  const cancelManagement = async () => {
+    operation = {...operation,state:'cancelled',message:'取消'};
+    await waitFor("!modulePending");
+  };
+  await category('todo');
+  await waitFor("$('todo_source').options.length === 4");
+  await choose('todo','A');
+  await waitFor("$('todo_content').textContent.includes('任务 A')");
+  await evalJs("window.staleTodo = [...$('todo_content').querySelectorAll('button')].find(x => x.textContent === '删除')");
+  await choose('todo','B');
+  assert.equal(await evalJs("$('todo_content').querySelectorAll('button').length"),0);
+  await evalJs("window.staleTodo.click()");
+  await waitFor("$('todo_detail').textContent.includes('暂不可读取')");
+  assert.equal(await evalJs("$('todo_content').textContent"),'');
+  assert.equal(await evalJs("Boolean(modulePending)"),false);
+  await choose('todo','B');
+  await choose('todo','C');
+  await waitFor("$('todo_content').textContent.includes('任务 C')");
+  await buttonText('todo_content','删除');
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  assert.equal(managementPost.target,'C');
+  await cancelManagement();
+  await choose('todo','A');
+  await waitFor("$('todo_content').textContent.includes('任务 A')");
+  await buttonText('todo_content','下一页');
+  await waitFor("!busy && $('todo_content').textContent.includes('第 2 页')");
+  await evalJs("const filterInput = $('todo_content').querySelector('[aria-label=优先级]'); filterInput.value='HIGH'; filterInput.dispatchEvent(new Event('change'));");
+  await waitFor("!busy && $('todo_content').textContent.includes('优先级 高')");
+  assert.deepEqual(sourceReads.at(-1),{target:'A',page:'0',status:'all',priority:'HIGH'});
+  await call('Emulation.setTimezoneOverride',{timezoneId:'UTC'});
+  await buttonText('todo_content','编辑');
+  await evalJs("$('todo_content').querySelector('form').requestSubmit()");
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  assert.equal(JSON.parse(managementPost.value).plan.anchor.offset,'+08:00');
+  await cancelManagement();
+  await evalJs("$('todo_content').querySelector('input[type=time]').value='21:30'; $('todo_content').querySelector('form').requestSubmit()");
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  assert.deepEqual(JSON.parse(managementPost.value).plan.anchor,{date:'2026-12-02',time:'21:30',offset:'',zone:'Asia/Shanghai'});
+  await cancelManagement();
+  await category('memo');
+  await waitFor("$('memo_source').options.length === 4");
+  await choose('memo','A');
+  await waitFor("Boolean($('memo_content').querySelector('textarea'))");
+  await evalJs("window.allowDiscard = false; const memo = $('memo_content').querySelector('textarea'); memo.value = '草稿'; memo.dispatchEvent(new Event('input'));");
+  await choose('memo','B');
+  assert.equal(await evalJs("$('memo_source').value + $('memo_content').querySelector('textarea').value"),'A草稿');
+  await evalJs('window.allowDiscard = true');
+  await choose('memo','B');
+  await waitFor("$('memo_detail').textContent.includes('暂不可读取')");
+  assert.equal(await evalJs("Boolean($('memo_content').querySelector('textarea'))"),false);
+  await category('reminders');
+  await waitFor("$('reminders_fields').querySelector('input')");
+  await evalJs("$('reminders_fields').querySelector('input').click(); $('reminders_fields').querySelector('button').click()");
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  operation = {...operation,state:'cancelled',message:'已在 X08E 取消'};
+  await waitFor("!modulePending && $('feedback').textContent.includes('取消')");
+  assert.equal(await evalJs("$('reminders_fields').querySelector('input').checked"),true);
+  await evalJs("const picks = $('reminders_fields').querySelectorAll('details input'); picks[1].click(); picks[2].click();" +
+    "const vol = [...$('reminders_fields').querySelectorAll('select')].at(-1);" +
+    "vol.value = 'HIGH'; vol.dispatchEvent(new Event('input')); vol.closest('article').querySelector('button').click();");
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  volume = 'HIGH';
+  operation = {...operation,state:'success',message:'提醒设置已保存'};
+  await waitFor("!modulePending && !busy && $('reminders_fields').querySelectorAll('details input:checked').length === 3");
+  await buttonText('reminders_fields','保存所选来源');
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  assert.deepEqual(JSON.parse(managementPost.value),['A','B','C']);
+  await cancelManagement();
+  await buttonText('reminders_fields','在 X08E 试听当前音效');
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  assert.equal(managementPost.key,'previewSound');
+  await cancelManagement();
+  await buttonText('reminders_fields','在 X08E 预览提醒卡片');
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  assert.equal(managementPost.key,'previewCard');
+  await cancelManagement();
+  await evalJs("$('reminder_records').querySelector('input').checked = true");
+  await buttonText('reminder_records','清理选中记录');
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  assert.deepEqual(JSON.parse(managementPost.value),['record-a']);
+  await cancelManagement();
+  await evalJs("submitTransfer('apk',portalId())");
+  await waitFor("transferPending && calendarOperation.state === 'pending'");
+  operation = {...operation,state:'running',message:'X08E 正在处理'};
+  apkPhase = 'android';
+  await evalJs('checkTransfer()');
+  assert.match(await evalJs("$('feedback').textContent"),/已进入 Android 安装流程/);
+  await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'}]});
+  await call('Emulation.setDeviceMetricsOverride',{width:320,height:680,deviceScaleFactor:1,mobile:true});
+  assert.equal(await evalJs('document.documentElement.scrollWidth'),320);
+  await click('cancel');
+  await waitFor("ended && !$('webcal_url').value");
+  assert.match(await evalJs("$('feedback').textContent"),/APK 最终结果尚未核对/);
   assert.ok(await evalJs("$('ics_download').hidden && !$('ics_file').files.length"));
   await stopsReading();
   assert.equal(overlap,false);

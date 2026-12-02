@@ -22,6 +22,40 @@ class TemporarySettingsEntryServerTest {
     private fun closed(server: TemporarySettingsEntryServer) =
         runCatching { Socket("127.0.0.1", server.port).use {} }.isFailure
 
+    @Test fun managementUploadEnforcesIndependentLimitsAndCompleteStream() {
+        val id = "f".repeat(32)
+        val visits = AtomicInteger()
+        val complete = AtomicInteger()
+        val streams = object : SettingsEntryStreams {
+            override fun limit(kind: String) = if (kind == "apk") 32L else 12L
+            override fun upload(kind: String, id: String, input: java.io.InputStream, length: Long): Boolean {
+                visits.incrementAndGet()
+                val bytes = input.readBytes()
+                if (bytes.size.toLong() != length) return false
+                complete.incrementAndGet()
+                return true
+            }
+        }
+        TemporarySettingsEntryServer.start("127.0.0.1", { _, _ -> "" }, { SettingsEntryReply(200, "") },
+            {}, streams = streams).use { server ->
+            fun upload(route: String, bytes: Int, type: String = "application/octet-stream") =
+                client.newCall(Request.Builder().url(server.url + "$route/$id")
+                    .post(ByteArray(bytes).toRequestBody(type.toMediaType())).build()).execute().use { it.code }
+            assertEquals(413, upload("course-upload", 13))
+            assertEquals(415, upload("apk-upload", 13, "application/json"))
+            assertEquals(200, upload("apk-upload", 13))
+            Socket("127.0.0.1", server.port).use { socket ->
+                socket.soTimeout = 3000
+                socket.getOutputStream().write(("POST /${server.token}/apk-upload/$id HTTP/1.1\r\n" +
+                    "Content-Length: 20\r\nContent-Type: application/octet-stream\r\n\r\n123").toByteArray())
+                socket.shutdownOutput()
+                assertEquals(-1, socket.getInputStream().read())
+            }
+            assertEquals(2, visits.get())
+            assertEquals(1, complete.get())
+        }
+    }
+
     @Test fun fileRouteChecksCompletenessIntegritySizeAndOrigin() {
         val id = "1".repeat(32)
         val bytes = ByteArray(256 * 1024) { it.toByte() }
