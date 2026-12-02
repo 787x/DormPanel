@@ -229,8 +229,17 @@ class SettingsPhoneEntryAndroidTest {
                 val edit = org.json.JSONObject().put("id", row.getString("id")).put("rule", rule)
                 val accepted = request(url, submit("dashboard", deck, layoutId, "visibility", edit.toString()))
                 assertTrue(accepted, accepted.contains("pending") || accepted.contains("checking"))
+                val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+                while (true) {
+                    val review = jsonReply(url, "_action=management_status&_operation=$layoutId").getJSONObject("receipt")
+                    if (review.getString("state") == "pending") break
+                    assertEquals(review.toString(), "checking", review.getString("state"))
+                    assertTrue(android.os.SystemClock.elapsedRealtime() < deadline)
+                    Thread.sleep(40)
+                }
                 onView(withText("确认")).perform(click())
-                assertEquals("success", finish(layoutId))
+                val layoutReceipt = awaitReceipt(url, "management_status", "receipt", layoutId)
+                assertEquals(layoutReceipt.toString(), "success", layoutReceipt.getString("state"))
                 scenario.onActivity {
                     val source = ViewModelProvider(it)[DashboardViewModel::class.java]
                     assertTrue(source.stateHolder.state.cards.first { it.id == owner }.visibilityRuleJson!!.contains("deadline"))

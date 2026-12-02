@@ -80,7 +80,13 @@ internal class DashboardManagement(
                             portalRequire(plan(version, key, data, id, current) == plan, "桌面配置或来源已变化")
                         }.fold({
                             holder.savePortalEdit(version, plan.cards) {
-                                finish(it.isSuccess, if (it.isSuccess) "桌面布局已保存" else "桌面保存失败或版本已变化，请重新读取")
+                                val message = when (it.exceptionOrNull()) {
+                                    null -> "桌面布局已保存"
+                                    is com.dormpanel.app.dashboard.persistence.DashboardRevisionConflict -> "桌面存储版本已变化，请重新读取"
+                                    is UnsupportedOperationException -> "此设备存储不支持受版本保护的布局修改"
+                                    else -> "桌面存储写入失败，请检查设备"
+                                }
+                                finish(it.isSuccess, message)
                             }
                         }, { finish(false, it.message.orEmpty()) })
                     }
