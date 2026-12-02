@@ -10,6 +10,7 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.equalTo
+import org.hamcrest.Matchers.startsWith
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.dashboard.DashboardBackupService
 import com.dormpanel.app.dashboard.DashboardStateHolder
@@ -19,6 +20,7 @@ import com.dormpanel.app.diagnostics.qWeatherDiagnostic
 import com.dormpanel.app.productivity.ProductivityCardView
 import com.dormpanel.app.schedule.*
 import com.dormpanel.app.schedule.testing.V3UiFixture
+import com.dormpanel.app.today.*
 import com.dormpanel.app.weather.*
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -32,6 +34,110 @@ import java.util.concurrent.TimeUnit
 class DashboardReviewAndroidTest {
     @get:Rule val isolation = IsolatedDashboardRule()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun deadlineEditorKeepsSharedIdentityWhileUnboundAndReadsRecoveredSource() {
+        V3UiFixture(context).use { fixture ->
+            val list = ProductivityRecord.TodoList(UUID.randomUUID().toString(), "清单 A")
+            val other = ProductivityRecord.TodoList(UUID.randomUUID().toString(), "清单 B")
+            val task = ProductivityRecord.Task(UUID.randomUUID().toString(), list.id, "隔离待办", false, 0)
+            lateinit var source: String
+            lateinit var descriptor: ByteArray
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val vm = model(scenario)
+                val store = requireNotNull(vm.schedule.syncStore)
+                store.prepareV3(fixture.account.baseUrl, sharedFormat = true)
+                settle(store, fixture.account)
+                val version = requireNotNull(await(store::loadProductivity).version)
+                source = ProductivityTarget(version.datasetId, list.id).encode()
+                await<Unit> { store.editProductivity(version, listOf(list, other, task).map(ProductivityEdit::Create), it) }
+                val edited = requireNotNull(await(store::loadProductivity).version)
+                await<Unit> {
+                    val due = ProductivityDate(vm.schedule.clock.today().plusDays(4).toString())
+                    store.editProductivity(edited, ProductivityEdit.EditTask(task.id, task.text, TodoPlan(due)), it)
+                }
+                settle(store, fixture.account)
+                val path = requireNotNull(store.v3Control()).getJSONObject("binding").getString("descriptorPath")
+                descriptor = requireNotNull(V3WebDavStore(fixture.account, fixture.account.baseUrl, V3Budget(),
+                    sharedFormat = true).read(path))
+            }
+            fixture.nextWorkspace()
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                val vm = model(scenario)
+                waitFor(scenario) { canExport(vm.layoutBackup) }
+                lateinit var cardId: String
+                scenario.onActivity {
+                    vm.stateHolder.state.cards.forEach { vm.stateHolder.delete(it.id) }
+                    vm.stateHolder.add(vm.catalog.candidates.first { it.providerType == "clock" })
+                    cardId = vm.stateHolder.state.cards.single().id
+                }
+                waitFor(scenario) { canExport(vm.layoutBackup) }
+                val original = Condition.Deadline(DeadlineKind.TODO, DeadlineRange.THREE, source)
+                await<Unit> { done ->
+                    scenario.onActivity {
+                        vm.stateHolder.updateVisibilityRule(cardId, null, VisibilityRule(true, listOf(original))) {
+                            done(if (it) Result.success(Unit) else Result.failure(AssertionError("Fixture save failed")))
+                        }
+                    }
+                }
+                fun saved() = VisibilityRule.decode(JSONObject(vm.stateHolder.state.cards.single().visibilityRuleJson!!))
+                    .conditions.single()
+                onView(withId(R.id.dashboard_edit)).perform(click())
+                onView(withContentDescription("显示条件 · 无法判断 · 保持显示")).perform(click())
+                onView(withText(startsWith("未来 3 天（含逾期） · 待办"))).perform(click())
+                onView(withText("待办来源 · 原共享清单")).check(matches(isDisplayed()))
+                onView(withText("无法判断 · 所选共享清单不可用")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog())
+                    .check(matches(isDisplayed()))
+                onView(withText("截止范围 · 未来 3 天（含逾期）")).perform(click())
+                onView(withText("未来 7 天（含逾期）")).perform(click())
+                scenario.onActivity { assertEquals(original, saved()) }
+                onView(withText("保存")).perform(click())
+                scenario.onActivity {
+                    isolation.interceptNextSave = { it(Result.failure(java.io.IOException("隔离写入失败"))) }
+                }
+                onView(withText("保存")).perform(click())
+                onView(withText("保存失败，原设置已保留")).check(matches(isDisplayed()))
+                scenario.onActivity { assertEquals(original, saved()) }
+                onView(withText("保存")).perform(click())
+                val updated = original.copy(range = DeadlineRange.WEEK)
+                waitFor(scenario) { saved() == updated && vm.today.snapshot?.evaluate(updated) == Match.UNKNOWN }
+
+                val store = requireNotNull(vm.schedule.syncStore)
+                store.prepareV3(fixture.account.baseUrl, descriptor)
+                settle(store, fixture.account)
+                waitFor(scenario) { vm.today.snapshot?.evaluate(updated) == Match.YES }
+                onView(withContentDescription("显示条件 · 成立")).perform(click())
+                onView(withText("未来 7 天（含逾期） · 待办 · 共享 · 清单 A")).perform(click())
+                onView(withText("待办来源 · 共享 · 清单 A")).perform(click())
+                val option = onView(withText("共享 · 清单 B"))
+                    .inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog())
+                val chooserTimeout = android.os.SystemClock.elapsedRealtime() + 5000
+                while (true) {
+                    try {
+                        option.perform(click())
+                        break
+                    } catch (missing: androidx.test.espresso.NoMatchingViewException) {
+                        if (android.os.SystemClock.elapsedRealtime() >= chooserTimeout) throw missing
+                        android.os.SystemClock.sleep(50)
+                    }
+                }
+                onView(withText("当前判断 · 不成立")).check(matches(isDisplayed()))
+                onView(withText("事项类型 · 待办")).perform(click())
+                onView(withText("作业")).perform(click())
+                onView(withText("事项类型 · 作业")).perform(click())
+                onView(withText("考试")).perform(click())
+                onView(withText("截止范围 · 未来 7 天")).check(matches(isDisplayed()))
+                onView(withSubstring("仅日期的考试保留至当天结束")).check(matches(isDisplayed()))
+                onView(withText("事项类型 · 考试")).perform(click())
+                onView(withText("待办")).perform(click())
+                onView(withText("待办来源 · 请选择清单")).check(matches(isDisplayed()))
+                onView(withText("保存")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog())
+                    .check(matches(org.hamcrest.Matchers.not(isEnabled())))
+                onView(withText("取消")).perform(click())
+                onView(withText("取消")).perform(click())
+                waitFor(scenario) { saved() == updated && vm.today.snapshot?.todos?.keys == setOf(source) }
+            }
+        }
+    }
 
     @Test fun productivityBackupRestoresOnPeerWithMatchingDatasetAndNeverUsesOldBinding() {
         V3UiFixture(context).use { fixture ->

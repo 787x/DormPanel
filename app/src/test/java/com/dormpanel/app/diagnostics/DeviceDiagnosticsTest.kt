@@ -14,6 +14,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeviceDiagnosticsTest {
+    @Test fun networkSeparatesLanAddressFromAndroidInternetValidation() {
+        val lanOnly = networkDiagnostic(false, true, true)
+        assertEquals(Health.NOTICE, lanOnly.health)
+        assertTrue(lanOnly.detail.contains("HA 或局域网 WebDAV 仍可能可用"))
+        assertTrue(lanOnly.detail.contains("扫码会话进行中"))
+        val noAddress = networkDiagnostic(true, false, false)
+        assertEquals(Health.NOTICE, noAddress.health)
+        assertTrue(noAddress.detail.contains("未找到可用于扫码配置的局域网地址"))
+        assertEquals(Health.OK, networkDiagnostic(true, true, false).health)
+    }
     @Test fun reminderFaultsAreIndependentFromAuxiliaryNotificationDelivery() {
         val facts = ReminderDiagnostics(ReminderSettings(enabled = true, todoSources = setOf("private-list")),
             ReminderPresentation(), false, false, Instant.ofEpochMilli(2000), 1000,

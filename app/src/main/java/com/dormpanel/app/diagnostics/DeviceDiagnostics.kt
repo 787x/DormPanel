@@ -108,10 +108,7 @@ internal class DeviceDiagnostics(context: Context, private val model: DashboardV
         val capabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
         val validated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         val lan = LanAddress.deviceAddress() != null
-        add(DiagnosticRow("网络与扫码配置", if (validated && lan) Health.OK else Health.NOTICE,
-            (if (validated) "Android 已验证互联网连接。" else if (capabilities == null) "当前离线。" else "Android 尚未验证互联网连接。") +
-                (if (lan) " 已找到局域网地址。" else " 未找到可扫码的局域网地址，请检查网络设置。") +
-                (if (portalActive) " 扫码会话进行中。" else " 扫码会话未开启。"), module = DiagnosticModule.NETWORK))
+        add(networkDiagnostic(validated, lan, portalActive))
         val backend = model.dataSource
         val ha = backend.ha
         add(haDiagnostic(ha.status.state, backend.settings.mode == BackendMode.HOME_ASSISTANT,
@@ -217,6 +214,17 @@ internal class DeviceDiagnostics(context: Context, private val model: DashboardV
         add(DiagnosticRow("小爱同学与 Bluetooth Mesh 网关", Health.UNKNOWN, "请在小米原厂界面检查，DormPanel 无法读取运行状态。",
             module = DiagnosticModule.FACTORY))
     }
+}
+
+internal fun networkDiagnostic(internetValidated: Boolean, lanAddress: Boolean, portalActive: Boolean): DiagnosticRow {
+    val internet = if (internetValidated) "Android 已验证互联网连接。"
+        else "Android 尚未验证互联网连接，HA 或局域网 WebDAV 仍可能可用。"
+    val lan = if (lanAddress) "已找到局域网地址，各服务连接状态请查看相应模块。"
+        else "未找到可用于扫码配置的局域网地址，请检查系统网络设置。"
+    val portal = if (portalActive) "扫码会话进行中。" else "扫码会话未开启。"
+    val detail = if (lanAddress) "$internet\n$lan\n$portal" else "$lan\n$internet\n$portal"
+    return DiagnosticRow("网络与扫码配置", if (internetValidated && lanAddress) Health.OK else Health.NOTICE,
+        detail, module = DiagnosticModule.NETWORK)
 }
 
 internal fun haDiagnostic(state: HaConnectionState, enabled: Boolean, endpoint: Boolean, token: Boolean, updated: Long): DiagnosticRow {

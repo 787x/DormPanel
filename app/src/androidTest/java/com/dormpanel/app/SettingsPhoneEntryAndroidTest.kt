@@ -46,6 +46,45 @@ class SettingsPhoneEntryAndroidTest {
     @get:Rule val isolation = IsolatedDashboardRule()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun networkSettingsLaunchHandlesMissingAndRejectedActivities() {
+        val wifi = android.provider.Settings.ACTION_WIFI_SETTINGS
+        val wireless = android.provider.Settings.ACTION_WIRELESS_SETTINGS
+        val attempted = mutableListOf<String>()
+        fun open(intent: android.content.Intent) {
+            attempted += requireNotNull(intent.action)
+            if (intent.action == wifi) throw SecurityException("拒绝启动")
+        }
+        assertFalse(com.dormpanel.app.diagnostics.openSystemNetworkSettings({ false }, ::open))
+        assertTrue(attempted.isEmpty())
+        assertTrue(com.dormpanel.app.diagnostics.openSystemNetworkSettings({ true }, ::open))
+        assertEquals(listOf(wifi, wireless), attempted)
+        assertFalse(com.dormpanel.app.diagnostics.openSystemNetworkSettings({ true }) {
+            throw android.content.ActivityNotFoundException()
+        })
+    }
+
+    @Test fun networkDiagnosticOpensSystemSettingsAndReturnsToScanEntry() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            onView(withId(R.id.page_container)).perform(swipeDown())
+            onView(withText("设备诊断")).perform(click())
+            onView(withText(startsWith("网络与扫码配置 ·"))).perform(click())
+            val launch = onView(withText("系统网络设置"))
+            val scan = onView(withText("扫码配置")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog())
+            scan.check(matches(isDisplayed()))
+            launch.perform(click())
+            val automation = instrumentation.uiAutomation
+            val timeout = android.os.SystemClock.elapsedRealtime() + 5000
+            while (automation.rootInActiveWindow?.packageName != "com.android.settings" &&
+                android.os.SystemClock.elapsedRealtime() < timeout) android.os.SystemClock.sleep(50)
+            assertEquals("com.android.settings", automation.rootInActiveWindow?.packageName?.toString())
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                automation.executeShellCommand("input keyevent KEYCODE_BACK")
+            ).use { it.readBytes() }
+            scan.check(matches(isDisplayed()))
+        }
+    }
+
     private fun find(view: View, description: String): View? {
         if (view.contentDescription == description) return view
         if (view is android.view.ViewGroup) for (index in 0 until view.childCount) {

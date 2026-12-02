@@ -30,6 +30,7 @@ internal class TodaySettingsUi(
     fun close() {
         generation++
         children.toList().forEach { it.dismiss() }
+        if (dialog != null) today.preview(emptyList(), null)
         dialog?.dismiss()
         dialog = null
     }
@@ -89,8 +90,14 @@ internal class TodaySettingsUi(
         val error = context.scheduleLabel("", 16f).also(panel::addView)
         val editor = show("显示条件", panel)
         dialog = editor
-        editor.setOnDismissListener { today.preview(emptyList(), null) }
+        editor.setOnDismissListener {
+            if (dialog === editor) {
+                dialog = null
+                today.preview(emptyList(), null)
+            }
+        }
         var reviewed = current?.isFailure != true
+        val ticket = generation
         val results = mutableListOf<Pair<Button, TextView>>()
         fun updateResults() {
             val snapshot = today.snapshot
@@ -110,13 +117,27 @@ internal class TodaySettingsUi(
                 else -> "组合结果 · ${VisibilityRule(mode.isChecked, draft.toList()).result { evaluations.getValue(it).match }.label}"
             }
         }
+        fun previewDeadline(condition: Condition.Deadline?, changed: (() -> Unit)?) {
+            if (ticket != generation || !editor.isShowing) return
+            today.preview(draft + listOfNotNull(condition)) {
+                updateResults()
+                changed?.invoke()
+            }
+        }
+        fun editDeadline(old: Condition.Deadline?, accepted: (Condition) -> Unit) =
+            deadline(old, ::previewDeadline, accepted)
+
         fun redraw() {
             list.removeAllViews()
             results.clear()
             draft.forEachIndexed { index, condition ->
                 val row = LinearLayout(context)
                 val button = context.scheduleButton(describe(condition)) {
-                    typePicker(condition) { draft[index] = it; reviewed = true; redraw() }
+                    val replace: (Condition) -> Unit = { draft[index] = it; reviewed = true; redraw() }
+                    if (condition is Condition.Deadline) deadline(condition, ::previewDeadline, replace) {
+                        typePicker(condition, ::editDeadline, replace)
+                    }
+                    else typePicker(condition, ::editDeadline, replace)
                 }
                 row.addView(button, LinearLayout.LayoutParams(0, -2, 1f))
                 row.addView(context.scheduleButton("移除") { draft.removeAt(index); reviewed = true; redraw() })
@@ -131,7 +152,7 @@ internal class TodaySettingsUi(
             style(editor)
         }
         mode.setOnCheckedChangeListener { _, _ -> updateResults() }
-        add.setOnClickListener { typePicker(null) { draft += it; reviewed = true; redraw() } }
+        add.setOnClickListener { typePicker(null, ::editDeadline) { draft += it; reviewed = true; redraw() } }
         reset.setOnClickListener { draft.clear(); reviewed = true; redraw() }
         redraw()
         editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -147,14 +168,15 @@ internal class TodaySettingsUi(
             is Condition.Course -> if (condition.leadMinutes == 0) "正在上课" else "课前 ${condition.leadMinutes} 分钟或正在上课"
             is Condition.Work -> if (condition.academic) "今日有学业事项" else
                 "今日有待办 · ${today.todoSourceLabel(condition.todo)}"
-            is Condition.Deadline -> "${condition.range.label}截止 · ${condition.kind.label}" +
+            is Condition.Deadline -> "${condition.range.labelFor(condition.kind)} · ${condition.kind.label}" +
                 if (condition.kind == DeadlineKind.TODO) " · ${today.todoSourceLabel(condition.todo)}" else ""
             is Condition.Connection -> if (condition.connected) "HA 已连接" else "HA 未连接"
             is Condition.Entity -> "${condition.id} 已${if (condition.on) "开启" else "关闭"}"
         }
     }
 
-    private fun typePicker(old: Condition?, accepted: (Condition) -> Unit) {
+    private fun typePicker(old: Condition?, editDeadline: (Condition.Deadline?, (Condition) -> Unit) -> Unit,
+        accepted: (Condition) -> Unit) {
         val options = arrayOf("指定星期和时间", "课前或正在上课", "今日有相关待办", "今日有学业事项", "HA 连接状态", "HA 实体开关", "事项截止临近")
         trackChild(AlertDialog.Builder(context).setTitle("选择条件").setItems(options) { _, index ->
             when (index) {
@@ -166,22 +188,76 @@ internal class TodaySettingsUi(
                 3 -> accepted(Condition.Work(true))
                 4 -> choice("连接状态", arrayOf("已连接", "未连接")) { accepted(Condition.Connection(it == 0)) }
                 5 -> entity(old as? Condition.Entity, accepted)
-                6 -> deadline(accepted)
+                6 -> editDeadline(old as? Condition.Deadline, accepted)
             }
         }.setNegativeButton("取消", null).show().also(::style))
     }
 
-    private fun deadline(accepted: (Condition) -> Unit) {
-        choice("选择事项类型", DeadlineKind.entries.map { it.label }.toTypedArray()) { index ->
-            val kind = DeadlineKind.entries[index]
-            fun range(source: String?) {
-                choice("选择截止范围（含今天）", DeadlineRange.entries.map { it.label }.toTypedArray()) {
-                    accepted(Condition.Deadline(kind, DeadlineRange.entries[it], source))
-                }
+    private fun deadline(
+        old: Condition.Deadline?,
+        preview: (Condition.Deadline?, (() -> Unit)?) -> Unit,
+        accepted: (Condition) -> Unit,
+        changeCategory: (() -> Unit)? = null,
+    ) {
+        var kind = old?.kind ?: DeadlineKind.TODO
+        var source = old?.todo
+        var range = old?.range ?: DeadlineRange.TODAY
+        fun condition() = if (kind == DeadlineKind.TODO && source == null) null else Condition.Deadline(kind, range, source)
+
+        val panel = content()
+        val kindButton = context.scheduleButton("") {}.also(panel::addView)
+        val sourceButton = context.scheduleButton("") {}.also(panel::addView)
+        val rangeButton = context.scheduleButton("") {}.also(panel::addView)
+        val explanation = context.scheduleLabel("", 16f).also(panel::addView)
+        val result = context.scheduleLabel("", 17f).also(panel::addView)
+        val editor = show(if (old == null) "添加截止临近条件" else "编辑截止临近条件", panel, changeCategory)
+        trackChild(editor) { preview(null, null) }
+
+        fun updateResult() {
+            val draft = condition()
+            val label = today.todoSourceName(source) ?: when {
+                source == null -> "请选择清单"
+                source?.startsWith("local:") == true -> "原本机待办"
+                else -> "原共享清单"
             }
-            if (kind == DeadlineKind.TODO) chooseTodo(false) { source, _ -> source?.let(::range) }
-            else range(null)
+            sourceButton.text = "待办来源 · $label"
+            val evaluation = draft?.let { today.snapshot?.explain(it) }
+            result.text = when {
+                draft == null -> "请选择待办来源"
+                evaluation == null -> "无法判断 · 条件数据正在读取"
+                evaluation.reason != null -> "无法判断 · ${evaluation.reason}"
+                else -> "当前判断 · ${evaluation.match.label}"
+            }
         }
+        fun redraw() {
+            kindButton.text = "事项类型 · ${kind.label}"
+            sourceButton.visibility = if (kind == DeadlineKind.TODO) View.VISIBLE else View.GONE
+            rangeButton.text = "截止范围 · ${range.labelFor(kind)}"
+            explanation.text = range.explanation(kind)
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = condition() != null
+            updateResult()
+            preview(condition(), ::updateResult)
+        }
+        kindButton.setOnClickListener {
+            choice("选择事项类型", DeadlineKind.entries.map { it.label }.toTypedArray()) {
+                kind = DeadlineKind.entries[it]
+                if (kind != DeadlineKind.TODO) source = null
+                redraw()
+            }
+        }
+        sourceButton.setOnClickListener {
+            chooseTodo(false, editor) { value, _ -> source = value; redraw() }
+        }
+        rangeButton.setOnClickListener {
+            choice("选择截止范围", DeadlineRange.entries.map { it.labelFor(kind) }.toTypedArray()) {
+                range = DeadlineRange.entries[it]
+                redraw()
+            }
+        }
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            condition()?.let { editor.dismiss(); accepted(it) }
+        }
+        redraw()
     }
 
     private fun hours(old: Condition.Hours?, accepted: (Condition) -> Unit) {
@@ -235,10 +311,10 @@ internal class TodaySettingsUi(
         panel.addView(this)
     }
 
-    private fun chooseTodo(clear: Boolean, picked: (String?, String) -> Unit) {
+    private fun chooseTodo(clear: Boolean, owner: AlertDialog? = dialog, picked: (String?, String) -> Unit) {
         val ticket = generation
         today.chooseSources { available ->
-            if (ticket != generation || dialog?.isShowing != true) return@chooseSources
+            if (ticket != generation || owner?.isShowing != true || dialog?.isShowing != true) return@chooseSources
             val options = (if (clear) listOf(null to "不选择待办来源") else emptyList()) + available
             if (options.isEmpty()) {
                 trackChild(AlertDialog.Builder(context).setTitle("待办来源")
@@ -274,15 +350,17 @@ internal class TodaySettingsUi(
             failed("桌面尚未保存或卡片已变化，请稍后重新打开")
     }
 
-    private fun trackChild(editor: AlertDialog) {
+    private fun trackChild(editor: AlertDialog, dismissed: () -> Unit = {}) {
         children += editor
-        editor.setOnDismissListener { children -= editor }
+        editor.setOnDismissListener { children -= editor; dismissed() }
     }
 
     private fun content() = context.scheduleColumn().apply { setPadding(context.dp(24), 0, context.dp(24), 0) }
-    private fun show(title: String, panel: View) = AlertDialog.Builder(context).setTitle(title)
+    private fun show(title: String, panel: View, changeCategory: (() -> Unit)? = null) = AlertDialog.Builder(context).setTitle(title)
         .setView(ScrollView(context).apply { addView(panel) }).setNegativeButton("取消", null)
-        .setPositiveButton("保存", null).show().also(::style)
+        .setPositiveButton("保存", null).apply {
+            if (changeCategory != null) setNeutralButton("更换条件类别") { _, _ -> changeCategory() }
+        }.show().also(::style)
 
     private fun style(editor: AlertDialog) {
         editor.matchActivityBrightness()

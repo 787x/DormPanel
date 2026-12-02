@@ -172,13 +172,15 @@ internal class TodayController(
         "local:${card.id}" to "本机待办 · 第 ${card.row + 1} 行 / 第 ${card.column + 1} 列"
     }
 
-    fun todoSourceLabel(source: String?): String =
+    fun todoSourceLabel(source: String?) = todoSourceName(source) ?: "所选清单"
+
+    fun todoSourceName(source: String?): String? =
         localChoices().firstOrNull { it.first == source }?.second
             ?: cachedShared?.getOrNull()?.let { view ->
                 val target = source?.let(ProductivityTarget::decode)
                 if (target == null || view.version?.datasetId != target.datasetId) null
                 else view.content.lists.firstOrNull { it.id == target.recordId }?.let { "共享 · ${it.name}" }
-            } ?: "所选清单"
+            }
 
     fun switchChoices(): List<Pair<String, String>> {
         if (!backend.ha.connected) return emptyList()

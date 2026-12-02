@@ -3,6 +3,8 @@ package com.dormpanel.app.diagnostics
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -20,6 +22,19 @@ import com.dormpanel.app.schedule.dp
 import com.dormpanel.app.schedule.scheduleButton
 import com.dormpanel.app.schedule.scheduleColumn
 import com.dormpanel.app.schedule.scheduleLabel
+
+internal fun openSystemNetworkSettings(canOpen: (Intent) -> Boolean, open: (Intent) -> Unit): Boolean =
+    listOf(Settings.ACTION_WIFI_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS).any { action ->
+        val intent = Intent(action)
+        try {
+            if (!canOpen(intent)) false else {
+                open(intent)
+                true
+            }
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
 
 internal fun showDiagnostics(
     context: Context,
@@ -67,6 +82,18 @@ internal fun showDiagnostics(
             details.addView(context.scheduleLabel(row.render(), 17f).apply {
                 setPadding(0, context.dp(8), 0, context.dp(8))
             })
+        }
+        if (section.module == DiagnosticModule.NETWORK) {
+            val feedback = context.scheduleLabel("无法打开系统网络设置，请从设备的系统界面进入 Wi-Fi 设置。", 16f)
+            feedback.visibility = View.GONE
+            details.addView(context.scheduleButton("系统网络设置") {
+                val opened = openSystemNetworkSettings(
+                    canOpen = { it.resolveActivity(context.packageManager) != null },
+                    open = context::startActivity,
+                )
+                feedback.visibility = if (opened) View.GONE else View.VISIBLE
+            })
+            details.addView(feedback)
         }
         var sheet: AlertDialog? = null
         links[section.module].orEmpty().forEach { (label, open) ->

@@ -9,7 +9,23 @@ internal enum class Match(val label: String) { YES("成立"), NO("不成立"), U
 internal enum class DeadlineKind(val label: String) { TODO("待办"), HOMEWORK("作业"), EXAM("考试") }
 
 internal enum class DeadlineRange(val days: Long, val label: String) {
-    TODAY(0, "今天"), DAY(1, "未来 1 天"), THREE(3, "未来 3 天"), WEEK(7, "未来 7 天"),
+    TODAY(0, "今天"), DAY(1, "未来 1 天"), THREE(3, "未来 3 天"), WEEK(7, "未来 7 天");
+
+    fun labelFor(kind: DeadlineKind): String {
+        val range = if (this == TODAY) "今天截止" else label
+        return if (kind == DeadlineKind.EXAM) range else "$range（含逾期）"
+    }
+
+    fun explanation(kind: DeadlineKind): String {
+        val dates = when (this) {
+            TODAY -> "包含今天"
+            DAY -> "包含今天至明天"
+            else -> "包含今天至第 $days 天"
+        }
+        return if (kind == DeadlineKind.EXAM)
+            "$dates。有具体时刻的考试超过设定时刻后不再满足条件，仅日期的考试保留至当天结束。"
+        else "${dates}截止的事项，以及仍未完成的逾期事项。"
+    }
 }
 
 internal data class TimeWindow(val days: Set<DayOfWeek>, val start: LocalTime, val end: LocalTime) {
