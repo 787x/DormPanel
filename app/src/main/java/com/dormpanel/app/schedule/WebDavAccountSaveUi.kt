@@ -10,6 +10,7 @@ internal fun saveImportAccount(
     sync: WebDavSyncController,
     previous: WebDavAccount?,
     account: WebDavAccount,
+    canReview: () -> Boolean = { true },
     done: (String?) -> Unit,
 ): AlertDialog? {
     val publicAccount = settings.publicAccount()
@@ -46,6 +47,10 @@ internal fun saveImportAccount(
     }
     if (!originChanged || bindings.isEmpty()) {
         save(false)
+        return null
+    }
+    if (!canReview()) {
+        done("扫码会话已结束，账号更换已取消")
         return null
     }
     return AlertDialog.Builder(context).setTitle("WebDAV 服务器已改变")

@@ -6,7 +6,12 @@ import {join} from 'node:path';
 import http from 'node:http';
 import {crc32} from 'node:zlib';
 
-const raw = readFileSync(new URL('../src/main/assets/settings-portal.html', import.meta.url),'utf8');
+const asset = name => readFileSync(new URL('../src/main/assets/' + name, import.meta.url), 'utf8');
+const scripts = asset('settings-console.js').replace('{{MANAGEMENT_SCRIPT}}', ['management','productivity','dashboard','files','courses'].map(name => asset('settings-' + name + '.js')).join('\n'))
+  .replace('{{CALENDAR_SCRIPT}}', asset('settings-calendar.js'))
+  .replace('{{LAYOUT_SCRIPT}}', asset('settings-layout-files.js'));
+const raw = asset('settings-portal.html').replace('{{PORTAL_SCRIPT}}', scripts)
+  .replace('{{EXTRA_SECTIONS}}', asset('settings-management.html'));
 const cloud = {connected:true, status:'iCloud · 已连接', pending:true, retained:false, minutes:30, intervals:[15,30,60],
   version:'cloud-1', cachedWindows:2, lastCheck:Date.now(), busy:true, account:'w***@icloud.com', selected:['a','missing'],
   calendars:[{id:'a', name:'<img src=x onerror="window.xss=true">', access:'可写', color:-16711165, create:true}]};
@@ -38,7 +43,7 @@ let downloads = 0;
 let rejectFinal = false;
 const step = {revision:0,state:'ready',message:''};
 const qw = {budget:20, keys:[], modes:{AUTO:'自动'}, mode:'AUTO', status:'未配置', host:'', auth:'KEY', keyId:'', kid:'', iss:'', sub:'', guide:'https://example.invalid', configured:false};
-const model = {ha:{url:'',mode:'',weather:''}, dav:{url:'',username:''}, places:[], qw, step, calendarOperation:operation, initialTab:'calendar'};
+const model = {ha:{url:'',mode:'',weather:''}, dav:{url:'',username:''}, places:[], qw, step, calendarOperation:operation, initialTab:'home',configVersion:0};
 const app = http.createServer(async (req,res) => {
   if (req.url.includes('/ics-download/')) {
     const file = calendar.ics.download;
@@ -79,7 +84,16 @@ const app = http.createServer(async (req,res) => {
       res.writeHead(422, {'content-type':'application/json'}).end(JSON.stringify({message:'配置需要修正'}));
       return;
     }
-    closed = true;
+    operation = {revision:operation.revision+1,state:'pending',id:fields._operation,message:'请在 X08E 上核对并确认'};
+  }
+  if (action === 'management_state') {
+    res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({calendarOperation:operation,
+      version:'reminders-1', fields:[{key:'enabled',label:'提醒总开关',type:'checkbox',value:'false',enabled:true}],
+      detail:'系统辅助通知已授权',unread:0, records:[]}));
+    return;
+  }
+  if (action === 'management_submit') {
+    operation = {revision:operation.revision+1,state:'pending',id:fields._operation,message:'请在 X08E 上核对并确认'};
   }
   if (action === 'calendar_submit') {
     lastPost = fields;
@@ -113,7 +127,9 @@ const app = http.createServer(async (req,res) => {
   const reply = JSON.stringify({qw,step,calendarOperation:operation, webcalPreview,
     ...(action === 'calendar_state' ? {calendar} : {}),
     ...(closed ? {message:'已关闭扫码会话'} : {}),
-    ...(fields._operation ? {calendarReceipt:operation} : {})});
+    ...(fields._operation ? {calendarReceipt:operation} : {}),
+    ...(['submit','config_status'].includes(action) ? {configReceipt:operation, config:{...model, configVersion:1}} : {}),
+    ...(['management_submit','management_status'].includes(action) ? {receipt:operation} : {})});
   responses.push(reply);
   res.end(reply);
 });
@@ -183,12 +199,8 @@ try {
     assert.equal(stateReads,before);
   }
   async function cancelDiscard(checkIdle = false) {
-    const before = await evalJs('window.confirmations.length');
     await category('ha');
     await waitFor("!$('submit').disabled");
-    await click('submit');
-    assert.equal(await evalJs('window.confirmations.length'),before + 1);
-    assert.match(await evalJs('window.confirmations.at(-1)'), /尚未完成的日历草稿/);
     assert.equal(finalPosts.length,0);
     if (checkIdle) await stopsReading();
     await category('calendar');
@@ -210,6 +222,12 @@ try {
   await call('Emulation.setDeviceMetricsOverride',{width:360,height:800,deviceScaleFactor:1,mobile:true});
   await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'light'}]});
   await call('Page.navigate',{url:'http://127.0.0.1:'+app.address().port+'/fixture/'});
+  await waitFor("!$('home').hidden && $('nav').hidden");
+  await category('ha');
+  await waitFor("!$('ha').hidden");
+  await evalJs('history.back()');
+  await waitFor("!$('home').hidden");
+  await category('calendar');
   await until(()=>evalJs("document.getElementById('calendar_content')?.hidden === false"));
   await tab('icloud');
   await until(()=>evalJs("document.querySelectorAll('#icloud_choices input').length === 2"));
@@ -466,10 +484,24 @@ try {
   await evalJs('window.allowDiscard = true');
   rejectFinal = false;
   await click('submit');
-  await waitFor("ended && !$('webcal_url').value");
-  assert.equal(await evalJs('window.confirmations.length'),beforeFinal + 1);
+  await waitFor("configPending && calendarOperation.state === 'pending'");
+  operation = {...operation,state:'success',message:'Home Assistant · 已保存'};
+  await waitFor("!configPending && $('feedback').textContent.includes('已保存')");
+  assert.equal(await evalJs('window.confirmations.length'),beforeFinal);
   assert.equal(finalPosts.length,2);
   assert.equal(finalPosts[1].ha_url,'http://fixture.invalid:8123');
+  await category('reminders');
+  await waitFor("$('reminders_fields').querySelector('input')");
+  await evalJs("$('reminders_fields').querySelector('input').click(); $('reminders_fields').querySelector('button').click()");
+  await waitFor("modulePending && calendarOperation.state === 'pending'");
+  operation = {...operation,state:'cancelled',message:'已在 X08E 取消'};
+  await waitFor("!modulePending && $('feedback').textContent.includes('取消')");
+  assert.equal(await evalJs("$('reminders_fields').querySelector('input').checked"),true);
+  await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:'dark'}]});
+  await call('Emulation.setDeviceMetricsOverride',{width:320,height:680,deviceScaleFactor:1,mobile:true});
+  assert.equal(await evalJs('document.documentElement.scrollWidth'),320);
+  await click('cancel');
+  await waitFor("ended && !$('webcal_url').value");
   assert.ok(await evalJs("$('ics_download').hidden && !$('ics_file').files.length"));
   await stopsReading();
   assert.equal(overlap,false);

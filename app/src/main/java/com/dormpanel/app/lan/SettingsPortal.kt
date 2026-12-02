@@ -3,9 +3,6 @@ package com.dormpanel.app.lan
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.view.WindowManager
-import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import com.dormpanel.app.calendar.sha256
@@ -42,12 +39,12 @@ internal class SettingsPortal(
     private val localCalendar: com.dormpanel.app.schedule.ScheduleSource? = null,
     private val backup: com.dormpanel.app.dashboard.DashboardBackupService? = null,
     private val diagnostics: ((Boolean) -> String)? = null,
+    private val diagnosticSnapshot: (() -> com.dormpanel.app.diagnostics.DiagnosticSnapshot)? = null,
+    private val management: ManagementPortal? = null,
+    private val incomingFiles: (() -> IncomingManagementFiles)? = null,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val phone = PhoneEntryUi(context, localAddress)
-    private var review: AlertDialog? = null
-    private var davConfirmation: AlertDialog? = null
-    private var result: AlertDialog? = null
     private var generation = 0
 
     fun isActive() = phone.isActive()
@@ -55,12 +52,6 @@ internal class SettingsPortal(
     fun close() {
         generation++
         phone.close()
-        review?.dismiss()
-        davConfirmation?.dismiss()
-        result?.dismiss()
-        review = null
-        davConfirmation = null
-        result = null
     }
 
     fun show(onSaved: () -> Unit = {}) = open(null, onSaved)
@@ -69,14 +60,22 @@ internal class SettingsPortal(
 
     private fun open(calendarDate: LocalDate?, onSaved: () -> Unit) {
         close()
-        val session = Session(calendarDate)
-        val template = context.assets.open("settings-portal.html").bufferedReader().use { it.readText() }
+        val session = Session(calendarDate, onSaved)
+        fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
+        val scripts = asset("settings-console.js")
+            .replace("{{MANAGEMENT_SCRIPT}}", listOf("settings-management.js", "settings-productivity.js",
+                "settings-dashboard.js", "settings-files.js", "settings-courses.js").joinToString("\n", transform = ::asset))
+            .replace("{{CALENDAR_SCRIPT}}", asset("settings-calendar.js"))
+            .replace("{{LAYOUT_SCRIPT}}", asset("settings-layout-files.js"))
+        val template = asset("settings-portal.html").replace("{{PORTAL_SCRIPT}}", scripts)
+            .replace("{{EXTRA_SECTIONS}}", asset("settings-management.html"))
         phone.start({ nonce, remaining ->
+            val json = session.pageModel()
             template.replace("{{NONCE}}", nonce).replace("{{REMAINING}}", remaining.toString())
-                .replace("{{MODEL}}", session.model.toString().replace("<", "\\u003c"))
-        }, session::post, onClosed = session::close, files = session.files, layouts = session.layouts) { values ->
+                .replace("{{MODEL}}", json.replace("<", "\\u003c"))
+        }, session::post, onClosed = session::close, files = session.files, layouts = session.layouts,
+            streams = session.incoming, configs = session.backups) { values ->
             if (values["_action"] == "cancel") toast("已关闭扫码会话，已确认的保存仍然有效")
-            else session.plan?.let { review(it, onSaved) }
         }
     }
 
@@ -85,6 +84,7 @@ internal class SettingsPortal(
     private sealed class ChangeOutcome(val message: String) {
         class Applied(message: String) : ChangeOutcome(message)
         class Failed(message: String) : ChangeOutcome(message)
+        class Cancelled(message: String) : ChangeOutcome(message)
     }
 
     private class Change(val title: String, val description: String, val apply: ((ChangeOutcome) -> Unit) -> Unit)
@@ -110,53 +110,86 @@ internal class SettingsPortal(
     )
     private val credentialFields = setOf("qw_host", "qw_auth", "qw_kid", "qw_iss", "qw_sub", "qw_key", "qw_api")
 
-    private inner class Session(private val calendarDate: LocalDate?) {
+    private inner class Session(private val calendarDate: LocalDate?, private val onSaved: () -> Unit) {
         val files = importedCalendars?.let { CalendarFilePortal(context, it, localCalendar,
             calendarDate ?: LocalDate.now(), main) }
         private val sources = CalendarSourcesPortal(context, cloudCalendar, importedCalendars, ::active)
         private val calendar = CalendarPortal(context, f1Calendar, calendarDate ?: LocalDate.now(), sources)
         val layouts = backup?.let(::LayoutFilePortal)
-        private val layoutOperations = ReviewedPortalOperations(context, ::active)
+        val incoming = incomingFiles?.invoke()
+        val backups = ConfigBackupPortal(standardBackupSections(context, weather) + management?.backupSections().orEmpty())
         private val operations = ReviewedPortalOperations(context, ::active)
         private val sessionGeneration = generation
-        private var stepDialog: AlertDialog? = null
-        private var stopTest: (() -> Unit)? = null
+        private val browserScope = UUID.randomUUID().toString()
+        private var davConfirmation: AlertDialog? = null
         @Volatile private var step = WeatherStep()
         private fun active() = sessionGeneration == generation && phone.isActive()
 
         fun close() {
             operations.close()
-            layoutOperations.close()
+            davConfirmation?.cancel()
+            davConfirmation = null
             layouts?.close()
             files?.close()
-            stepDialog?.dismiss()
-            stepDialog = null
-            stopTest?.invoke()
-            stopTest = null
+            incoming?.close()
+            backups.close()
         }
 
-        private val ha = backend.settings
-        private val hasToken = backend.hasToken()
-        private val tokenStamp = backend.tokenStamp()
-        private val oldAccount = dav.account()
-        private val davPublic = dav.publicAccount()
-        private val refresh = weather.refreshPolicy
-        private val limit = weather.budget.stats().limit
+        private var ha = backend.settings
+        private var hasToken = backend.hasToken()
+        private var tokenStamp = backend.tokenStamp()
+        private var oldAccount = dav.account()
+        private var davPublic = dav.publicAccount()
+        private var refresh = weather.refreshPolicy
+        private var limit = weather.budget.stats().limit
         @Volatile private var snapshot = captureWeather()
-        private val savedPlaces = weather.places.places.filterNot { weather.places.isTemporary(it.id) }.associateBy { it.id }
+        private var savedPlaces = weather.places.places.filterNot { weather.places.isTemporary(it.id) }.associateBy { it.id }
         private val cityIds = mutableSetOf<String>()
         private var searches = 0
-        @Volatile var plan: List<Change>? = null
-            private set
 
-        val model: JSONObject get() {
+        private val model: JSONObject get() {
             val status = stateJson()
-            return JSONObject(publicModel.toString()).put("qw", status.getJSONObject("qw"))
+            return publicModel().put("qw", status.getJSONObject("qw"))
                 .put("step", status.getJSONObject("step")).put("calendarOperation", operations.status())
-                .put("initialTab", if (calendarDate == null) "ha" else "calendar")
+                .put("sessionId", browserScope)
+                .put("initialTab", if (calendarDate == null) "home" else "calendar")
         }
 
-        private val publicModel = JSONObject()
+        fun pageModel(): String = onMain {
+            if (!operations.busy) refreshConfiguration()
+            SettingsEntryReply(200, model.toString())
+        }.let { if (it.code == 200) it.text else "{}" }
+
+        private var configVersion = 0
+
+        private fun refreshConfiguration() {
+            val nextHa = backend.settings
+            val nextToken = backend.tokenStamp()
+            val nextDav = dav.account()
+            val nextDavPublic = dav.publicAccount()
+            val nextRefresh = weather.refreshPolicy
+            val nextLimit = weather.budget.stats().limit
+            val nextPlaces = weather.places.places.filterNot { weather.places.isTemporary(it.id) }.associateBy { it.id }
+            val nextWeather = captureWeather(nextRefresh, nextLimit)
+            val davChanged = oldAccount?.let { !WebDavCredentials.sameConfiguration(it, nextDav) } ?: (nextDav != null)
+            if (nextHa != ha || nextToken != tokenStamp || davChanged || nextDavPublic != davPublic ||
+                nextRefresh != refresh || nextLimit != limit || nextPlaces != savedPlaces ||
+                nextWeather.config !== snapshot.config || nextWeather.pendingKey !== snapshot.pendingKey) configVersion++
+            if (nextWeather.config !== snapshot.config || nextWeather.pendingKey !== snapshot.pendingKey) {
+                step = WeatherStep(step.revision + 1)
+            }
+            ha = nextHa
+            tokenStamp = nextToken
+            hasToken = backend.hasToken()
+            oldAccount = nextDav
+            davPublic = nextDavPublic
+            refresh = nextRefresh
+            limit = nextLimit
+            savedPlaces = nextPlaces
+            snapshot = nextWeather
+        }
+
+        private fun publicModel() = JSONObject().put("configVersion", configVersion)
             .put("ha", JSONObject().put("url", ha.baseUrl.takeIf(String::isNotBlank)
                 ?.let { runCatching { HaEndpoint.parse(it).base }.getOrNull() }.orEmpty())
                 .put("configured", hasToken && ha.baseUrl.isNotEmpty())
@@ -179,7 +212,7 @@ internal class SettingsPortal(
                     })
             }))
 
-        private fun captureWeather(): PortalWeather {
+        private fun captureWeather(refresh: WeatherRefreshPolicy = this.refresh, limit: Int = this.limit): PortalWeather {
             val qw = weather.settings.config
             val pendingKey = weather.settings.pendingKey
             val jwt = qw?.auth as? QWeatherAuth.Jwt
@@ -199,94 +232,104 @@ internal class SettingsPortal(
         private fun stateJson(): JSONObject {
             val current = step
             return JSONObject().put("qw", snapshot.public).put("calendarOperation", operations.status())
+                .put("configVersion", configVersion)
                 .put("step", JSONObject().put("revision", current.revision).put("kind", current.kind)
                     .put("state", current.state).put("message", current.message).put("saveApplied", current.saveApplied))
         }
 
         private fun status() = SettingsEntryReply(200, stateJson().toString())
 
-        private fun beginStep(values: Map<String, String>, kind: String): SettingsEntryReply {
-            val current = step
-            validateRevision(values)
-            val generate = kind == "generate_key"
-            if (generate) {
-                expect(values.keys == setOf("_action", "_revision"), "", "生成请求格式无效")
-                expect(snapshot.pendingKey == null, "qw_key", "已有待注册密钥。更换待注册密钥请在 X08E 的和风服务配置中操作。")
-            } else {
-                expect(values.keys == credentialFields + setOf("_action", "_revision"), "", "和风凭据表单格式无效")
+        private fun weatherRequest(values: Map<String, String>): SettingsEntryReply {
+            val kind = values.getValue("_action")
+            val id = values["_operation"]
+            expect(id?.matches(Regex("[a-f0-9]{32}")) == true, "", "天气操作标识无效")
+            val operationId = checkNotNull(id)
+            return onMain {
+                if (!active()) return@onMain response("会话已结束", code = 404)
+                if (kind == "weather_status") {
+                    expect(values.keys == setOf("_action", "_operation"), "", "状态请求格式无效")
+                } else {
+                    val fingerprint = JSONObject(values.toSortedMap()).toString().toByteArray().sha256()
+                    operations.submit(operationId, fingerprint, values["_revision"]) {
+                        refreshConfiguration()
+                        val generate = kind == "generate_key"
+                        val fields = if (generate) emptySet() else credentialFields
+                        expect(values.keys == fields + setOf("_action", "_operation", "_revision", "weatherVersion"),
+                            "", "和风表单格式无效")
+                        expect(values["weatherVersion"] == step.revision.toString(), "", "天气配置已变化，请检查设备状态")
+                        if (generate) expect(snapshot.pendingKey == null, "qw_key",
+                            "已有待注册密钥。请在 X08E 的和风服务配置中管理。")
+                        val change = if (generate) null else prepare(values - setOf("_operation", "weatherVersion")).single()
+                        prepareWeatherReview(kind, change, snapshot)
+                    }
+                }
+                SettingsEntryReply(200, stateJson().put("weatherReceipt", operations.receipt(operationId)).toString())
             }
-            val previous = snapshot
-            val change = if (generate) null else prepare(values).single()
-            step = WeatherStep(current.revision, kind, "pending", "请在 X08E 上核对并确认")
-            main.post {
-                if (!active()) return@post
-                fun complete(state: String, message: String, saveApplied: Boolean = false) {
-                    if (!active()) return
-                    snapshot = captureWeather()
-                    step = WeatherStep(current.revision + 1, kind, state, message, saveApplied)
-                    if (!generate) toast(message)
-                }
-                fun cancel() = complete("cancelled", "已在 X08E 取消，可修改后重试")
-                fun generateKey() {
-                    if (!active()) return
-                    try {
-                        check(weather.settings.config === previous.config && weather.settings.pendingKey == null)
-                        weather.settings.generateKey()
-                        complete("success", "已生成待注册密钥。请复制公钥并到和风控制台创建 JWT 凭据。")
-                    } catch (_: Exception) {
-                        complete("failed", "无法生成待注册密钥，请检查设备上的天气设置")
-                    }
-                }
-                fun save(test: Boolean) {
-                    if (!active()) return
-                    checkNotNull(change).apply { saved ->
-                        if (saved is ChangeOutcome.Failed) {
-                            complete("save_failed", "凭据保存失败。${saved.message}")
-                            return@apply
-                        }
-                        val prefix = saved.message
-                        if (!test) {
-                            complete("saved_unverified", "$prefix。此次未验证连接。", saveApplied = true)
-                            return@apply
-                        }
-                        snapshot = captureWeather()
-                        step = WeatherStep(current.revision, kind, "testing", "$prefix，正在测试连接", saveApplied = true)
-                        stopTest = weather.test { verification ->
-                            val (state, message) = when (verification) {
-                                WeatherConnectionTest.Verified -> "saved_verified" to verification.message
-                                WeatherConnectionTest.NoWeather -> "saved_no_weather" to
-                                    "连接尚未验证。${verification.message}，可在 X08E 重新测试。"
-                                is WeatherConnectionTest.Failed -> "saved_test_failed" to
-                                    "连接测试失败。${verification.message}。可修改配置后重新测试。"
-                                is WeatherConnectionTest.NotRun -> "saved_test_not_run" to "测试未执行。${verification.message}"
-                                WeatherConnectionTest.Cancelled -> "saved_test_cancelled" to verification.message
-                            }
-                            complete(state, "$prefix。$message", saveApplied = true)
-                        }
-                    }
-                }
-                val dialog = AlertDialog.Builder(context)
-                    .setTitle(if (generate) "生成和风待注册密钥？" else "保存和风天气凭据？")
-                    .setMessage(change?.description ?: "手机请求生成 Ed25519 密钥。私钥保留在 X08E，门户会显示公钥。当前已启用的 JWT 凭据继续使用原密钥。")
-                    .setNegativeButton("取消") { _, _ -> cancel() }
-                    .setOnCancelListener { cancel() }
-                    .setPositiveButton(if (generate) "确认生成" else "保存并测试") { _, _ ->
-                        if (generate) generateKey() else save(test = true)
-                    }
-                if (!generate) dialog.setNeutralButton("仅保存") { _, _ -> save(test = false) }
-                stepDialog = dialog.create().also {
-                    it.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    it.setOnDismissListener { _ -> if (stepDialog === it) stepDialog = null }
-                    it.show()
-                }
-            }
-            return status()
         }
 
-        private fun validateRevision(values: Map<String, String>) {
-            expect(!operations.busy && !layoutOperations.busy, "", "请先完成 X08E 上正在处理的操作")
-            expect(step.state !in setOf("pending", "testing"), "", "请先完成 X08E 上正在处理的请求")
-            expect(values["_revision"] == step.revision.toString(), "", "配置状态已变化，请先检查设备进度")
+        private fun prepareWeatherReview(kind: String, change: Change?, previous: PortalWeather): ReviewedPortalOperations.Operation {
+            val current = step
+            val generate = kind == "generate_key"
+            fun complete(state: String, message: String, saveApplied: Boolean = false) {
+                snapshot = captureWeather()
+                step = WeatherStep(current.revision + 1, kind, state, message, saveApplied)
+                if (!generate && active()) toast(message)
+            }
+            fun save(test: Boolean, done: (Boolean?, String) -> Unit): (() -> Unit)? {
+                var stop: (() -> Unit)? = null
+                checkNotNull(change).apply { saved ->
+                    when {
+                        saved is ChangeOutcome.Failed -> {
+                            val message = "凭据保存失败。${saved.message}"
+                            complete("save_failed", message)
+                            done(false, message)
+                        }
+                        !test -> {
+                            val message = "${saved.message}。此次未验证连接。"
+                            complete("saved_unverified", message, saveApplied = true)
+                            done(true, message)
+                        }
+                        else -> {
+                            snapshot = captureWeather()
+                            step = WeatherStep(current.revision, kind, "testing", "${saved.message}，正在测试连接", true)
+                            stop = weather.test { verification ->
+                                val state = when (verification) {
+                                    WeatherConnectionTest.Verified -> "saved_verified"
+                                    WeatherConnectionTest.NoWeather -> "saved_no_weather"
+                                    is WeatherConnectionTest.Failed -> "saved_test_failed"
+                                    is WeatherConnectionTest.NotRun -> "saved_test_not_run"
+                                    WeatherConnectionTest.Cancelled -> "saved_test_cancelled"
+                                }
+                                val message = "${saved.message}。${verification.message}"
+                                complete(state, message, saveApplied = true)
+                                done(true, message)
+                            }
+                        }
+                    }
+                }
+                return stop
+            }
+            step = WeatherStep(current.revision, kind, "pending", "请在 X08E 上核对并确认")
+            return ReviewedPortalOperations.Operation(
+                if (generate) "生成和风待注册密钥？" else "保存和风天气凭据？",
+                change?.description ?: "手机请求生成 Ed25519 密钥。私钥保留在 X08E，门户会显示公钥。",
+                onCancelled = { complete("cancelled", "已在 X08E 取消，可修改后重试") },
+                confirmLabel = if (generate) "确认生成" else "保存并测试",
+                alternativeLabel = if (generate) null else "仅保存",
+                executeAlternative = if (generate) null else { done -> save(false, done) },
+            ) { done ->
+                if (!generate) save(true, done) else {
+                    val created = runCatching {
+                        check(weather.settings.config === previous.config && weather.settings.pendingKey == null)
+                        weather.settings.generateKey()
+                    }.isSuccess
+                    val message = if (created) "已生成待注册密钥。请复制公钥并到和风控制台创建 JWT 凭据。"
+                        else "无法生成待注册密钥，请检查设备上的天气设置"
+                    complete(if (created) "success" else "failed", message)
+                    done(created, message)
+                    null
+                }
+            }
         }
 
         private fun publicKey(slot: String, title: String, key: QWeatherSigningKey) = JSONObject()
@@ -304,18 +347,142 @@ internal class SettingsPortal(
                 }
                 "calendar_state", "calendar_status", "calendar_submit" -> calendarRequest(values)
                 "layout_state", "layout_status", "layout_submit", "diagnostics" -> deviceRequest(values)
-                "generate_key", "save_weather" -> beginStep(values, values.getValue("_action"))
+                "generate_key", "save_weather", "weather_status" -> weatherRequest(values)
                 "search" -> search(values)
-                "submit" -> {
-                    validateRevision(values)
-                    plan = prepare(values)
-                    response("已发送待确认配置。请在 X08E 上核对并确认保存。", terminal = true)
+                "submit", "config_status" -> configRequest(values)
+                "management_state" -> readManagement(values)
+                "transfer_preview", "transfer_discard", "transfer_submit", "transfer_status" -> transferRequest(values)
+                "management_submit", "management_status" -> onMain {
+                    if (!active()) return@onMain response("会话已结束", code = 404)
+                    val module = management ?: throw SettingsEntryError("", "设备暂不支持此管理分区")
+                    val output = module.request(values, operations)
+                    SettingsEntryReply(200, output.put("calendarOperation", operations.status()).toString())
                 }
                 else -> throw SettingsEntryError("", "操作无效")
             }
         } catch (error: SettingsEntryError) {
             val details = if (values["_action"] == "search") stateJson() else JSONObject()
             SettingsEntryReply(422, details.put("field", error.field).put("message", error.message).toString())
+        }
+
+        private fun transferRequest(values: Map<String, String>): SettingsEntryReply {
+            val action = values.getValue("_action")
+            val id = values["_operation"]
+            expect(id?.matches(Regex("[a-f0-9]{32}")) == true, "", "传输标识无效")
+            val operationId = checkNotNull(id)
+            val kind = values["kind"]
+            val base = setOf("_action", "_operation")
+            val keys = when (action) {
+                "transfer_preview", "transfer_discard" -> base + "kind"
+                "transfer_submit" -> base + setOf("kind", "_revision") +
+                    if (kind == "config_restore") setOf("version", "selection") else emptySet()
+                else -> base
+            }
+            expect(values.keys == keys, "", "传输操作格式无效")
+            return onMain {
+                if (!active()) return@onMain response("会话已结束", code = 404)
+                val result = JSONObject()
+                when (action) {
+                    "transfer_preview" -> result.put("preview", if (kind == "config_restore") backups.preview(operationId)
+                        else incoming?.preview(kind.orEmpty(), operationId) ?: throw SettingsEntryError("", "文件传输不可用"))
+                    "transfer_discard" -> {
+                        when (kind) {
+                            "config_restore" -> backups.discard(operationId)
+                            "course", "apk" -> incoming?.discard(kind, operationId)
+                            else -> throw SettingsEntryError("", "文件类型无效")
+                        }
+                    }
+                    "transfer_submit" -> {
+                        val fingerprint = JSONObject(values.toSortedMap()).toString().toByteArray().sha256()
+                        operations.submit(operationId, fingerprint, values["_revision"]) {
+                            when (kind) {
+                                "config_export" -> backups.export(operationId)
+                                "config_restore" -> backups.restore(operationId, values.getValue("version"), values.getValue("selection"))
+                                "course", "apk" -> incoming?.prepare(kind, operationId)
+                                    ?: throw SettingsEntryError("", "文件传输不可用")
+                                else -> throw SettingsEntryError("", "传输操作无效")
+                            }
+                        }
+                    }
+                }
+                if (action in setOf("transfer_submit", "transfer_status")) result.put("receipt", operations.receipt(operationId))
+                SettingsEntryReply(200, result.put("calendarOperation", operations.status()).toString())
+            }
+        }
+
+        private fun readManagement(values: Map<String, String>): SettingsEntryReply {
+            val response = java.util.concurrent.CompletableFuture<Result<JSONObject>>()
+            main.post {
+                if (!active() || response.isDone) {
+                    response.complete(Result.failure(SettingsEntryError("", "扫码会话已结束")))
+                    return@post
+                }
+                try {
+                    val module = management ?: throw SettingsEntryError("", "设备暂不支持此管理分区")
+                    module.read(values) {
+                        response.complete(it.map { data -> data.put("calendarOperation", operations.status()) })
+                    }
+                } catch (error: Exception) {
+                    response.complete(Result.failure(error))
+                }
+            }
+            return try {
+                val data = response.get(8, TimeUnit.SECONDS).getOrThrow()
+                SettingsEntryReply(200, data.toString())
+            } catch (_: java.util.concurrent.TimeoutException) {
+                response.cancel(false)
+                SettingsEntryReply(504, """{"message":"设备读取超时，请稍后重试"}""")
+            }
+        }
+
+        private fun configRequest(values: Map<String, String>): SettingsEntryReply {
+            val id = values["_operation"]
+            expect(id?.matches(Regex("[a-f0-9]{32}")) == true, "", "配置操作标识无效")
+            val operationId = checkNotNull(id)
+            return onMain {
+                if (!active()) return@onMain response("会话已结束", code = 404)
+                if (values["_action"] == "submit") {
+                    val fingerprint = JSONObject(values.toSortedMap()).toString().toByteArray().sha256()
+                    operations.submit(operationId, fingerprint, values["_revision"]) {
+                        refreshConfiguration()
+                        expect(values["configVersion"] == configVersion.toString(), "", "配置已变化，请重新打开网页并核对当前值")
+                        val changes = prepare(values - setOf("_operation", "configVersion"))
+                        ReviewedPortalOperations.Operation("待保存配置", changes.joinToString("\n\n") {
+                            "${it.title}\n${it.description}"
+                        }) { done ->
+                            applyConfiguration(changes, done)
+                            null
+                        }
+                    }
+                } else expect(values.keys == setOf("_action", "_operation"), "", "状态请求格式无效")
+                SettingsEntryReply(200, stateJson().put("config", publicModel())
+                    .put("configReceipt", operations.receipt(operationId)).toString())
+            }
+        }
+
+        private fun applyConfiguration(changes: List<Change>, done: (Boolean?, String) -> Unit) {
+            val results = mutableListOf<Pair<String, ChangeOutcome>>()
+            fun next(index: Int) {
+                if (index == changes.size) {
+                    refreshConfiguration()
+                    val saved = if (results.all { it.second is ChangeOutcome.Cancelled }) null
+                        else results.all { it.second is ChangeOutcome.Applied }
+                    done(saved, results.joinToString("；") { (name, result) -> "$name · ${result.message}" })
+                    if (active()) onSaved()
+                    return
+                }
+                val change = changes[index]
+                var completed = false
+                val finish: (ChangeOutcome) -> Unit = {
+                    if (!completed) {
+                        completed = true
+                        results.add(change.title to it)
+                        main.post { next(index + 1) }
+                    }
+                }
+                try { change.apply(finish) } catch (_: Exception) { finish(outcome("未能保存，请在设备上核对")) }
+            }
+            next(0)
         }
 
         private fun deviceRequest(values: Map<String, String>): SettingsEntryReply {
@@ -330,22 +497,25 @@ internal class SettingsPortal(
             return onMain {
                 if (!active()) return@onMain response("会话已结束", code = 404)
                 if (action == "diagnostics") {
-                    val report = diagnostics?.invoke(true) ?: throw SettingsEntryError("", "设备诊断不可用")
-                    return@onMain SettingsEntryReply(200, JSONObject().put("report", report).toString())
+                    val snapshot = diagnosticSnapshot?.invoke()
+                    val report = snapshot?.report() ?: diagnostics?.invoke(true)
+                        ?: throw SettingsEntryError("", "设备诊断不可用")
+                    val data = JSONObject().put("report", report)
+                    snapshot?.let { data.put("snapshot", it.portalJson()) }
+                    return@onMain SettingsEntryReply(200, data.toString())
                 }
                 val files = layouts ?: throw SettingsEntryError("", "设备暂不支持布局备份")
                 if (action == "layout_submit") {
-                    expect(!operations.busy && step.state !in setOf("pending", "testing"), "", "请先完成设备上的待确认操作")
                     val operationId = checkNotNull(id)
                     val revision = values["_revision"]
                     when (values["kind"]) {
-                        "export" -> layoutOperations.submit(operationId, "export", revision) { files.prepareExport(operationId) }
-                        "restore" -> layoutOperations.submitChecked(operationId, "restore", revision) { files.prepareRestore(operationId) }
+                        "export" -> operations.submit(operationId, "layout_export", revision) { files.prepareExport(operationId) }
+                        "restore" -> operations.submitChecked(operationId, "layout_restore", revision) { files.prepareRestore(operationId) }
                         else -> throw SettingsEntryError("", "布局操作无效")
                     }
                 }
-                val state = JSONObject().put("operation", layoutOperations.status())
-                if (id != null) state.put("receipt", layoutOperations.receipt(id))
+                val state = JSONObject().put("operation", operations.status())
+                if (id != null) state.put("receipt", operations.receipt(id))
                 SettingsEntryReply(200, state.toString())
             }
         }
@@ -366,19 +536,14 @@ internal class SettingsPortal(
             return onMain {
                 if (!active()) return@onMain response("会话已结束", code = 404)
                 if (action == "calendar_submit") {
-                    expect(!layoutOperations.busy, "", "请先完成设备上的桌面布局操作")
                     val fingerprint = values.toSortedMap().entries.joinToString("\u0000") {
                         "${it.key}\u0000${it.value}"
                     }.toByteArray(Charsets.UTF_8).sha256()
-                    fun checkWeather() =
-                        expect(step.state !in setOf("pending", "testing"), "", "请先完成 X08E 上正在处理的天气请求")
                     if (values["kind"]?.startsWith("ics_") == true) {
                         operations.submitChecked(checkNotNull(id), fingerprint, values["_revision"]) {
-                            checkWeather()
                             (files ?: throw SettingsEntryError("", "设备暂不支持 ICS 文件")).prepare(values, id)
                         }
                     } else operations.submit(checkNotNull(id), fingerprint, values["_revision"]) {
-                        checkWeather()
                         calendar.prepare(values)
                     }
                 }
@@ -455,6 +620,13 @@ internal class SettingsPortal(
         }
 
         private fun prepare(values: Map<String, String>): List<Change> {
+            val ha = this.ha
+            val hasToken = this.hasToken
+            val tokenStamp = this.tokenStamp
+            val oldAccount = this.oldAccount
+            val davPublic = this.davPublic
+            val refresh = this.refresh
+            val limit = this.limit
             val groups = listOf(
                 listOf("ha_url", "ha_token", "ha_mode", "ha_weather"),
                 listOf("dav_url", "dav_username", "dav_password"),
@@ -516,7 +688,11 @@ internal class SettingsPortal(
                     }
                     add(Change("WebDAV", "$url · $username\n密码${if (password.isEmpty()) "保留原设置" else "已填写"}") { done ->
                         if (dav.publicAccount() != davPublic) done(outcome("账号已变化，请重新填写"))
-                        else davConfirmation = saveImportAccount(context, dav, sync, oldAccount, candidate) { done(outcome(it)) }?.also { dialog ->
+                        else davConfirmation = saveImportAccount(context, dav, sync, oldAccount, candidate,
+                            canReview = ::active) { error ->
+                            done(if (error == "已取消账号更换" || error == "扫码会话已结束，账号更换已取消")
+                                ChangeOutcome.Cancelled(error) else outcome(error))
+                        }?.also { dialog ->
                             dialog.setOnDismissListener { if (davConfirmation === dialog) davConfirmation = null }
                         }
                     })
@@ -626,54 +802,6 @@ internal class SettingsPortal(
                 }
             }
         }
-    }
-
-    private fun review(changes: List<Change>, onSaved: () -> Unit) {
-        val summary = changes.joinToString("\n\n") { "${it.title}\n${it.description}" }
-        review = AlertDialog.Builder(context).setTitle("待保存配置")
-            .setMessage(summary).setNegativeButton("取消") { _, _ -> toast("已取消，未保存此次填写内容") }
-            .setOnCancelListener { toast("已取消，未保存此次填写内容") }
-            .setPositiveButton("确认应用") { _, _ -> apply(changes, onSaved) }.create().also {
-                it.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                it.setOnDismissListener { _ -> if (review === it) review = null }
-                it.show()
-            }
-    }
-
-    private fun apply(changes: List<Change>, onSaved: () -> Unit) {
-        val currentGeneration = generation
-        val status = TextView(context).apply {
-            val pad = (20 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad, pad, pad)
-        }
-        val scroll = ScrollView(context).apply { addView(status) }
-        val rows = MutableList(changes.size) { "等待处理" }
-        fun render() { status.text = changes.indices.joinToString("\n\n") { "${changes[it].title} · ${rows[it]}" } }
-        result = AlertDialog.Builder(context).setTitle("配置应用结果").setView(scroll)
-            .setPositiveButton("关闭", null).create().also {
-                it.setCancelable(false)
-                it.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                it.setOnDismissListener { _ -> if (result === it) result = null }
-                it.show()
-                it.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-            }
-        fun next(index: Int) {
-            if (generation != currentGeneration) return
-            if (index == changes.size) {
-                result?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
-                onSaved()
-                return
-            }
-            rows[index] = "处理中…"
-            render()
-            val done: (ChangeOutcome) -> Unit = { saved ->
-                rows[index] = if (saved is ChangeOutcome.Failed) "未保存 · ${saved.message}" else saved.message
-                render()
-                main.post { next(index + 1) }
-            }
-            try { changes[index].apply(done) } catch (_: Exception) { done(outcome("操作失败，请在设备设置中检查")) }
-        }
-        next(0)
     }
 
     private fun response(message: String, terminal: Boolean = false, code: Int = 200) =

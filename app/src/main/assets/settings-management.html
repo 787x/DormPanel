@@ -1,0 +1,61 @@
+<section id="device" hidden>
+<h2>设备设置</h2>
+<button type="button" data-module-read="device">读取设备当前值</button>
+<p id="device_detail" class="source-detail" role="status"></p>
+<div id="device_fields" class="grid"></div>
+</section>
+<section id="courses" hidden>
+<h2>课程与同步</h2>
+<div class="actions">
+<button type="button" data-module-read="courses">读取课程与同步状态</button>
+<button type="button" data-open-tab="dav">WebDAV 账号</button>
+<button type="button" data-open-tab="files">导入课表</button>
+</div>
+<p id="courses_detail" class="source-detail" role="status"></p>
+<div id="courses_content"></div>
+</section>
+<section id="preferences" hidden>
+<h2>非敏感配置备份</h2>
+<p>此备份包含设备偏好。AirPlay 名称可能含个人信息。桌面布局使用独立的布局备份。</p>
+<button type="button" id="config_export">申请下载配置备份</button>
+<a class="download" id="config_download" download hidden>下载已批准的配置备份</a>
+<div id="config_file"></div>
+</section>
+<section id="dashboard" hidden>
+<h2>桌面管理</h2>
+<div class="actions">
+<button type="button" data-module-read="dashboard">读取当前布局</button>
+<button id="dashboard_backup" type="button">布局备份与恢复</button>
+</div>
+<p id="dashboard_detail" role="status"></p>
+<div id="dashboard_content"></div>
+</section>
+<section id="todo" hidden>
+<h2>待办</h2>
+<label>清单<select id="todo_source"></select></label>
+<button type="button" data-module-read="todo">读取来源</button>
+<p id="todo_detail" role="status"></p>
+<div id="todo_content"></div>
+</section>
+<section id="memo" hidden>
+<h2>备忘</h2>
+<label>备忘来源<select id="memo_source"></select></label>
+<button type="button" data-module-read="memo">读取来源</button>
+<p id="memo_detail" role="status"></p>
+<div id="memo_content"></div>
+</section>
+<section id="academic" hidden>
+<h2>作业与考试</h2>
+<button type="button" data-module-read="academic">读取事项</button>
+<p id="academic_detail" role="status"></p>
+<div id="academic_content"></div>
+</section>
+<section id="reminders" hidden>
+<h2>提醒</h2>
+<button type="button" data-module-read="reminders">读取提醒设置与记录</button>
+<p id="reminders_detail" class="source-detail" role="status"></p>
+<div id="reminders_fields" class="grid"></div>
+<details><summary id="reminder_unread">最近提醒记录</summary>
+<div id="reminder_records"></div>
+</details>
+</section>

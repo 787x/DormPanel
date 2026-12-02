@@ -27,6 +27,12 @@ interface DeviceControlStore {
     fun saveLastAudibleVolume(value: Int)
     fun followSystem(): Boolean = brightness() == null
     fun saveFollowSystem(value: Boolean) = Unit
+    fun saveDisplayPreferences(brightness: Int?, follow: Boolean?, awake: Boolean?): Boolean {
+        brightness?.let(::saveBrightness)
+        follow?.let(::saveFollowSystem)
+        awake?.let(::saveKeepAwake)
+        return true
+    }
 }
 
 data class SystemBrightnessState(
@@ -131,6 +137,14 @@ class DeviceControlController(private val store: DeviceControlStore, private val
         update(state.copy(keepAwake = enabled))
         if (!remote) keepAwakeCommand?.invoke(enabled)
     }
+    internal fun saveDisplayPreferences(brightness: Int? = null, follow: Boolean? = null, awake: Boolean? = null): Boolean {
+        if (brightness != null && brightness !in 1..100) return false
+        val nextFollow = follow ?: if (brightness != null) false else null
+        if (!store.saveDisplayPreferences(brightness, nextFollow, awake)) return false
+        update(state.copy(brightness = brightness ?: state.brightness,
+            useSystemBrightness = nextFollow ?: state.useSystemBrightness, keepAwake = awake ?: state.keepAwake))
+        return true
+    }
     fun enterBlackout(remote: Boolean = false) = setBlackout(true, remote)
     fun exitBlackout(remote: Boolean = false) = setBlackout(false, remote)
     private fun setBlackout(enabled: Boolean, remote: Boolean) {
@@ -188,6 +202,12 @@ class PreferencesDeviceControlStore(context: Context) : DeviceControlStore {
     override fun saveFollowSystem(value: Boolean) { prefs.edit().putBoolean("follow_system", value).apply() }
     override fun saveKeepAwake(value: Boolean) { prefs.edit().putBoolean("keep_awake", value).apply() }
     override fun saveLastAudibleVolume(value: Int) { prefs.edit().putInt("last_audible_volume", value).apply() }
+    override fun saveDisplayPreferences(brightness: Int?, follow: Boolean?, awake: Boolean?): Boolean =
+        prefs.edit().apply {
+            brightness?.let { putInt("brightness", it) }
+            follow?.let { putBoolean("follow_system", it) }
+            awake?.let { putBoolean("keep_awake", it) }
+        }.commit()
 }
 
 class AndroidMediaVolumePort(context: Context) : MediaVolumePort {

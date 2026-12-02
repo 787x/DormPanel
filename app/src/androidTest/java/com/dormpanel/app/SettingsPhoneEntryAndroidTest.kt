@@ -120,6 +120,193 @@ class SettingsPhoneEntryAndroidTest {
     private fun encoded(value: String) = URLEncoder.encode(value, "UTF-8")
 
 
+    private fun jsonReply(url: String, body: String) =
+        org.json.JSONObject(request(url, body).substringAfter("\r\n\r\n"))
+
+    private fun operationId() = java.util.UUID.randomUUID().toString().replace("-", "")
+
+    private fun configPayload(url: String, fields: String, id: String = operationId()): String {
+        val state = jsonReply(url, "_action=status")
+        return "_action=submit&_operation=$id&_revision=${state.getJSONObject("calendarOperation").getInt("revision")}" +
+            "&configVersion=${state.getInt("configVersion")}&$fields"
+    }
+
+    private fun awaitReceipt(url: String, action: String, field: String, id: String): org.json.JSONObject {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+        while (true) {
+            val receipt = jsonReply(url, "_action=$action&_operation=$id").getJSONObject(field)
+            if (receipt.getString("state") !in setOf("checking", "pending", "running")) return receipt
+            assertTrue(receipt.toString(), android.os.SystemClock.elapsedRealtime() < deadline)
+            Thread.sleep(40)
+        }
+    }
+
+    @Test fun managementConfirmationTracksRoomCommitFailuresAndRepeatOccurrences() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var portal: SettingsPortal
+            lateinit var owner: String
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                val candidate = model.catalog.candidates.first { it.providerType == "todo" }
+                val cards = (model.stateHolder.add(candidate) as
+                    com.dormpanel.app.dashboard.layout.LayoutMutationResult.Success).cards
+                owner = cards.last { it.providerType == "todo" }.id
+                portal = SettingsPortal(activity, model.dataSource, model.webDav.settings, model.webDav,
+                    localAddress = { "127.0.0.1" }, diagnosticSnapshot = { model.diagnostics.snapshot(true) },
+                    management = com.dormpanel.app.lan.ManagementPortal(mapOf(
+                        "todo" to com.dormpanel.app.lan.ProductivityManagement("todo", model.stateHolder, model.productivity,
+                            model.productivityData, model.productivityBindings),
+                        "reminders" to com.dormpanel.app.lan.ReminderManagement(model.reminders),
+                        "dashboard" to com.dormpanel.app.lan.DashboardManagement(activity, model.stateHolder,
+                            model.registry, model.catalog, model.today, model.dataSource, model.productivityData, model.productivityBindings),
+                    )))
+                portal.show()
+            }
+            val url = qrUrl()
+            try {
+                val target = "local:$owner"
+                fun state(module: String, target: String? = null) = jsonReply(url,
+                    "_action=management_state&module=$module" + (target?.let { "&target=${encoded(it)}" } ?: ""))
+                fun submit(module: String, state: org.json.JSONObject, id: String, key: String, value: String, target: String = "") =
+                    "_action=management_submit&module=$module&_operation=$id&_revision=${state.getJSONObject("calendarOperation").getInt("revision")}" +
+                        "&version=${encoded(state.getString("version"))}&key=$key&value=${encoded(value)}&target=${encoded(target)}"
+                fun finish(id: String) = awaitReceipt(url, "management_status", "receipt", id).getString("state")
+                val initial = state("todo", target)
+                val create = """{"id":"","text":"<待办测试>","plan":{"anchor":{"date":"2026-12-02","time":"","offset":""},"priority":"HIGH","repeat":"DAILY","interval":1,"weekdays":0,"monthEnd":false,"until":"","count":"3","zone":""}}"""
+                val id = operationId()
+                val add = submit("todo", initial, id, "save", create, target)
+                assertTrue(request(url, add).contains("pending"))
+                assertEquals(0, state("todo", target).getJSONArray("items").length())
+                val reminders = state("reminders")
+                assertTrue(request(url, submit("reminders", reminders, operationId(), "visual", "false")).startsWith("HTTP/1.1 422"))
+                onView(withText("确认")).perform(click())
+                assertEquals("success", finish(id))
+                val added = state("todo", target)
+                val item = added.getJSONArray("items").getJSONObject(0)
+                assertEquals("<待办测试>", item.getString("text"))
+                val action = org.json.JSONObject().put("id", item.getString("id")).put("occurrence", item.getString("occurrence"))
+                val skipId = operationId()
+                val skip = submit("todo", added, skipId, "skip", action.toString(), target)
+                assertTrue(request(url, skip).contains("pending"))
+                onView(withText("确认")).perform(click())
+                assertEquals("success", finish(skipId))
+                assertTrue(request(url, skip).contains("success"))
+                val advanced = state("todo", target)
+                assertEquals("1", advanced.getJSONArray("items").getJSONObject(0).getString("occurrence"))
+                val staleId = operationId()
+                request(url, submit("todo", advanced, staleId, "skip", action.toString(), target))
+                assertEquals("failed", finish(staleId))
+                assertEquals("1", state("todo", target).getJSONArray("items").getJSONObject(0).getString("occurrence"))
+
+                val failure = operationId()
+                scenario.onActivity {
+                    isolation.interceptNextProductivityEdit = { _, callback ->
+                        val source = ViewModelProvider(it)[DashboardViewModel::class.java].productivity
+                        callback(com.dormpanel.app.productivity.ProductivityWrite(source.state(owner), java.io.IOException("fixture")))
+                    }
+                }
+                assertTrue(request(url, submit("todo", state("todo", target), failure, "save", create, target)).contains("pending"))
+                onView(withText("确认")).perform(click())
+                assertEquals("failed", finish(failure))
+                assertEquals(1, state("todo", target).getJSONArray("items").length())
+                assertEquals("success", finish(id))
+
+                val settings = state("reminders")
+                val fields = settings.getJSONArray("fields")
+                val visual = (0 until fields.length()).map(fields::getJSONObject).first { it.getString("key") == "visual" }
+                val nextVisual = !visual.getString("value").toBoolean()
+                val reminderId = operationId()
+                assertTrue(request(url, submit("reminders", settings, reminderId, "visual", nextVisual.toString())).contains("pending"))
+                onView(withText("确认")).perform(click())
+                assertEquals("success", finish(reminderId))
+                scenario.onActivity { assertEquals(nextVisual, ViewModelProvider(it)[DashboardViewModel::class.java].reminders.presentation().visual) }
+
+                val deck = state("dashboard")
+                val cards = deck.getJSONArray("cards")
+                val row = (0 until cards.length()).map(cards::getJSONObject).first { it.getString("id") == owner }
+                val rule = org.json.JSONObject("""{"v":1,"all":true,"conditions":[{"type":"deadline","kind":"TODO","days":7,"todo":"$target"}]}""")
+                val layoutId = operationId()
+                val edit = org.json.JSONObject().put("id", row.getString("id")).put("rule", rule)
+                val accepted = request(url, submit("dashboard", deck, layoutId, "visibility", edit.toString()))
+                assertTrue(accepted, accepted.contains("pending") || accepted.contains("checking"))
+                onView(withText("确认")).perform(click())
+                assertEquals("success", finish(layoutId))
+                scenario.onActivity {
+                    val source = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    assertTrue(source.stateHolder.state.cards.first { it.id == owner }.visibilityRuleJson!!.contains("deadline"))
+                }
+                assertTrue(jsonReply(url, "_action=diagnostics").has("snapshot"))
+                assertTrue(request(url, "_action=cancel").contains("已关闭扫码会话"))
+                assertTrue(runCatching { request(url, "_action=status") }.isFailure)
+            } finally {
+                scenario.onActivity { portal.close() }
+            }
+        }
+    }
+
+    @Test fun configurationBackupAndCourseUploadRequireReviewAndUseFormalSaves() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var portal: SettingsPortal
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                portal = SettingsPortal(activity, model.dataSource, model.webDav.settings, model.webDav,
+                    localAddress = { "127.0.0.1" }, incomingFiles = {
+                        com.dormpanel.app.lan.IncomingManagementFiles(model.schedule, model.termProfiles, model.apkInstall)
+                    })
+                portal.show()
+            }
+            val url = qrUrl()
+            try {
+                fun transfer(kind: String, id: String, extra: String = ""): String {
+                    val revision = jsonReply(url, "_action=status").getJSONObject("calendarOperation").getInt("revision")
+                    return request(url, "_action=transfer_submit&kind=$kind&_operation=$id&_revision=$revision$extra")
+                }
+                val export = operationId()
+                assertTrue(transfer("config_export", export).contains("pending"))
+                assertTrue(request(url + "config-download/$export").startsWith("HTTP/1.1 404"))
+                onView(withText("确认")).perform(click())
+                assertEquals("success", awaitReceipt(url, "transfer_status", "receipt", export).getString("state"))
+                val backup = org.json.JSONObject(request(url + "config-download/$export").substringAfter("\r\n\r\n"))
+                assertEquals("dormpanel-preferences", backup.getString("format"))
+                assertEquals(setOf("calendar", "weather"), backup.getJSONObject("sections").keys().asSequence().toSet())
+                assertTrue(request(url + "config-download/$export").startsWith("HTTP/1.1 404"))
+
+                val client = SourcePortal(url)
+                val calendar = backup.getJSONObject("sections").getJSONObject("calendar")
+                val previous = calendar.getBoolean("week")
+                calendar.put("token", "forbidden-fixture")
+                val rejected = client.upload(backup.toString().toByteArray(), route = "config")
+                val rejection = request(url, "_action=transfer_preview&kind=config_restore&_operation=$rejected")
+                assertTrue(rejection.startsWith("HTTP/1.1 422"))
+                assertFalse(rejection.contains("forbidden-fixture"))
+                calendar.remove("token")
+                calendar.put("week", !previous)
+                val restore = client.upload(backup.toString().toByteArray(), route = "config")
+                val preview = jsonReply(url, "_action=transfer_preview&kind=config_restore&_operation=$restore").getJSONObject("preview")
+                assertTrue(preview.getJSONArray("sections").toString().contains("week"))
+                val version = preview.getString("version")
+                assertTrue(transfer("config_restore", restore, "&version=$version&selection=calendar").contains("pending"))
+                assertEquals(previous, com.dormpanel.app.calendar.CalendarDisplaySettings(context).display().week)
+                onView(withText("确认")).perform(click())
+                assertEquals("success", awaitReceipt(url, "transfer_status", "receipt", restore).getString("state"))
+                assertEquals(!previous, com.dormpanel.app.calendar.CalendarDisplaySettings(context).display().week)
+
+                val fixture = listOf("BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//DormPanel//PR121//EN",
+                    "BEGIN:VEVENT", "UID:course-fixture", "DTSTAMP:20261201T000000Z", "DTSTART:20261202T000000Z",
+                    "DTEND:20261202T010000Z", "SUMMARY:Portal Course Fixture", "END:VEVENT", "END:VCALENDAR", "").joinToString("\r\n")
+                val course = client.upload(fixture.toByteArray(), route = "course")
+                assertTrue(jsonReply(url, "_action=transfer_preview&kind=course&_operation=$course").getJSONObject("preview").getBoolean("ready"))
+                assertTrue(transfer("course", course).contains("pending"))
+                scenario.onActivity { assertTrue(ViewModelProvider(it)[DashboardViewModel::class.java].schedule.state.sources.isEmpty()) }
+                onView(withText("确认")).perform(click())
+                assertEquals("success", awaitReceipt(url, "transfer_status", "receipt", course).getString("state"))
+                scenario.onActivity { assertEquals(1, ViewModelProvider(it)[DashboardViewModel::class.java].schedule.state.sources.size) }
+            } finally {
+                scenario.onActivity { portal.close() }
+            }
+        }
+    }
+
     @Test fun advancedDefaultsCollapsedAndCollapsedSaveKeepsHelpers() {
         val store = HaSettingsStore(context)
         val before = store.read()
@@ -233,7 +420,7 @@ class SettingsPhoneEntryAndroidTest {
                 try {
                     val url = qrUrl()
                     val html = request(url)
-                    for (label in listOf("DormPanel 配置门户", "Home Assistant", "WebDAV", "和风天气", "天气地点", "BEGIN PUBLIC KEY")) {
+                    for (label in listOf("DormPanel 管理中心", "Home Assistant", "WebDAV", "和风天气", "天气地点", "BEGIN PUBLIC KEY")) {
                         assertTrue("Missing portal label $label", html.contains(label))
                     }
                     assertFalse(html.contains("saved-ha-fixture") || html.contains("saved-dav-fixture") || html.contains("saved-api-fixture"))
@@ -243,7 +430,9 @@ class SettingsPhoneEntryAndroidTest {
                         pendingId = settings.pendingKey!!.spkiSha256
                         assertFalse(html.contains(settings.pendingKey!!.encode()))
                     }
-                    val ha = "_action=submit&_revision=0&ha_url=${encoded("ws://OLD-HA.invalid:80/api/websocket")}&ha_token=&ha_mode=DEMO&ha_weather=weather.home"
+                    val haFields = "ha_url=${encoded("ws://OLD-HA.invalid:80/api/websocket")}&ha_token=&ha_mode=DEMO&ha_weather=weather.home"
+                    val haId = operationId()
+                    val ha = configPayload(url, haFields, haId)
                     val changed = ha.replace(encoded("ws://OLD-HA.invalid:80/api/websocket"), encoded("http://new-ha.invalid:8123"))
                     val rejected = request(url, changed)
                     assertTrue(rejected.startsWith("HTTP/1.1 422"))
@@ -254,40 +443,41 @@ class SettingsPhoneEntryAndroidTest {
                     assertEquals("http://old-ha.invalid", haStore.read().baseUrl)
                     onView(withText("取消")).perform(click())
                     assertEquals("http://old-ha.invalid", haStore.read().baseUrl)
-                    assertTrue(runCatching { request(url, ha) }.isFailure)
+                    assertEquals("cancelled", awaitReceipt(url, "config_status", "configReceipt", haId).getString("state"))
+                    assertTrue(request(url, ha).contains("cancelled"))
+                    assertTrue(request(url, ha.replace("weather.home", "weather.other")).startsWith("HTTP/1.1 422"))
 
-                    scenario.onActivity { portal.show() }
-                    assertTrue(request(qrUrl(), ha).startsWith("HTTP/1.1 200"))
-                    onView(withText("确认应用")).perform(click())
-                    onView(withText("Home Assistant · 已保存")).check(matches(isDisplayed()))
-                    onView(withText("关闭")).perform(click())
+                    val saveHa = operationId()
+                    assertTrue(request(url, configPayload(url, haFields, saveHa)).contains("pending"))
+                    onView(withText("确认")).perform(click())
+                    assertEquals("success", awaitReceipt(url, "config_status", "configReceipt", saveHa).getString("state"))
                     assertEquals("http://old-ha.invalid", haStore.read().baseUrl)
                     assertEquals("weather.home", haStore.read().weatherEntity)
                     assertEquals("input_select.keep", haStore.read().themeEntity)
                     assertEquals("saved-ha-fixture", tokens.read())
                     assertEquals("https://dav.invalid/old/", dav.account()!!.baseUrl)
 
-                    scenario.onActivity { portal.show() }
-                    val webdav = "_action=submit&_revision=0&dav_url=${encoded("https://dav.invalid/new/")}&dav_username=fixture&dav_password="
-                    assertTrue(request(qrUrl(), webdav).startsWith("HTTP/1.1 200"))
+                    val davId = operationId()
+                    val webdav = configPayload(url, "dav_url=${encoded("https://dav.invalid/new/")}&dav_username=fixture&dav_password=", davId)
+                    assertTrue(request(url, webdav).contains("pending"))
                     assertEquals("https://dav.invalid/old/", dav.account()!!.baseUrl)
-                    onView(withText("确认应用")).perform(click())
-                    onView(withText("WebDAV · 已保存")).check(matches(isDisplayed()))
-                    onView(withText("关闭")).perform(click())
+                    onView(withText("确认")).perform(click())
+                    assertEquals("success", awaitReceipt(url, "config_status", "configReceipt", davId).getString("state"))
                     assertEquals("https://dav.invalid/new/", dav.account()!!.baseUrl)
                     assertEquals("saved-dav-fixture", dav.account()!!.password)
 
-                    scenario.onActivity { portal.show() }
                     val place = """[{"id":"","name":"扫码地点","zone":"Asia/Shanghai","lat":"39.92","lon":"116.41","locationId":"","city":""}]"""
-                    val auth = "_action=submit&_revision=0&qw_host=mock.qweatherapi.com&qw_auth=jwt&qw_kid=testkid&qw_iss=testissuer&qw_sub=testproject&qw_key=$pendingId&qw_api="
-                    assertTrue(request(qrUrl(), "$auth&places=${encoded(place)}").startsWith("HTTP/1.1 200"))
+                    val authId = operationId()
+                    val auth = configPayload(url,
+                        "qw_host=mock.qweatherapi.com&qw_auth=jwt&qw_kid=testkid&qw_iss=testissuer&qw_sub=testproject&qw_key=$pendingId&qw_api=&places=${encoded(place)}", authId)
+                    assertTrue(request(url, auth).contains("pending"))
                     scenario.onActivity {
                         assertTrue(settings.config?.auth is QWeatherAuth.ApiKey)
                         assertFalse(weather.places.places.any { it.name == "扫码地点" })
                     }
-                    onView(withText("确认应用")).perform(click())
-                    onView(withText(org.hamcrest.Matchers.containsString("添加 扫码地点 · 已保存"))).check(matches(isDisplayed()))
-                    onView(withText("关闭")).perform(click())
+                    onView(withText("确认")).perform(click())
+                    assertEquals("success", awaitReceipt(url, "config_status", "configReceipt", authId).getString("state"))
+                    assertEquals("success", awaitReceipt(url, "config_status", "configReceipt", saveHa).getString("state"))
                     scenario.onActivity {
                         assertTrue(settings.config?.auth is QWeatherAuth.Jwt)
                         assertNull(settings.pendingKey)
@@ -341,25 +531,29 @@ class SettingsPhoneEntryAndroidTest {
                     val search = "_action=search&query=${encoded("北京")}"
                     assertTrue(request(url, search).contains("请先在和风分区保存凭据"))
                     assertEquals(0, server.requestCount)
-                    val generation = "_action=generate_key&_revision=0"
+                    fun weatherPayload(action: String, weatherVersion: Int, fields: String = ""): String {
+                        val revision = jsonReply(url, "_action=status").getJSONObject("calendarOperation").getInt("revision")
+                        return "_action=$action&_revision=$revision&_operation=${operationId()}&weatherVersion=$weatherVersion$fields"
+                    }
+                    val generation = weatherPayload("generate_key", 0)
                     assertTrue(request(url, generation).contains("pending"))
                     assertNull(settings.pendingKey)
                     onView(withText("生成和风待注册密钥？")).check(matches(isDisplayed()))
-                    assertTrue(request(url, generation).startsWith("HTTP/1.1 422"))
+                    assertTrue(request(url, generation).startsWith("HTTP/1.1 200"))
                     onView(withText("确认生成")).perform(click())
                     val pending = settings.pendingKey!!
                     val resumed = request(url, "_action=status")
                     assertTrue(resumed.contains(pending.qWeatherPemSha256) && resumed.contains("BEGIN PUBLIC KEY"))
                     assertFalse(resumed.contains(pending.encode()))
-                    assertTrue(request(url, generation).startsWith("HTTP/1.1 422"))
-                    assertTrue(request(url, "_action=generate_key&_revision=1").startsWith("HTTP/1.1 422"))
+                    assertTrue(request(url, generation).startsWith("HTTP/1.1 200"))
+                    assertTrue(request(url, weatherPayload("generate_key", 1)).startsWith("HTTP/1.1 422"))
                     assertEquals(pending.spkiSha256, QWeatherSettings(isolated, namespace).pendingKey!!.spkiSha256)
 
-                    val configure = "_action=save_weather&_revision=1&qw_host=fixture.qweatherapi.com&qw_auth=jwt&qw_kid=testKid&qw_iss=testIssuer&qw_sub=testProject&qw_key=${pending.spkiSha256}&qw_api="
-                    assertTrue(request(url, configure).contains("pending"))
+                    val credentials = "&qw_host=fixture.qweatherapi.com&qw_auth=jwt&qw_kid=testKid&qw_iss=testIssuer&qw_sub=testProject&qw_key=${pending.spkiSha256}&qw_api="
+                    assertTrue(request(url, weatherPayload("save_weather", 1, credentials)).contains("pending"))
                     assertNull(settings.config)
                     onView(withText("保存和风天气凭据？")).check(matches(isDisplayed()))
-                    assertTrue(request(url, "_action=submit&_revision=1&mode=SAVER&budget=100").startsWith("HTTP/1.1 422"))
+                    assertTrue(request(url, configPayload(url, "mode=SAVER&budget=100")).startsWith("HTTP/1.1 422"))
                     server.enqueue(okhttp3.mockwebserver.MockResponse().setBody("""{"temperature":{"value":22.5,"unit":"°C"}}"""))
                     onView(withText("保存并测试")).perform(click())
                     var status = ""
@@ -389,7 +583,7 @@ class SettingsPhoneEntryAndroidTest {
                     scenario.onActivity { assertEquals(4, weather.budget.stats().requests) }
 
                     val saved = settings.config!!
-                    val duplicate = configure.replace("_revision=1", "_revision=2")
+                    val duplicate = weatherPayload("save_weather", 2, credentials)
                     assertTrue(request(url, duplicate).contains("pending"))
                     onView(withText("仅保存")).perform(click())
                     val savedOnly = step(request(url, "_action=status"))
@@ -401,7 +595,7 @@ class SettingsPhoneEntryAndroidTest {
 
                     clock.updateAndGet { it.plusSeconds(11) }
                     server.enqueue(okhttp3.mockwebserver.MockResponse().setResponseCode(403))
-                    assertTrue(request(url, configure.replace("_revision=1", "_revision=3")).contains("pending"))
+                    assertTrue(request(url, weatherPayload("save_weather", 3, credentials)).contains("pending"))
                     onView(withText("保存并测试")).perform(click())
                     fun awaitStep(expected: String): org.json.JSONObject {
                         val until = android.os.SystemClock.uptimeMillis() + 6000
@@ -420,28 +614,30 @@ class SettingsPhoneEntryAndroidTest {
                     assertFalse(denied.getString("message").contains("认证成功"))
                     assertSame(saved, settings.config)
 
-                    assertTrue(request(url, configure.replace("_revision=1", "_revision=4")).contains("pending"))
+                    assertTrue(request(url, weatherPayload("save_weather", 4, credentials)).contains("pending"))
                     onView(withText("保存并测试")).perform(click())
                     val blocked = awaitStep("saved_test_not_run")
                     assertTrue(blocked.getString("message").contains("10 秒"))
                     assertEquals(5, server.requestCount)
 
-                    assertTrue(request(url, "_action=generate_key&_revision=5").contains("pending"))
+                    assertTrue(request(url, weatherPayload("generate_key", 5)).contains("pending"))
                     onView(withText("取消")).perform(click())
                     assertTrue(request(url, "_action=status").contains("已在 X08E 取消"))
                     assertEquals(pending.spkiSha256, settings.activeKey!!.spkiSha256)
                     assertNull(settings.pendingKey)
-                    assertTrue(request(url, "_action=generate_key&_revision=5").startsWith("HTTP/1.1 422"))
+                    assertTrue(request(url, weatherPayload("generate_key", 5)).startsWith("HTTP/1.1 422"))
 
                     server.enqueue(okhttp3.mockwebserver.MockResponse().setBody("China-City-List fixture\nLocation_ID,Name\n101010100,Beijing\n"))
                     val place = """[{"id":"","name":"首次设置收藏","zone":"Asia/Shanghai","lat":"","lon":"","locationId":"","city":"101010100"}]"""
-                    assertTrue(request(url, "_action=submit&_revision=6&places=${encoded(place)}").startsWith("HTTP/1.1 200"))
-                    onView(withText("确认应用")).perform(click())
-                    onView(withText("收藏 首次设置收藏 · 已保存")).check(matches(isDisplayed()))
+                    val placeId = operationId()
+                    val fields = configPayload(url, "places=${encoded(place)}", placeId)
+                    assertTrue(request(url, fields).startsWith("HTTP/1.1 200"))
+                    onView(withText("确认")).perform(click())
+                    assertEquals("success", awaitReceipt(url, "config_status", "configReceipt", placeId).getString("state"))
                     scenario.onActivity {
                         assertEquals(listOf(WeatherSourceRef.QWeatherCity("101010100")), weather.places.places.single().sources)
                     }
-                    assertTrue(runCatching { request(url, "_action=status") }.isFailure)
+                    assertTrue(request(url, "_action=status").startsWith("HTTP/1.1 200"))
                 } finally {
                     scenario.onActivity { portal.close(); weather.close() }
                 }
@@ -549,7 +745,7 @@ class SettingsPhoneEntryAndroidTest {
                     "chinaHolidays" to false, "chineseLunar" to false, "birthdays" to false)
                 assertEquals("pending", submit("display", display.getString("version"), *displayFields).op().getString("state"))
                 assertEquals(display.getBoolean("week"), displayPrefs.getBoolean("week", false))
-                assertTrue(post("_action" to "submit", "_revision" to 0).getString("message").contains("日历请求"))
+                assertTrue(jsonReply(url, configPayload(url, "mode=SAVER&budget=100")).getString("message").contains("正在处理"))
                 clickReview("取消")
                 val cancelled = read()
                 assertEquals("cancelled", cancelled.op().getString("state"))
@@ -1308,10 +1504,10 @@ class SettingsPhoneEntryAndroidTest {
         fun layoutDownload(id: String) = request(url + "layout-download/$id")
         fun diagnosticReport() = post("_action" to "diagnostics").getString("report")
 
-        fun upload(bytes: ByteArray, layout: Boolean = false): String {
+        fun upload(bytes: ByteArray, layout: Boolean = false, route: String = if (layout) "layout" else "ics"): String {
             val id = operationId()
-            val uri = URI(url + (if (layout) "layout-upload/" else "ics-upload/") + id)
-            val mime = if (layout) "application/json" else "application/octet-stream"
+            val uri = URI(url + "$route-upload/" + id)
+            val mime = if (route == "layout" || route == "config") "application/json" else "application/octet-stream"
             val crc = java.util.zip.CRC32().apply { update(bytes) }.value.toString(16).padStart(8, '0')
             Socket(uri.host, uri.port).use { socket ->
                 socket.soTimeout = 5000
@@ -1373,23 +1569,24 @@ class SettingsPhoneEntryAndroidTest {
                 portal = SettingsPortal(it, model.dataSource, dav, model.webDav, localAddress = { "127.0.0.1" })
                 portal.show()
             }
-            val payload = "_action=submit&_revision=0&dav_url=${encoded("https://new.invalid")}&dav_username=fixture&dav_password=new-fixture"
+            val fields = "dav_url=${encoded("https://new.invalid")}&dav_username=fixture&dav_password=new-fixture"
             open()
-            assertTrue(request(qrUrl(), payload).startsWith("HTTP/1.1 200"))
-            onView(withText("确认应用")).perform(click())
+            val firstUrl = qrUrl()
+            val first = operationId()
+            assertTrue(request(firstUrl, configPayload(firstUrl, fields, first)).contains("pending"))
+            onView(withText("确认")).perform(click())
             onView(withText("WebDAV 服务器已改变")).check(matches(isDisplayed()))
             assertEquals("https://old.invalid", dav.account()?.baseUrl)
             assertEquals(listOf(binding), dav.bindings())
             onView(withText("保留当前账号")).perform(click())
-            onView(withText("WebDAV · 未保存 · 已取消账号更换")).check(matches(isDisplayed()))
-            onView(withText("关闭")).perform(click())
+            assertTrue(awaitReceipt(firstUrl, "config_status", "configReceipt", first).getString("message").contains("已取消账号更换"))
             assertEquals(listOf(binding), dav.bindings())
-            open()
-            assertTrue(request(qrUrl(), payload).startsWith("HTTP/1.1 200"))
-            onView(withText("确认应用")).perform(click())
+            val second = operationId()
+            val payload = configPayload(firstUrl, fields, second)
+            assertTrue(request(firstUrl, payload).contains("pending"))
+            onView(withText("确认")).perform(click())
             onView(withText("移除导入绑定并保存")).perform(click())
-            onView(withText("WebDAV · 已保存")).check(matches(isDisplayed()))
-            onView(withText("关闭")).perform(click())
+            assertEquals("success", awaitReceipt(firstUrl, "config_status", "configReceipt", second).getString("state"))
             assertEquals("https://new.invalid", dav.account()?.baseUrl)
             assertTrue(dav.bindings().isEmpty())
             scenario.onActivity { portal.show() }

@@ -24,8 +24,12 @@ internal interface SettingsEntryFiles {
     fun upload(id: String, bytes: ByteArray): Boolean
     fun download(id: String): SettingsEntryDownload?
 }
+internal interface SettingsEntryStreams {
+    fun limit(kind: String): Long?
+    fun upload(kind: String, id: String, input: java.io.InputStream, length: Long): Boolean
+}
 
-/** Bounded capability URL. Only a successfully staged submission or cancellation consumes it. */
+/** Bounded capability URL. Reviewed operations share the session until expiry or explicit closure. */
 internal class TemporarySettingsEntryServer private constructor(
     private val listener: ServerSocket, val address: String, val token: String,
     val expiresAt: Long, private val page: (String, Long) -> String,
@@ -33,6 +37,8 @@ internal class TemporarySettingsEntryServer private constructor(
     private val onFinished: (Map<String, String>) -> Unit, private val onExpired: () -> Unit,
     private val now: () -> Long, private val files: SettingsEntryFiles?,
     private val layouts: SettingsEntryFiles?,
+    private val streams: SettingsEntryStreams?,
+    private val configs: SettingsEntryFiles?,
 ) : AutoCloseable {
     val url = "http://$address:${listener.localPort}/$token/"
     val port: Int get() = listener.localPort
@@ -91,12 +97,20 @@ internal class TemporarySettingsEntryServer private constructor(
                 val fileId = capability.getOrNull(3)?.takeIf { it.matches(FILE_ID) && capability.size == 4 }
                 val fileRoute = capability.getOrNull(2)
                 val layout = fileRoute == "layout-upload" || fileRoute == "layout-download"
+                val config = fileRoute == "config-upload" || fileRoute == "config-download"
+                val streamKind = when (fileRoute) {
+                    "course-upload" -> "course"
+                    "apk-upload" -> "apk"
+                    else -> null
+                }
+                val streamLimit = streamKind?.let { streams?.limit(it) }
                 val transfer = when (fileRoute) {
                     "ics-upload", "ics-download" -> files
                     "layout-upload", "layout-download" -> layouts
+                    "config-upload", "config-download" -> configs
                     else -> null
                 }
-                val fileRequest = transfer != null && fileId != null && capability.first().isEmpty() &&
+                val fileRequest = (transfer != null || streamLimit != null) && fileId != null && capability.first().isEmpty() &&
                     (fileRoute?.endsWith("-upload") == true && request[0] == "POST" ||
                         fileRoute?.endsWith("-download") == true && request[0] == "GET")
                 val supplied = if (fileRequest) "/${capability[1]}/" else path
@@ -124,7 +138,7 @@ internal class TemporarySettingsEntryServer private constructor(
                     if (fileRequest && !post) {
                         val download = transfer?.download(checkNotNull(fileId))
                         if (download == null || !isActive()) reply(it, 404, "没有可下载的已确认文件")
-                        else send(it, 200, download.bytes, if (layout) "application/json; charset=utf-8" else "text/calendar; charset=utf-8",
+                        else send(it, 200, download.bytes, if (layout || config) "application/json; charset=utf-8" else "text/calendar; charset=utf-8",
                             attachment = download.filename)
                         return
                     }
@@ -132,17 +146,29 @@ internal class TemporarySettingsEntryServer private constructor(
                         headers.containsKey("transfer-encoding")) { reply(it, 411, "Content length required."); return }
                     val length = headers["content-length"]?.toIntOrNull()
                     if (length == null || length < 0) { reply(it, 411, "Content length required."); return }
-                    val limit = when {
-                        fileRequest && layout -> com.dormpanel.app.dashboard.DashboardBackup.MAX_BYTES
-                        fileRequest -> com.dormpanel.app.calendar.MAX_ICS_BYTES
-                        else -> BODY_LIMIT
-                    }
-                    if (length > limit) { reply(it, 413, "请求超过容量上限"); return }
                     val type = headers["content-type"].orEmpty().lowercase()
-                    if (fileRequest && type != (if (layout) "application/json" else "application/octet-stream") ||
-                        !fileRequest && (type.substringBefore(';').trim() != "application/x-www-form-urlencoded" ||
+                    val memoRequest = !fileRequest && type == "application/vnd.dormpanel.memo+form"
+                    val limit = streamLimit ?: when {
+                        fileRequest && layout -> com.dormpanel.app.dashboard.DashboardBackup.MAX_BYTES
+                        fileRequest && config -> ConfigBackupPortal.MAX_BYTES
+                        fileRequest -> com.dormpanel.app.calendar.MAX_ICS_BYTES
+                        memoRequest -> 128 * 1024
+                        else -> BODY_LIMIT
+                    }.toLong()
+                    if (length > limit) { reply(it, 413, "请求超过容量上限"); return }
+                    if (fileRequest && type != (if (layout || config) "application/json" else "application/octet-stream") ||
+                        !fileRequest && !memoRequest && (type.substringBefore(';').trim() != "application/x-www-form-urlencoded" ||
                             type.contains(';') && type.substringAfter(';').trim() != "charset=utf-8")) {
                         reply(it, 415, "Unsupported form type."); return
+                    }
+                    if (streamKind != null && streamLimit != null) {
+                        if (length == 0) { reply(it, 400, "文件为空"); return }
+                        val bounded = BoundedUpload(input, length, now() + 180_000L) { isActive() && now() < it }
+                        val accepted = streams?.upload(streamKind, checkNotNull(fileId), bounded, length.toLong()) == true
+                        if (!isActive()) reply(it, 404, "会话已结束")
+                        else if (!accepted || bounded.remaining != 0) reply(it, 422, "设备未能接收或验证此文件")
+                        else reply(it, 200, "文件已检查，等待设备确认")
+                        return
                     }
                     val checksum = headers["x-dormpanel-crc32"]
                     if (fileRequest && (length == 0 || checksum?.matches(CRC32_HEX) != true ||
@@ -169,6 +195,10 @@ internal class TemporarySettingsEntryServer private constructor(
                         return
                     }
                     val values = parse(bytes) ?: run { reply(it, 400, "表单格式无效"); return }
+                    if (memoRequest && (values["_action"] != "management_submit" ||
+                            values["module"] != "memo" || values["key"] != "save")) {
+                        reply(it, 400, "备忘请求格式无效"); return
+                    }
                     if (closed.get() || now() >= expiresAt) {
                         reply(it, 404, "会话已结束"); return
                     }
@@ -251,13 +281,14 @@ internal class TemporarySettingsEntryServer private constructor(
             onPost: (Map<String, String>) -> SettingsEntryReply,
             onFinished: (Map<String, String>) -> Unit, onExpired: () -> Unit = {},
             now: () -> Long = { System.nanoTime() / 1_000_000 }, lifetimeMs: Long = LIFETIME_MS,
-            files: SettingsEntryFiles? = null, layouts: SettingsEntryFiles? = null): TemporarySettingsEntryServer {
+            files: SettingsEntryFiles? = null, layouts: SettingsEntryFiles? = null,
+            streams: SettingsEntryStreams? = null, configs: SettingsEntryFiles? = null): TemporarySettingsEntryServer {
             require(lifetimeMs > 0)
             val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
             val token = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
             val listener = ServerSocket(0, 8, InetAddress.getByName(address))
             return TemporarySettingsEntryServer(listener, address, token, now() + lifetimeMs, page,
-                onPost, onFinished, onExpired, now, files, layouts)
+                onPost, onFinished, onExpired, now, files, layouts, streams, configs)
         }
 
         private fun reply(socket: Socket, code: Int, message: String, html: Boolean = false, nonce: String = "") {
@@ -276,5 +307,30 @@ internal class TemporarySettingsEntryServer private constructor(
             socket.getOutputStream().write(bytes)
             socket.getOutputStream().flush()
         }
+    }
+}
+
+private class BoundedUpload(
+    private val source: java.io.InputStream,
+    length: Int,
+    private val deadline: Long,
+    private val canRead: (Long) -> Boolean,
+) : java.io.InputStream() {
+    var remaining = length
+        private set
+
+    override fun read(): Int {
+        val one = ByteArray(1)
+        return if (read(one, 0, 1) == -1) -1 else one[0].toInt() and 255
+    }
+
+    override fun read(bytes: ByteArray, offset: Int, count: Int): Int {
+        if (count == 0) return 0
+        if (remaining == 0) return -1
+        if (!canRead(deadline)) throw IOException("Upload ended")
+        val received = source.read(bytes, offset, minOf(count, remaining))
+        if (received < 0) throw IOException("Incomplete upload")
+        remaining -= received
+        return received
     }
 }

@@ -158,6 +158,8 @@ internal class TodayController(
         else -> rules[card.id]?.getOrNull()?.result { snapshot?.evaluate(it) ?: Match.UNKNOWN } ?: Match.UNKNOWN
     }
 
+    fun visibleSnapshot(): TodaySnapshot? = snapshot.takeIf { active && watching }
+
     fun preview(conditions: List<Condition>, changed: (() -> Unit)?) {
         previewConditions = conditions.toList()
         onPreviewChange = changed

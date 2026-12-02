@@ -65,6 +65,38 @@ class ApkInstallController(
     fun stopLan() { lanServer?.close(); lanServer = null; notifyChanged() }
     fun stageIncoming(input: InputStream, filename: String, source: String, size: Long): ApkMetadata =
         stage.validate(stage.stage(input, filename, source, size))
+
+    internal fun acceptReviewedPortalApk(metadata: ApkMetadata, completed: (String) -> Unit) {
+        fun available() = !busy && candidate == null && allowed() && pendingStore.read() == null
+        if (!available()) {
+            metadata.staged.file.delete()
+            completed("unavailable")
+            return
+        }
+        busy = true
+        val reviewedGeneration = ++generation
+        worker.execute {
+            val verified = runCatching { stage.validate(metadata.staged) }.getOrNull()
+            main.post {
+                if (reviewedGeneration != generation) {
+                    metadata.staged.file.delete()
+                    completed("dismissed")
+                    return@post
+                }
+                busy = false
+                if (verified == null || verified.signatureMatches == false || verified != metadata || !available()) {
+                    metadata.staged.file.delete()
+                    completed("changed")
+                } else {
+                    acceptIncoming(verified, completion = completed)
+                    if (!install()) {
+                        completed("unavailable")
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
     fun acceptIncoming(metadata: ApkMetadata, haTransferId: String? = null, completion: (String) -> Unit) {
         candidate?.staged?.file?.delete()
         relayCompletion?.invoke("dismissed")

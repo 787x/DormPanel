@@ -7,6 +7,10 @@ data class AppearanceState(val themeMode: ThemeMode = ThemeMode.DARK, val cardSu
 interface AppearanceStore {
     fun read(): AppearanceState
     fun write(state: AppearanceState)
+    fun writeVerified(state: AppearanceState): Boolean {
+        write(state)
+        return read() == state
+    }
 }
 
 /** Local or future external appearance commands must pass through this single observable owner. */
@@ -27,6 +31,16 @@ class AppearanceController(private val store: AppearanceStore) {
         state = next
         store.write(next)
         listeners.toList().forEach { it(next) }
+    }
+
+    internal fun updateVerified(value: AppearanceState): Boolean {
+        val next = normalize(value)
+        if (!store.writeVerified(next)) return false
+        if (next != state) {
+            state = next
+            listeners.toList().forEach { it(next) }
+        }
+        return true
     }
 
     private fun normalize(value: AppearanceState) = value.copy(

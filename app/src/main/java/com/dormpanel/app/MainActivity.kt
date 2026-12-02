@@ -236,6 +236,21 @@ class MainActivity : AppCompatActivity() {
             layoutBackup = dashboardViewModel.layoutBackup,
             openLayoutBackup = { backupUi.show() },
             diagnostics = dashboardViewModel.diagnostics,
+            incomingFiles = { com.dormpanel.app.lan.IncomingManagementFiles(dashboardViewModel.schedule,
+                dashboardViewModel.termProfiles, dashboardViewModel.apkInstall) },
+            management = com.dormpanel.app.lan.ManagementPortal(mapOf(
+                "device" to com.dormpanel.app.lan.DeviceManagement(this, dashboardViewModel.deviceControls,
+                    dashboardViewModel.appearance, dashboardViewModel.startupPolicy, dashboardViewModel.airPlay),
+                "reminders" to com.dormpanel.app.lan.ReminderManagement(dashboardViewModel.reminders),
+                "dashboard" to com.dormpanel.app.lan.DashboardManagement(this, dashboardViewModel.stateHolder,
+                    dashboardViewModel.registry, dashboardViewModel.catalog, dashboardViewModel.today,
+                    dashboardViewModel.dataSource, dashboardViewModel.productivityData, dashboardViewModel.productivityBindings),
+                "courses" to com.dormpanel.app.lan.CourseManagement(dashboardViewModel.schedule,
+                    dashboardViewModel.termProfiles, dashboardViewModel.webDav, dashboardViewModel.sharedSchedule),
+            ) + listOf("todo", "memo", "academic").associateWith {
+                com.dormpanel.app.lan.ProductivityManagement(it, dashboardViewModel.stateHolder,
+                    dashboardViewModel.productivity, dashboardViewModel.productivityData, dashboardViewModel.productivityBindings)
+            }),
             today = dashboardViewModel.today,
             openToday = ::openTodayLink,
             openReminders = ::openReminderSettings,

@@ -95,7 +95,9 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
             require(normalized.baseUrl.isNotBlank()) { "请输入 HA 服务地址" }
             tokens.write(enteredToken.trim(), normalized.baseUrl)
         }
-        settings = normalized; preferences.write(settings); activate()
+        check(preferences.write(normalized)) { "无法保存 HA 连接配置" }
+        settings = normalized
+        activate()
     }
     internal fun reconnect() = activate()
     fun clearCredentials() { tokens.clear(); activate() }
