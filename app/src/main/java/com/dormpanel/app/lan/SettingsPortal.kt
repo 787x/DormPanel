@@ -646,7 +646,7 @@ internal class SettingsPortal(
                     return@Runnable
                 }
                 stop = weather.search(query) { cities, failure ->
-                    snapshot = captureWeather()
+                    refreshConfiguration()
                     payload = cities.take(20)
                     error = failure
                     latch.countDown()
