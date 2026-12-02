@@ -75,6 +75,10 @@ class DashboardBackupTest {
         assertEquals(listOf(clock, configured), decode(modern).cards)
         val old = json(clock, switch).put("version", 2)
         assertEquals(listOf(clock, switch), decode(old).cards)
+        val deadline = com.dormpanel.app.today.Condition.Deadline(
+            com.dormpanel.app.today.DeadlineKind.HOMEWORK, com.dormpanel.app.today.DeadlineRange.THREE)
+        val extended = configured.copy(visibilityRuleJson = rule.copy(conditions = rule.conditions + deadline).encode().toString())
+        assertEquals(listOf(clock, extended), DashboardBackup.decode(DashboardBackup.encode(listOf(clock, extended)), registry).cards)
         modern.cards().getJSONObject(1).getJSONObject("visibilityRule").put("future", "fixture-secret")
         val isolated = decode(modern).isolated.single()
         assertNull(isolated.raw.visibilityRuleJson)

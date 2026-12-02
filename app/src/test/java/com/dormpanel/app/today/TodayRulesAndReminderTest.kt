@@ -190,6 +190,10 @@ class TodayRulesAndReminderTest {
         assertEquals(Match.UNKNOWN, VisibilityRule(false, listOf(ha, unknown)).result(snapshot::evaluate))
         val online = snapshot.copy(ha = HaConnectionState.CONNECTED, entities = mapOf(("server" to "switch.desk") to false))
         assertEquals(Match.NO, online.evaluate(unknown))
+        assertEquals(Match.UNKNOWN, online.copy(ha = HaConnectionState.RECONNECTING).evaluate(unknown))
+        assertTrue(online.copy(ha = HaConnectionState.ERROR).explain(unknown).reason.orEmpty().contains("尚未连接"))
+        assertEquals(Match.UNKNOWN, online.copy(haScope = "different").evaluate(unknown))
+        assertEquals(Match.YES, online.copy(entities = mapOf(("server" to "switch.desk") to true)).evaluate(unknown))
         assertEquals(Match.YES, VisibilityRule(false, listOf(ha, unknown)).result(online::evaluate))
         val rule = VisibilityRule(false, listOf(ha, unknown))
         assertEquals(rule, VisibilityRule.decode(rule.encode()))
@@ -214,6 +218,56 @@ class TodayRulesAndReminderTest {
         assertEquals(entry, snapshot.copy(now = moment("09:00")).currentCourse?.entry)
         assertEquals(Match.NO, snapshot.copy(now = moment("10:00")).evaluate(Condition.Course(15)))
         assertEquals(Match.UNKNOWN, snapshot.copy(courseIssue = "读取失败").evaluate(Condition.Course(15)))
+    }
+
+    @Test fun deadlineConditionsUseCivilDatesAndExpireTimedExamsOnly() {
+        val beforeMidnight = moment("23:58")
+        val tomorrow = monday.plusDays(1)
+        val timed = ProductivityDate(tomorrow.toString(), "00:00", "+08:00")
+        val civil = ProductivityDate(tomorrow.toString())
+        val homework = Condition.Deadline(DeadlineKind.HOMEWORK, DeadlineRange.THREE)
+        val exam = Condition.Deadline(DeadlineKind.EXAM, DeadlineRange.DAY)
+        val items = WorkWindow(listOf(
+            WorkItem("作业", ProductivityDate(monday.minusDays(7).toString()), academicKind = AcademicKind.HOMEWORK),
+            WorkItem("考试", timed, academicKind = AcademicKind.EXAM),
+        ))
+        val before = snapshot(beforeMidnight).copy(academics = items)
+        assertEquals(Match.YES, before.evaluate(homework))
+        assertEquals(Match.YES, before.evaluate(exam))
+        assertEquals(timed.instant(), before.nextBoundary(listOf(exam)))
+        val midnight = before.copy(now = timed.instant())
+        assertEquals(Match.YES, midnight.evaluate(exam))
+        val past = midnight.copy(now = timed.instant().plusMillis(1))
+        assertEquals(Match.NO, past.evaluate(exam))
+        assertEquals(Match.YES, past.evaluate(homework))
+        val civilExam = past.copy(academics = WorkWindow(listOf(items.items.last().copy(due = civil))))
+        assertEquals(Match.YES, civilExam.evaluate(exam))
+        assertEquals(Match.NO, civilExam.copy(now = moment("00:00", tomorrow.plusDays(1))).evaluate(exam))
+        assertEquals(Match.NO, before.evaluate(exam.copy(range = DeadlineRange.TODAY)))
+        assertEquals(Match.YES, before.copy(zone = ZoneOffset.UTC).evaluate(exam.copy(range = DeadlineRange.TODAY)))
+    }
+
+    @Test fun deadlineTracksTodoOccurrenceAndKeepsLegacyCachedWorkSemantics() {
+        val rule = Condition.Deadline(DeadlineKind.TODO, DeadlineRange.THREE, "local:todo")
+        val plan = TodoPlan(ProductivityDate(monday.toString()), repeat = TodoRepeat.DAILY,
+            rule = TodoRecurrence(interval = 4, count = 2))
+        fun read(plan: TodoPlan) = WorkWindow(if (plan.ended) emptyList() else listOf(WorkItem("待办", plan.due())))
+        val before = snapshot(moment("23:00")).copy(todos = mapOf("local:todo" to read(plan)))
+        assertEquals(Match.YES, before.evaluate(rule))
+        val skipped = before.copy(todos = mapOf("local:todo" to read(plan.advance())))
+        assertEquals(Match.NO, skipped.evaluate(rule))
+        assertEquals(Match.YES, skipped.copy(now = moment("00:00", monday.plusDays(1))).evaluate(rule))
+        assertEquals(Match.NO, before.copy(todos = mapOf("local:todo" to read(plan.advance().advance()))).evaluate(rule))
+        val cached = before.copy(todos = mapOf("local:todo" to read(plan).copy(issue = "读取失败")))
+        assertEquals(ConditionEvaluation(Match.UNKNOWN, "读取失败"), cached.explain(rule))
+        assertEquals(Match.YES, cached.evaluate(Condition.Work(false, "local:todo")))
+        assertEquals(Match.UNKNOWN, before.copy(todos = emptyMap()).evaluate(rule))
+        val highWithoutDate = WorkWindow(listOf(WorkItem("无日期", null, high = true)))
+        assertEquals(Match.NO, before.copy(todos = mapOf("local:todo" to highWithoutDate)).evaluate(rule))
+        val combined = VisibilityRule(false, listOf(rule, Condition.Course(15)))
+        assertEquals(combined, VisibilityRule.decode(combined.encode()))
+        assertEquals(Match.UNKNOWN, combined.result(cached.copy(courseIssue = "课表加载中")::evaluate))
+        assertEquals("课表加载中", cached.copy(courseIssue = "课表加载中").explain(Condition.Course(15)).reason)
     }
 
     @Test fun reminderPlansAdjustedInstancesDoesNotReplayAndRemovesDeletedItems() {

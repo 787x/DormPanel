@@ -235,7 +235,7 @@ class MainActivity : AppCompatActivity() {
             sharedSchedule = dashboardViewModel.sharedSchedule,
             layoutBackup = dashboardViewModel.layoutBackup,
             openLayoutBackup = { backupUi.show() },
-            diagnostics = dashboardViewModel.diagnostics::report,
+            diagnostics = dashboardViewModel.diagnostics,
             today = dashboardViewModel.today,
             openToday = ::openTodayLink,
             openReminders = ::openReminderSettings,

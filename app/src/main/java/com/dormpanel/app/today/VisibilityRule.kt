@@ -6,6 +6,28 @@ import java.time.*
 
 internal enum class Match(val label: String) { YES("成立"), NO("不成立"), UNKNOWN("无法判断 · 保持显示") }
 
+internal enum class DeadlineKind(val label: String) { TODO("待办"), HOMEWORK("作业"), EXAM("考试") }
+
+internal enum class DeadlineRange(val days: Long, val label: String) {
+    TODAY(0, "今天"), DAY(1, "未来 1 天"), THREE(3, "未来 3 天"), WEEK(7, "未来 7 天");
+
+    fun labelFor(kind: DeadlineKind): String {
+        val range = if (this == TODAY) "今天截止" else label
+        return if (kind == DeadlineKind.EXAM) range else "$range（含逾期）"
+    }
+
+    fun explanation(kind: DeadlineKind): String {
+        val dates = when (this) {
+            TODAY -> "包含今天"
+            DAY -> "包含今天至明天"
+            else -> "包含今天至第 $days 天"
+        }
+        return if (kind == DeadlineKind.EXAM)
+            "$dates。有具体时刻的考试超过设定时刻后不再满足条件，仅日期的考试保留至当天结束。"
+        else "${dates}截止的事项，以及仍未完成的逾期事项。"
+    }
+}
+
 internal data class TimeWindow(val days: Set<DayOfWeek>, val start: LocalTime, val end: LocalTime) {
     init { require(days.isNotEmpty() && start != end) { "请选择星期，开始与结束时间必须不同" } }
 
@@ -37,6 +59,9 @@ internal sealed interface Condition {
     data class Course(val leadMinutes: Int) : Condition { init { require(leadMinutes in 0..120) } }
     data class Work(val academic: Boolean, val todo: String? = null) : Condition {
         init { require(academic == (todo == null)) { "请选择待办来源" }; todo?.let(::checkedTodoSource) }
+    }
+    data class Deadline(val kind: DeadlineKind, val range: DeadlineRange, val todo: String? = null) : Condition {
+        init { require((kind == DeadlineKind.TODO) == (todo != null)) { "请选择待办来源" }; todo?.let(::checkedTodoSource) }
     }
     data class Connection(val connected: Boolean) : Condition
     data class Entity(val scope: String, val id: String, val on: Boolean) : Condition {
@@ -72,6 +97,8 @@ internal data class VisibilityRule(val all: Boolean, val conditions: List<Condit
                 .put("start", it.window.start.toString()).put("end", it.window.end.toString())
             is Condition.Course -> JSONObject().put("type", "course").put("lead", it.leadMinutes)
             is Condition.Work -> JSONObject().put("type", "work").put("academic", it.academic).apply { it.todo?.let { source -> put("todo", source) } }
+            is Condition.Deadline -> JSONObject().put("type", "deadline").put("kind", it.kind.name)
+                .put("days", it.range.days.toInt()).apply { it.todo?.let { source -> put("todo", source) } }
             is Condition.Connection -> JSONObject().put("type", "ha").put("connected", it.connected)
             is Condition.Entity -> JSONObject().put("type", "entity").put("scope", it.scope).put("id", it.id).put("on", it.on)
         }
@@ -99,6 +126,13 @@ internal data class VisibilityRule(val all: Boolean, val conditions: List<Condit
                     "work" -> {
                         if (entry.has("todo")) exact("academic", "todo") else exact("academic")
                         Condition.Work(entry.get("academic") as Boolean, entry.opt("todo") as? String)
+                    }
+                    "deadline" -> {
+                        val kind = DeadlineKind.valueOf(entry.get("kind") as String)
+                        if (kind == DeadlineKind.TODO) exact("kind", "days", "todo") else exact("kind", "days")
+                        val days = entry.get("days") as Int
+                        Condition.Deadline(kind, DeadlineRange.entries.single { it.days == days.toLong() },
+                            if (kind == DeadlineKind.TODO) entry.get("todo") as String else null)
                     }
                     "ha" -> { exact("connected"); Condition.Connection(entry.get("connected") as Boolean) }
                     "entity" -> { exact("scope", "id", "on"); Condition.Entity(entry.get("scope") as String, entry.get("id") as String, entry.get("on") as Boolean) }

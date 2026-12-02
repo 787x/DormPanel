@@ -46,6 +46,45 @@ class SettingsPhoneEntryAndroidTest {
     @get:Rule val isolation = IsolatedDashboardRule()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun networkSettingsLaunchHandlesMissingAndRejectedActivities() {
+        val wifi = android.provider.Settings.ACTION_WIFI_SETTINGS
+        val wireless = android.provider.Settings.ACTION_WIRELESS_SETTINGS
+        val attempted = mutableListOf<String>()
+        fun open(intent: android.content.Intent) {
+            attempted += requireNotNull(intent.action)
+            if (intent.action == wifi) throw SecurityException("拒绝启动")
+        }
+        assertFalse(com.dormpanel.app.diagnostics.openSystemNetworkSettings({ false }, ::open))
+        assertTrue(attempted.isEmpty())
+        assertTrue(com.dormpanel.app.diagnostics.openSystemNetworkSettings({ true }, ::open))
+        assertEquals(listOf(wifi, wireless), attempted)
+        assertFalse(com.dormpanel.app.diagnostics.openSystemNetworkSettings({ true }) {
+            throw android.content.ActivityNotFoundException()
+        })
+    }
+
+    @Test fun networkDiagnosticOpensSystemSettingsAndReturnsToScanEntry() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            onView(withId(R.id.page_container)).perform(swipeDown())
+            onView(withText("设备诊断")).perform(click())
+            onView(withText(startsWith("网络与扫码配置 ·"))).perform(click())
+            val launch = onView(withText("系统网络设置"))
+            val scan = onView(withText("扫码配置")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog())
+            scan.check(matches(isDisplayed()))
+            launch.perform(click())
+            val automation = instrumentation.uiAutomation
+            val timeout = android.os.SystemClock.elapsedRealtime() + 5000
+            while (automation.rootInActiveWindow?.packageName != "com.android.settings" &&
+                android.os.SystemClock.elapsedRealtime() < timeout) android.os.SystemClock.sleep(50)
+            assertEquals("com.android.settings", automation.rootInActiveWindow?.packageName?.toString())
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                automation.executeShellCommand("input keyevent KEYCODE_BACK")
+            ).use { it.readBytes() }
+            scan.check(matches(isDisplayed()))
+        }
+    }
+
     private fun find(view: View, description: String): View? {
         if (view.contentDescription == description) return view
         if (view is android.view.ViewGroup) for (index in 0 until view.childCount) {
@@ -1035,7 +1074,10 @@ class SettingsPhoneEntryAndroidTest {
             assertTrue(failedReport.contains("恢复事务写入失败"))
             assertFalse(failedReport.contains("secret-path"))
             scenario.onActivity {
+                assertEquals(failedReport, model.diagnostics.snapshot(portalActive = true).report())
                 assertTrue(model.diagnostics.report(false).contains("桌面布局恢复 · 故障"))
+                assertTrue(failedReport.contains("提醒设置与应用内提示"))
+                assertTrue(failedReport.contains("X08E 的系统通知可能不显示"))
                 assertEquals(original, model.stateHolder.state.cards)
             }
 
@@ -1137,7 +1179,10 @@ class SettingsPhoneEntryAndroidTest {
     }
 
     @Test fun controlCenterOpensLayoutAndDiagnosticDialogsOnDevice() {
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity {
+                ViewModelProvider(it)[DashboardViewModel::class.java].appearance.setTheme(com.dormpanel.app.appearance.ThemeMode.DARK)
+            }
             onView(withId(R.id.page_container)).perform(swipeDown())
             onView(withText("桌面备份与恢复")).check(matches(isDisplayed())).perform(click())
             onView(withText("选择备份文件")).check(matches(isDisplayed()))
@@ -1145,6 +1190,17 @@ class SettingsPhoneEntryAndroidTest {
             onView(withText("关闭")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())
             onView(withText("设备诊断")).check(matches(isDisplayed())).perform(click())
             onView(withText("设备状态与故障诊断")).check(matches(isDisplayed()))
+            if (InstrumentationRegistry.getArguments().getString("capture") == "true") {
+                val screenshot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                java.io.File(context.cacheDir, "device-diagnostics.png").outputStream().use {
+                    screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                }
+                screenshot.recycle()
+            }
+            onView(withText(org.hamcrest.Matchers.startsWith("X08E 提醒 ·"))).check(matches(isDisplayed())).perform(click())
+            onView(withText(org.hamcrest.Matchers.startsWith("提醒记录 ·"))).check(matches(isDisplayed()))
+            onView(withText("提醒设置")).check(matches(isDisplayed()))
+            onView(withText("返回")).perform(click())
             onView(withText("刷新")).perform(click())
             onView(withText("复制脱敏报告")).perform(click())
             onView(withText("关闭")).inRoot(androidx.test.espresso.matcher.RootMatchers.isDialog()).perform(click())

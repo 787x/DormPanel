@@ -23,6 +23,22 @@ import java.io.File
 import java.security.MessageDigest
 import java.time.*
 
+internal enum class ReminderRecordState { UNOBSERVED, READABLE, READ_FAILED, WRITE_FAILED }
+
+internal data class ReminderDiagnostics(
+    val settings: ReminderSettings,
+    val presentation: ReminderPresentation,
+    val blackout: Boolean,
+    val alarmFailure: Boolean,
+    val nextAlarm: Instant?,
+    val alarmAttemptAt: Long,
+    val records: ReminderRecordState,
+    val recordsReadable: Boolean,
+    val recordsCheckedAt: Long,
+    val notificationsEnabled: Boolean,
+    val disabledChannels: List<String>,
+)
+
 internal class ReminderRuntime internal constructor(
     private val context: Context,
     journalFile: AtomicFile = AtomicFile(File(context.filesDir, "reminder-journal.json")),
@@ -40,6 +56,7 @@ internal class ReminderRuntime internal constructor(
     private var playingForBroadcast = false
     private val finishAfterAudio = mutableListOf<() -> Unit>()
     private var alarmFailure = false
+    private var alarmAttemptAt = 0L
     private var armed: Pair<Instant, String?>? = null
     private var verifyingDelivery: Any? = null
     private var readingLocal: Any? = null
@@ -62,6 +79,18 @@ internal class ReminderRuntime internal constructor(
         WRITE("提醒记录保存失败，提醒暂不可用。"),
     }
     private var journalIssue: JournalIssue? = null
+    private var journalFailureAt = 0L
+
+    /** Observes runtime evidence without loading the journal or triggering reconciliation. */
+    fun diagnosticStatus() = ReminderDiagnostics(
+        settings(), presentation(), blackout, alarmFailure, armed?.first, alarmAttemptAt,
+        when (journalIssue) {
+            JournalIssue.READ -> ReminderRecordState.READ_FAILED
+            JournalIssue.WRITE -> ReminderRecordState.WRITE_FAILED
+            null -> if (journal.hasReadableSnapshot) ReminderRecordState.READABLE else ReminderRecordState.UNOBSERVED
+        }, journal.hasReadableSnapshot, maxOf(journal.checkedAt, journalFailureAt),
+        notices.areNotificationsEnabled(), disabledChannels(),
+    )
 
     fun journalWarning() = journalIssue?.message
 
@@ -115,6 +144,7 @@ internal class ReminderRuntime internal constructor(
         val issue = if (error is ReminderJournal.ReadFailure) JournalIssue.READ else JournalIssue.WRITE
         if (issue == journalIssue) return
         journalIssue = issue
+        journalFailureAt = System.currentTimeMillis()
         main.removeCallbacks(request)
         runCatching { cancelAlarm() }
         Log.w(TAG, issue.message, error)
@@ -426,6 +456,7 @@ internal class ReminderRuntime internal constructor(
         val plan = next to retryDay
         if (armed == plan) return
         val pending = alarm(PendingIntent.FLAG_UPDATE_CURRENT, retryDay) ?: return
+        alarmAttemptAt = System.currentTimeMillis()
         runCatching {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                 alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.toEpochMilli(), pending)

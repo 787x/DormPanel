@@ -7,12 +7,48 @@ import java.time.YearMonth
 import com.dormpanel.app.schedule.SharedMode
 import com.dormpanel.app.schedule.SharedSchedulePresentation
 import com.dormpanel.app.weather.*
+import com.dormpanel.app.today.*
 import java.time.Instant
 import java.time.ZoneOffset
 import org.junit.Assert.*
 import org.junit.Test
 
 class DeviceDiagnosticsTest {
+    @Test fun networkSeparatesLanAddressFromAndroidInternetValidation() {
+        val lanOnly = networkDiagnostic(false, true, true)
+        assertEquals(Health.NOTICE, lanOnly.health)
+        assertTrue(lanOnly.detail.contains("HA 或局域网 WebDAV 仍可能可用"))
+        assertTrue(lanOnly.detail.contains("扫码会话进行中"))
+        val noAddress = networkDiagnostic(true, false, false)
+        assertEquals(Health.NOTICE, noAddress.health)
+        assertTrue(noAddress.detail.contains("未找到可用于扫码配置的局域网地址"))
+        assertEquals(Health.OK, networkDiagnostic(true, true, false).health)
+    }
+    @Test fun reminderFaultsAreIndependentFromAuxiliaryNotificationDelivery() {
+        val facts = ReminderDiagnostics(ReminderSettings(enabled = true, todoSources = setOf("private-list")),
+            ReminderPresentation(), false, false, Instant.ofEpochMilli(2000), 1000,
+            ReminderRecordState.READABLE, true, 1500, false, listOf("考试"))
+        fun snapshot(state: ReminderDiagnostics) = DiagnosticSnapshot(3000, reminderDiagnostics(state))
+        val normal = snapshot(facts.copy(notificationsEnabled = true, disabledChannels = emptyList()))
+        assertEquals(Health.OK, normal.modules.single().health)
+        val blocked = snapshot(facts)
+        assertEquals(Health.NOTICE, blocked.modules.single().health)
+        assertEquals("辅助系统通知", blocked.modules.single().highlight.title)
+        assertTrue(blocked.report().contains("系统通知可能不显示"))
+        assertFalse(blocked.report().contains("private-list"))
+        val disabled = snapshot(facts.copy(settings = ReminderSettings(), alarmFailure = true))
+        assertEquals(Health.UNCONFIGURED, disabled.modules.single().health)
+        assertTrue(disabled.report().contains("主动关闭"))
+        val scheduling = snapshot(facts.copy(alarmFailure = true))
+        assertEquals("系统闹钟调度", scheduling.modules.single().highlight.title)
+        assertEquals(Health.ERROR, scheduling.modules.single().health)
+        for ((state, message) in listOf(ReminderRecordState.READ_FAILED to "读取失败", ReminderRecordState.WRITE_FAILED to "保存失败")) {
+            val journal = snapshot(facts.copy(records = state, recordsReadable = false, nextAlarm = null))
+            assertEquals(Health.ERROR, journal.modules.single().health)
+            assertTrue(journal.modules.single().highlight.detail.contains(message))
+            assertTrue(journal.report().contains("最近记录"))
+        }
+    }
     @Test fun haSeparatesDisconnectedAuthenticationAndUnconfigured() {
         assertEquals(Health.NOTICE, haDiagnostic(HaConnectionState.RECONNECTING, true, true, true, 1).health)
         assertEquals(Health.ERROR, haDiagnostic(HaConnectionState.AUTH_ERROR, true, true, true, 1).health)

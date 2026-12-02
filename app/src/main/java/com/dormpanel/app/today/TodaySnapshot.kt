@@ -8,7 +8,10 @@ internal data class WorkItem(val title: String, val due: ProductivityDate?, val 
     val academicKind: AcademicKind? = null) {
     fun overdue(now: Instant, zone: ZoneId) = academicKind != AcademicKind.EXAM && due?.overdue(now, zone) == true
 }
-internal data class WorkWindow(val items: List<WorkItem>, val issue: String? = null)
+internal data class WorkWindow(val items: List<WorkItem>, val issue: String? = null, val deadlineSourceIssue: String? = null) {
+    val deadlineIssue get() = issue ?: deadlineSourceIssue
+}
+internal data class ConditionEvaluation(val match: Match, val reason: String? = null)
 
 internal data class TodaySnapshot(
     val now: Instant,
@@ -23,6 +26,7 @@ internal data class TodaySnapshot(
     val ha: HaConnectionState,
     val entities: Map<Pair<String, String>, Boolean?>,
     val weather: TodayWeather? = null,
+    val haScope: String? = null,
 ) {
     val date: LocalDate get() = now.atZone(zone).toLocalDate()
     val currentCourse get() = courses.firstOrNull { it.start <= now && now < it.end }
@@ -36,25 +40,49 @@ internal data class TodaySnapshot(
     }.sortedWith(compareByDescending<WorkItem> { it.overdue(now, zone) }
         .thenBy { it.due?.overdueBoundary(zone) ?: Instant.MAX }.thenByDescending { it.high })
 
-    fun evaluate(condition: Condition): Match = when (condition) {
-        is Condition.Hours -> condition.window.contains(now.atZone(zone)).match()
-        is Condition.Course -> if (courseIssue != null) Match.UNKNOWN else upcomingCourses.any {
+    fun evaluate(condition: Condition): Match = explain(condition).match
+
+    fun explain(condition: Condition): ConditionEvaluation = when (condition) {
+        is Condition.Hours -> condition.window.contains(now.atZone(zone)).evaluation()
+        is Condition.Course -> if (courseIssue != null) unknown(courseIssue) else upcomingCourses.any {
             now < it.end && now >= it.start.minusSeconds(condition.leadMinutes * 60L)
-        }.match()
+        }.evaluation()
         is Condition.Work -> {
-            val work = if (condition.academic) academics else todos[condition.todo] ?: WorkWindow(emptyList(), "请选择待办来源")
+            val work = if (condition.academic) academics else todoWindow(condition.todo)
             when {
-                relevant(work, 0).isNotEmpty() -> Match.YES
-                work.issue != null -> Match.UNKNOWN
-                else -> Match.NO
+                relevant(work, 0).isNotEmpty() -> true.evaluation()
+                work.issue != null -> unknown(work.issue)
+                else -> false.evaluation()
             }
         }
-        is Condition.Connection -> when (ha) {
-            HaConnectionState.CONNECTING, HaConnectionState.SYNCING -> Match.UNKNOWN
-            else -> (condition.connected == (ha == HaConnectionState.CONNECTED)).match()
+        is Condition.Deadline -> {
+            val work = if (condition.kind == DeadlineKind.TODO) todoWindow(condition.todo) else academics
+            val through = date.plusDays(condition.range.days)
+            val kind = when (condition.kind) {
+                DeadlineKind.TODO -> null
+                DeadlineKind.HOMEWORK -> AcademicKind.HOMEWORK
+                DeadlineKind.EXAM -> AcademicKind.EXAM
+            }
+            val issue = work.deadlineIssue
+            if (issue != null) unknown(issue) else work.items.any { item ->
+                val due = item.due
+                item.academicKind == kind && due != null && due.onDate(zone) <= through &&
+                    (kind != AcademicKind.EXAM || !due.overdue(now, zone))
+            }.evaluation()
         }
-        is Condition.Entity -> entities[condition.scope to condition.id]?.let { (it == condition.on).match() } ?: Match.UNKNOWN
+        is Condition.Connection -> when (ha) {
+            HaConnectionState.CONNECTING, HaConnectionState.SYNCING -> unknown("HA 正在连接或读取初始状态")
+            else -> (condition.connected == (ha == HaConnectionState.CONNECTED)).evaluation()
+        }
+        is Condition.Entity -> when {
+            ha != HaConnectionState.CONNECTED -> unknown("HA 尚未连接，无法读取实体")
+            haScope != null && condition.scope != haScope -> unknown("规则绑定的 HA 服务器已变更")
+            else -> entities[condition.scope to condition.id]?.let { (it == condition.on).evaluation() }
+                ?: unknown("实体不存在或没有有效的开关状态")
+        }
     }
+
+    private fun todoWindow(source: String?) = todos[source] ?: WorkWindow(emptyList(), "所选待办来源不可用")
 
     fun nextBoundary(conditions: List<Condition>): Instant = sequence {
         yield(date.plusDays(1).atStartOfDay(zone).toInstant())
@@ -77,4 +105,5 @@ internal data class TodaySnapshot(
     }.filter { it > now }.minOrNull() ?: date.plusDays(2).atStartOfDay(zone).toInstant()
 }
 
-private fun Boolean.match() = if (this) Match.YES else Match.NO
+private fun Boolean.evaluation() = ConditionEvaluation(if (this) Match.YES else Match.NO)
+private fun unknown(reason: String) = ConditionEvaluation(Match.UNKNOWN, reason)
