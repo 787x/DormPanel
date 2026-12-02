@@ -1,6 +1,7 @@
 package com.dormpanel.app.lan
 
 import com.dormpanel.app.today.DeadlineReminder
+import com.dormpanel.app.today.ReminderEvent
 import com.dormpanel.app.today.ReminderPresentation
 import com.dormpanel.app.today.ReminderRuntime
 import com.dormpanel.app.today.ReminderSettings
@@ -14,7 +15,13 @@ import org.json.JSONObject
 import java.time.DayOfWeek
 import java.time.LocalTime
 
-internal class ReminderManagement(private val runtime: ReminderRuntime) : ManagementSettings(), SourcedManagementModule {
+internal class ReminderManagement(
+    private val runtime: ReminderRuntime,
+    private val previewCard: ((Boolean, String) -> Unit) -> (() -> Unit)? = { done ->
+        done(false, "设备暂时无法预览")
+        null
+    },
+) : ManagementSettings(), SourcedManagementModule {
     fun backupSection(): ConfigBackupSection {
         fun deadline(config: DeadlineReminder) = JSONObject().put("enabled", config.enabled).put("lead", config.lead)
             .put("second", config.second ?: -1).put("dateAt", config.dateAt.toString())
@@ -134,7 +141,10 @@ internal class ReminderManagement(private val runtime: ReminderRuntime) : Manage
     override fun versionContext() = JSONArray(runtime.settings().todoSources.sorted()).toString()
 
     override fun prepare(version: String, key: String, value: String): ReviewedPortalOperations.Operation {
-        if (key !in setOf("acknowledge", "acknowledgeAll", "clearRecord", "retryRecords")) {
+        if (key == "previewCard" || key == "previewSound") {
+            return preparePreview(version, key, value)
+        }
+        if (key !in setOf("acknowledge", "acknowledgeAll", "clearRecord", "retryRecords", "clearSelected", "clearRead", "clearAll")) {
             return super<ManagementSettings>.prepare(version, key, value)
         }
         if (key == "retryRecords") {
@@ -146,18 +156,33 @@ internal class ReminderManagement(private val runtime: ReminderRuntime) : Manage
                 null
             }
         }
-        val records = runtime.records() ?: throw SettingsEntryError("", "提醒记录暂不可读取")
-        val all = key == "acknowledgeAll"
-        val clear = key == "clearRecord"
-        val items = if (all && value.isEmpty()) records.filterNot { it.read } else records.filter { it.id == value }
-        portalRequire(items.isNotEmpty(), "提醒记录已变化，请重新读取")
-        val ids = items.mapTo(linkedSetOf()) { it.id }
-        val action = if (clear) "清理提醒记录" else "标记提醒已读"
-        return ReviewedPortalOperations.Operation(action, "$action · ${items.size} 条") { done ->
-            val latest = runtime.records()
-            portalRequire(latest != null && items.all { it in latest }, "提醒记录已变化，请重新读取")
-            val saved = if (clear) runtime.clearRecords(ids) else runtime.acknowledge(ids)
-            done(saved, if (saved) "提醒记录已更新" else "提醒记录未能保存")
+        return prepareReminderRecords(key, value, runtime::records) { ids, clear ->
+            if (clear) runtime.clearRecords(ids) else runtime.acknowledge(ids)
+        }
+    }
+
+    private fun preparePreview(version: String, key: String, value: String): ReviewedPortalOperations.Operation {
+        portalRequire(read().getString("version") == version, "提醒设置已变化，请重新读取")
+        if (key == "previewCard") {
+            portalRequire(value.isEmpty(), "预览请求无效")
+            return ReviewedPortalOperations.Operation("预览应用内提醒", "显示一张示例卡片。不会产生提醒记录或闹钟。") { done ->
+                if (runtime.diagnosticStatus().blackout) {
+                    done(false, "黑屏模式下无法预览提醒卡片")
+                    null
+                } else previewCard { success, message -> done(success, message) }
+            }
+        }
+        val draft = JSONObject(value)
+        draft.requireKeys("tone", "volume")
+        val saved = runtime.presentation()
+        val options = saved.copy(tone = ReminderTone.valueOf(draft.get("tone") as String),
+            volume = ReminderVolume.valueOf(draft.get("volume") as String))
+        return ReviewedPortalOperations.Operation("试听提醒音效",
+            "使用手机当前所选音效 ${options.tone.label}、音量 ${options.volume.label}。沿用设备已保存的声音策略，不保存草稿。") { done ->
+            portalRequire(runtime.presentation() == saved, "设备声音策略已变化，请重新核对")
+            runtime.previewPortalSound(options) { result ->
+                done(result == com.dormpanel.app.today.ReminderAudioResult.COMPLETED, result.label)
+            }
             null
         }
     }
@@ -238,5 +263,44 @@ internal class ReminderManagement(private val runtime: ReminderRuntime) : Manage
                 save(display = presentation.copy(volume = ReminderVolume.valueOf(it)))
             })
         }
+    }
+}
+
+internal fun prepareReminderRecords(
+    key: String,
+    value: String,
+    readRecords: () -> List<ReminderEvent>?,
+    writeRecords: (Set<String>, Boolean) -> Boolean,
+): ReviewedPortalOperations.Operation {
+    val records = readRecords() ?: throw SettingsEntryError("", "提醒记录暂不可读取")
+    val clear = key.startsWith("clear")
+    val items = when (key) {
+        "clearSelected" -> {
+            val entries = JSONArray(value)
+            portalRequire(entries.length() in 1..100, "请选择有效的提醒记录")
+            val ids = (0 until entries.length()).map { entries.get(it) as String }.toSet()
+            val picked = records.filter { it.id in ids }
+            portalRequire(picked.size == entries.length(), "所选提醒已变化，请重新读取")
+            picked
+        }
+        "clearRead", "clearAll", "acknowledgeAll" -> {
+            portalRequire(value.isEmpty(), "记录范围无效")
+            when (key) {
+                "clearRead" -> records.filter { it.read }
+                "acknowledgeAll" -> records.filterNot { it.read }
+                else -> records
+            }
+        }
+        else -> records.filter { it.id == value }
+    }
+    portalRequire(items.isNotEmpty(), "提醒记录已变化，请重新读取")
+    val ids = items.mapTo(linkedSetOf()) { it.id }
+    val action = if (clear) "清理提醒记录" else "标记提醒已读"
+    return ReviewedPortalOperations.Operation(action, "$action · ${items.size} 条") { done ->
+        val latest = readRecords()
+        portalRequire(latest != null && items.all { it in latest }, "提醒记录已变化，请重新读取")
+        val saved = writeRecords(ids, clear)
+        done(saved, if (saved) "提醒记录已更新" else "提醒记录未能保存")
+        null
     }
 }

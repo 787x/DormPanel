@@ -241,7 +241,7 @@ class MainActivity : AppCompatActivity() {
             management = com.dormpanel.app.lan.ManagementPortal(mapOf(
                 "device" to com.dormpanel.app.lan.DeviceManagement(this, dashboardViewModel.deviceControls,
                     dashboardViewModel.appearance, dashboardViewModel.startupPolicy, dashboardViewModel.airPlay),
-                "reminders" to com.dormpanel.app.lan.ReminderManagement(dashboardViewModel.reminders),
+                "reminders" to com.dormpanel.app.lan.ReminderManagement(dashboardViewModel.reminders, ::previewPortalReminder),
                 "dashboard" to com.dormpanel.app.lan.DashboardManagement(this, dashboardViewModel.stateHolder,
                     dashboardViewModel.registry, dashboardViewModel.catalog, dashboardViewModel.today,
                     dashboardViewModel.dataSource, dashboardViewModel.productivityData, dashboardViewModel.productivityBindings),
@@ -493,6 +493,28 @@ class MainActivity : AppCompatActivity() {
             window.items.any { reminderCalendarTarget(it.identity) == item }
         }
         if (!exists) reminderUnavailable()
+    }
+
+    private fun previewPortalReminder(done: (Boolean, String) -> Unit): () -> Unit {
+        val layer = FrameLayout(this).apply { minimumHeight = 245 * resources.displayMetrics.density.toInt().coerceAtLeast(1) }
+        val preview = ReminderCard(layer, dashboardViewModel.appearance, { true }, { true })
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this).setTitle("应用内提醒预览").setView(layer)
+            .setPositiveButton("关闭", null).create()
+        var shown = false
+        dialog.setOnDismissListener {
+            preview.hide()
+            done(shown, if (shown) "示例提醒卡片已显示" else "示例提醒卡片未显示")
+        }
+        dialog.show()
+        layer.post {
+            if (dialog.isShowing) {
+                val now = java.time.Instant.now()
+                shown = preview.show(listOf(ReminderEvent("portal-preview", ReminderKind.COURSE, "高等数学",
+                    "教学楼 203", LocalDate.now(), now.plusSeconds(900), now, now, false, null, null, null)), preview = true)
+                if (!shown) dialog.dismiss()
+            }
+        }
+        return { dialog.dismiss() }
     }
 
     private fun openReminderSettings() {

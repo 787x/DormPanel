@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 const model = JSON.parse($("model").textContent);
 const expires = Date.now() + {{REMAINING}};
 const portalStorage = "dormpanel-" + (model.sessionId || "fixture") + ":";
+const configDrafts = new Set();
 const groups = {
   include_ha:["ha_url","ha_token","ha_mode","ha_weather"],
   include_dav:["dav_url","dav_username","dav_password"],
@@ -53,7 +54,6 @@ try {
   const stored = JSON.parse(sessionStorage.getItem(weatherReceiptKey));
   if (["generate_key","save_weather"].includes(stored?.kind) && /^[a-f0-9]{32}$/.test(stored.id)) weatherPending = stored;
 } catch (_) {}
-let weatherSubmittedHere = weatherPending?.kind === "save_weather";
 let stepPoll;
 function awaitingDevice() { return Boolean(configPending || modulePending || transferPending || weatherPending || layoutId) || ["pending","testing"].includes(step.state) || calendarWaiting() || Boolean(submitted); }
 {{MANAGEMENT_SCRIPT}}
@@ -99,6 +99,7 @@ document.querySelectorAll("[data-open-tab]").forEach(button => button.onclick = 
 for (const [scope, ids] of Object.entries(groups)) {
   for (const id of ids) $(id).addEventListener("input", () => {
     $(scope).checked = true;
+    configDrafts.add(scope);
     if (scope === "include_qw") renderWeatherStatus();
   });
 }
@@ -265,6 +266,7 @@ function renderState() {
     "与 X08E 的连接中断" : "已连接 X08E · " + Math.max(0, seconds) + " 秒内有效";
 }
 function end(title,message) {
+  if (transferPending?.kind === "apk") message = "扫码会话已结束，APK 最终结果尚未核对。请在 X08E 查看安装结果。";
   clearTimeout(configPoll);
   clearTimeout(modulePoll);
   clearTimeout(transferPoll);
@@ -393,16 +395,6 @@ function applyStatus(data) {
     selected = weatherState.keys.find(key => key.slot === "pending")?.id;
     $("export").open = true;
   }
-  if (changed && step.kind === "save_weather" && weatherSubmittedHere) {
-    weatherSubmittedHere = false;
-    if (step.saveApplied) {
-      populate("qw_", weatherState, ["host","auth","kid","iss","sub"]);
-      $("qw_api").value = "";
-      $("include_qw").checked = false;
-      selected = weatherState.keys.find(key => key.slot === "active")?.id;
-      renderAuth();
-    }
-  }
   renderKeys(selected);
   if (changed && step.kind === "generate_key" && step.state === "success") requireMatchingKid();
   renderWeatherStatus();
@@ -413,7 +405,7 @@ function applyStatus(data) {
 function rememberWeather(value) {
   weatherPending = value;
   try {
-    if (value) sessionStorage.setItem(weatherReceiptKey, JSON.stringify(value));
+    if (value) sessionStorage.setItem(weatherReceiptKey, JSON.stringify({id:value.id, kind:value.kind}));
     else sessionStorage.removeItem(weatherReceiptKey);
   } catch (_) {}
 }
@@ -428,6 +420,12 @@ function acceptWeather(data) {
   applyStatus(data);
   if (!operationBusy(data.weatherReceipt)) {
     $("feedback").textContent = data.weatherReceipt.message || "设备未接受这次天气请求。";
+    if (data.weatherReceipt.state === "success" && weatherPending.kind === "save_weather" &&
+      weatherPending.fields && Object.entries(weatherPending.fields).every(([id,value]) => $(id).value === value)) {
+      configDrafts.delete("include_qw");
+      $("include_qw").checked = false;
+    }
+    if (reconcileConfig(data.config)) $("feedback").textContent += " · 当前凭据草稿需重新核对设备基准。";
     rememberWeather(null);
     renderControls();
   }
@@ -444,21 +442,24 @@ async function refreshStatus() {
 }
 async function submitWeather(kind, fields = {}) {
   if (awaitingDevice() || busy || ended) return;
+  if (configConflicts.has("include_qw")) {
+    $("feedback").textContent = "和风凭据草稿与设备配置有冲突，请重新读取设备配置。";
+    return;
+  }
   const id = portalId();
-  weatherSubmittedHere = kind === "save_weather";
-  rememberWeather({id,kind});
+  rememberWeather({id,kind,fields});
   let rejected = false;
   const data = await request({_action:kind,_operation:id,_revision:calendarOperation.revision,
-    weatherVersion:step.revision,...fields}, code => { rejected = [400,413,422].includes(code); });
+    weatherVersion:step.revision,...(model.bases ? {weatherBase:model.bases.include_qw} : {}),...fields}, code => { rejected = [400,413,422].includes(code); });
   if (acceptWeather(data) || ended) return;
   if (rejected) {
     rememberWeather(null);
-    weatherSubmittedHere = false;
     renderControls();
     applyStatus(await request({_action:"status"},undefined,true));
   } else scheduleWeatherRead(500);
 }
 $("refresh_status").onclick = refreshStatus;
+$("reload_config").onclick = reloadConfig;
 $("generate_key").onclick = () => submitWeather("generate_key");
 $("save_weather").onclick = () => {
   const fields = {};
@@ -497,6 +498,16 @@ async function submitFinal(discardDraft = false) {
     return;
   }
   if (placeDirty) loadPlace();
+  if (model.bases) {
+    const keys = Object.entries(groups).filter(([,ids]) => ids.some(id => Object.hasOwn(fields,id))).map(([scope]) => scope);
+    if (fields.places) keys.push("places");
+    if (keys.some(scope => configConflicts.has(scope))) {
+      $("feedback").textContent = "所选配置有冲突，请先重新读取设备当前值。";
+      return;
+    }
+    fields.bases = JSON.stringify(Object.fromEntries(keys.map(scope => [scope,model.bases[scope]])));
+    delete fields.configVersion;
+  }
   await sendConfig(fields);
 
 }

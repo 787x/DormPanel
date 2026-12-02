@@ -253,6 +253,36 @@ class SettingsPhoneEntryAndroidTest {
         }
     }
 
+    @Test fun reminderBulkConfirmationKeepsNewRecordsAndDeduplication() {
+        val file = java.io.File.createTempFile("portal-reminders", ".json", context.cacheDir)
+        assertTrue(file.delete())
+        val atomic = android.util.AtomicFile(file)
+        try {
+            val journal = com.dormpanel.app.today.ReminderJournal(atomic) { emptyMap() }
+            val now = java.time.Instant.parse("2026-12-02T05:00:00Z")
+            fun event(id: String) = com.dormpanel.app.today.ReminderEvent(
+                id, com.dormpanel.app.today.ReminderKind.COURSE, "隔离提醒", "",
+                java.time.LocalDate.of(2026, 12, 2), now, now, now, false, null, null, null)
+            val first = event("first")
+            val second = event("second")
+            journal.append(listOf(first))
+            val review = com.dormpanel.app.lan.prepareReminderRecords("clearAll", "", journal::records) { ids, clear ->
+                assertTrue(clear)
+                journal.update(ids) { null }
+            }
+            assertTrue(review.impact.contains("1 条"))
+            journal.append(listOf(second))
+            var success: Boolean? = null
+            review.execute { result, _ -> success = result }
+            assertEquals(true, success)
+            val reloaded = com.dormpanel.app.today.ReminderJournal(atomic) { emptyMap() }
+            assertEquals(listOf(second), reloaded.records())
+            assertTrue(reloaded.append(listOf(first)).isEmpty())
+        } finally {
+            atomic.delete()
+        }
+    }
+
     @Test fun configurationBackupAndCourseUploadRequireReviewAndUseFormalSaves() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var portal: SettingsPortal
@@ -292,13 +322,29 @@ class SettingsPhoneEntryAndroidTest {
                 calendar.put("week", !previous)
                 val restore = client.upload(backup.toString().toByteArray(), route = "config")
                 val preview = jsonReply(url, "_action=transfer_preview&kind=config_restore&_operation=$restore").getJSONObject("preview")
-                assertTrue(preview.getJSONArray("sections").toString().contains("week"))
+                val change = (0 until preview.getJSONArray("sections").length())
+                    .map(preview.getJSONArray("sections")::getJSONObject).first { it.getString("id") == "calendar" }
+                    .getJSONArray("changes").getJSONObject(0)
+                assertEquals("周视图", change.getString("label"))
+                assertEquals(if (previous) "开启" else "关闭", change.getString("before"))
                 val version = preview.getString("version")
                 assertTrue(transfer("config_restore", restore, "&version=$version&selection=calendar").contains("pending"))
-                assertEquals(previous, com.dormpanel.app.calendar.CalendarDisplaySettings(context).display().week)
+                onView(withText(org.hamcrest.Matchers.containsString(
+                    "周视图：${change.getString("before")} → ${change.getString("after")}"))).check(matches(isDisplayed()))
+                val display = com.dormpanel.app.calendar.CalendarDisplaySettings(context)
+                val baseline = display.display()
+                assertEquals(previous, baseline.week)
+                scenario.onActivity { assertTrue(display.save(baseline.copy(courses = !baseline.courses))) }
                 onView(withText("确认")).perform(click())
-                assertEquals("success", awaitReceipt(url, "transfer_status", "receipt", restore).getString("state"))
-                assertEquals(!previous, com.dormpanel.app.calendar.CalendarDisplaySettings(context).display().week)
+                assertEquals("failed", awaitReceipt(url, "transfer_status", "receipt", restore).getString("state"))
+                assertEquals(baseline.copy(courses = !baseline.courses), display.display())
+                val retry = client.upload(backup.toString().toByteArray(), route = "config")
+                val retryVersion = jsonReply(url, "_action=transfer_preview&kind=config_restore&_operation=$retry")
+                    .getJSONObject("preview").getString("version")
+                assertTrue(transfer("config_restore", retry, "&version=$retryVersion&selection=calendar").contains("pending"))
+                onView(withText("确认")).perform(click())
+                assertEquals("success", awaitReceipt(url, "transfer_status", "receipt", retry).getString("state"))
+                assertEquals(baseline.copy(week = !previous), display.display())
 
                 val fixture = listOf("BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//DormPanel//PR121//EN",
                     "BEGIN:VEVENT", "UID:course-fixture", "DTSTAMP:20261201T000000Z", "DTSTART:20261202T000000Z",
@@ -466,8 +512,14 @@ class SettingsPhoneEntryAndroidTest {
                     assertEquals("saved-ha-fixture", tokens.read())
                     assertEquals("https://dav.invalid/old/", dav.account()!!.baseUrl)
 
+                    val staleHa = configPayload(url, haFields.replace("weather.home", "weather.stale")) +
+                        "&bases=${encoded("""{"include_ha":0}""")}"
+                    assertTrue(jsonReply(url, staleHa).getString("message").contains("所选配置已变化"))
+                    assertEquals("weather.home", haStore.read().weatherEntity)
+
                     val davId = operationId()
-                    val webdav = configPayload(url, "dav_url=${encoded("https://dav.invalid/new/")}&dav_username=fixture&dav_password=", davId)
+                    val webdav = configPayload(url, "dav_url=${encoded("https://dav.invalid/new/")}&dav_username=fixture&dav_password=", davId) +
+                        "&bases=${encoded("""{"include_dav":0}""")}"
                     assertTrue(request(url, webdav).contains("pending"))
                     assertEquals("https://dav.invalid/old/", dav.account()!!.baseUrl)
                     onView(withText("确认")).perform(click())

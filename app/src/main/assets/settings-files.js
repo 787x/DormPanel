@@ -1,4 +1,5 @@
 let transferPending, transferPoll, activeUpload;
+const apkContinuation = "接下来请在 X08E 完成 Android 安装确认，扫码会话可能结束。最终安装结果请以设备显示为准。";
 try {
   const stored = JSON.parse(sessionStorage.getItem(portalStorage + "transfer"));
   if (["course","apk","config_export","config_restore"].includes(stored?.kind) &&
@@ -61,7 +62,9 @@ function fileTool(kind, name, accept, limit) {
         return;
       }
       applyCalendarOperation(data.calendarOperation);
-      status.textContent = data.preview.detail || "格式版本 " + data.preview.formatVersion + " · 可预览并恢复";
+      status.textContent = kind === "apk" ? "APK 文件已接收并校验。\n" + data.preview.detail +
+        (data.preview.ready ? "\n" + apkContinuation : "") :
+        data.preview.detail || "格式版本 " + data.preview.formatVersion + " · 可预览并恢复";
       if (config) configRestoreOptions(preview,id,data.preview);
       else if (data.preview.ready) preview.append(portalButton(kind === "apk" ? "在 X08E 确认安装" : "在 X08E 确认导入",
         () => submitTransfer(kind,id)));
@@ -102,15 +105,9 @@ function configRestoreOptions(container,id,preview) {
     const description = document.createElement("p");
     description.textContent = section.detail;
     detail.append(description);
-    const show = value => typeof value === "object" && value !== null ? JSON.stringify(value) : String(value ?? "未设置");
-    const names = {brightness:"亮度",follow:"跟随系统",awake:"常亮",theme:"主题",opacity:"不透明度",startup:"开机自启",
-      airplayEnabled:"AirPlay 接收",airplayName:"AirPlay 名称",airplayBoot:"AirPlay 自动启动",enabled:"提醒开关",
-      course:"课程提醒",calendar:"日程提醒",allDay:"全天提醒",quietStart:"静默开始",quietEnd:"静默结束",todo:"待办提醒",
-      homework:"作业提醒",exam:"考试提醒",visual:"视觉提示",sound:"提示音",tone:"音效",volume:"音量",
-      blackoutSound:"黑屏提示音",mixMedia:"媒体播放时提示",week:"周视图",courses:"课程叠加",mode:"刷新策略"};
     for (const row of section.changes) {
       const text = document.createElement("p");
-      text.textContent = (names[row.key] || row.key) + " · " + show(row.before) + " → " + show(row.after);
+      text.textContent = row.label + " · " + row.before + " → " + row.after;
       detail.append(text);
     }
     const input = productivityField(detail,"恢复此分区","checkbox",false);
@@ -142,7 +139,9 @@ function acceptTransfer(data) {
   if (!data?.receipt || data.receipt.id !== transferPending?.id) return false;
   const receipt = data.receipt;
   applyCalendarOperation(data.calendarOperation);
-  $("feedback").textContent = receipt.message || "设备未收到这次操作，请核对文件状态。";
+  $("feedback").textContent = transferPending.kind === "apk" && receipt.state === "running" ?
+    (data.apkPhase === "android" ? "已进入 Android 安装流程。 " + apkContinuation : "X08E 正在重新核验 APK 并准备安装。") :
+    receipt.message || "设备未收到这次操作，请核对文件状态。";
   if (!operationBusy(receipt)) {
     if (receipt.state === "success" && transferPending.kind === "config_export") {
       $("config_download").href = location.pathname + "config-download/" + transferPending.id;

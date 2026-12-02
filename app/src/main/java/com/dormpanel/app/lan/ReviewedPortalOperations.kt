@@ -25,6 +25,7 @@ internal class ReviewedPortalOperations(
         val confirmLabel: String = "确认",
         val alternativeLabel: String? = null,
         val executeAlternative: (((Boolean?, String) -> Unit) -> (() -> Unit)?)? = null,
+        val resultState: ((Boolean?, String) -> String?)? = null,
         val execute: ((Boolean?, String) -> Unit) -> (() -> Unit)?,
     )
 
@@ -80,7 +81,7 @@ internal class ReviewedPortalOperations(
             cancelReview = null
             try {
                 val cleanup = execute { success, message ->
-                    val state = when (success) {
+                    val state = operation.resultState?.invoke(success, message) ?: when (success) {
                         true -> if (operation.pendingOnSuccess) "saved_pending" else "success"
                         false -> "failed"
                         null -> if (operation.unknownOnNull) "unknown" else "cancelled"

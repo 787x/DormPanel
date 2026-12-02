@@ -109,6 +109,14 @@ internal class ReminderRuntime internal constructor(
 
     fun previewSound(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) = audio.play(options, done)
 
+    fun previewPortalSound(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) {
+        when {
+            !options.sound -> done(ReminderAudioResult.MUTED)
+            blackout && !options.blackoutSound -> done(ReminderAudioResult.BLACKOUT)
+            else -> previewSound(options, done)
+        }
+    }
+
     fun observeRecords(listener: () -> Unit): AutoCloseable {
         recordListeners.add(listener)
         return AutoCloseable { recordListeners.remove(listener) }

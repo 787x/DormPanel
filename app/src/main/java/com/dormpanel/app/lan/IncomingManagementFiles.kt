@@ -17,6 +17,7 @@ internal class IncomingManagementFiles(
     private data class Course(val preview: ImportPreview?, val term: String?, val fingerprint: String?)
     private var course: Staged<Course>? = null
     private var packageFile: Staged<ApkMetadata>? = null
+    private var androidInstallId: String? = null
     private var closed = false
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private val expiry = Runnable { expire() }
@@ -106,7 +107,7 @@ internal class IncomingManagementFiles(
         preview(kind, id)
         return when (kind) {
             "course" -> prepareCourse(checkNotNull(course).data).also { course = null }
-            "apk" -> prepareApk(checkNotNull(packageFile).data).also { packageFile = null }
+            "apk" -> prepareApk(id, checkNotNull(packageFile).data).also { packageFile = null }
             else -> throw SettingsEntryError("", "文件操作无效")
         }
     }
@@ -129,12 +130,19 @@ internal class IncomingManagementFiles(
         }
     }
 
-    private fun prepareApk(metadata: ApkMetadata): ReviewedPortalOperations.Operation =
-        ReviewedPortalOperations.Operation("安装应用", apkSummary(metadata) + "\n接下来需要在 Android 系统界面确认。",
-            { metadata.staged.file.delete() }, unknownOnNull = true) { done ->
-            apk.acceptReviewedPortalApk(metadata) { outcome ->
+    fun enteredAndroid(id: String) = androidInstallId == id
+
+    private fun prepareApk(id: String, metadata: ApkMetadata): ReviewedPortalOperations.Operation =
+        ReviewedPortalOperations.Operation("安装应用", apkSummary(metadata) +
+            "\n接下来请在 X08E 完成 Android 安装确认，扫码会话可能结束。最终安装结果请以设备显示为准。",
+            { metadata.staged.file.delete() }, unknownOnNull = true, resultState = { result, message ->
+                if (result == false && message == "Android 安装已取消") "cancelled" else null
+            }) { done ->
+            apk.acceptReviewedPortalApk(metadata, { if (!closed) androidInstallId = id }) { outcome ->
                 when (outcome) {
                     "installed" -> done(true, "Android 安装已完成")
+                    "cancelled" -> done(false, "Android 安装已取消")
+                    "unknown" -> done(null, "Android 安装最终结果尚未核对，请在 X08E 检查")
                     "dismissed" -> done(null, "安装已取消或结果待核对，请在 X08E 检查")
                     "changed" -> done(false, "APK、已安装版本或签名状态已变化，请重新上传核对")
                     "unavailable" -> done(false, "安装器正忙或尚未授权，请在 X08E 核对")

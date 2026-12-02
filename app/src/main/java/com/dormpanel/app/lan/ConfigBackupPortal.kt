@@ -78,6 +78,16 @@ internal class ConfigBackupPortal(private val sections: Map<String, ConfigBackup
     private fun version(file: Staged, current: Map<String, JSONObject>) =
         (file.bytes.sha256() + JSONObject(current).toString()).toByteArray().sha256()
 
+    private data class Difference(val key: String, val label: String, val before: String, val after: String) {
+        fun json() = JSONObject().put("key", key).put("label", label).put("before", before).put("after", after)
+        fun summary() = "$label：$before → $after"
+    }
+
+    private fun differences(before: JSONObject, after: JSONObject): List<Difference> =
+        after.keys().asSequence().sorted().map {
+            Difference(it, backupLabels.getValue(it), backupValue(it, before.get(it)), backupValue(it, after.get(it)))
+        }.filter { it.before != it.after }.toList()
+
     fun preview(id: String): JSONObject {
         val file = get(id)
         val payload = parsed(file)
@@ -87,9 +97,7 @@ internal class ConfigBackupPortal(private val sections: Map<String, ConfigBackup
                 val section = sections.getValue(key)
                 val before = current.getValue(key)
                 JSONObject().put("id", key).put("label", section.title).put("detail", section.description)
-                    .put("changes", JSONArray(values.keys().asSequence().filter { values.opt(it)?.toString() != before.opt(it)?.toString() }.map {
-                        JSONObject().put("key", it).put("before", before.opt(it)).put("after", values.opt(it))
-                    }.toList()))
+                    .put("changes", JSONArray(differences(before, values).map { it.json() }))
             }))
     }
 
@@ -103,18 +111,24 @@ internal class ConfigBackupPortal(private val sections: Map<String, ConfigBackup
         return ReviewedPortalOperations.Operation("恢复非敏感配置",
             keys.joinToString("\n\n") { key ->
                 val section = sections.getValue(key)
-                "${section.title} · ${section.description}"
+                val changes = differences(current.getValue(key), payload.getValue(key))
+                section.title + "\n" + section.description + "\n" +
+                    changes.joinToString("\n") { it.summary() }.ifEmpty { "此分区无变化" }
             } + "\n\n各分区独立保存，页面会显示实际结果。", onCancelled = { discard(id) }) { done ->
+            portalRequire(get(id) === file, "待恢复备份已更换，请重新上传和预览")
+            val latest = payload.keys.associateWith { sections.getValue(it).capture() }
+            portalRequire(version(file, latest) == expected, "设备偏好已变化，请重新预览和确认")
             discard(id)
             val outcomes = keys.map { key ->
                 val section = sections.getValue(key)
                 val problem = try {
                     if (section.capture().toString() != current.getValue(key).toString()) "设备设置已变化，未恢复"
+                    else if (differences(current.getValue(key), payload.getValue(key)).isEmpty()) "无变化"
                     else section.restore(payload.getValue(key))
                 } catch (_: Exception) { "恢复过程中出现错误，请读取实际状态" }
                 section.title to problem
             }
-            done(outcomes.all { it.second == null }, outcomes.joinToString("；") {
+            done(outcomes.all { it.second == null || it.second == "无变化" }, outcomes.joinToString("；") {
                 "${it.first} · ${it.second ?: "已恢复"}"
             })
             null
@@ -157,4 +171,33 @@ internal fun standardBackupSections(context: Context, weather: WeatherServices):
             if (weather.refreshPolicy.mode == mode) null else "保存后状态不匹配"
         }),
     )
+}
+
+private val backupLabels = mapOf(
+    "brightness" to "应用亮度", "follow" to "跟随系统亮度", "awake" to "常亮", "startup" to "开机自启",
+    "theme" to "主题", "opacity" to "卡片不透明度", "airplayEnabled" to "AirPlay 接收",
+    "airplayName" to "AirPlay 名称", "airplayBoot" to "AirPlay 自动启动", "enabled" to "提醒总开关",
+    "course" to "课程提前提醒", "calendar" to "日程提前提醒", "allDay" to "全天提醒",
+    "quietStart" to "静默开始", "quietEnd" to "静默结束", "todo" to "待办提醒",
+    "homework" to "作业提醒", "exam" to "考试提醒", "visual" to "应用内视觉提示",
+    "sound" to "提示音", "tone" to "音效", "volume" to "音量", "blackoutSound" to "黑屏提示音",
+    "mixMedia" to "媒体播放时允许提示音", "week" to "周视图", "courses" to "课程叠加", "mode" to "天气刷新策略",
+) + CalendarDisplaySettings.Option.entries.associate { it.key to it.label }
+
+private fun backupValue(key: String, value: Any): String {
+    fun minutes(value: Int) = when (value) { -1 -> "关闭"; 0 -> "准时"; else -> "$value 分钟" }
+    return when (key) {
+        "mode" -> WeatherRefreshMode.valueOf(value.toString()).title
+        "theme" -> if (value == "LIGHT") "浅色" else "深色"
+        "tone" -> com.dormpanel.app.today.ReminderTone.valueOf(value.toString()).label
+        "volume" -> com.dormpanel.app.today.ReminderVolume.valueOf(value.toString()).label
+        "brightness", "opacity" -> "$value%"
+        "course", "calendar" -> minutes(value as Int)
+        "todo", "homework", "exam" -> (value as JSONObject).let {
+            val enabled = if (it.getBoolean("enabled")) "开启" else "关闭"
+            "$enabled · 首次 ${minutes(it.getInt("lead"))} · 第二阶段 ${minutes(it.getInt("second"))} · 仅日期 ${it.getString("dateAt")}"
+        }
+        "airplayName" -> value.toString()
+        else -> when (value.toString()) { "true" -> "开启"; "false", "" -> "关闭"; else -> value.toString() }
+    }
 }

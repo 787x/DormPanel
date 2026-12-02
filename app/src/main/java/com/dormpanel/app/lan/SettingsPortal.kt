@@ -85,6 +85,7 @@ internal class SettingsPortal(
         class Applied(message: String) : ChangeOutcome(message)
         class Failed(message: String) : ChangeOutcome(message)
         class Cancelled(message: String) : ChangeOutcome(message)
+        class Unknown(message: String) : ChangeOutcome(message)
     }
 
     private class Change(val title: String, val description: String, val apply: ((ChangeOutcome) -> Unit) -> Unit)
@@ -161,6 +162,31 @@ internal class SettingsPortal(
         }.let { if (it.code == 200) it.text else "{}" }
 
         private var configVersion = 0
+        private val configBases = linkedMapOf("include_ha" to 0, "include_dav" to 0, "include_qw" to 0,
+            "include_refresh" to 0, "places" to 0)
+
+        private fun bumpConfig(vararg groups: String) {
+            if (groups.isEmpty()) return
+            configVersion++
+            groups.forEach { configBases[it] = configVersion }
+        }
+
+        private fun checkConfigBases(raw: String?, legacy: String?, values: Map<String, String>) {
+            if (raw == null) {
+                expect(legacy == configVersion.toString(), "", "配置已变化，请重新读取设备配置")
+                return
+            }
+            val expected = buildSet {
+                if (values.keys.any { it.startsWith("ha_") }) add("include_ha")
+                if (values.keys.any { it.startsWith("dav_") }) add("include_dav")
+                if (values.keys.any { it in credentialFields }) add("include_qw")
+                if ("mode" in values || "budget" in values) add("include_refresh")
+                if ("places" in values) add("places")
+            }
+            val bases = checked("", "配置版本无效") { JSONObject(raw) }
+            expect(bases.keys().asSequence().toSet() == expected && expected.all { bases.opt(it) == configBases[it] },
+                "", "所选配置已变化，请重新读取设备配置并核对草稿")
+        }
 
         private fun refreshConfiguration() {
             val nextHa = backend.settings
@@ -172,12 +198,15 @@ internal class SettingsPortal(
             val nextPlaces = weather.places.places.filterNot { weather.places.isTemporary(it.id) }.associateBy { it.id }
             val nextWeather = captureWeather(nextRefresh, nextLimit)
             val davChanged = oldAccount?.let { !WebDavCredentials.sameConfiguration(it, nextDav) } ?: (nextDav != null)
-            if (nextHa != ha || nextToken != tokenStamp || davChanged || nextDavPublic != davPublic ||
-                nextRefresh != refresh || nextLimit != limit || nextPlaces != savedPlaces ||
-                nextWeather.config !== snapshot.config || nextWeather.pendingKey !== snapshot.pendingKey) configVersion++
-            if (nextWeather.config !== snapshot.config || nextWeather.pendingKey !== snapshot.pendingKey) {
-                step = WeatherStep(step.revision + 1)
-            }
+            val credentialsChanged = nextWeather.config !== snapshot.config || nextWeather.pendingKey !== snapshot.pendingKey
+            bumpConfig(*buildList {
+                if (nextHa != ha || nextToken != tokenStamp) add("include_ha")
+                if (davChanged || nextDavPublic != davPublic) add("include_dav")
+                if (nextRefresh != refresh || nextLimit != limit) add("include_refresh")
+                if (nextPlaces != savedPlaces) add("places")
+                if (credentialsChanged) add("include_qw")
+            }.toTypedArray())
+            if (credentialsChanged) step = WeatherStep(step.revision + 1)
             ha = nextHa
             tokenStamp = nextToken
             hasToken = backend.hasToken()
@@ -190,6 +219,7 @@ internal class SettingsPortal(
         }
 
         private fun publicModel() = JSONObject().put("configVersion", configVersion)
+            .put("bases", JSONObject(configBases)).put("qw", snapshot.public)
             .put("ha", JSONObject().put("url", ha.baseUrl.takeIf(String::isNotBlank)
                 ?.let { runCatching { HaEndpoint.parse(it).base }.getOrNull() }.orEmpty())
                 .put("configured", hasToken && ha.baseUrl.isNotEmpty())
@@ -254,16 +284,19 @@ internal class SettingsPortal(
                         refreshConfiguration()
                         val generate = kind == "generate_key"
                         val fields = if (generate) emptySet() else credentialFields
-                        expect(values.keys == fields + setOf("_action", "_operation", "_revision", "weatherVersion"),
+                        expect(values.keys == fields + setOf("_action", "_operation", "_revision", "weatherVersion") + values.keys.intersect(setOf("weatherBase")),
                             "", "和风表单格式无效")
                         expect(values["weatherVersion"] == step.revision.toString(), "", "天气配置已变化，请检查设备状态")
+                        values["weatherBase"]?.let {
+                            expect(it == configBases["include_qw"].toString(), "", "和风凭据已变化，请重新核对当前配置")
+                        }
                         if (generate) expect(snapshot.pendingKey == null, "qw_key",
                             "已有待注册密钥。请在 X08E 的和风服务配置中管理。")
-                        val change = if (generate) null else prepare(values - setOf("_operation", "weatherVersion")).single()
+                        val change = if (generate) null else prepare(values - setOf("_operation", "weatherVersion", "weatherBase")).single()
                         prepareWeatherReview(kind, change, snapshot)
                     }
                 }
-                SettingsEntryReply(200, stateJson().put("weatherReceipt", operations.receipt(operationId)).toString())
+                SettingsEntryReply(200, stateJson().put("config", publicModel()).put("weatherReceipt", operations.receipt(operationId)).toString())
             }
         }
 
@@ -272,6 +305,7 @@ internal class SettingsPortal(
             val generate = kind == "generate_key"
             fun complete(state: String, message: String, saveApplied: Boolean = false) {
                 snapshot = captureWeather()
+                if (snapshot.config !== previous.config || snapshot.pendingKey !== previous.pendingKey) bumpConfig("include_qw")
                 step = WeatherStep(current.revision + 1, kind, state, message, saveApplied)
                 if (!generate && active()) toast(message)
             }
@@ -279,7 +313,7 @@ internal class SettingsPortal(
                 var stop: (() -> Unit)? = null
                 checkNotNull(change).apply { saved ->
                     when {
-                        saved is ChangeOutcome.Failed -> {
+                        saved is ChangeOutcome.Failed || saved is ChangeOutcome.Unknown -> {
                             val message = "凭据保存失败。${saved.message}"
                             complete("save_failed", message)
                             done(false, message)
@@ -349,7 +383,7 @@ internal class SettingsPortal(
                 "layout_state", "layout_status", "layout_submit", "diagnostics" -> deviceRequest(values)
                 "generate_key", "save_weather", "weather_status" -> weatherRequest(values)
                 "search" -> search(values)
-                "submit", "config_status" -> configRequest(values)
+                "submit", "config_status", "config_state" -> configRequest(values)
                 "management_state" -> readManagement(values)
                 "transfer_preview", "transfer_discard", "transfer_submit", "transfer_status" -> transferRequest(values)
                 "management_submit", "management_status" -> onMain {
@@ -406,6 +440,7 @@ internal class SettingsPortal(
                     }
                 }
                 if (action in setOf("transfer_submit", "transfer_status")) result.put("receipt", operations.receipt(operationId))
+                if (incoming?.enteredAndroid(operationId) == true) result.put("apkPhase", "android")
                 SettingsEntryReply(200, result.put("calendarOperation", operations.status()).toString())
             }
         }
@@ -436,6 +471,12 @@ internal class SettingsPortal(
         }
 
         private fun configRequest(values: Map<String, String>): SettingsEntryReply {
+            if (values["_action"] == "config_state") return onMain {
+                expect(values.keys == setOf("_action"), "", "状态请求格式无效")
+                if (!active()) return@onMain response("会话已结束", code = 404)
+                if (!operations.busy) refreshConfiguration()
+                SettingsEntryReply(200, stateJson().put("config", publicModel()).toString())
+            }
             val id = values["_operation"]
             expect(id?.matches(Regex("[a-f0-9]{32}")) == true, "", "配置操作标识无效")
             val operationId = checkNotNull(id)
@@ -445,8 +486,8 @@ internal class SettingsPortal(
                     val fingerprint = JSONObject(values.toSortedMap()).toString().toByteArray().sha256()
                     operations.submit(operationId, fingerprint, values["_revision"]) {
                         refreshConfiguration()
-                        expect(values["configVersion"] == configVersion.toString(), "", "配置已变化，请重新打开网页并核对当前值")
-                        val changes = prepare(values - setOf("_operation", "configVersion"))
+                        checkConfigBases(values["bases"], values["configVersion"], values)
+                        val changes = prepare(values - setOf("_operation", "configVersion", "bases"))
                         ReviewedPortalOperations.Operation("待保存配置", changes.joinToString("\n\n") {
                             "${it.title}\n${it.description}"
                         }) { done ->
@@ -455,6 +496,7 @@ internal class SettingsPortal(
                         }
                     }
                 } else expect(values.keys == setOf("_action", "_operation"), "", "状态请求格式无效")
+                if (!operations.busy) refreshConfiguration()
                 SettingsEntryReply(200, stateJson().put("config", publicModel())
                     .put("configReceipt", operations.receipt(operationId)).toString())
             }
@@ -467,7 +509,15 @@ internal class SettingsPortal(
                     refreshConfiguration()
                     val saved = if (results.all { it.second is ChangeOutcome.Cancelled }) null
                         else results.all { it.second is ChangeOutcome.Applied }
-                    done(saved, results.joinToString("；") { (name, result) -> "$name · ${result.message}" })
+                    done(saved, results.joinToString("；") { (name, result) ->
+                        val status = when (result) {
+                            is ChangeOutcome.Applied -> "已应用"
+                            is ChangeOutcome.Failed -> "失败"
+                            is ChangeOutcome.Cancelled -> "已取消"
+                            is ChangeOutcome.Unknown -> "待核对"
+                        }
+                        "$name · $status · ${result.message}"
+                    })
                     if (active()) onSaved()
                     return
                 }
@@ -480,7 +530,9 @@ internal class SettingsPortal(
                         main.post { next(index + 1) }
                     }
                 }
-                try { change.apply(finish) } catch (_: Exception) { finish(outcome("未能保存，请在设备上核对")) }
+                try { change.apply(finish) } catch (_: Exception) {
+                    finish(ChangeOutcome.Unknown("请先读取原操作回执和设备当前配置"))
+                }
             }
             next(0)
         }

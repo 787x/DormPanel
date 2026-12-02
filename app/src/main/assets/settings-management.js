@@ -1,4 +1,5 @@
 const configStorage = portalStorage + "config";
+const configConflicts = new Set();
 let configPending;
 try {
   const id = sessionStorage.getItem(configStorage);
@@ -30,6 +31,7 @@ function acceptConfig(data) {
       for (const [scope, ids] of Object.entries(groups)) {
         if (ids.every(id => Object.hasOwn(fields, id) && $(id).value === fields[id])) {
           $(scope).checked = false;
+          configDrafts.delete(scope);
           for (const id of ids) if (secrets.includes(id)) $(id).value = "";
         }
       }
@@ -37,20 +39,84 @@ function acceptConfig(data) {
         pendingPlaces.length = 0;
         renderQueue();
       }
-      $("ha_status").textContent = data.config.ha.configured ? "已配置" : "未配置";
-      $("dav_status").textContent = data.config.dav.configured ? "已配置" : "未配置或凭据不可用";
-      model.configVersion = data.config.configVersion;
-      model.places = data.config.places;
-      const selected = $("place_select").value;
-      $("place_select").options.length = 1;
-      for (const row of model.places) $("place_select").add(new Option(row.name + " · " + row.zone, row.id));
-      $("place_select").value = model.places.some(row => row.id === selected) ? selected : "";
+
     }
+    const conflicts = reconcileConfig(data.config);
+    if (conflicts) $("feedback").textContent += " · 部分草稿的设备基准已变化，请重新读取后核对。";
     rememberConfig(null);
   }
   renderControls();
   scheduleConfigRead();
   return true;
+}
+function reconcileConfig(current, discard = false) {
+  if (!current?.bases) return false;
+  let conflicts = false;
+  const update = {
+    include_ha: () => {
+      if (![...$("ha_mode").options].some(option => option.value === current.ha.mode)) {
+        $("ha_mode").add(new Option("首次配置时启用 HA",""));
+      }
+      populate("ha_",current.ha,["url","mode","weather"]);
+      $("ha_status").textContent = current.ha.configured ? "已配置" : "未配置";
+    },
+    include_dav: () => {
+      populate("dav_",current.dav,["url","username"]);
+      $("dav_status").textContent = current.dav.configured ? "已配置" : "未配置或凭据不可用";
+    },
+    include_qw: () => {
+      populate("qw_",current.qw,["host","auth","kid","iss","sub"]);
+      renderAuth();
+      renderKeys(current.qw.keys.find(key => key.slot === "active")?.id);
+    },
+    include_refresh: () => {
+      $("mode").value = current.qw.mode;
+      $("budget").value = current.qw.budget;
+    },
+    places: () => {
+      model.places = current.places;
+      const selected = $("place_select").value;
+      $("place_select").options.length = 1;
+      for (const row of model.places) $("place_select").add(new Option(row.name + " · " + row.zone,row.id));
+      $("place_select").value = model.places.some(row => row.id === selected) ? selected : "";
+      loadPlace();
+      renderQueue();
+    }
+  };
+  for (const [scope, apply] of Object.entries(update)) {
+    if (current.bases[scope] === model.bases[scope] && scope !== "include_qw") continue;
+    const dirty = scope === "places" ? placeDirty || pendingPlaces.length > 0 : configDrafts.has(scope);
+    if (dirty && (!discard || current.bases[scope] === model.bases[scope])) {
+      if (current.bases[scope] !== model.bases[scope]) {
+        conflicts = true;
+        configConflicts.add(scope);
+      }
+      continue;
+    }
+    if (scope === "places") pendingPlaces.length = 0;
+    else {
+      $(scope).checked = false;
+      configDrafts.delete(scope);
+      for (const id of groups[scope]) if (secrets.includes(id)) $(id).value = "";
+    }
+    apply();
+    model.bases[scope] = current.bases[scope];
+    configConflicts.delete(scope);
+  }
+  return conflicts;
+}
+async function reloadConfig() {
+  if (busy || ended || awaitingDevice()) return;
+  const data = await request({_action:"config_state"});
+  if (data?.config) {
+    applyStatus(data);
+    const conflicts = reconcileConfig(data.config);
+    if (conflicts && window.confirm("部分草稿的设备设置已经变化。放弃冲突草稿并采用设备当前值？")) {
+      reconcileConfig(data.config,true);
+    }
+    $("feedback").textContent = reconcileConfig(data.config) ?
+      "已读取设备配置。冲突草稿仍保留，提交前请核对设备当前值。" : "已读取设备当前配置。";
+  }
 }
 async function checkConfig() {
   if (!configPending || ended) return;
@@ -111,19 +177,21 @@ function portalButton(label, click) {
   button.onclick = click;
   return button;
 }
-async function readModule(module) {
+async function readModule(module, preserving) {
   if (module === "dashboard") return readDashboard();
   if (module === "courses") return readCourses();
   if (["todo", "memo", "academic"].includes(module)) return readProductivity(module);
   if (ended || busy || modulePending) return;
   const previous = moduleCache.get(module);
-  if (previous?.editors.some(editor => editor.read() !== editor.field.value) &&
+  if (!preserving && previous?.editors.some(editor => editor.read() !== editor.field.value) &&
       !window.confirm("重新读取会替换当前编辑的值。继续吗？")) return;
+  if (!preserving && previous?.drafts?.size && !window.confirm("放弃尚未解决的冲突草稿？")) return;
   $(module + "_detail").textContent = "正在读取设备状态…";
   const data = await request({_action:"management_state", module});
   if (data?.fields) {
     applyCalendarOperation(data.calendarOperation);
     renderModule(module, data);
+    if (preserving) restoreModuleDrafts(module, preserving);
   } else if (!ended) $(module + "_detail").textContent = "读取失败，请检查连接后重试。";
 }
 function renderModule(module, data) {
@@ -149,12 +217,20 @@ function renderModule(module, data) {
     input.oninput = () => { button.disabled = read() === field.value; };
     label.append(input);
     article.append(label, button);
-    editors.push({field, input, read});
+    const write = value => {
+      if (!field.enabled || field.type === "select" && !field.options.some(option => option.value === value)) return false;
+      if (field.type === "checkbox") input.checked = value === "true";
+      else input.value = value;
+      input.dispatchEvent(new Event("input"));
+      return read() === value;
+    };
+    editors.push({field, read, write});
     return article;
   }));
   moduleCache.set(module, {data, editors});
   if (module !== "reminders") return;
   $("reminder_unread").textContent = data.unread === null ? "提醒记录暂不可读取" : "最近提醒 · " + data.unread + " 条未读";
+  const recordPicks = [];
   const records = (data.records || []).map(row => {
     const article = document.createElement("article");
     article.className = "management-field";
@@ -163,10 +239,29 @@ function renderModule(module, data) {
     const detail = document.createElement("p");
     detail.textContent = new Date(row.time).toLocaleString() + " · " + row.detail;
     article.append(title, detail);
+    recordPicks.push([row.id,productivityField(article,"选择此条记录","checkbox",false)]);
     if (!row.read) article.append(portalButton("标记已读", () => submitModule(module, data.version, "acknowledge", row.id)));
     article.append(portalButton("清理此条", () => submitModule(module, data.version, "clearRecord", row.id)));
     return article;
   });
+  const recordSelection = () => JSON.stringify(recordPicks.filter(([,box]) => box.checked).map(([id]) => id).sort());
+  editors.push({field:{key:"clearSelected",label:"选中的提醒记录",value:"[]"},read:recordSelection,write:desired => {
+    const ids = JSON.parse(desired);
+    if (!ids.every(id => recordPicks.some(([key]) => key === id))) return false;
+    recordPicks.forEach(([id,box]) => { box.checked = ids.includes(id); });
+    if (ids.length) $("reminder_unread").closest("details").open = true;
+    return true;
+  }});
+  if (recordPicks.length) records.unshift(
+    portalButton("清理选中记录", () => {
+      const ids = recordSelection();
+      if (ids !== "[]") submitModule(module,data.version,"clearSelected",ids);
+      else $("feedback").textContent = "请先选择要清理的记录。";
+    }),
+    portalButton("清理全部记录", () => submitModule(module,data.version,"clearAll",""))
+  );
+  if (data.records?.some(row => row.read)) records.unshift(portalButton("清理已读记录",
+    () => submitModule(module,data.version,"clearRead","")));
   if (data.unread) records.unshift(portalButton("全部标记已读", () => submitModule(module, data.version, "acknowledgeAll", "")));
   if (data.detail && data.journalWarning) records.unshift(portalButton("重试记录存储", () => submitModule(module, data.version, "retryRecords", "")));
   $("reminder_records").replaceChildren(...records);
@@ -177,18 +272,58 @@ function renderModule(module, data) {
   const selected = (data.todoSources || []).map(row => {
     const input = productivityField(sources, row.label + " · " + row.status, "checkbox", row.selected);
     input.disabled = !row.selected && !row.available;
-    return [row.id,input];
+    return [row.id,input,row.available || row.selected];
   });
   if (!selected.length) {
     const empty = document.createElement("p");
     empty.textContent = "暂无待办来源。";
     sources.append(empty);
   }
-  const value = () => JSON.stringify(selected.filter(([,input]) => input.checked).map(([id]) => id));
+  const value = () => JSON.stringify(selected.filter(([,input]) => input.checked).map(([id]) => id).sort());
   const previous = value();
   sources.append(portalButton("保存所选来源", () => submitModule(module,data.version,"todoSources",value(),"")));
-  editors.push({field:{key:"todoSources",value:previous},read:value});
+  const write = desired => {
+    const ids = JSON.parse(desired);
+    if (!ids.every(id => selected.some(([key,,available]) => key === id && available))) return false;
+    selected.forEach(([id,input]) => { input.checked = ids.includes(id); });
+    sources.open = true;
+    return true;
+  };
+  editors.push({field:{key:"todoSources",label:"待办提醒来源",value:previous},read:value,write});
+  const previews = document.createElement("div");
+  previews.className = "actions";
+  const tone = editors.find(editor => editor.field.key === "tone");
+  const volume = editors.find(editor => editor.field.key === "volume");
+  if (tone && volume) previews.append(portalButton("在 X08E 试听当前音效", () =>
+    submitModule(module,data.version,"previewSound",JSON.stringify({tone:tone.read(),volume:volume.read()}))));
+  previews.append(portalButton("在 X08E 预览提醒卡片", () => submitModule(module,data.version,"previewCard","")));
+  $("reminders_fields").append(previews);
   $("reminders_fields").append(sources);
+}
+function restoreModuleDrafts(module, drafts) {
+  const latest = moduleCache.get(module);
+  latest.drafts = new Map();
+  const conflicts = [];
+  for (const draft of drafts) {
+    const editor = latest.editors.find(item => item.field.key === draft.key);
+    if (editor?.field.value === draft.base && editor.write(draft.value)) continue;
+    latest.drafts.set(draft.key,draft);
+    conflicts.push(draft.label);
+  }
+  if (conflicts.length) {
+    $(module + "_detail").textContent += "\n以下草稿与设备当前值或可用选项有冲突，请重新核对： " + conflicts.join("、");
+    for (const draft of latest.drafts.values()) {
+      const row = document.createElement("p");
+      const editor = latest.editors.find(item => item.field.key === draft.key);
+      row.textContent = draft.label + " · 草稿已保留。";
+      if (editor) row.append(portalButton("核对后恢复草稿", () => {
+        if (!window.confirm("设备基准已变化。确认将草稿作为新编辑继续核对？")) return;
+        if (editor.write(draft.value)) { latest.drafts.delete(draft.key); row.remove(); }
+        else row.textContent = draft.label + " · 草稿包含不可用选项，请重新选择。";
+      }));
+      $(module + "_fields").append(row);
+    }
+  }
 }
 function rememberModule(value) {
   modulePending = value;
@@ -237,20 +372,15 @@ async function acceptModule(data) {
         return true;
       }
       const old = moduleCache.get(pending.module);
-      const drafts = old?.editors.filter(editor => editor.read() !== editor.field.value &&
-        (editor.field.key !== pending.key || editor.read() !== pending.value)) || [];
-      if (old) moduleCache.delete(pending.module);
-      if (calendarTab === pending.module || drafts.length) {
-        await readModule(pending.module);
-        const latest = moduleCache.get(pending.module);
-        for (const draft of drafts) {
-          const editor = latest?.editors.find(item => item.field.key === draft.field.key);
-          if (!editor?.input || !draft.input || editor.field.value !== draft.field.value) continue;
-          if (editor.field.type === "checkbox") editor.input.checked = draft.input.checked;
-          else editor.input.value = draft.input.value;
-          editor.input.dispatchEvent(new Event("input"));
+      const drafts = new Map(old?.drafts);
+      for (const editor of old?.editors || []) {
+        const value = editor.read();
+        if (value !== editor.field.value && (editor.field.key !== pending.key || value !== pending.value)) {
+          drafts.set(editor.field.key,{key:editor.field.key,label:editor.field.label,base:editor.field.value,value});
         }
       }
+      if (calendarTab === pending.module || old) await readModule(pending.module,[...drafts.values()]);
+
     }
   }
   renderControls();

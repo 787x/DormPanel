@@ -28,11 +28,17 @@ internal class ProductivityManagement(
         ?: throw SettingsEntryError("", "本机卡片已删除、改绑或暂不可读取，请重新选择来源")
 
     override fun read(target: String, done: (Result<JSONObject>) -> Unit) {
-        val page = target.substringAfter('~', "0").toIntOrNull()?.takeIf { it in 0..64 }
-        portalRequire(page != null, "分页参数无效")
-        val identity = target.substringBefore('~')
+        val parts = target.split('~')
+        portalRequire(parts.size <= 8, "筛选参数无效")
+        val identity = parts.first()
+        val number = parts.getOrElse(1) { "0" }.toIntOrNull()
+        portalRequire(number != null && number in 0..(Int.MAX_VALUE / PAGE_SIZE), "分页参数无效")
+        val filter = PortalTaskFilter(parts.getOrElse(2) { "all" }, parts.getOrElse(3) { "all" },
+            parts.getOrElse(4) { "all" }, parts.getOrElse(5) { "all" },
+            parts.getOrElse(6) { "" }, parts.getOrElse(7) { "" })
+        val page = checkNotNull(number)
         if (identity.startsWith("local:")) {
-            done(runCatching { localState(localCard(identity), checkNotNull(page)) })
+            done(runCatching { localState(localCard(identity), page, filter) })
             return
         }
         if (target.isEmpty() && kind != "academic") {
@@ -47,11 +53,18 @@ internal class ProductivityManagement(
                 done(Result.failure(SettingsEntryError("", view?.writeBlock ?: "共享数据暂不可读取")))
             } else shared.syncFacts { facts ->
                 done(checkedInput {
-                    sharedState(view, selected ?: ProductivityTarget(version.datasetId, "academic"), checkNotNull(page),
+                    sharedState(view, selected ?: ProductivityTarget(version.datasetId, "academic"), page, filter,
                         facts.getOrNull()?.takeIf { it.bindingId == version.datasetId })
                 })
             }
         }
+    }
+
+    private fun taskPage(tasks: List<TodoItem>, page: Int, filter: PortalTaskFilter): JSONObject {
+        return productivityPage(tasks, page, {
+            (filter.priority == "all" || it.plan.priority.name == filter.priority) &&
+                filter.matches(it.plan.due(), it.completed, it.plan.ended)
+        }, ::taskJson)
     }
 
     private fun sourceList(view: ProductivityView?): JSONObject {
@@ -68,15 +81,14 @@ internal class ProductivityManagement(
     private fun option(dataset: String, id: String, name: String) = JSONObject()
         .put("id", ProductivityTarget(dataset, id).encode()).put("label", "共享 · $name")
 
-    private fun localState(card: PlacedCard, page: Int = 0): JSONObject {
+    private fun localState(card: PlacedCard, page: Int = 0, filter: PortalTaskFilter = PortalTaskFilter()): JSONObject {
         if (!local.writable(card.id)) {
             local.reloadOwner(card.id)
             throw SettingsEntryError("", "本机数据暂不可读取，请稍后重新读取")
         }
         val state = local.state(card.id)
         val body = if (kind == "memo") JSONObject().put("body", state.memo) else
-            JSONObject().put("items", JSONArray(state.todos.drop(page * PAGE_SIZE).take(PAGE_SIZE).map(::taskJson)))
-                .put("total", state.todos.size).put("page", page)
+            taskPage(state.todos, page, filter)
         val version = if (kind == "memo") state.memo.toByteArray().sha256() else {
             val digest = java.security.MessageDigest.getInstance("SHA-256")
             state.todos.forEach { digest.update(taskJson(it).toString().toByteArray()); digest.update(0.toByte()) }
@@ -87,29 +99,34 @@ internal class ProductivityManagement(
             .put("zone", ZoneId.systemDefault().id)
     }
 
-    private fun sharedState(view: ProductivityView, target: ProductivityTarget, page: Int, facts: SharedSchedulePresentation?): JSONObject {
+    private fun sharedState(view: ProductivityView, target: ProductivityTarget, page: Int, filter: PortalTaskFilter, facts: SharedSchedulePresentation?): JSONObject {
         val content = view.content
         val body = when (kind) {
             "todo" -> {
                 portalRequire(content.lists.any { it.id == target.recordId }, "共享清单已变化，请重新选择")
-                val tasks = content.tasks(target.recordId)
-                JSONObject().put("items", JSONArray(tasks.drop(page * PAGE_SIZE).take(PAGE_SIZE).map {
-                    taskJson(TodoItem(it.id, it.text, it.completed, content.plan(it.id)))
-                })).put("total", tasks.size).put("page", page)
+                taskPage(content.tasks(target.recordId).map {
+                    TodoItem(it.id, it.text, it.completed, content.plan(it.id))
+                }, page, filter)
             }
             "memo" -> JSONObject().put("body", content.memos.firstOrNull { it.id == target.recordId }?.body
                 ?: throw SettingsEntryError("", "共享备忘已变化，请重新选择"))
             else -> {
-                val courseIds = view.courses.map { it.course }
-                JSONObject().put("items", JSONArray(content.academics.drop(page * PAGE_SIZE).take(PAGE_SIZE).map {
+                val courseIds = view.courses.map { courseKey(it.course) }
+                portalRequire(filter.course == "all" || filter.course in courseIds, "课程筛选已失效，请重新选择")
+                productivityPage(content.academics, page, {
+                    (filter.kind == "all" || it.kind.name == filter.kind) &&
+                        (filter.course == "all" || it.course?.let(::courseKey) == filter.course) &&
+                        filter.matches(it.due, it.completed, exam = it.kind == AcademicKind.EXAM)
+                }, {
                     JSONObject().put("id", it.id).put("kind", it.kind.name).put("text", it.title)
                         .put("note", it.note ?: JSONObject.NULL).put("due", it.due.json())
                         .put("day", it.due.onDate(ZoneId.systemDefault()).toString())
-                        .put("completed", it.completed).put("course", courseIds.indexOf(it.course))
-                        .put("missingCourse", it.course != null && it.course !in courseIds)
-                })).put("total", content.academics.size).put("page", page)
+                        .put("completed", it.completed).put("expired", it.due.overdue(java.time.Instant.now(), ZoneId.systemDefault())).put("course", it.course?.let(::courseKey).orEmpty())
+                        .put("missingCourse", it.course?.let { course -> courseKey(course) !in courseIds } == true)
+                })
                     .put("courses", JSONArray(view.courses.map {
-                        "${it.title} · ${it.course.sourceId?.let { id -> "$id / " }.orEmpty()}${it.course.seriesId}"
+                        JSONObject().put("id", courseKey(it.course)).put("title", it.title)
+                            .put("label", it.context)
                     }))
             }
         }
@@ -219,12 +236,13 @@ internal class ProductivityManagement(
             }
             portalRequire(key == "save", "操作无效")
             data.requireKeys("id", "kind", "text", "note", "due", "course", "completed")
-            val course = data.get("course") as Int
-            portalRequire(course in -2 until view.courses.size && (course != -2 || before?.course != null), "所选课程已变化")
+            val course = data.get("course") as String
+            val choice = view.courses.firstOrNull { courseKey(it.course) == course }?.course
+            portalRequire(course.isEmpty() || course == "keep" && before?.course != null || choice != null, "所选课程已变化")
             val row = ProductivityRecord.Academic(before?.id ?: AndroidProductivity.id(),
                 AcademicKind.valueOf(data.get("kind") as String), (data.get("text") as String).trim(),
                 data.get("note").let { if (it === JSONObject.NULL) null else it as String },
-                parseDate(data.getJSONObject("due")), if (course == -2) before?.course else view.courses.getOrNull(course)?.course,
+                parsePortalDate(data.getJSONObject("due")), if (course == "keep") before?.course else choice,
                 data.get("completed") as Boolean)
             SharedProductivity.encode(row)
             return (if (before == null) ProductivityEdit.Create(row) else ProductivityEdit.EditAcademic(row)) to row.title
@@ -290,9 +308,15 @@ internal class ProductivityManagement(
         else -> "管理学习资料"
     }
 
-    companion object {
-        private const val PAGE_SIZE = 48
-    }
+}
+
+private const val PAGE_SIZE = 48
+
+internal fun <T> productivityPage(rows: List<T>, requestedPage: Int, matches: (T) -> Boolean, json: (T) -> JSONObject): JSONObject {
+    val filtered = rows.filter(matches)
+    val page = requestedPage.coerceIn(0, (filtered.size - 1).coerceAtLeast(0) / PAGE_SIZE)
+    return JSONObject().put("items", JSONArray(filtered.drop(page * PAGE_SIZE).take(PAGE_SIZE).map(json)))
+        .put("total", filtered.size).put("page", page).put("pageSize", PAGE_SIZE)
 }
 
 private fun taskJson(item: TodoItem): JSONObject {
@@ -310,16 +334,66 @@ private fun taskJson(item: TodoItem): JSONObject {
 
 private fun ProductivityDate.json() = JSONObject().put("date", date).put("time", time.orEmpty()).put("offset", offset.orEmpty())
 
-private fun parseDate(value: JSONObject): ProductivityDate {
-    value.requireKeys("date", "time", "offset")
-    return ProductivityDate(value.get("date") as String, (value.get("time") as String).ifEmpty { null },
-        (value.get("offset") as String).ifEmpty { null })
+internal fun parsePortalDate(value: JSONObject, deviceZone: ZoneId = ZoneId.systemDefault()): ProductivityDate {
+    val date = value.get("date") as String
+    val time = (value.get("time") as String).ifEmpty { null }
+    val offset = (value.get("offset") as String).ifEmpty { null }
+    if (!value.has("zone")) {
+        value.requireKeys("date", "time", "offset")
+        return ProductivityDate(date, time, offset)
+    }
+    value.requireKeys("date", "time", "offset", "zone")
+    portalRequire(value.get("zone") == deviceZone.id && time != null && offset == null, "X08E 时区或时间已变化，请重新读取")
+    val local = java.time.LocalDateTime.of(java.time.LocalDate.parse(date), java.time.LocalTime.parse(time))
+    val offsets = deviceZone.rules.getValidOffsets(local)
+    portalRequire(offsets.isNotEmpty(), "该时间在夏令时切换时不存在，请重选")
+    val resolved = offsets.first().id
+    return ProductivityDate(date, time, if (resolved == "Z") "+00:00" else resolved)
+}
+
+private fun courseKey(course: AcademicCourse) =
+    JSONArray(listOf(course.sourceId, course.seriesId)).toString().toByteArray().sha256()
+
+internal class PortalTaskFilter(val whenFilter: String = "all", val priority: String = "all",
+    val kind: String = "all", val course: String = "all", from: String = "", through: String = "",
+    private val now: java.time.Instant = java.time.Instant.now(), private val zone: ZoneId = ZoneId.systemDefault()) {
+    private val firstDay = parseFilterDate(from)
+    private val lastDay = parseFilterDate(through)
+    init {
+        portalRequire(whenFilter in setOf("all", "today", "overdue", "soon", "done", "open") &&
+            (priority == "all" || TodoPriority.entries.any { it.name == priority }) &&
+            (kind == "all" || AcademicKind.entries.any { it.name == kind }) &&
+            (course == "all" || course.matches(Regex("[a-f0-9]{64}"))) &&
+            (firstDay == null || lastDay == null || firstDay <= lastDay), "筛选参数无效")
+    }
+
+    private val today = now.atZone(zone).toLocalDate()
+    fun matches(due: ProductivityDate?, completed: Boolean, ended: Boolean = false, exam: Boolean = false): Boolean {
+        val day = due?.onDate(zone)
+        if (firstDay != null && (day == null || day < firstDay) ||
+            lastDay != null && (day == null || day > lastDay)) return false
+        val expired = due?.overdue(now, zone) == true
+        val active = !completed && !ended && !(exam && expired)
+        val upcoming = day != null && day in today..today.plusDays(7)
+        return when (whenFilter) {
+            "today" -> day == today
+            "overdue" -> !exam && active && expired
+            "soon" -> active && upcoming && !expired
+            "done" -> !exam && completed
+            "open" -> active
+            else -> true
+        }
+    }
+
+    private fun parseFilterDate(value: String) = value.takeIf(String::isNotEmpty)?.let {
+        checkedInput { java.time.LocalDate.parse(ProductivityDate(it).date) }.getOrThrow()
+    }
 }
 
 private fun parsePlan(value: JSONObject): TodoPlan {
     value.requireKeys("anchor", "priority", "repeat", "interval", "weekdays", "monthEnd", "until", "count", "zone")
     val count = (value.get("count") as String).takeIf { it.isNotEmpty() }?.toInt()
-    return TodoPlan(value.get("anchor").let { if (it === JSONObject.NULL) null else parseDate(it as JSONObject) },
+    return TodoPlan(value.get("anchor").let { if (it === JSONObject.NULL) null else parsePortalDate(it as JSONObject) },
         TodoPriority.valueOf(value.get("priority") as String), TodoRepeat.valueOf(value.get("repeat") as String),
         rule = TodoRecurrence(value.get("interval") as Int, value.get("weekdays") as Int, value.get("monthEnd") as Boolean,
             (value.get("until") as String).ifEmpty { null }, count, (value.get("zone") as String).ifEmpty { null }))

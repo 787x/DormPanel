@@ -1,25 +1,43 @@
 const productivityViews = new Map();
+const productivityReads = new Map();
 const priorityOptions = {NORMAL:"普通", LOW:"低", HIGH:"高"};
 const repeatOptions = {NONE:"不重复", DAILY:"每天", WEEKLY:"每周", MONTHLY:"每月", YEARLY:"每年"};
 
-async function readProductivity(module, target, page = 0, replace = false) {
-  if (ended || busy || modulePending) return;
+async function readProductivity(module, target, page = 0, replace = false, filters = []) {
   const previous = productivityViews.get(module);
-  if (!replace && previous?.dirty && !window.confirm("当前有未保存的草稿，确定放弃并读取设备上的数据吗？")) {
-    if ($(module + "_source")) $(module + "_source").value = previous.target;
+  const selector = $(module + "_source");
+  const running = productivityReads.get(module);
+  if (ended || modulePending || busy && !running) {
+    if (selector) selector.value = running?.target || previous?.target || "";
+    return;
+  }
+  if (!running && !replace && previous?.dirty && !window.confirm("当前有未保存的草稿，确定放弃并读取设备上的数据吗？")) {
+    if (selector) selector.value = previous.target;
     return;
   }
   const detail = $(module + "_detail");
-  detail.textContent = "正在读取…";
-  const data = await request({_action:"management_state", module, target:target ? target + "~" + page : ""});
-  if (!data?.sourced) {
-    if (!ended) detail.textContent = "此来源暂不可读取，请检查设备状态或重新选择。";
+  const content = $(module + "_content");
+  const reading = {target:target || "", page, filters};
+  productivityReads.set(module, reading);
+  productivityViews.delete(module);
+  content.replaceChildren();
+  detail.textContent = "正在读取所选来源…";
+  if (running) return;
+  let data;
+  let selected;
+  do {
+    selected = productivityReads.get(module);
+    data = await request({_action:"management_state", module,
+      target:selected.target ? [selected.target, selected.page, ...selected.filters].join("~") : ""}, undefined, true);
+  } while (!ended && selected !== productivityReads.get(module));
+  productivityReads.delete(module);
+  if (!data?.sourced || selected.target && data.target !== selected.target) {
+    if (!ended) detail.textContent = "所选来源暂不可读取。请重新选择或重新读取。";
     return;
   }
   applyCalendarOperation(data.calendarOperation);
   detail.textContent = data.detail;
   moduleCache.set(module, {editors:[]});
-  const content = $(module + "_content");
   if (data.sources) {
     $(module + "_source").replaceChildren(new Option("请选择来源",""),
       ...data.sources.map(row => new Option(row.label, row.id)));
@@ -27,6 +45,7 @@ async function readProductivity(module, target, page = 0, replace = false) {
     productivityViews.delete(module);
     return;
   }
+  data.query = selected.filters;
   data.dirty = false;
   productivityViews.set(module, data);
   if (module === "memo") {
@@ -51,6 +70,8 @@ async function readProductivity(module, target, page = 0, replace = false) {
 }
 
 function saveProductivity(module, data, key, values) {
+  if (productivityViews.get(module) !== data || productivityReads.has(module) ||
+      $(module + "_source") && $(module + "_source").value !== data.target) return;
   submitModule(module, data.version, key, JSON.stringify(values), data.target);
 }
 async function refreshProductivityAfterSave(pending) {
@@ -60,7 +81,7 @@ async function refreshProductivityAfterSave(pending) {
     $(pending.module + "_detail").textContent = "上次提交已保存。当前草稿已保留，请先核对设备上的最新数据。";
     return;
   }
-  await readProductivity(pending.module, pending.target, current.page, true);
+  await readProductivity(pending.module, pending.target, current.page, true, current.query);
 }
 function productivitySelect(options, selected) {
   const select = document.createElement("select");
@@ -84,34 +105,32 @@ function productivityField(container, name, type, value, options) {
   container.append(label);
   return input;
 }
-function dateFields(container, label, current) {
+function dateFields(container, label, current, zone) {
   const date = productivityField(container, label, "date", current?.date);
   const time = productivityField(container, "具体时间（可选）", "time", current?.time);
-  const offset = productivityField(container, "时间的 UTC 偏移", "text", current?.offset);
-  offset.placeholder = "+08:00";
-  const parts = [date, time, offset];
+  const hint = document.createElement("p");
+  hint.className = "muted";
+  container.append(hint);
+  const unchanged = () => date.value === current?.date && time.value === current?.time;
   const update = () => {
-    offset.required = Boolean(time.value);
-    offset.parentElement.hidden = !time.value;
-    if (time.value && !offset.value && date.value) {
-      const local = new Date(date.value + "T" + time.value);
-      const minutes = -local.getTimezoneOffset();
-      if (Number.isFinite(minutes)) offset.value = (minutes < 0 ? "-" : "+") +
-        String(Math.floor(Math.abs(minutes) / 60)).padStart(2, "0") + ":" + String(Math.abs(minutes) % 60).padStart(2, "0");
-    }
+    hint.textContent = !time.value ? "仅记录日期。" : unchanged()
+      ? "保留原时刻 · UTC" + current.offset
+      : "按 X08E 时区 " + zone + " 保存。夏令时跳过的时间需重选，重叠时使用第一次。";
   };
-  for (const input of parts) input.onchange = update;
+  date.oninput = time.oninput = update;
   update();
-  return {
-    date, value: () => date.value ? {date:date.value, time:time.value, offset:time.value ? offset.value : ""} : null
-  };
+  return {date, value: () => date.value ? {date:date.value, time:time.value,
+    offset:time.value && unchanged() ? current.offset : "",
+    ...(time.value && !unchanged() ? {zone} : {})
+  } : null};
 }
 function renderProductivityItems(module, data) {
   const content = $(module + "_content");
   const academic = module === "academic";
-  const filter = productivitySelect({all:"全部", today:"今天", overdue:"逾期", soon:"未来 7 天",
-    done:"已完成", open:"未完成"}, "all");
-  filter.setAttribute("aria-label", "按日期和完成状态筛选当前页");
+  const [status = "all", priorityValue = "all", kindValue = "all", courseValue = "all", first = "", last = ""] = data.query;
+  const statusOptions = {all:"全部", today:"今天", overdue:"逾期", soon:"未来 7 天", done:"已完成", open:"未完成"};
+  const filter = productivitySelect(statusOptions, status);
+  filter.setAttribute("aria-label", "日期和完成状态");
   const output = document.createElement("div");
   const editor = document.createElement("div");
   const nav = document.createElement("div");
@@ -119,32 +138,33 @@ function renderProductivityItems(module, data) {
   const filters = document.createElement("div");
   filters.className = "actions";
   filters.append(filter);
-  let kindFilter, courseFilter;
+  const courseNames = new Map((data.courses || []).map(row => [row.id, [row.title,row.label].filter(Boolean).join(" · ")]));
+  const priority = !academic && productivitySelect({all:"全部优先级", ...priorityOptions}, priorityValue);
+  const kindFilter = academic && productivitySelect({all:"全部类别", HOMEWORK:"作业", EXAM:"考试"}, kindValue);
+  const courseFilter = academic && productivitySelect({all:"全部课程", ...Object.fromEntries(courseNames)}, courseValue);
   if (academic) {
-    kindFilter = productivitySelect({all:"全部类别", HOMEWORK:"作业", EXAM:"考试"}, "all");
-    courseFilter = document.createElement("select");
-    courseFilter.add(new Option("全部课程", "all"));
-    for (const [index, title] of data.courses.entries()) courseFilter.add(new Option(title, String(index)));
-    kindFilter.setAttribute("aria-label", "按类别筛选当前页");
-    courseFilter.setAttribute("aria-label", "按课程筛选当前页");
+    kindFilter.setAttribute("aria-label", "事项类别");
+    courseFilter.setAttribute("aria-label", "关联课程");
     filters.append(kindFilter, courseFilter);
+  } else {
+    priority.setAttribute("aria-label", "优先级");
+    filters.append(priority);
   }
-  const filtered = () => {
-    const today = new Intl.DateTimeFormat("sv-SE", {timeZone:data.zone, year:"numeric", month:"2-digit", day:"2-digit"}).format();
-    const week = new Date(Date.parse(today) + 7 * 86400000).toISOString().slice(0,10);
-    const rows = data.items.filter(item => {
-      if (kindFilter && kindFilter.value !== "all" && kindFilter.value !== item.kind) return false;
-      if (courseFilter && courseFilter.value !== "all" && courseFilter.value !== String(item.course)) return false;
-      switch (filter.value) {
-        case "done": return item.completed;
-        case "open": return !item.completed && !item.ended;
-        case "today": return item.day === today;
-        case "overdue": return !item.completed && !item.ended && item.due &&
-          (item.due.time ? Date.parse(item.due.date + "T" + item.due.time + item.due.offset) < Date.now() : item.due.date < today);
-        case "soon": return !item.completed && !item.ended && item.day >= today && item.day <= week;
-        default: return true;
-      }
-    });
+  const from = academic && productivityField(filters,"开始日期","date",first);
+  const through = academic && productivityField(filters,"结束日期","date",last);
+  const controls = [filter, priority, kindFilter, courseFilter, from, through];
+  const applyFilters = () => {
+    if (from?.value && through?.value && from.value > through.value) {
+      $("feedback").textContent = "结束日期不能早于开始日期。";
+      return;
+    }
+    const next = controls.map((control,index) => control?.value || (index < 4 ? "all" : ""));
+    controls.forEach((control,index) => { if (control) control.value = data.query[index] || (index < 4 ? "all" : ""); });
+    readProductivity(module,data.target,0,false,next);
+  };
+  for (const input of controls.slice(0,4).filter(Boolean)) input.onchange = applyFilters;
+  if (academic) filters.append(portalButton("应用日期范围",applyFilters));
+  const rows = data.items;
     output.replaceChildren(...rows.map(item => {
       const article = document.createElement("article");
       article.className = "management-field";
@@ -152,10 +172,15 @@ function renderProductivityItems(module, data) {
       title.textContent = (academic ? (item.kind === "EXAM" ? "考试 · " : "作业 · ") : "") + item.text;
       const detail = document.createElement("p");
       detail.className = "source-detail";
-      detail.textContent = [item.completed ? "已完成" : item.ended ? "重复已结束" : "待完成",
+      detail.textContent = [item.ended ? "重复已结束" : "", item.completed ? "已完成" :
+        item.ended ? "" : item.kind === "EXAM" ? (item.expired ? "考试时间已过" : "考试待开始") : "待完成",
         item.due ? [item.due.date,item.due.time,item.due.offset].filter(Boolean).join(" ") : "",
-        item.plan && item.plan.repeat !== "NONE" ? repeatOptions[item.plan.repeat] : "",
-        item.missingCourse ? "课程关联暂不可用" : data.courses?.[item.course], item.note].filter(Boolean).join(" · ");
+        item.plan ? "优先级 " + priorityOptions[item.plan.priority] : "",
+        item.plan && item.plan.repeat !== "NONE" ? [
+          repeatOptions[item.plan.repeat], item.plan.interval > 1 ? "间隔 " + item.plan.interval : "",
+          item.plan.until ? "至 " + item.plan.until : item.plan.count ? "共 " + item.plan.count + " 次" : ""
+        ].filter(Boolean).join(" · ") : "",
+        item.missingCourse ? "课程关联暂不可用" : courseNames.get(item.course), item.note].filter(Boolean).join(" · ");
       article.append(title, detail);
       if (!data.writable) return article;
       const actions = document.createElement("div");
@@ -174,19 +199,16 @@ function renderProductivityItems(module, data) {
       article.append(actions);
       return article;
     }));
-    if (!rows.length) output.textContent = "此页暂无符合条件的事项。";
-  };
-  for (const input of [filter, kindFilter, courseFilter].filter(Boolean)) input.onchange = filtered;
+  if (!rows.length) output.textContent = "暂无符合条件的事项。";
   if (data.writable) nav.append(portalButton(academic ? "新增事项" : "添加待办", () => showProductivityEditor(module,data,editor)));
-  if (data.page > 0) nav.append(portalButton("上一页", () => readProductivity(module,data.target,data.page - 1)));
-  if ((data.page + 1) * 48 < data.total) nav.append(portalButton("下一页", () => readProductivity(module,data.target,data.page + 1)));
-  if (data.total > 48) {
-    const page = document.createElement("p");
-    page.textContent = "第 " + (data.page + 1) + " 页 · 共 " + data.total + " 项 · 筛选应用于当前页";
-    nav.append(page);
-  }
+  if (data.page > 0) nav.append(portalButton("上一页", () => readProductivity(module,data.target,data.page - 1,false,data.query)));
+  const pageSize = data.pageSize || 48;
+  if ((data.page + 1) * pageSize < data.total) nav.append(portalButton("下一页", () => readProductivity(module,data.target,data.page + 1,false,data.query)));
+  const page = document.createElement("p");
+  const pages = Math.ceil(data.total / pageSize);
+  page.textContent = data.total ? "第 " + (data.page + 1) + " 页／共 " + pages + " 页 · " + data.total + " 项" : "共 0 项";
+  nav.append(page);
   content.replaceChildren(nav, editor, filters, output);
-  filtered();
 }
 function showProductivityEditor(module, data, container, item) {
   if (data.dirty && !window.confirm("放弃当前草稿并打开另一项吗？")) return;
@@ -198,22 +220,22 @@ function showProductivityEditor(module, data, container, item) {
   form.append(label);
   const text = productivityField(form, academic ? "标题" : "任务正文", "text", item?.text);
   text.required = true;
-  const dates = dateFields(form, academic ? "日期" : "起始截止日期", academic ? item?.due : item?.plan.anchor);
+  const dates = dateFields(form, academic ? "日期" : "起始截止日期", academic ? item?.due : item?.plan.anchor, data.zone);
   let payload;
   if (academic) {
     dates.date.required = true;
     const kind = productivityField(form,"类别","select",item?.kind || "HOMEWORK",{HOMEWORK:"作业", EXAM:"考试"});
     const note = productivityField(form,"备注","textarea",item?.note);
     const completed = productivityField(form,"已完成","checkbox",item?.completed);
-    const options = {"-1":"未关联课程"};
-    if (item?.missingCourse) options["-2"] = "保留原有课程关联";
-    for (const [index, title] of data.courses.entries()) options[index] = title;
-    const course = productivityField(form,"关联课程","select",item?.missingCourse ? "-2" : String(item?.course ?? -1),options);
+    const options = {"":"未关联课程"};
+    if (item?.missingCourse) options.keep = "保留原有课程关联";
+    for (const row of data.courses) options[row.id] = [row.title,row.label].filter(Boolean).join(" · ");
+    const course = productivityField(form,"关联课程","select",item?.missingCourse ? "keep" : item?.course || "",options);
     const update = () => { completed.parentElement.hidden = kind.value === "EXAM"; };
     kind.onchange = update;
     update();
     payload = () => ({id:item?.id || "", text:text.value, kind:kind.value,
-      note:note.value || (item?.note === "" ? "" : null), due:dates.value(), course:Number(course.value),
+      note:note.value || (item?.note === "" ? "" : null), due:dates.value(), course:course.value,
       completed:kind.value === "HOMEWORK" && completed.checked});
   } else {
     const plan = item?.plan;

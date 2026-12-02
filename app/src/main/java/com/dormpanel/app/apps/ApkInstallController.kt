@@ -66,7 +66,7 @@ class ApkInstallController(
     fun stageIncoming(input: InputStream, filename: String, source: String, size: Long): ApkMetadata =
         stage.validate(stage.stage(input, filename, source, size))
 
-    internal fun acceptReviewedPortalApk(metadata: ApkMetadata, completed: (String) -> Unit) {
+    internal fun acceptReviewedPortalApk(metadata: ApkMetadata, enteredAndroid: () -> Unit, completed: (String) -> Unit) {
         fun available() = !busy && candidate == null && allowed() && pendingStore.read() == null
         if (!available()) {
             metadata.staged.file.delete()
@@ -88,9 +88,21 @@ class ApkInstallController(
                     metadata.staged.file.delete()
                     completed("changed")
                 } else {
-                    acceptIncoming(verified, completion = completed)
-                    if (!install()) {
-                        completed("unavailable")
+                    lateinit var observed: () -> Unit
+                    var finished = false
+                    fun finish(outcome: String) {
+                        if (finished) return
+                        finished = true
+                        unobserve(observed)
+                        completed(outcome)
+                    }
+                    observed = { if (installState == "Installation result unknown") finish("unknown") }
+                    acceptIncoming(verified, completion = {
+                        finish(if (it == "dismissed" && installState == "Installation cancelled") "cancelled" else it)
+                    })
+                    observe(observed)
+                    if (!install(enteredAndroid)) {
+                        finish("unavailable")
                         dismiss()
                     }
                 }
@@ -151,7 +163,7 @@ class ApkInstallController(
         error = null; installState = ""; busy = false; notifyChanged()
     }
 
-    fun install(): Boolean {
+    fun install(onAndroidCommit: () -> Unit = {}): Boolean {
         val metadata = candidate ?: return false
         if (gate() != ApkInstallGate.READY) return false
         busy = true; installState = "Preparing Android installer"; notifyChanged()
@@ -217,8 +229,11 @@ class ApkInstallController(
                 outcome.onFailure {
                     result(PackageInstaller.STATUS_FAILURE, it.message ?: "Installer could not start.")
                 }
-                if (outcome.isSuccess && installState == "Preparing Android installer") {
-                    installState = "Waiting for Android confirmation"; notifyChanged()
+                if (outcome.isSuccess) {
+                    onAndroidCommit()
+                    if (installState == "Preparing Android installer") {
+                        installState = "Waiting for Android confirmation"; notifyChanged()
+                    }
                 }
             }
         }
