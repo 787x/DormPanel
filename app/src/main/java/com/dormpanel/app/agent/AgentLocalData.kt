@@ -12,27 +12,36 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 internal class AgentLocalJournal(private val store: SharedPreferences) {
-    // Claim before an external side effect. A crash between the two can omit a sound.
-    suspend fun claim(item: AgentDelivery) = withContext(Dispatchers.IO) {
-        val key = "sent|${item.host}|${item.id}"
+    // A persistent insertion sequence is independent of wall time and boot.
+    suspend fun claim(item: AgentDelivery, protected: Set<String>) = withContext(Dispatchers.IO) {
+        val key = key(item.host, item.id)
         if (store.contains(key)) return@withContext false
-        val edit = store.edit()
-        val cutoff = System.currentTimeMillis() - 86_400_000
-        store.all.entries.filter { it.key.startsWith("sent|") }
-            .sortedByDescending { it.value as? Long ?: 0L }
-            .filterIndexed { index, entry -> index >= 8191 || (entry.value as? Long ?: 0L) < cutoff }
-            .forEach { edit.remove(it.key) }
-        check(edit.putLong(key, System.currentTimeMillis()).commit())
+        saveClaims(listOf(key), protected)
         true
     }
 
-    suspend fun suppress(items: List<Pair<String, String>>) = withContext(Dispatchers.IO) {
-        if (items.isEmpty()) return@withContext
-        val edit = store.edit()
-        val now = System.currentTimeMillis()
-        for ((host, alert) in items) edit.putLong("sent|$host|$alert", now)
-        check(edit.commit())
+    fun claimed(item: AgentDelivery) = store.contains(key(item.host, item.id))
+
+    suspend fun suppress(items: List<Pair<String, String>>, protected: Set<String>) = withContext(Dispatchers.IO) {
+        saveClaims(items.map { key(it.first, it.second) }, protected)
     }
+
+    private fun saveClaims(keys: List<String>, protected: Set<String>) {
+        val existing = store.all.filterKeys { it.startsWith("sent|") }
+        val added = keys.distinct().filterNot { it in existing }
+        if (added.isEmpty()) return
+        var sequence = maxOf(store.getLong("sentSequence", 0L), existing.values.maxOfOrNull { it as? Long ?: 0L } ?: 0L)
+        val edit = store.edit()
+        val excess = (existing.size + added.size - 8192).coerceAtLeast(0)
+        val removals = if (excess == 0) emptyList() else existing.entries.filterNot { it.key in protected }
+            .sortedBy { it.value as? Long ?: 0L }.take(excess)
+        check(removals.size == excess)
+        removals.forEach { edit.remove(it.key) }
+        added.forEach { edit.putLong(it, ++sequence) }
+        check(edit.putLong("sentSequence", sequence).commit())
+    }
+
+    fun key(host: String, id: String) = "sent|$host|$id"
 
     private fun archiveKey(ref: AgentTaskRef) = "archive|${ref.host}|${ref.task}"
     fun archived(ref: AgentTaskRef) = store.getBoolean(archiveKey(ref), false)
@@ -50,38 +59,74 @@ internal class AgentLocalJournal(private val store: SharedPreferences) {
     }
 }
 
-internal data class AgentStats(val data: JSONObject, val cached: Boolean)
+internal data class AgentStats(val data: JSONObject, val cached: Boolean, val fetchedAt: Long = 0L)
+internal fun statisticsPeriodStart(query: AgentStatisticsQuery, now: java.time.Instant): Long? {
+    if (query.period == "range") return query.start
+    val zone = java.time.ZoneId.of(query.zone)
+    val date = now.atZone(zone).toLocalDate()
+    val start = when (query.period) {
+        "week" -> date.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY))
+        "month" -> date.withDayOfMonth(1)
+        else -> date
+    }
+    return start.atStartOfDay(zone).toInstant().toEpochMilli()
+}
+
+/** Cache writes and generation reconciliation are confined to the controller's Main dispatcher. */
 internal class AgentStatisticsCache(private val source: AgentDataSource) {
+    private data class Key(val endpoint: String, val query: AgentStatisticsQuery, val start: Long?)
     private data class Entry(val value: JSONObject, val time: Long)
-    private val cache = linkedMapOf<Pair<String, AgentStatisticsQuery>, Entry>()
-    private val lock = Mutex()
+    private val cache = linkedMapOf<Key, Entry>()
+    private val gates = mutableMapOf<String, Mutex>()
+    private val generations = mutableMapOf<String, Long>()
+    private var serial = 0L
     val today = MutableStateFlow<Map<String, AgentStats>>(emptyMap())
 
-    suspend fun load(endpoint: String, query: AgentStatisticsQuery): AgentStats = lock.withLock {
-        val key = endpoint to query
-        val previous = cache[key]
-        val now = SystemClock.elapsedRealtime()
-        val current = source.hosts.value[endpoint]?.current == true
-        val result = when {
-            previous != null && current && now - previous.time < 60_000 -> AgentStats(previous.value, false)
-            !current && previous != null -> AgentStats(previous.value, true)
-            else -> try {
-                val value = source.statistics(endpoint, query)
-                cache[key] = Entry(value, now)
-                while (cache.size > 48) cache.remove(cache.keys.first())
-                AgentStats(value, false)
-            } catch (error: Exception) {
-                if (error is kotlinx.coroutines.CancellationException || previous == null) throw error
-                AgentStats(previous.value, true)
-            }
-        }
-        if (query.period == "today") today.value = today.value + (endpoint to result)
-        result
+    fun reconcile(valid: Set<String>, zone: String, start: Long?) {
+        val removed = generations.keys - valid
+        removed.forEach { generations.remove(it); gates.remove(it) }
+        valid.forEach { if (it !in generations) generations[it] = ++serial }
+        cache.keys.removeAll { it.endpoint in removed }
+        today.value = today.value.filterKeys { it in valid }.mapNotNull { (endpoint, stats) ->
+            if (stats.data.optString("zone") != zone || stats.data.optLong("start") != start) null
+            else endpoint to stats.copy(cached = stats.cached || source.hosts.value[endpoint]?.current != true)
+        }.toMap()
     }
 
-    fun clear() {
-        cache.clear()
-        today.value = emptyMap()
+    suspend fun load(endpoint: String, query: AgentStatisticsQuery, automatic: Boolean = false): AgentStats {
+        val generation = checkNotNull(generations[endpoint])
+        return gates.getOrPut(endpoint, ::Mutex).withLock {
+            check(generations[endpoint] == generation)
+            val start = statisticsPeriodStart(query, java.time.Instant.now())
+            val key = Key(endpoint, query, start)
+            val previous = cache[key]
+            val now = SystemClock.elapsedRealtime()
+            val current = source.hosts.value[endpoint]?.current == true
+            val result = when {
+                previous != null && current && now - previous.time < (if (automatic) 20_000L else 1_000L) ->
+                    AgentStats(previous.value, false, previous.time)
+                !current && previous != null -> AgentStats(previous.value, true, previous.time)
+                !current -> error("主机统计暂不可用")
+                else -> try {
+                    val value = source.statistics(endpoint, query)
+                    check(generations[endpoint] == generation && statisticsPeriodStart(query, java.time.Instant.now()) == start)
+                    check(value.optLong("start") == start)
+                    cache[key] = Entry(value, now)
+                    while (cache.size > 48) cache.remove(cache.keys.first())
+                    AgentStats(value, source.hosts.value[endpoint]?.current != true, now)
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException || previous == null || generations[endpoint] != generation ||
+                        statisticsPeriodStart(query, java.time.Instant.now()) != start) throw error
+                    AgentStats(previous.value, true, previous.time)
+                }
+            }
+            check(generations[endpoint] == generation && source.hosts.value[endpoint]?.connection !=
+                com.dormpanel.agent.core.AgentConnection.AUTH_FAILED)
+            if (query.period == "today" && query.zone == java.time.ZoneId.systemDefault().id) {
+                today.value = today.value + (endpoint to result)
+            }
+            result
+        }
     }
 }
 

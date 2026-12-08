@@ -64,4 +64,15 @@ class AgentProjectionTest {
         .put("requestsOverflow", true).put("requests", JSONArray(listOf("PERMISSION", "INPUT").map {
             JSONObject().put("requestId", "same-native-id").put("kind", it).put("ambiguous", false)
         }))
+    @Test
+    fun todayCachePeriodChangesAtLocalMidnightAndAcrossZones() {
+        val before = java.time.Instant.parse("2026-12-08T15:59:59Z")
+        val after = before.plusSeconds(2)
+        val shanghai = com.dormpanel.agent.core.AgentStatisticsQuery(zone = "Asia/Shanghai")
+        val utc = com.dormpanel.agent.core.AgentStatisticsQuery(zone = "UTC")
+        assertNotEquals(statisticsPeriodStart(shanghai, before), statisticsPeriodStart(shanghai, after))
+        assertEquals(statisticsPeriodStart(utc, before), statisticsPeriodStart(utc, after))
+        assertNotEquals(statisticsPeriodStart(shanghai, after), statisticsPeriodStart(utc, after))
+    }
+
 }

@@ -47,6 +47,7 @@ internal class AgentController(
     private val onDisabled: () -> Unit = {},
     private val notify: (AgentDelivery, AgentSettings, Boolean) -> Unit,
 ) : AutoCloseable {
+    private val applicationContext = application.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val credentials = AndroidAgentCredentials(application)
     private val cache = AndroidAgentCache(application)
@@ -58,7 +59,20 @@ internal class AgentController(
     val settings = mutableSettings.asStateFlow()
     private val configLock = Mutex()
     private val deliveryLock = Mutex()
-    private var hideDelivery: Job? = null
+    private var visualDeadline = 0L
+    private var visualQueuedAt = 0L
+    private var visualAcknowledged: AgentDelivery? = null
+    private var nextPresentation: Job? = null
+    private val localOffline = linkedMapOf<String, AgentDelivery>()
+    private val excludedUntil = mutableMapOf<String, Long>()
+    private val drawRetry = mutableMapOf<String, Long>()
+    private val completing = mutableMapOf<String, Job>()
+    private var visualReady = false
+    private var completionBatchAt: Long? = null
+    private var journalFailed = false
+    private val serviceOrder = mutableMapOf<String, Long>()
+    private var served = 0L
+    private val notifications = AgentNotifications(application)
     private var networkWork: Job? = null
     private val signal = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     private val mutableVisible = MutableStateFlow(false)
@@ -68,20 +82,100 @@ internal class AgentController(
     val delivery = mutableDelivery.asStateFlow()
     private val mutableIssue = MutableStateFlow<String?>(null)
     val issue = mutableIssue.asStateFlow()
-    val ui = combine(settings, source.hosts, mutablePulse) { config, hosts, _ ->
-        AgentUiState(config, if (config.enabled) hosts else emptyMap())
+    private val bindingVersions = MutableStateFlow<Map<String, Long>>(emptyMap())
+    private var nextBindingVersion = 0L
+    val ui = combine(settings, source.hosts, mutablePulse, bindingVersions) { config, hosts, _, bindings ->
+        AgentUiState(config, if (config.enabled) hosts.mapValues { (_, host) ->
+            if (host.connection == AgentConnection.AUTH_FAILED) host.copy(snapshot = null) else host
+        } else emptyMap(), bindings)
     }.stateIn(scope, SharingStarted.WhileSubscribed(0), AgentUiState(AgentSettings(), emptyMap()))
     var blackout = false
         private set
     private val journal = AgentLocalJournal(preferences)
     private val statisticsCache = AgentStatisticsCache(source)
-    val statistics = statisticsCache.today
+    val statistics = statisticsCache.today.asStateFlow()
+    private val statisticsDemand = MutableStateFlow(0)
+    private val statisticsWake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private val statisticsStamp = mutableMapOf<String, Triple<String, Long, Long>>()
+
+    suspend fun watchCardStatistics() {
+        statisticsDemand.value++
+        try { awaitCancellation() }
+        finally { statisticsDemand.value-- }
+    }
+
+    private fun validEndpoints(config: AgentSettings = settings.value): Set<String> =
+        if (!config.enabled) emptySet() else config.hosts.filter {
+            it.enabled && "observe" in it.scopes && source.hosts.value[it.endpoint.endpointId]?.connection != AgentConnection.AUTH_FAILED
+        }.mapTo(hashSetOf()) { it.endpoint.endpointId }
+
+    fun currentUi(): AgentUiState = AgentUiState(settings.value,
+        if (settings.value.enabled) source.hosts.value.mapValues { (_, host) ->
+            if (host.connection == AgentConnection.AUTH_FAILED) host.copy(snapshot = null) else host
+        } else emptyMap(), bindingVersions.value)
+
+    private fun reconcileStatistics() {
+        val valid = validEndpoints()
+        val prior = bindingVersions.value
+        bindingVersions.value = valid.associateWith { prior[it] ?: ++nextBindingVersion }
+        val zone = java.time.ZoneId.systemDefault().id
+        statisticsCache.reconcile(valid, zone, statisticsPeriodStart(AgentStatisticsQuery(zone = zone), java.time.Instant.now()))
+        statisticsStamp.keys.retainAll(valid.filter { source.hosts.value[it]?.current == true }.toSet())
+    }
+
+    private suspend fun refreshCardStatistics() = coroutineScope {
+        val jobs = mutableMapOf<String, Job>()
+        val attempts = mutableMapOf<String, Long>()
+        while (isActive) {
+            reconcileStatistics()
+            val zone = java.time.ZoneId.systemDefault().id
+            val query = AgentStatisticsQuery(zone = zone)
+            val start = statisticsPeriodStart(query, java.time.Instant.now()) ?: continue
+            val now = SystemClock.elapsedRealtime()
+            val hosts = source.hosts.value
+            jobs.entries.toList().filter { (id, job) -> !job.isActive || hosts[id]?.current != true }.forEach {
+                jobs.remove(it.key)?.cancel()
+            }
+            val active = hosts.filterValues { it.current && it.snapshot != null }
+            statisticsStamp.keys.retainAll(active.keys)
+            var wakeIn = 30_000L
+            for ((id, host) in active) {
+                if (id !in validEndpoints() || id in jobs) continue
+                val snapshot = checkNotNull(host.snapshot)
+                val stamp = Triple(zone, start, snapshot.cursor)
+                if (statisticsStamp[id] == stamp) continue
+                val remaining = (attempts[id]?.plus(20_000L) ?: 0) - now
+                if (remaining > 0) {
+                    wakeIn = minOf(wakeIn, remaining)
+                    continue
+                }
+                attempts[id] = now
+                jobs[id] = launch {
+                    try {
+                        val result = statisticsCache.load(id, query, automatic = true)
+                        if (!result.cached && result.fetchedAt >= now) statisticsStamp[id] = stamp
+                    } catch (error: Exception) {
+                        currentCoroutineContext().ensureActive()
+                    } finally {
+                        statisticsWake.trySend(Unit)
+                    }
+                }
+            }
+            withTimeoutOrNull(wakeIn) { statisticsWake.receive() }
+        }
+    }
     private val loaded = scope.async {
         try {
             val config = withContext(Dispatchers.IO) { readSettings() }
             apply(config)
             withContext(Dispatchers.IO) {
-                (credentials.endpointIds() - config.hosts.map { it.endpoint.endpointId }.toSet()).forEach(::erase)
+                val paired = config.hosts.map { it.endpoint.endpointId }.toSet()
+                val credentialIds = credentials.endpointIds()
+                (credentialIds - paired).forEach(::erase)
+                val legacy = runCatching { paired.mapNotNull { id ->
+                    credentials.read(id)?.let { "$id|${it.hostId}|${it.clientId}" }
+                }.toSet() }.getOrNull()
+                cache.pruneOrphans(paired, legacy)
             }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
@@ -90,6 +184,16 @@ internal class AgentController(
     }
 
     init {
+        scope.launch {
+            combine(settings, source.hosts) { _, _ -> Unit }.collect {
+                reconcileStatistics()
+                statisticsWake.trySend(Unit)
+            }
+        }
+        scope.launch {
+            combine(settings, mutableVisible, statisticsDemand) { rules, visible, demand -> rules.enabled && visible && demand > 0 }
+                .distinctUntilChanged().collectLatest { if (it) refreshCardStatistics() }
+        }
         scope.launch {
             combine(mutableVisible, settings) { visible, config -> visible && config.enabled }
                 .distinctUntilChanged().collectLatest { visible ->
@@ -109,10 +213,11 @@ internal class AgentController(
         }
     }
 
-    fun visibility(visible: Boolean, dark: Boolean) {
+    fun visibility(visible: Boolean, dark: Boolean, canDraw: Boolean = visible && !dark) {
+        visualReady = canDraw
         blackout = dark
         mutableVisible.value = visible && !dark
-        if (!visible || dark) mutableDelivery.value = null
+        if (!canDraw) clearPresentation()
         signal.trySend(Unit)
     }
 
@@ -122,6 +227,7 @@ internal class AgentController(
         previous.hosts.filter { old -> running.none { it.endpoint.endpointId == old.endpoint.endpointId } }
             .forEach { repository?.disable(it.endpoint.endpointId) }
         mutableSettings.value = next
+        reconcileStatistics()
         running.filter { host -> !previous.enabled || previous.hosts.none {
             it.enabled && "observe" in it.scopes && it.endpoint == host.endpoint
         } }.forEach { repository?.enable(it.endpoint) }
@@ -129,9 +235,15 @@ internal class AgentController(
         if (!next.enabled) {
             networkWork?.cancel()
             networkWork = null
-            mutableDelivery.value = null
-            hideDelivery?.cancel()
-            statisticsCache.clear()
+            clearPresentation()
+            nextPresentation?.cancel()
+            excludedUntil.clear()
+            drawRetry.clear()
+            completing.values.toList().forEach { it.cancel() }
+            localOffline.clear()
+            serviceOrder.clear()
+            journalFailed = false
+            notifications.reconcile(emptyMap(), emptyMap(), false)
             onDisabled()
         }
         signal.trySend(Unit)
@@ -148,9 +260,13 @@ internal class AgentController(
             if (retired.isNotEmpty()) {
                 try {
                     deliveryLock.withLock {
-                        journal.suppress(retired.flatMap { host ->
+                        val claims = retired.flatMap { host ->
                             host.snapshot?.pendingNotifications?.keys.orEmpty().map { host.hostId to it }
-                        })
+                        }
+                        val protected = source.hosts.value.values.flatMap { host ->
+                            host.snapshot?.pendingNotifications?.keys.orEmpty().map { journal.key(host.hostId, it) }
+                        }.toSet()
+                        journal.suppress(claims, protected)
                     }
                 } catch (_: Exception) { mutableIssue.value = "停用已保存，候选消除记录写入失败" }
             }
@@ -213,17 +329,38 @@ internal class AgentController(
 
     private suspend fun cleanup(host: AgentHostConfig) {
         repository?.disableAndJoin(host.endpoint.endpointId)
-        try { withContext(Dispatchers.IO) { erase(host.endpoint.endpointId) } }
+        try { withContext(Dispatchers.IO) {
+            erase(host.endpoint.endpointId)
+            pruneCaches(settings.value.hosts.map { it.endpoint.endpointId }.toSet())
+        } }
         catch (_: Exception) { mutableIssue.value = "已解除连接，旧凭据或缓存清理失败。重启后会重试。" }
+    }
+
+    private fun pruneCaches(paired: Set<String>) {
+        val legacy = runCatching { paired.mapNotNull { id ->
+            credentials.read(id)?.let { "$id|${it.hostId}|${it.clientId}" }
+        }.toSet() }.getOrNull()
+        cache.pruneOrphans(paired, legacy)
     }
 
     private fun erase(endpointId: String) {
         val credential = runCatching { credentials.read(endpointId) }.getOrNull()
         credential?.let { cache.remove("$endpointId|${it.hostId}|${it.clientId}") }
+        cache.removeEndpoint(endpointId)
         credentials.write(endpointId, null)
     }
 
-    suspend fun test(host: AgentHostConfig) = AgentPairing.verifyHost(host.endpoint)
+    suspend fun notificationBinding(endpoint: String, host: String): Boolean {
+        loaded.await()
+        return settings.value.enabled && source.hosts.value[endpoint]?.connection != AgentConnection.AUTH_FAILED && settings.value.hosts.any {
+            it.endpoint.endpointId == endpoint && it.endpoint.hostId == host && it.enabled && "observe" in it.scopes
+        }
+    }
+
+    suspend fun test(host: AgentHostConfig) {
+        check(settings.value.hosts.any { it.endpoint == host.endpoint })
+        AgentPairing.verifyHost(host.endpoint)
+    }
 
     fun reconnect(host: AgentHostConfig) {
         val config = settings.value
@@ -239,12 +376,16 @@ internal class AgentController(
         source.acknowledge(endpoint, alert)
     }
 
-    suspend fun queryStatistics(endpoint: String, query: AgentStatisticsQuery) = statisticsCache.load(endpoint, query)
+    suspend fun queryStatistics(endpoint: String, query: AgentStatisticsQuery): AgentStats {
+        reconcileStatistics()
+        return statisticsCache.load(endpoint, query)
+    }
     suspend fun archive(ref: AgentTaskRef, value: Boolean) = journal.archive(ref, value)
     fun archived(ref: AgentTaskRef) = journal.archived(ref)
     suspend fun dismiss(delivery: AgentDelivery) {
-        journal.dismiss(delivery)
-        if (mutableDelivery.value == delivery) mutableDelivery.value = null
+        delivery.members.forEach { journal.dismiss(it) }
+        if (mutableDelivery.value == delivery) clearPresentation()
+        signal.trySend(Unit)
     }
     fun dismissed(host: String, alert: String) = journal.dismissed(host, alert)
 
@@ -252,74 +393,215 @@ internal class AgentController(
         launch { source.hosts.collect { signal.trySend(Unit) } }
         launch { source.updates.collect { signal.trySend(Unit) } }
         launch { watchConnections() }
-        for (ignored in signal) {
-            for (host in source.hosts.value.values) {
-                for (alert in host.notificationCandidates()) process(host, alert)
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                signal.trySend(Unit)
+                statisticsWake.trySend(Unit)
             }
+        }
+        val context = applicationContext
+        androidx.core.content.ContextCompat.registerReceiver(context, receiver, android.content.IntentFilter().apply {
+            addAction(android.content.Intent.ACTION_TIME_TICK)
+            addAction(android.content.Intent.ACTION_TIME_CHANGED)
+            addAction(android.content.Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(android.content.Intent.ACTION_DATE_CHANGED)
+        }, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        try {
+            for (ignored in signal) pump(this)
+        } finally {
+            context.unregisterReceiver(receiver)
+        }
+    }
+
+    fun isVisualPresented(item: AgentDelivery) = mutableDelivery.value == item && visualDeadline > 0
+
+    fun canDraw(item: AgentDelivery) = visualReady && mutableDelivery.value == item &&
+        item.members.all { allowed(it, settings.value) && (visualDeadline > 0 || eligible(it)) }
+
+    fun framePresented(item: AgentDelivery) {
+        if (canDraw(item)) {
+            visualAcknowledged = item
+            signal.trySend(Unit)
+        }
+    }
+
+    private fun clearPresentation() {
+        mutableDelivery.value = null
+        visualAcknowledged = null
+        visualDeadline = 0
+        visualQueuedAt = 0
+    }
+
+    private fun bindingValid(item: AgentDelivery): Boolean {
+        val rules = settings.value
+        val host = source.hosts.value[item.endpoint] ?: return false
+        return rules.enabled && host.hostId == item.host && host.connection != AgentConnection.AUTH_FAILED &&
+            (repository == null || rules.hosts.any { it.endpoint.endpointId == item.endpoint && it.enabled && "observe" in it.scopes })
+    }
+
+    private fun eligible(item: AgentDelivery): Boolean = bindingValid(item) && if (item.kind == "OFFLINE") {
+        localOffline[item.endpoint] == item && source.hosts.value[item.endpoint]?.current == false
+    } else source.hosts.value[item.endpoint]?.notificationCandidates()?.any { it.id == item.id } == true
+
+    private fun allowed(item: AgentDelivery, rules: AgentSettings): Boolean =
+        !rules.quiet() && !journal.dismissed(item.host, item.id) && item.kind in rules.kinds && (item.provider?.let { it !in rules.mutedProviders }
+            ?: (rules.mutedProviders.isEmpty() || item.kind == "OFFLINE")) &&
+            rules.hosts.none { it.endpoint.endpointId == item.endpoint && it.muted }
+
+    private fun wakeAt(delayMillis: Long) {
+        nextPresentation?.cancel()
+        nextPresentation = scope.launch {
+            delay(delayMillis.coerceAtLeast(1))
+            signal.trySend(Unit)
+        }
+    }
+
+    private fun pump(owner: CoroutineScope) {
+        val rules = settings.value
+        val hosts = source.hosts.value
+        val bindings = rules.hosts.filter { rules.enabled && it.enabled && "observe" in it.scopes }
+            .associate { it.endpoint.endpointId to it.endpoint.hostId }
+        notifications.reconcile(bindings, hosts, rules.enabled && rules.notification && !rules.quiet() && !blackout)
+        val now = SystemClock.elapsedRealtime()
+        val queue = hosts.values.flatMap { host ->
+            host.notificationCandidates().map { alert ->
+                AgentDelivery(host.hostId, host.endpointId, alert.id, AgentTaskRef(host.hostId, alert.taskId), alert.kind,
+                    rules.hostName(host), alert.provider ?: host.snapshot?.tasks?.get(alert.taskId)?.provider, alert.time)
+            }
+        } + localOffline.values
+        serviceOrder.keys.retainAll(hosts.keys)
+        val activeKeys = queue.mapTo(hashSetOf()) { it.key }
+        excludedUntil.keys.retainAll(activeKeys)
+        drawRetry.entries.removeAll { (key, expiry) -> key !in activeKeys || expiry <= now }
+        completing.entries.toList().filter { it.key !in activeKeys }.forEach { (_, job) -> job.cancel() }
+        val protected = hosts.values.flatMap { host -> host.snapshot?.pendingNotifications?.keys.orEmpty()
+            .map { journal.key(host.hostId, it) } }.toSet()
+        val ready = queue.filter { eligible(it) && it.key !in completing && (excludedUntil[it.key] ?: 0) <= now }
+        val already = ready.filter(journal::claimed)
+        val suppressed = ready.filterNot { it in already }.filter {
+            !allowed(it, rules) || (blackout && !(rules.sound && rules.blackoutSound)) ||
+                (!rules.popup && !rules.edge && !rules.notification && !rules.sound)
+        }
+        (already + suppressed).forEach { settle(owner, it, protected, effects = false) }
+        val pending = ready.filterNot { it in already || it in suppressed }
+        val onScreen = mutableDelivery.value
+        if (onScreen != null) {
+            if (visualDeadline == 0L) {
+                if (onScreen.members.any { !eligible(it) || !allowed(it, rules) } || !visualReady) clearPresentation()
+                else if (visualAcknowledged == onScreen) {
+                    visualDeadline = now + rules.islandSeconds * 1_000
+                    onScreen.members.forEachIndexed { index, item ->
+                        settle(owner, item, protected, effects = true, quietGroup = index != 0)
+                    }
+                    onScreen.members.map { it.endpoint }.distinct().forEach { serviceOrder[it] = ++served }
+                } else if (now - visualQueuedAt > 2_000) {
+                    onScreen.members.forEach { drawRetry[it.key] = now + 3_000 }
+                    clearPresentation()
+                }
+            } else if (now >= visualDeadline || onScreen.members.any {
+                    !bindingValid(it) || !allowed(it, rules) ||
+                        it.kind in setOf("PERMISSION", "INPUT") && hosts[it.endpoint]?.current == true &&
+                        hosts[it.endpoint]?.snapshot?.activeRequest(it.id) != true
+                }) clearPresentation()
+        }
+        val fresh = pending.filter { it.key !in completing && it.key !in drawRetry }
+        val visual = rules.popup || rules.edge
+        if (mutableDelivery.value == null && visual && visualReady && fresh.isNotEmpty()) {
+            val sorted = fresh.sortedWith(compareBy<AgentDelivery> { it.priority }
+                .thenBy { serviceOrder[it.endpoint] ?: 0L }.thenBy { it.time }.thenBy { it.key })
+            val first = sorted.first()
+            if (first.kind == "COMPLETED" && rules.mergeCompletions) {
+                val batchAt = completionBatchAt ?: now.also { completionBatchAt = it }
+                if (now >= batchAt + 850) {
+                    completionBatchAt = null
+                    val group = sorted.filter { it.kind == "COMPLETED" }.take(8)
+                    visualQueuedAt = now
+                    mutableDelivery.value = first.copy(group = group.takeIf { it.size > 1 }.orEmpty())
+                }
+            } else {
+                completionBatchAt = null
+                visualQueuedAt = now
+                mutableDelivery.value = first
+            }
+        }
+        if (!visual || !visualReady) {
+            // Popup/edge-only notices remain authoritative until a window can draw them.
+            if ((!blackout && rules.notification && notifications.canPost()) || (rules.sound && (!blackout || rules.blackoutSound))) {
+                fresh.forEach { settle(owner, it, protected, effects = true) }
+            }
+        }
+        if (fresh.none { it.kind == "COMPLETED" }) completionBatchAt = null
+        val deadline = listOfNotNull(visualDeadline.takeIf { it > now },
+            completionBatchAt?.plus(850)?.takeIf { it > now }, excludedUntil.values.filter { it > now }.minOrNull(),
+            drawRetry.values.minOrNull(),
+            (now + 1_000).takeIf { mutableDelivery.value != null || fresh.isNotEmpty() }).minOrNull()
+        if (deadline != null) wakeAt(deadline - now) else nextPresentation?.cancel()
+        updateDeliveryIssue()
+    }
+
+    private fun settle(owner: CoroutineScope, item: AgentDelivery, protected: Set<String>, effects: Boolean, quietGroup: Boolean = false) {
+        if (item.key in completing) return
+        val job = owner.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (!eligible(item)) return@launch
+                val first = deliveryLock.withLock {
+                    if (!eligible(item)) return@withLock false
+                    try {
+                        journal.claim(item, protected).also { journalFailed = false }
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException) throw failure
+                        journalFailed = true
+                        throw failure
+                    }
+                }
+                if (!eligible(item)) return@launch
+                val rules = settings.value
+                if (first && effects && allowed(item, rules)) {
+                    if (rules.notification && !blackout) notifications.post(item)
+                    notify(item, if (quietGroup) rules.copy(sound = false) else rules, blackout)
+                }
+                if (item.kind == "OFFLINE") localOffline.remove(item.endpoint, item)
+                else source.consumeNotification(item.endpoint, item.id)
+                excludedUntil.remove(item.key)
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (eligible(item)) excludedUntil[item.key] = SystemClock.elapsedRealtime() + 30_000
+            } finally {
+                completing.remove(item.key)
+                signal.trySend(Unit)
+            }
+        }
+        completing[item.key] = job
+        job.start()
+    }
+
+    private fun updateDeliveryIssue() {
+        val previous = mutableIssue.value
+        if (previous == null || previous.startsWith("AI 提醒")) mutableIssue.value = when {
+            journalFailed -> "AI 提醒去重记录无法写入"
+            excludedUntil.isNotEmpty() -> "AI 提醒局部提交失败（${excludedUntil.size} 项等待重试）"
+            else -> null
         }
     }
 
     private suspend fun watchConnections() = coroutineScope {
         val jobs = mutableMapOf<String, Job>()
-        val informed = mutableSetOf<String>()
         combine(source.hosts, settings) { hosts, config ->
             hosts.values.filter { host -> "OFFLINE" in config.kinds && host.lastSynchronizedAt != null &&
                 !host.current && config.hosts.any { it.endpoint.endpointId == host.endpointId && !it.muted } }
                 .associateBy { it.endpointId }
         }.collect { candidates ->
-            (jobs.keys - candidates.keys).forEach { jobs.remove(it)?.cancel(); informed.remove(it) }
+            (jobs.keys - candidates.keys).forEach { id -> jobs.remove(id)?.cancel(); localOffline.remove(id) }
             (candidates.keys - jobs.keys).forEach { id ->
                 val host = candidates.getValue(id)
                 jobs[id] = launch {
                     delay(45_000)
-                    val rules = settings.value
-                    if (informed.add(id) && rules.enabled && "OFFLINE" in rules.kinds &&
-                        source.hosts.value[id]?.current == false && !rules.quiet()) {
-                        present(AgentDelivery(host.hostId, id, "offline", null, "OFFLINE", rules.hostName(host)), rules)
-                    }
+                    localOffline[id] = AgentDelivery(host.hostId, id, "offline-" + UUID.randomUUID(), null, "OFFLINE",
+                        settings.value.hostName(host), time = System.currentTimeMillis())
+                    signal.trySend(Unit)
                 }
             }
         }
-    }
-
-    private suspend fun process(host: AgentHostState, alert: AgentAlert) {
-        val key = AgentDelivery(host.hostId, host.endpointId, alert.id, AgentTaskRef(host.hostId, alert.taskId),
-            alert.kind, settings.value.hostName(host))
-        fun eligible() = settings.value.enabled && source.hosts.value[host.endpointId]
-            ?.takeIf { it.hostId == host.hostId }?.notificationCandidates()?.any { it == alert } == true
-        if (!eligible()) return
-        try {
-            val first = deliveryLock.withLock { journal.claim(key) }
-            if (!eligible()) return
-            val rules = settings.value
-            val provider = source.hosts.value[host.endpointId]?.snapshot?.tasks?.get(alert.taskId)?.provider
-            if (first && !rules.quiet() && alert.kind in rules.kinds && provider !in rules.mutedProviders &&
-                rules.hosts.none { it.endpoint.endpointId == host.endpointId && it.muted }) {
-                present(key, rules)
-            }
-            source.consumeNotification(host.endpointId, alert.id)
-        } catch (error: Exception) {
-            if (error is CancellationException) throw error
-            mutableIssue.value = "AI 提醒记录或候选提交失败"
-            delay(30_000)
-            signal.trySend(Unit)
-        }
-    }
-
-    private var lastCompletion = 0L
-    private fun present(item: AgentDelivery, rules: AgentSettings) {
-        val now = SystemClock.elapsedRealtime()
-        val grouped = item.kind == "COMPLETED" && rules.mergeCompletions && lastCompletion != 0L && now - lastCompletion < 8_000
-        if (item.kind == "COMPLETED" && !grouped) lastCompletion = now
-        if (!grouped && mutableVisible.value && !blackout) {
-            mutableDelivery.value = item
-            hideDelivery?.cancel()
-            hideDelivery = scope.launch {
-                delay(rules.islandSeconds * 1_000L)
-                if (mutableDelivery.value == item) mutableDelivery.value = null
-            }
-        }
-        notify(item, if (grouped) rules.copy(sound = false, edge = false) else rules, blackout)
     }
 
     private fun strings(value: JSONArray?) = value?.let { list -> List(list.length(), list::getString).toSet() }.orEmpty()
@@ -364,10 +646,30 @@ internal class AgentController(
     }
 }
 
-internal class AgentUiState(val settings: AgentSettings, val hosts: Map<String, AgentHostState>) {
+internal class AgentUiState(
+    val settings: AgentSettings, val hosts: Map<String, AgentHostState>, val bindings: Map<String, Long> = emptyMap(),
+) {
     val tasks by lazy(LazyThreadSafetyMode.NONE) { agentTasks(hosts, settings) }
+    val results by lazy(LazyThreadSafetyMode.NONE) {
+        hosts.values.flatMap { host ->
+            val pending = host.notificationCandidates().mapTo(hashSetOf()) { it.taskId }
+            host.snapshot?.recentResultsForDisplay().orEmpty().map {
+                AgentTaskUi(it, host, settings.hostName(host), it.id in pending)
+            }
+        }.sortedWith(compareBy<AgentTaskUi> { it.priority }.thenByDescending { it.task.endedAt })
+    }
 }
 
 internal data class AgentDelivery(
     val host: String, val endpoint: String, val id: String, val task: AgentTaskRef?, val kind: String, val hostName: String,
-)
+    val provider: String? = null, val time: Long = 0L, val group: List<AgentDelivery> = emptyList(),
+) {
+    val key get() = "$endpoint|$id"
+    val members get() = group.ifEmpty { listOf(this) }
+    val priority get() = when (kind) {
+        "PERMISSION", "INPUT" -> 0
+        "FAILED" -> 1
+        "OFFLINE" -> 2
+        else -> 3
+    }
+}

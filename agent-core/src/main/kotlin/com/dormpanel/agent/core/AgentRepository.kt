@@ -110,6 +110,7 @@ class AgentRepository(
         @Volatile var cacheKey: String? = null
         var committed: AgentSnapshot? = null
         @Volatile var credential: AgentCredential? = null
+        @Volatile var rejected = false
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -172,7 +173,7 @@ class AgentRepository(
         host: Host, connection: AgentConnection, snapshot: AgentSnapshot? = null, fromStream: Boolean = true,
     ) {
         val endpoint = host.endpoint
-        if (configured[endpoint.endpointId]?.generation != host.generation) return
+        if (configured[endpoint.endpointId]?.generation != host.generation || host.rejected && connection != AgentConnection.AUTH_FAILED) return
         val previous = state.value[endpoint.endpointId]
         val now = if (connection == AgentConnection.ONLINE && fromStream) System.currentTimeMillis() else previous?.lastSynchronizedAt
         state.value = state.value + (endpoint.endpointId to AgentHostState(
@@ -276,6 +277,7 @@ class AgentRepository(
                         else -> null
                     }
                     if (terminal != null) {
+                        if (terminal == AgentConnection.AUTH_FAILED) host.rejected = true
                         publish(host, terminal, host.committed)
                         return
                     }
@@ -359,11 +361,20 @@ class AgentRepository(
                               body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
-            val credential = host.credential ?: throw AgentAuth()
-            AgentTransport(host.endpoint).use {
-                val result = it.rest(path, credential, values, body)
-                if (configured[endpointId]?.generation != host.generation) throw CancellationException("Endpoint changed")
-                result
+            val credential = host.credential?.takeUnless { host.rejected } ?: throw AgentAuth()
+            try {
+                AgentTransport(host.endpoint).use {
+                    val result = it.rest(path, credential, values, body)
+                    if (configured[endpointId]?.generation != host.generation || host.rejected) {
+                        throw CancellationException("Endpoint changed")
+                    }
+                    result
+                }
+            } catch (denied: AgentAuth) {
+                host.rejected = true
+                host.job?.cancel()
+                publish(host, AgentConnection.AUTH_FAILED)
+                throw denied
             }
         }
         try {

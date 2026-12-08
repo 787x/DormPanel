@@ -767,5 +767,82 @@
         "alert": null
       }
     ]
+  },
+  "terminalNotification": {
+    "version": 1,
+    "hostId": "fixture-host",
+    "epoch": "fixture-epoch",
+    "seq": 14,
+    "type": "task.completed",
+    "event": {
+      "version": 1,
+      "eventId": "fixture-terminal",
+      "providerEventId": "provider-event-1",
+      "type": "task.completed",
+      "hostId": "fixture-host",
+      "provider": "custom",
+      "source": "fixture",
+      "sessionId": "fixture-session",
+      "sessionKey": "a3095641e259f11171f82d9bdd430a77894eb924c1afcff8a8044d99e0bc1d61",
+      "turnId": "first-turn",
+      "taskKey": "first-turn",
+      "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+      "time": 1796083200000,
+      "sourceOrder": 1,
+      "origin": "live",
+      "confidence": "reported",
+      "data": {
+        "projectId": null
+      }
+    },
+    "task": {
+      "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+      "hostId": "fixture-host",
+      "provider": "custom",
+      "sessionId": "fixture-session",
+      "sessionKey": "a3095641e259f11171f82d9bdd430a77894eb924c1afcff8a8044d99e0bc1d61",
+      "turnId": "first-turn",
+      "taskKey": "first-turn",
+      "state": "COMPLETED",
+      "startedOrder": 1,
+      "startedAt": 1796083200000,
+      "endedAt": 1796083200001,
+      "wait": null,
+      "waitingSince": null,
+      "waitingMs": null,
+      "tokens": null,
+      "usageMode": null,
+      "toolCalls": null,
+      "plan": null,
+      "activity": [],
+      "files": [],
+      "verification": "UNKNOWN",
+      "projectId": null,
+      "modelId": null,
+      "providerVersion": null,
+      "action": null,
+      "sourceOrder": 1,
+      "updatedAt": 1796083200001,
+      "origin": "live",
+      "confidence": "reported",
+      "fresh": false,
+      "waitCallId": null,
+      "requests": [],
+      "observation": "TERMINAL",
+      "observedAt": 1796083200000,
+      "taskTitle": "Agent task",
+      "actionLabel": null,
+      "phase": "reasoning"
+    },
+    "alert": {
+      "id": "fixture-terminal-alert",
+      "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+      "kind": "COMPLETED",
+      "time": 1796083200001,
+      "acknowledged": false,
+      "provider": "custom"
+    },
+    "delivery": "live",
+    "active": false
   }
 }

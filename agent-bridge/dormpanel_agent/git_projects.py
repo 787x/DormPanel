@@ -13,6 +13,7 @@ from .protocol import clock, display_text, identifier, stable
 OUTPUT_LIMIT = 256 * 1024
 INDEX_LIMIT = 24 * 1024 * 1024
 REF_LIMIT = 4 * 1024 * 1024
+IGNORE_LIMIT = 128 * 1024
 
 
 class GitUnavailable(Exception):
@@ -156,6 +157,17 @@ class GitProjects:
             packed = metadata(common / "packed-refs", REF_LIMIT, optional=True)
             if packed is not None:
                 (scratch / "packed-refs").write_bytes(packed)
+            coverage = ["GLOBAL_IGNORE_OMITTED", "SUBMODULES_OMITTED", "REPOSITORY_EXTENSIONS_ISOLATED"]
+            excludes = common / "info" / "exclude"
+            try:
+                if excludes.resolve() != excludes:
+                    raise GitUnavailable()
+                ignored = metadata(excludes, IGNORE_LIMIT, optional=True)
+                if ignored is not None:
+                    (scratch / "info").mkdir()
+                    (scratch / "info" / "exclude").write_bytes(ignored)
+            except (GitUnavailable, OSError):
+                coverage.append("LOCAL_EXCLUDE_UNAVAILABLE")
             branch = None
             if head.startswith(b"ref: refs/heads/"):
                 ref = head[5:].decode("utf-8").strip()
@@ -178,6 +190,16 @@ class GitProjects:
 
             if (common / "config").is_symlink():
                 raise GitUnavailable()
+            original = common / "config"
+            if metadata(original, REF_LIMIT, optional=True) is None:
+                raise GitUnavailable()
+            extensions = git("config", "--file", str(original), "--no-includes", "--get-regexp",
+                             r"^extensions\.(objectformat|refstorage|worktreeconfig)$", optional=True)
+            if extensions:
+                for line in extensions.lower().splitlines():
+                    if line.startswith((b"extensions.objectformat ", b"extensions.refstorage ")) and line not in (
+                            b"extensions.objectformat sha1", b"extensions.refstorage files"):
+                        raise GitUnavailable()
             approved = git("config", "--file", str(common / "config"), "--no-includes", "--get-regexp",
                            r"^core\.(autocrlf|eol|filemode|ignorecase|symlinks)$", optional=True)
             if approved:
@@ -194,11 +216,16 @@ class GitProjects:
             commit = git("rev-parse", "--verify", "HEAD^{commit}", optional=True)
             if commit and (len(commit.strip()) != 40 or any(c not in b"0123456789abcdef" for c in commit.strip())):
                 raise GitUnavailable()
+            if commit is None and (not head.startswith(b"ref: refs/heads/") or
+                                   git("rev-parse", "--verify", "HEAD", optional=True) is not None):
+                raise GitUnavailable()
+            if commit and index is None:
+                raise GitUnavailable()
             result = summarize_status(git("status", "--porcelain=v2", "-z", "--no-renames",
                                           "--ignore-submodules=all", "--untracked-files=all"))
             result.update(version=1, checkedAt=clock(), branch=branch, head=commit.decode().strip()[:12] if commit else None,
                           repositoryId=stable(self.host, str(common)), worktreeId=stable(self.host, str(root)),
-                          diffAvailable=False, verification="UNKNOWN")
+                          diffAvailable=False, verification="UNKNOWN", statusCoverage="PARTIAL", coverageGaps=coverage)
             try:
                 # HEAD-to-worktree includes tracked staged and unstaged modifications.
                 # No filenames or patch content leave the Bridge.

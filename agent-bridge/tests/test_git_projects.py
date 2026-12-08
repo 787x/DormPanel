@@ -58,6 +58,25 @@ class GitProjectsTest(unittest.TestCase):
         with self.assertRaises(GitUnavailable):
             service.query("bad")
 
+    def test_repository_excludes_match_native_git_and_missing_index_is_unknown(self):
+        (self.repo / ".gitignore").write_text("ignored-by-file.txt\n", encoding="utf-8")
+        (self.repo / ".git" / "info" / "exclude").write_text("ignored-locally.txt\n", encoding="utf-8")
+        for name in ("ignored-by-file.txt", "ignored-locally.txt"):
+            (self.repo / name).write_text("ignored\n", encoding="utf-8")
+        self.git(self.repo, "add", "tracked.txt")
+        (self.repo / "tracked.txt").write_text("later unstaged change\n", encoding="utf-8")
+        native = subprocess.check_output(["git", "-C", str(self.repo), "-c", "core.fsmonitor=false",
+                                         "status", "--porcelain=v2", "-z", "--untracked-files=all"])
+        result = GitProjects({"repo": str(self.repo)}, "host").query("repo")
+        self.assertEqual(result["untracked"], sum(row.startswith(b"? ") for row in native.split(b"\x00")))
+        self.assertEqual(result["staged"], 1)
+        self.assertEqual(result["statusCoverage"], "PARTIAL")
+        self.assertIn("SUBMODULES_OMITTED", result["coverageGaps"])
+        self.assertIn("GLOBAL_IGNORE_OMITTED", result["coverageGaps"])
+        (self.repo / ".git" / "index").unlink()
+        with self.assertRaises(GitUnavailable):
+            GitProjects({"repo": str(self.repo)}, "host").query("repo")
+
     def test_route_checks_observe_and_project_allowlist(self):
         store = Store(self.root / "bridge.sqlite")
         code = store.open_pairing(False)

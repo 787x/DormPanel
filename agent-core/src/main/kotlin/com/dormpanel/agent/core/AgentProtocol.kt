@@ -80,12 +80,12 @@ data class AgentTask(
 
 data class AgentAlert(
     val id: String, val taskId: String, val kind: String, val time: Long,
-    val acknowledged: Boolean, val requestId: String? = null,
+    val acknowledged: Boolean, val requestId: String? = null, val provider: String? = null,
 ) {
     val requestKey: AgentRequestKey? get() = requestId?.let { AgentRequestKey(taskId, it, kind) }
 
     internal fun json(): JSONObject = JSONObject().put("id", id).put("taskId", taskId)
-        .put("kind", kind).put("time", time).put("acknowledged", acknowledged).put("requestId", requestId)
+        .put("kind", kind).put("time", time).put("acknowledged", acknowledged).put("requestId", requestId).put("provider", provider)
 }
 data class AgentProvider(val id: String, val state: String, val capabilities: List<String>)
 
@@ -104,17 +104,24 @@ data class AgentSnapshot(
     val alertCapacityPressure: Boolean = false,
     val alertCoverageGaps: Int = 0,
     internal val bridgeTime: AgentTimeAnchor? = null,
+    val recentResults: Map<String, AgentTask> = emptyMap(),
 ) {
     val waitingTasks: List<AgentTask> get() = tasks.values.filter { it.requests.isNotEmpty() || it.wait != null }
 
     fun notificationCandidates(monotonicNow: Long = monotonicMillis()): List<AgentAlert> =
         bridgeTime?.let { NotificationPolicy.valid(this, it.estimate(monotonicNow)).values.toList() }.orEmpty()
 
+    fun recentResultsForDisplay(monotonicNow: Long = monotonicMillis()): List<AgentTask> {
+        val floor = bridgeTime?.estimate(monotonicNow)?.minus(86_400_000) ?: return recentResults.values.toList()
+        return recentResults.values.filter { (it.endedAt ?: 0) >= floor }
+    }
+
     internal fun json(): String = JSONObject()
         .put("version", AGENT_VERSION).put("hostId", hostId).put("epoch", epoch).put("cursor", cursor)
         .put("alertsOverflow", alertsOverflow)
         .put("tasks", JSONArray(tasks.values.map { it.details() }))
         .put("hostLabel", hostLabel)
+        .put("recentResults", JSONArray(recentResults.values.map { it.details() }))
         .put("alerts", JSONArray(alerts.values.map(AgentAlert::json)))
         .put("pendingNotifications", JSONArray(pendingNotifications.values.map(AgentAlert::json)))
         .put("notificationsOverflow", notificationsOverflow)
@@ -177,7 +184,7 @@ internal object AgentProtocol {
     private fun JSONObject.label(key: String): String? = optionalString(key)?.also { require(it.length <= 192) }
 
     private fun alert(value: JSONObject): AgentAlert = with(value) {
-        AgentAlert(id("id"), id("taskId"), getString("kind"), number("time"), getBoolean("acknowledged"), optionalString("requestId"))
+        AgentAlert(id("id"), id("taskId"), getString("kind"), number("time"), getBoolean("acknowledged"), optionalString("requestId"), optionalString("provider")?.let(::identity))
     }
 
     private fun provider(value: JSONObject): AgentProvider = with(value) {
@@ -201,7 +208,9 @@ internal object AgentProtocol {
             if (cached) optJSONArray("pendingNotifications")?.items(128, ::alert)?.unique(AgentAlert::id).orEmpty()
             else emptyMap(), cached && optBoolean("notificationsOverflow"),
             if (cached) optionalNumber("notificationDiscards") ?: 0 else 0,
-            optBoolean("alertCapacityPressure"), optInt("alertCoverageGaps"), anchor)
+            optBoolean("alertCapacityPressure"), optInt("alertCoverageGaps"), anchor,
+            optJSONArray("recentResults")?.items(16) { task(it, host).also { row -> require(row.endedAt != null) } }
+                ?.unique(AgentTask::id).orEmpty())
     }
 
     fun checkFrame(value: JSONObject, state: AgentSnapshot) {
@@ -240,9 +249,18 @@ internal object AgentProtocol {
                 require(row.id == event.id("taskId"))
                 next = next.copy(tasks = if (optBoolean("active", row.observation == AgentObservation.ACTIVE)) next.tasks + (row.id to row)
                     else next.tasks - row.id)
+                if (row.endedAt != null) {
+                    val from = (anchor?.estimate(received) ?: row.updatedAt) - 86_400_000
+                    val results = (next.recentResults + (row.id to row)).values
+                        .filter { (it.endedAt ?: 0) >= from }
+                        .sortedWith(compareByDescending<AgentTask> { it.endedAt }.thenBy { it.id })
+                        .take(16).associateBy { it.id }
+                    next = next.copy(recentResults = results)
+                }
                 if (!isNull("alert")) {
-                    val alert = alert(getJSONObject("alert"))
-                    require(alert.taskId == row.id)
+                    val parsed = alert(getJSONObject("alert"))
+                    require(parsed.taskId == row.id && (parsed.provider == null || parsed.provider == row.provider))
+                    val alert = parsed.copy(provider = row.provider)
                     next = next.copy(alerts = next.alerts + (alert.id to alert))
                     val live = online && optString("delivery") == "live" && event.optString("origin") == "live"
                     if (live && alert.id !in state.alerts) candidate = alert

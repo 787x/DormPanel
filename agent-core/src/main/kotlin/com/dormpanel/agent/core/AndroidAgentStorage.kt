@@ -76,16 +76,35 @@ class AndroidAgentCredentials(context: Context) : AgentCredentials {
 class AndroidAgentCache(context: Context) : AgentCache {
     private val directory = File(context.applicationContext.noBackupFilesDir, "agent-snapshot-v2")
 
-    private fun path(key: String): File {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(key.encodeToByteArray())
-        val name = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
-        return File(directory, "$name.json")
+    private fun digest(key: String): String =
+        MessageDigest.getInstance("SHA-256").digest(key.encodeToByteArray())
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    private fun owner(endpoint: String) = digest(endpoint)
+    private fun legacy(key: String) = File(directory, "${digest(key)}.json")
+    private fun path(key: String) = File(directory, "${owner(key.substringBefore('|'))}-${digest(key)}.json")
+
+    fun remove(key: String) {
+        Files.deleteIfExists(path(key).toPath())
+        Files.deleteIfExists(legacy(key).toPath())
     }
 
-    fun remove(key: String) { Files.deleteIfExists(path(key).toPath()) }
+    fun removeEndpoint(endpoint: String) {
+        val prefix = owner(endpoint) + "-"
+        directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) }.forEach { Files.deleteIfExists(it.toPath()) }
+    }
+
+    fun pruneOrphans(endpoints: Set<String>, legacyKeys: Set<String>?) {
+        val owners = endpoints.mapTo(hashSetOf(), ::owner)
+        val legacyNames = legacyKeys?.mapTo(hashSetOf()) { legacy(it).name }
+        directory.listFiles().orEmpty().filter { file ->
+            if ('-' in file.name) file.name.substringBefore('-') !in owners && file.extension in setOf("json", "pending")
+            else file.extension == "json" && legacyNames != null && file.name !in legacyNames
+        }.forEach { Files.deleteIfExists(it.toPath()) }
+    }
 
     override fun read(key: String): String? {
-        val file = path(key)
+        val file = path(key).takeIf(File::exists) ?: legacy(key)
         if (!file.exists()) return null
         return file.inputStream().buffered().use {
             val bytes = it.readNBytesCompat(MAX_SNAPSHOT + 1)
@@ -110,6 +129,7 @@ class AndroidAgentCache(context: Context) : AgentCache {
         } finally {
             temporary.delete()
         }
+        Files.deleteIfExists(legacy(key).toPath())
         trim(target)
     }
 

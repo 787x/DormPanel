@@ -29,18 +29,21 @@ internal class AgentIsland(
 ) {
     private val context = layer.context
     private val compact = context.agentButton("AI") { expanded = !expanded; render() }
-    private val banner = context.agentButton("AI 提醒") { delivery?.let { open(it.task) } }
+    private val banner = context.agentButton("AI 提醒") { delivery?.let(::openDelivery) }
     private val panel = context.agentColumn()
     private val scroll = ScrollView(context).apply { addView(panel); visibility = View.GONE }
     private val edge = View(context).apply { visibility = View.GONE; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
     private var state = AgentUiState(AgentSettings(), emptyMap())
     private var delivery: AgentDelivery? = null
     private var priorityRef: AgentTaskRef? = null
+    private var priorityEndpoint: String? = null
     private var expanded = false
     var wasExpanded: Boolean
         get() = expanded
         set(value) { expanded = value }
     private var enabled = false
+    private var persistentIsland = false
+    private var drawn: AgentDelivery? = null
     private var visible = false
     private var edgeActive = false
     private var collection: Job? = null
@@ -71,12 +74,20 @@ internal class AgentIsland(
         layer.visibility = View.GONE
     }
 
-    fun active(value: Boolean) {
+    fun active(value: Boolean, persistent: Boolean) {
         enabled = value
+        persistentIsland = persistent
         if (value && collection == null) {
             collection = CoroutineScope(Dispatchers.Main.immediate).launch {
                 combine(controller.ui, controller.delivery, ::Pair).collect { (state, item) ->
                     this@AgentIsland.state = state
+                    if (item != delivery) {
+                        drawn = null
+                        pulse?.cancel()
+                        edgeActive = false
+                        edge.visibility = View.GONE
+                        if (item == null) lastEmphasis = null
+                    }
                     delivery = item
                     render()
                     if (item != null && item != lastEmphasis && enabled && state.settings.edge) {
@@ -90,6 +101,7 @@ internal class AgentIsland(
                             edgeActive = true
                             edge.visibility = View.VISIBLE
                             render()
+                            confirmFrame(edge, item)
                             delay(650)
                             edgeActive = false
                             edge.visibility = View.GONE
@@ -103,6 +115,8 @@ internal class AgentIsland(
             collection?.cancel()
             collection = null
             pulse?.cancel()
+            lastEmphasis = null
+            drawn = null
             edgeActive = false
             edge.visibility = View.GONE
         }
@@ -131,23 +145,34 @@ internal class AgentIsland(
 
     fun render() {
         val settings = state.settings
-        val all = if (enabled && settings.enabled) state.tasks else emptyList()
-        val item = delivery
+        val all = if (settings.enabled) state.tasks + state.results.filter { it.priority <= 2 } else emptyList()
+        val item = delivery?.takeIf(controller::canDraw)
         val nowTasks = all.filter { it.priority <= 4 }
         val candidates = if (settings.island == IslandMode.IMPORTANT) nowTasks.filter { it.priority <= 2 } else nowTasks
-        val prior = candidates.find { it.ref == priorityRef }
+        val prior = candidates.find { it.ref == priorityRef && it.host?.endpointId == priorityEndpoint }
+        if (enabled && priorityRef != null && prior == null) {
+            expanded = false
+            panelBody = ""
+        }
         val first = candidates.firstOrNull()
         val chosen = if (prior != null && first?.priority == prior.priority) prior else first
         priorityRef = chosen?.ref
+        priorityEndpoint = chosen?.host?.endpointId
         val popup = item != null && settings.popup
-        val island = settings.island != IslandMode.OFF && (chosen != null || item != null)
-        visible = enabled && settings.enabled && !editing() && (popup || island)
+        val hasIslandSession = settings.island != IslandMode.OFF && (chosen != null || item != null)
+        if (!hasIslandSession && settings.ready && (enabled || !settings.enabled || settings.island == IslandMode.OFF)) {
+            expanded = false
+            panelBody = ""
+            priorityRef = null
+        }
+        val island = persistentIsland && hasIslandSession
+        visible = enabled && settings.enabled && !editing() && (popup || island || edgeActive)
         layer.visibility = if (visible || enabled && settings.enabled && !editing() && edgeActive) View.VISIBLE else View.GONE
         compact.visibility = if (visible && island) View.VISIBLE else View.GONE
-        banner.visibility = if (visible && popup && (!expanded || !island)) View.VISIBLE else View.GONE
+        banner.visibility = if (visible && popup) View.VISIBLE else View.GONE
         if (!visible) scroll.visibility = View.GONE
         if (!visible) return
-        val hint = item?.let { alertTitle(it.kind) }
+        val hint = item?.let { if (it.group.isEmpty()) alertTitle(it.kind) else "${it.group.size} 项任务已结束" }
         val tone = if (chosen != null) chosen.tone else item?.let { alertTone(it.kind) } ?: AgentTone.NEUTRAL
         val status = chosen?.status ?: hint ?: "AI 智能体"
         val liveCount = candidates.count { it.priority <= 3 }
@@ -160,9 +185,13 @@ internal class AgentIsland(
         val gravity = Gravity.TOP or if (settings.leftIsland) Gravity.LEFT else Gravity.CENTER_HORIZONTAL
         place(compact, gravity, top)
         val below = top + maxOf(compact.height, context.agentDp(62)) + context.agentDp(6)
-        if (item != null) styleCapsule(banner, hint.orEmpty(), "${item.hostName}  ·  查看任务  ›", alertTone(item.kind))
+        if (item != null) {
+            val origin = if (item.group.isEmpty()) item.hostName else "${item.group.map { it.host }.distinct().size} 台主机"
+            styleCapsule(banner, hint.orEmpty(), "$origin  ·  查看任务  ›", alertTone(item.kind))
+            if (popup) confirmFrame(banner, item)
+        }
         place(banner, gravity, if (island) below else top)
-        place(scroll, gravity, below)
+        place(scroll, gravity, below + if (popup) maxOf(banner.height, context.agentDp(55)) + context.agentDp(6) else 0)
         scroll.visibility = if (expanded && island) View.VISIBLE else View.GONE
         if (!expanded || !island) return
         val key = "${chosen?.task?.details()}|$item|${candidates.map { it.ref to it.status }}"
@@ -199,7 +228,7 @@ internal class AgentIsland(
             }
         }
         if (item != null) {
-            if (item.task != chosen?.ref) panelButton(hint.orEmpty()) { open(item.task) }
+            if (item.task != chosen?.ref || item.group.isNotEmpty()) panelButton(hint.orEmpty()) { openDelivery(item) }
             panelButton("在本机消除提示") {
                 CoroutineScope(Dispatchers.Main.immediate).agentAction(context, "消除失败") { controller.dismiss(item) }
             }
@@ -214,6 +243,34 @@ internal class AgentIsland(
             }
         }
         if (chosen == null) panelButton("打开 AI 智能体中心") { open(null) }
+    }
+
+    private fun openDelivery(item: AgentDelivery) {
+        if (item.group.isEmpty()) open(item.task)
+        else android.app.AlertDialog.Builder(context).setTitle("${item.members.size} 项任务已结束")
+            .setItems(item.members.map { member ->
+                val name = state.results.find { it.ref == member.task }?.name ?: member.task?.task?.take(8).orEmpty()
+                "${member.hostName} · ${member.provider?.let(::providerLabel) ?: "Agent"} · $name"
+            }.toTypedArray()) { _, index -> open(item.members[index].task) }.show()
+    }
+
+    private fun confirmFrame(view: View, item: AgentDelivery) {
+        if (drawn == item) return
+        drawn = item
+        val observer = view.viewTreeObserver
+        if (!observer.isAlive) return
+        observer.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (observer.isAlive) observer.removeOnPreDrawListener(this)
+                if (!view.isShown || !view.getGlobalVisibleRect(Rect()) || !controller.canDraw(item)) {
+                    if (drawn == item) drawn = null
+                    if (!controller.canDraw(item)) view.visibility = View.GONE
+                    return true
+                }
+                view.post { if (view.isShown) controller.framePresented(item) }
+                return true
+            }
+        })
     }
 
     private fun panelButton(label: String, click: () -> Unit) {

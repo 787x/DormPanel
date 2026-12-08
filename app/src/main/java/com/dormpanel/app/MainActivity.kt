@@ -26,6 +26,8 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.appcompat.app.AppCompatActivity
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.agent.*
@@ -122,8 +124,9 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         if (!::agentIsland.isInitialized || !::blackoutView.isInitialized) return
         val dark = blackoutView.visibility == View.VISIBLE
         val visible = resumed && hasWindowFocus()
-        dashboardViewModel.agent.visibility(visible, dark)
-        agentIsland.active(visible && !dark && !editingDashboard && currentPage in setOf(PanelPage.HOME, PanelPage.CONTROL_CENTER))
+        val canDraw = visible && !dark && !editingDashboard && !transitionInProgress && !reminderCard.showing
+        dashboardViewModel.agent.visibility(visible, dark, canDraw)
+        agentIsland.active(canDraw, currentPage in setOf(PanelPage.HOME, PanelPage.CONTROL_CENTER))
         (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.active(visible && !dark)
     }
 
@@ -145,10 +148,14 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         val uri = intent.data ?: return
         if (uri.scheme != "dormpanel-agent" || uri.authority != "task") return
         val segments = uri.pathSegments
-        if (segments.size != 3) return
-        val ref = runCatching { AgentTaskRef(com.dormpanel.agent.core.AgentHistory.identity(segments[0]),
-            com.dormpanel.agent.core.AgentHistory.identity(segments[1])) }.getOrNull()
-        openAgent(ref)
+        if (segments.size != 4) return
+        val ref = runCatching { AgentTaskRef(com.dormpanel.agent.core.AgentHistory.identity(segments[1]),
+            com.dormpanel.agent.core.AgentHistory.identity(segments[2])) }.getOrNull()
+        lifecycleScope.launch {
+            val valid = dashboardViewModel.agent.notificationBinding(segments[0], segments[1])
+            if (valid && ref != null) openAgent(ref)
+            else android.widget.Toast.makeText(this@MainActivity, "此提醒的任务或主机绑定已不可用", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
     private var weatherReturnPage = PanelPage.HOME
     private var weatherReturnView: View? = null
@@ -218,7 +225,8 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
                     openReminderEvent(events.single())
                 } else openReminderRecords(events.mapTo(hashSetOf()) { it.id })
                 true
-            }, dismissEvents = { events -> dashboardViewModel.reminders.acknowledge(events.mapTo(hashSetOf()) { it.id }) })
+            }, dismissEvents = { events -> dashboardViewModel.reminders.acknowledge(events.mapTo(hashSetOf()) { it.id }) },
+            onVisibilityChanged = ::updateAgentVisibility)
         agentIsland = AgentIsland(findViewById(R.id.agent_layer), dashboardViewModel.agent, ::openAgent,
             { editingDashboard }, reminderCard::contains)
         agentIsland.wasExpanded = savedInstanceState?.getBoolean("agent_expanded") == true
@@ -678,19 +686,19 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         if (!animate || previousView == null || direction == null) {
             pageContainer.removeAllViews()
             pageContainer.addView(nextView)
-            updateAgentVisibility()
             transitionInProgress = false
+            updateAgentVisibility()
             return
         }
 
         transitionInProgress = true
-        updateAgentVisibility()
         val travel = resources.getDimension(R.dimen.page_transition_distance)
         val (startX, startY) = direction.offset(travel)
         nextView.alpha = 0f
         nextView.translationX = startX
         nextView.translationY = startY
         pageContainer.addView(nextView)
+        updateAgentVisibility()
 
         previousView.animate()
             .alpha(0f)
@@ -706,6 +714,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
             .withEndAction {
                 if (previousView.parent === pageContainer) pageContainer.removeView(previousView)
                 transitionInProgress = false
+                updateAgentVisibility()
             }
             .start()
     }

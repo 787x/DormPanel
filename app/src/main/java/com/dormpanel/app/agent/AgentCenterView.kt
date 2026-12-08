@@ -31,7 +31,7 @@ internal class AgentCenterView(
     private var collector: Job? = null
     private var request: Job? = null
     private var detailRequest: Job? = null
-    private var ui = AgentUiState(controller.settings.value, controller.source.hosts.value)
+    private var ui = controller.currentUi()
     private var palette = PanelPalette.forMode(appearance.themeMode)
     private val title = context.agentLabel("AI 智能体中心", 28f)
     private val summary = context.agentLabel("", 17f)
@@ -76,6 +76,8 @@ internal class AgentCenterView(
     private var remoteTask: AgentTask? = null
     private var requestedTask: AgentTaskRef? = null
     private var statistics = emptyList<Entry>()
+    private data class OpenStatistics(val endpoint: String, val name: String, val host: String, val result: AgentStats)
+    private var openStatistics: OpenStatistics? = null
     private val projectHistory = linkedMapOf<String, List<AgentTask>>()
     private var alerts = emptyList<Pair<AgentHostState, AgentAlert>>()
     private var showAlerts = false
@@ -132,21 +134,17 @@ internal class AgentCenterView(
     }
 
     fun active(value: Boolean) {
-        if (value && collector == null) collector = scope.launch {
-            controller.ui.collect { update ->
-                if (ui.settings.enabled && !update.settings.enabled) {
-                    history.clear()
-                    projectHistory.clear()
-                    historyEnd = null
-                    statistics = emptyList()
-                    alerts = emptyList()
-                    remoteTask = null
-                    request?.cancel()
-                    detailRequest?.cancel()
-                    reset()
+        if (value && collector == null) {
+            val current = controller.currentUi()
+            invalidateBindings(current)
+            ui = current
+            render()
+            collector = scope.launch {
+                controller.ui.collect { update ->
+                    invalidateBindings(update)
+                    ui = update
+                    render()
                 }
-                ui = update
-                render()
             }
         }
         if (!value) {
@@ -156,6 +154,41 @@ internal class AgentCenterView(
             detailRequest?.cancel()
             requestedTask = null
         }
+    }
+
+    private fun activeBindings(state: AgentUiState) =
+        if (!state.settings.enabled) emptyMap() else state.settings.hosts.filter {
+            it.enabled && "observe" in it.scopes &&
+                state.hosts[it.endpoint.endpointId]?.connection != AgentConnection.AUTH_FAILED
+        }.associate { it.endpoint.endpointId to it }
+
+    private fun invalidateBindings(next: AgentUiState) {
+        val before = activeBindings(ui)
+        val after = activeBindings(next)
+        val retired = before.filter { (id, config) ->
+            val replacement = after[id]
+            replacement == null || replacement.endpoint.hostId != config.endpoint.hostId || replacement.scopes != config.scopes ||
+                ui.bindings[id]?.let { old -> next.bindings[id]?.let { it != old } } == true
+        }
+        if (retired.isEmpty()) return
+        val hosts = retired.values.mapTo(hashSetOf()) { it.endpoint.hostId }
+        request?.cancel()
+        request = null
+        detailRequest?.cancel()
+        detailRequest = null
+        history.keys.removeAll(retired.keys)
+        if (history.isEmpty()) historyEnd = null
+        projectHistory.keys.removeAll(retired.keys)
+        alerts = alerts.filterNot { it.first.endpointId in retired }
+        statistics = statistics.filterNot { it.key in retired }
+        openStatistics = openStatistics?.takeUnless { it.endpoint in retired }
+        if (state.selected?.host in hosts) state.selected = null
+        if (remoteTask?.hostId in hosts) remoteTask = null
+        requestedTask = null
+        selectedProject = selectedProject?.takeUnless { it.first in hosts }
+        if (selectedHost in hosts) selectedHost = null
+        selectedEntry = null
+        reset()
     }
 
     override fun onDetachedFromWindow() {
@@ -207,6 +240,7 @@ internal class AgentCenterView(
         detailRequest?.cancel()
         requestedTask = null
         state.tab = index
+        openStatistics = null
         state.selected = null
         selectedEntry = null
         reset()
@@ -320,8 +354,13 @@ internal class AgentCenterView(
             1 -> projects()
             2 -> renderHistory()
             3 -> {
-                setRows(statistics)
+                setRows(statistics.map { entry ->
+                    if (entry.status != "统计未知" && ui.hosts[entry.key]?.current != true)
+                        entry.copy(status = "离线缓存", tone = AgentTone.NEUTRAL)
+                    else entry
+                })
                 if (detail.childCount == 0) note("使用统计", "选择时间范围。查询状态按主机显示。")
+                openStatistics?.let(::showSelectedStatistics)
             }
             4 -> hosts()
         }
@@ -427,7 +466,7 @@ internal class AgentCenterView(
         }
     }
 
-    private fun matchingHosts() = ui.settings.hosts.filter { it.enabled &&
+    private fun matchingHosts() = activeBindings(ui).values.filter {
         (state.filter.host == null || state.filter.host == it.endpoint.hostId) }
 
     private data class HistoryPage(val items: Map<String, AgentTask>, val next: String?, val done: Boolean, val error: Boolean = false)
@@ -548,9 +587,10 @@ internal class AgentCenterView(
     private fun loadStats(query: AgentStatisticsQuery) {
         if (!ui.settings.enabled) return
         request?.cancel()
+        openStatistics = null
         note("使用统计", "正在查询…")
         request = scope.launch {
-            statistics = ui.settings.hosts.filter { it.enabled }.map { config ->
+            statistics = activeBindings(ui).values.map { config ->
                 val endpoint = config.endpoint.endpointId
                 val name = ui.hosts[endpoint]?.let(ui.settings::hostName) ?: config.name.ifBlank { config.endpoint.hostId }
                 val result = try {
@@ -567,12 +607,21 @@ internal class AgentCenterView(
                 val tone = if (result != null && !result.cached) AgentTone.COMPLETE else AgentTone.NEUTRAL
                 Entry(endpoint, name, source, tone) {
                     if (result == null) note(name, "统计未知 · 查询失败或主机离线")
-                    else showStatistics(endpoint, name, source, config.endpoint.hostId, result)
+                    else {
+                        val selected = OpenStatistics(endpoint, name, config.endpoint.hostId, result)
+                        openStatistics = selected
+                        showSelectedStatistics(selected)
+                    }
                 }
             }
             note("使用统计", "选择主机查看详情。各主机的查询状态单独显示。")
             render()
         }
+    }
+
+    private fun showSelectedStatistics(entry: OpenStatistics) {
+        val cached = entry.result.cached || ui.hosts[entry.endpoint]?.current != true
+        showStatistics(entry.endpoint, entry.name, if (cached) "离线缓存" else "查询成功", entry.host, entry.result)
     }
 
     private fun showStatistics(endpoint: String, name: String, source: String, hostId: String, result: AgentStats) {
@@ -716,6 +765,7 @@ internal class AgentCenterView(
     private fun changeHost(config: AgentHostConfig, transform: (AgentHostConfig) -> AgentHostConfig) {
         scope.agentAction(context, "配置保存失败") {
             controller.configure(ui.settings.revision) { value ->
+                check(config in value.hosts)
                 value.copy(hosts = value.hosts.map { if (it == config) transform(it) else it })
             }
         }
@@ -810,9 +860,9 @@ internal class AgentCenterView(
     }
 
     private fun showTask(ref: AgentTaskRef) {
-        val endpoint = ui.settings.hosts.find { it.endpoint.hostId == ref.host }?.endpoint?.endpointId
+        val endpoint = activeBindings(ui).values.find { it.endpoint.hostId == ref.host }?.endpoint?.endpointId
         val host = ui.hosts[endpoint]
-        val live = host?.snapshot?.tasks?.get(ref.task)
+        val live = host?.snapshot?.let { it.tasks[ref.task] ?: it.recentResults[ref.task] }
         val task = live ?: remoteTask?.takeIf { it.hostId == ref.host && it.id == ref.task } ?: history[endpoint]?.items?.get(ref.task) ?: projectHistory[endpoint]?.find { it.id == ref.task }
         if (task != null) {
             val row = AgentTaskUi(task, host, host?.let(ui.settings::hostName) ?: "主机 ${ref.host.take(8)}")
@@ -834,6 +884,7 @@ internal class AgentCenterView(
             detailRequest = scope.launch {
                 try {
                     remoteTask = withContext(Dispatchers.Default) { AgentHistory.task(controller.source.task(host.endpointId, ref.task), ref.host) }
+                    currentCoroutineContext().ensureActive()
                     if (state.selected == ref) showTask(ref)
                 } catch (error: Exception) {
                     currentCoroutineContext().ensureActive()

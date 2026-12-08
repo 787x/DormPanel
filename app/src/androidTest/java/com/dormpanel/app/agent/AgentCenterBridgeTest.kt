@@ -55,7 +55,7 @@ class AgentCenterBridgeTest {
             onView(withText("启用 AI 智能体监控")).perform(press())
             onView(withText("保存")).perform(press())
             await { model.agent.settings.value.enabled }
-            runBlocking(Dispatchers.Main) { model.agent.configure { it.copy(quietStart = 0, quietEnd = 0) } }
+            runBlocking(Dispatchers.Main) { model.agent.configure { it.copy(quietStart = 0, quietEnd = 0, islandSeconds = 2, mutedProviders = emptySet()) } }
             for (index in 1..2) {
                 val data = android.util.Base64.decode(checkNotNull(args.getString("bridge$index")), android.util.Base64.DEFAULT).decodeToString()
                 onView(withText("添加主机")).perform(press())
@@ -83,8 +83,11 @@ class AgentCenterBridgeTest {
             screenshot("ai-center")
             val first = model.agent.source.hosts.value.getValue(configs[0].endpoint.endpointId)
             val second = model.agent.source.hosts.value.getValue(configs[1].endpoint.endpointId)
-            await(45_000) { model.agent.delivery.value != null }
-            await(45_000) { model.agent.source.hosts.value.getValue(first.endpointId).snapshot?.notificationCandidates()?.isEmpty() == true }
+            await(45_000) { model.agent.delivery.value?.let(model.agent::isVisualPresented) == true }
+            val shown = checkNotNull(model.agent.delivery.value)
+            await { shown.members.all { member ->
+                model.agent.source.hosts.value[member.endpoint]?.notificationCandidates()?.none { it.id == member.id } == true
+            } }
             val alert = runBlocking { model.agent.source.alerts(first.endpointId).getJSONArray("items").getJSONObject(0) }
             val alertId = alert.getString("id")
             runBlocking(Dispatchers.Main) {
@@ -114,6 +117,47 @@ class AgentCenterBridgeTest {
             onView(withContentDescription(org.hamcrest.Matchers.endsWith("展开"))).perform(click())
             screenshot("ai-island-expanded")
             onView(withContentDescription(org.hamcrest.Matchers.endsWith("收起"))).perform(click())
+            withContextUi {
+                model.agent.configure { it.copy(island = IslandMode.OFF, popup = true, islandSeconds = 1) }
+            }
+            val panelPage = com.dormpanel.app.navigation.PanelPage::class.java
+            val show = MainActivity::class.java.getDeclaredMethod("showPage", panelPage,
+                com.dormpanel.app.navigation.SwipeDirection::class.java, Boolean::class.javaPrimitiveType, View::class.java)
+                .apply { isAccessible = true }
+            for (page in com.dormpanel.app.navigation.PanelPage.entries) {
+                scenario.onActivity { show.invoke(it, page, null, false, null) }
+                // Clear any previous page's already-visible event and wait for the next actual draw.
+                val previous = model.agent.delivery.value
+                await(30_000) {
+                    model.agent.delivery.value?.let { it != previous && model.agent.isVisualPresented(it) } == true
+                }
+            }
+            scenario.onActivity { show.invoke(it, com.dormpanel.app.navigation.PanelPage.HOME, null, false, null) }
+            fun assertOverlayHidden() = scenario.onActivity {
+                assertEquals(View.GONE, it.findViewById<View>(com.dormpanel.app.R.id.agent_layer).visibility)
+            }
+            scenario.onActivity { model.deviceControls.enterBlackout() }
+            SystemClock.sleep(550)
+            assertOverlayHidden()
+            scenario.onActivity { model.deviceControls.exitBlackout() }
+            lateinit var modal: android.app.AlertDialog
+            scenario.onActivity {
+                modal = android.app.AlertDialog.Builder(it).setMessage("Fixture modal").setPositiveButton("OK", null).show()
+            }
+            SystemClock.sleep(550)
+            assertOverlayHidden()
+            scenario.onActivity { modal.dismiss() }
+            scenario.onActivity {
+                val page = it.findViewById<android.view.ViewGroup>(com.dormpanel.app.R.id.page_container).getChildAt(0)
+                val methods = page.javaClass
+                methods.getDeclaredMethod("enterEditMode").apply { isAccessible = true }.invoke(page)
+            }
+            SystemClock.sleep(350)
+            assertOverlayHidden()
+            scenario.onActivity {
+                val page = it.findViewById<android.view.ViewGroup>(com.dormpanel.app.R.id.page_container).getChildAt(0)
+                page.javaClass.getDeclaredMethod("leaveEditMode").apply { isAccessible = true }.invoke(page)
+            }
             val backupConfig = AgentCardConfig(AgentFilter(first.hostId, "codex", "demo"), elapsed = true)
             val cards = listOf(PlacedCard(id = "ai-1", providerType = AI_CARD, column = 0, row = 0,
                 size = CardSize(4, 3), configurationJson = backupConfig.encode().toString()))
@@ -148,6 +192,17 @@ class AgentCenterBridgeTest {
                 } == 4)
             }
             runBlocking(Dispatchers.Main) { model.agent.configure { it.copy(popup = false, island = IslandMode.OFF) } }
+            await(35_000) { model.agent.statistics.value[first.endpointId]?.cached == false }
+            val initialExecutions = model.agent.statistics.value.getValue(first.endpointId).data
+                .getJSONObject("total").getLong("executions")
+            await(60_000) {
+                (model.agent.statistics.value[first.endpointId]?.data?.getJSONObject("total")?.getLong("executions") ?: 0L) >
+                    initialExecutions
+            }
+            assertTrue(model.agent.currentUi().results.any {
+                it.ref.host == first.hostId && it.task.endedAt != null &&
+                    model.agent.source.hosts.value[first.endpointId]?.snapshot?.tasks?.containsKey(it.ref.task) == false
+            })
             screenshot("ai-cards")
             runBlocking(Dispatchers.Main) { model.agent.configure { it.copy(popup = true, island = IslandMode.ACTIVE) } }
             runBlocking(Dispatchers.Main) {
@@ -201,6 +256,138 @@ class AgentCenterBridgeTest {
             await { model.agent.source.hosts.value.isEmpty() }
         }
     }
+
+    @Test
+    fun liveBridgeTerminalEventsRespectProviderMute() {
+        assumeTrue(instrumentation.targetContext.packageName.endsWith(".agentpr2.testbed") && args.getString("checkMute") == "true")
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: DashboardViewModel
+            scenario.onActivity {
+                model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                it.openAgent()
+            }
+            await { model.agent.settings.value.ready }
+            withContextUi {
+                model.agent.configure { it.copy(enabled = true, popup = true, island = IslandMode.OFF, islandSeconds = 1,
+                    quietStart = 0, quietEnd = 0, mutedProviders = setOf("codex"), kinds = agentKinds.toSet()) }
+            }
+            try {
+                await { model.agent.source.hosts.value.values.count { it.current } == 2 }
+                val previous = model.agent.source.hosts.value.values.flatMap { it.snapshot?.alerts?.keys.orEmpty() }.toSet()
+                val terminalKinds = setOf("COMPLETED", "FAILED", "CANCELLED")
+                val end = SystemClock.elapsedRealtime() + 42_000
+                var codexTerminal = false
+                var otherTerminalDrawn = false
+                while (SystemClock.elapsedRealtime() < end && !(codexTerminal && otherTerminalDrawn)) {
+                    val shown = model.agent.delivery.value
+                    if (shown != null && model.agent.isVisualPresented(shown)) {
+                        assertTrue(shown.members.none { it.provider == "codex" })
+                        otherTerminalDrawn = otherTerminalDrawn || shown.members.any { it.kind in terminalKinds }
+                    }
+                    codexTerminal = codexTerminal || model.agent.source.hosts.value.values.any { host ->
+                        val snapshot = host.snapshot
+                        snapshot != null && snapshot.alerts.values.any {
+                            it.id !in previous && it.provider == "codex" && it.kind in terminalKinds &&
+                                it.taskId !in snapshot.tasks && it.id !in snapshot.pendingNotifications
+                        }
+                    }
+                    SystemClock.sleep(60)
+                }
+                assertTrue("Codex terminal alert was not consumed with its provider identity", codexTerminal)
+                assertTrue("Another provider's terminal alert was not drawn", otherTerminalDrawn)
+            } finally {
+                withContextUi { model.agent.configure { it.copy(enabled = false, mutedProviders = emptySet()) } }
+            }
+        }
+    }
+
+    @Test
+    fun replacesSameHostGrantWithoutShowingPreviousBindingData() {
+        val encoded = args.getString("newGrant")
+        assumeTrue(instrumentation.targetContext.packageName.endsWith(".agentpr2.testbed") && encoded != null)
+        val material = org.json.JSONObject(android.util.Base64.decode(encoded, android.util.Base64.DEFAULT).decodeToString())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: DashboardViewModel
+            scenario.onActivity {
+                model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                it.openAgent()
+            }
+            await { model.agent.settings.value.ready }
+            val previous = model.agent.settings.value.hosts.single { it.endpoint.hostId == material.getString("hostId") }
+            val other = model.agent.settings.value.hosts.single { it != previous }
+            val before = previous.endpoint
+            withContextUi { model.agent.configure { it.copy(enabled = true) } }
+            await { model.agent.source.hosts.value.values.count { it.current } == 2 }
+            withContextUi {
+                assertTrue("acknowledge" in previous.scopes)
+                assertTrue(model.agent.source.tasks(before.endpointId).getJSONArray("items").length() > 0)
+                assertTrue(model.agent.source.alerts(before.endpointId).has("items"))
+                model.agent.queryStatistics(before.endpointId, AgentStatisticsQuery(zone = ZoneId.systemDefault().id))
+                model.agent.saveHost(before.hostId, previous.name, material.getString("url"),
+                    material.getString("sha256"), before.hostId, material.getString("code"))
+                assertFalse(model.agent.statistics.value.containsKey(before.endpointId))
+            }
+            val next = model.agent.settings.value.hosts.single { it.endpoint.hostId == before.hostId }
+            assertNotEquals(before.endpointId, next.endpoint.endpointId)
+            assertEquals(setOf("observe"), next.scopes)
+            await { model.agent.source.hosts.value[next.endpoint.endpointId]?.current == true }
+            withContextUi {
+                assertTrue(runCatching { model.agent.source.tasks(before.endpointId) }.isFailure)
+                assertTrue(runCatching { model.agent.acknowledge(next.endpoint.endpointId, "unused") }.isFailure)
+                model.agent.configure { rules ->
+                    rules.copy(hosts = rules.hosts.map { if (it == next) it.copy(enabled = false) else it })
+                }
+            }
+            await { model.agent.source.hosts.value[next.endpoint.endpointId] == null }
+            assertTrue(model.agent.source.hosts.value[other.endpoint.endpointId]?.current == true)
+            withContextUi { model.agent.removeHost(next.endpoint.hostId) }
+            assertFalse(model.agent.currentUi().results.any { it.ref.host == before.hostId })
+            assertTrue(model.stateHolder.state.cards.any { it.configurationJson.contains(before.hostId) })
+            withContextUi { model.agent.configure { it.copy(enabled = false) } }
+        }
+    }
+
+    @Test
+    fun existingCourseCardTakesVisualPriorityWhileAiCandidateStaysPending() {
+        assumeTrue(instrumentation.targetContext.packageName.endsWith(".agentpr2.testbed") && args.getString("checkCourse") == "true")
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: DashboardViewModel
+            lateinit var course: com.dormpanel.app.today.ReminderCard
+            scenario.onActivity { activity ->
+                model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                course = MainActivity::class.java.getDeclaredField("reminderCard").apply { isAccessible = true }
+                    .get(activity) as com.dormpanel.app.today.ReminderCard
+            }
+            await { model.agent.settings.value.ready }
+            withContextUi {
+                model.agent.configure { it.copy(enabled = true, popup = true, island = IslandMode.OFF, islandSeconds = 2,
+                    quietStart = 0, quietEnd = 0, sound = false, notification = false, mutedProviders = emptySet()) }
+            }
+            try {
+                await { model.agent.source.hosts.value.values.any { it.current } }
+                await(38_000) {
+                    model.agent.currentUi().tasks.any { it.active && it.task.actionLabel == "Read" && it.task.requests.isEmpty() }
+                }
+                val stamp = java.time.Instant.now()
+                scenario.onActivity {
+                    assertTrue(course.show(listOf(com.dormpanel.app.today.ReminderEvent(
+                        "ai-review-course", com.dormpanel.app.today.ReminderKind.COURSE, "Fixture course", "",
+                        java.time.LocalDate.now(), stamp, stamp, stamp, false, null, null, null))))
+                }
+                await(9_000) { model.agent.source.hosts.value.values.any { it.notificationCandidates().isNotEmpty() } }
+                scenario.onActivity {
+                    assertTrue(course.showing)
+                    assertEquals(View.GONE, it.findViewById<View>(com.dormpanel.app.R.id.agent_layer).visibility)
+                    course.hide()
+                }
+                await(28_000) { model.agent.delivery.value?.let(model.agent::isVisualPresented) == true }
+            } finally {
+                withContextUi { model.agent.configure { it.copy(enabled = false) } }
+            }
+        }
+    }
+
+    private fun withContextUi(action: suspend () -> Unit) = runBlocking(Dispatchers.Main) { action() }
 
     private fun press() = object : ViewAction {
         override fun getConstraints(): Matcher<View> = isDisplayed()

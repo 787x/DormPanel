@@ -7,12 +7,10 @@ import android.view.View
 import android.widget.ScrollView
 import android.widget.LinearLayout
 import com.dormpanel.agent.core.AgentHistory
-import com.dormpanel.agent.core.AgentStatisticsQuery
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.dashboard.card.*
 import com.dormpanel.app.dashboard.catalog.*
 import com.dormpanel.app.dashboard.model.*
-import java.time.ZoneId
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import org.json.JSONObject
@@ -102,7 +100,8 @@ private class AgentCardView(
     private fun render(state: AgentUiState, stats: Map<String, AgentStats>) {
         val config = configuration
         val shown = config?.let { filter ->
-            state.tasks.filter { filter.filter.matches(it.task) && (filter.ended || it.priority < 5) }
+            (state.tasks + if (filter.ended) state.results else emptyList())
+                .filter { filter.filter.matches(it.task) }
         }.orEmpty()
         val main = shown.firstOrNull()
         target = main?.ref?.takeIf { config?.single == true || size.columnSpan == 2 }
@@ -120,7 +119,7 @@ private class AgentCardView(
         val active = shown.count { it.active }
         val waiting = shown.count { it.waiting }
         val rows = shown.take(if (size.columnSpan == 2 || config?.single == true) 1 else if (size.rowSpan == 3) 5 else 3)
-        val statsLabel = if (placeholder == null && config?.statistics == true && size.rowSpan == 3) statsLabel(state, stats, config) else null
+        val statsLabel = if (!preview && state.settings.enabled && config?.statistics == true && size.rowSpan == 3) statsLabel(state, stats, config) else null
         val key = listOf(size, active, waiting, placeholder, statsLabel, rows.map { row ->
             listOf(row.ref, row.name, row.status, row.hostName, row.project, row.task.actionLabel, row.task.plan, row.task.phase,
                 row.elapsedSeconds?.div(5).takeIf { config?.elapsed == true })
@@ -149,7 +148,13 @@ private class AgentCardView(
         addView(bar)
         agentGap(if (mini) 3 else 7)
         if (placeholder != null) {
-            addView(context.agentText(placeholder, if (mini) 18f else 21f, palette.secondary, true, 2))
+            if (statsLabel == null) {
+                addView(context.agentText(placeholder, if (mini) 18f else 21f, palette.secondary, true, 2))
+                return
+            }
+            addView(context.agentText(placeholder, 17f, palette.secondary, true, 2))
+            agentGap(12)
+            agentFacts(palette, "今日执行" to statsLabel.first, "统计范围" to statsLabel.second)
             return
         }
         if (mini && main != null) {
@@ -248,13 +253,7 @@ private class AgentCardView(
                 if (!visible) return@collectLatest
                 launch { combine(controller.ui, controller.statistics, ::Pair).collect { (state, stats) -> render(state, stats) } }
                 if (size.rowSpan == 3 && configuration?.statistics == true) {
-                    controller.source.hosts.map { hosts -> hosts.values.filter { it.current }.map { it.endpointId }.sorted() }
-                        .distinctUntilChanged().collectLatest { endpoints ->
-                            for (endpoint in endpoints) {
-                                try { controller.queryStatistics(endpoint, AgentStatisticsQuery(zone = ZoneId.systemDefault().id)) }
-                                catch (error: Exception) { currentCoroutineContext().ensureActive() }
-                            }
-                        }
+                    controller.watchCardStatistics()
                 }
             }
         }
