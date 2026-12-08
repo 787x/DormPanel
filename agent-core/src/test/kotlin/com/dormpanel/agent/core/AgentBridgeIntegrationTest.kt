@@ -203,6 +203,13 @@ class AgentBridgeIntegrationTest {
                             release.countDown()
                         }
                         wait("b") { online(it) && it.snapshot?.cursor == blockedHead }
+                        val waitingHead = b.command("wait-batch", "53", "shared-turn").getLong("seq")
+                        val waiting = wait("b") { online(it) && it.snapshot?.cursor == waitingHead }
+                        val twoKinds = waiting.snapshot!!.alerts.values.filter { it.requestId == "shared-kind" }
+                        assertEquals(setOf("PERMISSION", "INPUT"), twoKinds.map(AgentAlert::kind).toSet())
+                        assertEquals(2, twoKinds.map(AgentAlert::id).distinct().size)
+                        assertEquals(listOf("INPUT"), waiting.notificationCandidates()
+                            .filter { it.requestId == "shared-kind" }.map(AgentAlert::kind))
 
                         repository.disable("a")
                         var final = seq4

@@ -129,6 +129,11 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported",
             projected["callId"] = identifier(data["callId"])
     if kind in {"tool.started", "tool.completed", "approval.requested", "approval.resolved"}:
         projected["callId"] = identifier(data["callId"]) if data.get("callId") is not None else None
+        if kind == "tool.completed" and "requestKind" in data:
+            request_kind = data["requestKind"]
+            if request_kind not in ("INPUT", "PERMISSION") or projected["callId"] is None:
+                raise ValueError("invalid tool resolution identity")
+            projected["requestKind"] = request_kind
         name = data.get("tool")
         projected["tool"] = name if isinstance(name, str) and name in TOOLS else None
         projected["error"] = data.get("error") is True
@@ -158,6 +163,8 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported",
         projected.update(mode=data["mode"], tokens=integer(data["tokens"]))
         if provider == "codex" and data.get("sessionCounter") is True:
             projected["sessionCounter"] = True
+            if data.get("baselineInvalidated") is True:
+                projected["baselineInvalidated"] = True
             if data.get("zeroEvidence") is True:
                 projected["zeroEvidence"] = True
     return {
@@ -170,15 +177,44 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported",
     }
 
 
-def reduce_task(previous, event, boot):
+def request_key(request):
+    return request["requestId"], request["kind"]
+
+
+def requested_kind(event):
+    if event["type"] == "approval.requested":
+        return "PERMISSION"
+    if event["type"] == "task.updated" and event["data"].get("state") == "WAITING_USER":
+        return "INPUT"
+    return None
+
+
+def resolved_kind(event, requests=()):
+    if event["type"] == "approval.resolved":
+        return "PERMISSION"
+    if event["type"] == "tool.completed":
+        if kind := event["data"].get("requestKind"):
+            return kind
+        call = event["data"].get("callId")
+        matches = {r["kind"] for r in requests if r["requestId"] == call and not r["ambiguous"] and
+                   (event.get("orderBasis") == "requestIdentity" or r["order"] <= event["sourceOrder"])}
+        if len(matches) == 1:
+            return next(iter(matches))
+    return None
+
+
+def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=False):
     kind, data = event["type"], event["data"]
     if previous is None and kind != "task.started":
         return None
     order = event["sourceOrder"]
     independent = event.get("orderBasis") == "requestIdentity"
+    invalidated = kind == "usage.updated" and data.get("baselineInvalidated")
+    if previous is not None and invalidated:
+        return dict(previous, tokens=None, tokensPartial=False, sessionCounterBroken=True)
     if previous is not None:
         late_resolution = kind == "approval.resolved" and any(
-            r["requestId"] == data["callId"] and (independent or r["order"] <= order) for r in previous.get("requests", [])
+            request_key(r) == (data["callId"], "PERMISSION") and (independent or r["order"] <= order) for r in previous.get("requests", [])
         )
         if order <= previous["startedOrder"] or kind == "task.started":
             return None
@@ -208,13 +244,15 @@ def reduce_task(previous, event, boot):
         key = task.get("waitCallId") or "unidentified-" + task["wait"].lower()
         task["requests"] = [{"requestId": key, "kind": task["wait"], "ambiguous": not task.get("waitCallId"),
                              "order": task["sourceOrder"]}]
-    timestamp = max(event["time"], task["startedAt"])
+    provisional = independent and kind.startswith("tool.")
+    timestamp = max(task.get("updatedAt", task["startedAt"]) if provisional else event["time"], task["startedAt"])
     newest = not independent and order > task.get("sourceOrder", 0)
     task.update(sourceOrder=max(order if not independent else 0, task.get("sourceOrder", 0)),
                 updatedAt=max(timestamp, task.get("updatedAt", timestamp)))
-    if (newest and kind != "usage.updated") or kind in OUTCOME:
+    execution_evidence = newest and not completed_tool and task["state"] not in TERMINAL
+    if (execution_evidence and kind != "usage.updated") or kind in OUTCOME:
         task.update(origin=event["origin"], confidence=event["confidence"])
-    if (newest and kind != "usage.updated") or kind in OUTCOME:
+    if (execution_evidence and kind != "usage.updated") or kind in OUTCOME:
         if event["origin"] == "live":
             task["observedAt"] = clock()
         task["fresh"] = event["origin"] == "live"
@@ -230,7 +268,7 @@ def reduce_task(previous, event, boot):
 
     requests = task["requests"]
     if kind in OUTCOME:
-        task.update(state=OUTCOME[kind], endedAt=timestamp, action=None)
+        task.update(state=OUTCOME[kind], endedAt=timestamp, action=None, actionCallId=None)
         requests.clear()
         task["requestsOverflow"] = False
     elif kind == "task.updated" and data["state"] != "WAITING_USER":
@@ -240,7 +278,7 @@ def reduce_task(previous, event, boot):
         wait = "PERMISSION" if kind == "approval.requested" else "INPUT"
         call = data.get("callId")
         key = call or "unidentified-" + wait.lower()
-        known = key in task["resolvedRequests"] or any(r["requestId"] == key for r in requests)
+        known = any(request_key(r) == (key, wait) for r in requests)
         if not known:
             if len(requests) >= MAX_REQUESTS:
                 task["requestsOverflow"] = True
@@ -248,13 +286,15 @@ def reduce_task(previous, event, boot):
                 requests.append({"requestId": key, "kind": wait, "ambiguous": call is None, "order": order,
                                  "alertEligible": event["origin"] == "live"})
     elif task["state"] not in TERMINAL and kind in ("tool.started", "tool.completed", "approval.resolved"):
-        if kind in ("tool.completed", "approval.resolved") and (call := data.get("callId")):
-            eligible = [r for r in requests if r["requestId"] == call and (independent or r["order"] <= order) and
-                        (kind != "approval.resolved" or r["kind"] == "PERMISSION")]
+        if (not duplicate_tool or data.get("requestKind")) and kind in ("tool.completed", "approval.resolved") and (call := data.get("callId")):
+            category = resolved_kind(event, requests)
+            eligible = [r for r in requests if request_key(r) == (call, category)
+                        and (independent or r["order"] <= order)]
             if eligible:
                 requests[:] = [r for r in requests if r not in eligible]
-        if (newest and kind != "approval.resolved") or (not requests and task["state"] == "WAITING_USER"):
-            task.update(state="WORKING", action=data["tool"] or task.get("action"))
+        if (execution_evidence and kind != "approval.resolved") or (not requests and task["state"] == "WAITING_USER"):
+            task.update(state="WORKING", action=data["tool"] or task.get("action"),
+                        actionCallId=data.get("callId"))
     if requests:
         task.update(state="WAITING_USER", wait=requests[-1]["kind"],
                     waitCallId=None if requests[-1]["ambiguous"] else requests[-1]["requestId"])
@@ -292,9 +332,30 @@ def reduce_task(previous, event, boot):
             task["tokens"] = min(MAX_NUMBER, base + increment) if data["mode"] == "delta" else max(base, increment)
     if kind.startswith("tool.") or kind.startswith("approval."):
         activity = {"type": kind, "time": timestamp, **data}
-        task["activity"] = (task["activity"] + [activity])[-MAX_ACTIVITY:]
-        if kind == "tool.started":
-            task["toolCalls"] = (task["toolCalls"] or 0) + 1
+        if duplicate_tool:
+            activities = task["activity"].copy()
+            index = next((i for i, item in enumerate(activities) if item["type"] == kind
+                          and item.get("callId") == data.get("callId")), None)
+            if index is not None:
+                known = activities[index]
+                merged = dict(known)
+                for field, value in data.items():
+                    if value is not None and (not independent or known.get(field) is None):
+                        merged[field] = value
+                merged["error"] = known.get("error", False) or data.get("error", False)
+                if not independent:
+                    merged["time"] = timestamp
+                activities[index] = merged
+                task["activity"] = activities
+                previous_file = known.get("fileId")
+                if previous_file and previous_file != merged.get("fileId") and not any(
+                    item.get("fileId") == previous_file for item in activities
+                ):
+                    task["files"] = [file for file in task["files"] if file["id"] != previous_file]
+        else:
+            task["activity"] = (task["activity"] + [activity])[-MAX_ACTIVITY:]
+            if kind == "tool.started":
+                task["toolCalls"] = (task["toolCalls"] or 0) + 1
         if "fileId" in data:
             file = {"id": data["fileId"], "access": data["fileAccess"]}
             if data.get("fileLabel"):

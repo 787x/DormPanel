@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .protocol import (
     MAX_ACTIVE, MAX_ALERTS, SESSION_EVENTS, TERMINAL, VERSION, WINDOW, clock, encode, identifier,
-    normalize, reduce_task, stable,
+    normalize, reduce_task, request_key, requested_kind, resolved_kind, stable,
 )
 
 DAY = 86_400_000
@@ -21,6 +21,9 @@ MAX_STALE_WAITS = 48
 PENDING_AGE = 900_000
 MAX_PENDING = 1024
 MAX_REQUEST_RECEIPTS = 512
+RECEIPT_FILTER_BYTES = 2048
+ALERT_REQUEST_MATCH = """json_extract(r.value,'$.requestId')=json_extract(a.body,'$.requestId')
+                         AND json_extract(r.value,'$.kind')=json_extract(a.body,'$.kind')"""
 MAX_NORMAL_ALERTS = 96
 TERMINAL_EVENT_TYPES = {"task.completed", "task.failed", "task.cancelled"}
 
@@ -93,7 +96,7 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
         with self.tx() as db:
             schema = db.execute("PRAGMA user_version").fetchone()[0]
-            if schema not in (0, 1, 2, 3) or (schema == 0 and db.execute(
+            if schema not in (0, 1, 2, 3, 4) or (schema == 0 and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
             ).fetchone()):
                 raise ValueError("unsupported database schema")
@@ -131,6 +134,22 @@ class Store:
                         LIMIT MAX(0,?-(SELECT COUNT(*) FROM active_tasks))""",
                                (now, RECENT_AGE, WAIT_AGE, now, MAX_ACTIVE))
                 db.execute("PRAGMA user_version=3")
+            if schema < 4:
+                # Old receipts cannot always distinguish generic and typed evidence.
+                # Preserve their protection without charging the new per-task budget.
+                db.execute("ALTER TABLE request_receipts ADD COLUMN legacy INTEGER NOT NULL DEFAULT 1")
+                db.execute("ALTER TABLE seen ADD COLUMN native_tool INTEGER NOT NULL DEFAULT 0")
+                db.execute("""CREATE TABLE request_receipt_filters (
+                    task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    bits BLOB NOT NULL
+                ) WITHOUT ROWID""")
+                db.execute("""INSERT OR IGNORE INTO request_receipts(task,request,kind,legacy)
+                    SELECT t.id,j.value,json_extract(a.body,'$.kind'),1 FROM tasks t
+                    JOIN alerts a ON a.task=t.id, json_each(t.body,'$.resolvedRequests') j
+                    WHERE t.ended IS NULL AND j.value=json_extract(a.body,'$.requestId')
+                    AND json_extract(a.body,'$.kind') IN ('PERMISSION','INPUT')""")
+                db.execute("DELETE FROM request_receipts WHERE task IN (SELECT id FROM tasks WHERE ended IS NOT NULL)")
+                db.execute("PRAGMA user_version=4")
                 if schema:
                     db.execute("DELETE FROM stream")
                     db.execute("UPDATE meta SET value=? WHERE key='epoch'", (str(uuid4()),))
@@ -237,7 +256,7 @@ class Store:
         event["_trustedOrder"] = trusted_order
         event["_continuation"] = continuation
         event["_unprovenOrder"] = unproven_order
-        duplicate = db.execute("SELECT 1 FROM seen WHERE id=?", (event_id,)).fetchone()
+        duplicate = db.execute("SELECT native_tool FROM seen WHERE id=?", (event_id,)).fetchone()
         if duplicate and not (provider == "claude" and kind.startswith("tool.")):
             return None
         if kind in SESSION_EVENTS:
@@ -269,14 +288,16 @@ class Store:
             db.execute("INSERT INTO pending(id,task,body,received) VALUES (?,?,?,?)",
                        (event_id, task_id, encode(event), clock()))
             return None
-        if duplicate:
-            event.pop("_log", None)
-            event.pop("_trustedOrder", None)
-            event.pop("_continuation", None)
-            event.pop("_unprovenOrder", None)
-            return self.enrich_tool(db, event, old)
-        seq = self.apply_task(db, event, old)
+        if duplicate and (not log_record or duplicate["native_tool"]):
+            # An independently observed Hook can fill display fields, but cannot
+            # replay execution or the waiting lifecycle.
+            if hook and old:
+                return self.enrich_tool(db, event, old)
+            return None
+        seq = self.apply_task(db, event, old, duplicate_tool=bool(duplicate))
         self.remember(db, event)
+        if provider == "claude" and log_record and kind.startswith("tool."):
+            db.execute("UPDATE seen SET native_tool=1 WHERE id=?", (event_id,))
         if not old:
             staged = db.execute("""SELECT body FROM pending WHERE task=?
                                    ORDER BY json_extract(body,'$.sourceOrder'),id""", (task_id,)).fetchall()
@@ -289,8 +310,11 @@ class Store:
                 if boot != self.meta(db, "boot") and next_event["origin"] == "live":
                     next_event["origin"] = "recovered"
                 current = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
+                native_tool = next_event.get("_log") and next_event["provider"] == "claude" and next_event["type"].startswith("tool.")
                 seq = self.apply_task(db, next_event, current) or seq
                 self.remember(db, next_event)
+                if native_tool:
+                    db.execute("UPDATE seen SET native_tool=1 WHERE id=?", (next_event["eventId"],))
         return seq
 
     @staticmethod
@@ -367,8 +391,11 @@ class Store:
                     continue
             native = (call if kind.startswith(("tool.", "approval.")) else
                       turn if kind in TERMINAL_EVENT_TYPES else prompt)
+            event_id = stable(session, native or item["id"], kind)
+            if kind.startswith("approval."):
+                event_id = stable(session, turn, native or item["id"], kind)
             raw_event = {"version": VERSION, "type": kind, "sessionId": session, "turnId": turn,
-                         "id": stable(session, native or item["id"], kind), "time": item["received"],
+                         "id": event_id, "time": item["received"],
                          "order": task["startedOrder"] + 1,
                          "data": raw["data"]}
             origin = ("live" if raw.get("_boot") == self.meta(db, "boot")
@@ -378,8 +405,8 @@ class Store:
         return seq
 
     def enrich_tool(self, db, event, old):
-        if old is None:
-            return None
+        for field in ("_log", "_trustedOrder", "_continuation", "_unprovenOrder"):
+            event.pop(field, None)
         task = json.loads(old[0])
         data = event["data"]
         observed = next((entry for entry in task.get("activity", []) if entry.get("type") == event["type"]
@@ -392,31 +419,57 @@ class Store:
         if not additions:
             return None
         observed.update(additions)
-        if data.get("fileId"):
-            file = {"id": data["fileId"], "access": data["fileAccess"]}
-            if data.get("fileLabel"):
-                file["label"] = data["fileLabel"]
+        if (kind := data.get("tool")) and not task.get("action") and task.get("actionCallId") == data.get("callId"):
+            task["action"] = kind
+        if observed.get("fileId") and ("fileId" in additions or "fileLabel" in additions):
+            file = {"id": observed["fileId"], "access": observed["fileAccess"]}
+            if observed.get("fileLabel"):
+                file["label"] = observed["fileLabel"]
             task["files"] = ([item for item in task["files"] if item["id"] != file["id"]] + [file])[-12:]
         db.execute("UPDATE tasks SET body=? WHERE id=?", (encode(task), event["taskId"]))
         return self.task_frame(db, event, task)
 
-    def record_resolution(self, db, event, started_order):
-        call = event["data"].get("callId")
-        if not call or event["sourceOrder"] <= started_order:
-            return
-        kinds = {"approval.resolved": ("PERMISSION",), "tool.completed": ("PERMISSION", "INPUT")}
-        for kind in kinds.get(event["type"], ()):
-            if db.execute("SELECT COUNT(*) FROM request_receipts WHERE task=?", (event["taskId"],)).fetchone()[0] >= MAX_REQUEST_RECEIPTS:
-                if not db.execute("SELECT 1 FROM request_receipts WHERE task=? AND request=? AND kind=?",
-                                  (event["taskId"], call, kind)).fetchone():
-                    self.diagnose(db, "requestReceiptCapacity")
-                    break
-            db.execute("INSERT OR IGNORE INTO request_receipts VALUES (?,?,?)", (event["taskId"], call, kind))
+    @staticmethod
+    def receipt_bits(db, task, call, kind):
+        row = db.execute("SELECT bits FROM request_receipt_filters WHERE task=?", (task,)).fetchone()
+        bits = bytearray(row[0] if row else bytes(RECEIPT_FILTER_BYTES))
+        signature = bytes.fromhex(stable(task, call, kind))
+        positions = [int.from_bytes(signature[i:i + 4], "big") % (len(bits) * 8) for i in range(0, 16, 4)]
+        return bits, positions
 
-    def apply_task(self, db, event, old):
+    def record_resolution(self, db, event, started_order, requests=()):
+        call = event["data"].get("callId")
+        kind = resolved_kind(event, requests)
+        if not call or not kind or event["sourceOrder"] <= started_order:
+            return
+        task = event["taskId"]
+        if db.execute("SELECT 1 FROM request_receipts WHERE task=? AND request=? AND kind=?",
+                      (task, call, kind)).fetchone():
+            return
+        exact = db.execute("SELECT COUNT(*) FROM request_receipts WHERE task=? AND legacy=0", (task,)).fetchone()[0]
+        if exact < MAX_REQUEST_RECEIPTS:
+            db.execute("INSERT INTO request_receipts(task,request,kind,legacy) VALUES (?,?,?,0)", (task, call, kind))
+            return
+        bits, positions = self.receipt_bits(db, task, call, kind)
+        if all(bits[pos // 8] & (1 << (pos % 8)) for pos in positions):
+            return
+        for pos in positions:
+            bits[pos // 8] |= 1 << (pos % 8)
+        db.execute("INSERT OR REPLACE INTO request_receipt_filters VALUES (?,?)", (task, bytes(bits)))
+        self.diagnose(db, "requestReceiptCompacted")
+
+    def mark_request_uncertain(self, db, event, previous, reason):
+        self.diagnose(db, reason)
+        task = dict(previous, requestsOverflow=True)
+        db.execute("UPDATE tasks SET body=? WHERE id=?", (encode(task), event["taskId"]))
+        return self.task_frame(db, event, task)
+
+    def apply_task(self, db, event, old, *, duplicate_tool=False):
         task_id, origin, kind = event["taskId"], event["origin"], event["type"]
         previous = json.loads(old[0]) if old else None
         trusted_order = event.pop("_trustedOrder", False)
+        if duplicate_tool and origin != "live":
+            trusted_order = False
         continuation = event.pop("_continuation", False)
         unproven_order = event.pop("_unprovenOrder", False)
         if event.pop("_log", False) and previous and event["time"] >= previous.get("logTime", previous["updatedAt"]):
@@ -438,19 +491,35 @@ class Store:
             event["logTime"] = event["time"]
         elif previous is None and event["confidence"] == "observed":
             event["logTime"] = event["time"]
-        if previous:
-            self.record_resolution(db, event, previous["startedOrder"])
-            call = event["data"].get("callId")
-            waiting = ("PERMISSION" if kind == "approval.requested" else
-                       "INPUT" if kind == "task.updated" and event["data"].get("state") == "WAITING_USER" else None)
+        if previous and previous["endedAt"] is None:
+            if not duplicate_tool or event["data"].get("requestKind") is not None:
+                self.record_resolution(db, event, previous["startedOrder"], previous.get("requests", ()))
+            call, waiting = event["data"].get("callId"), requested_kind(event)
             if call and waiting:
-                if db.execute("SELECT 1 FROM request_receipts WHERE task=? AND request=? AND kind=?",
-                              (task_id, call, waiting)).fetchone():
+                receipt = db.execute("SELECT legacy FROM request_receipts WHERE task=? AND request=? AND kind=?",
+                                     (task_id, call, waiting)).fetchone()
+                if receipt is not None and not receipt["legacy"]:
                     return None
-                if db.execute("SELECT COUNT(*) FROM request_receipts WHERE task=?", (task_id,)).fetchone()[0] >= MAX_REQUEST_RECEIPTS:
-                    self.diagnose(db, "requestReceiptCapacity")
-                    return None
-        task = reduce_task(previous, event, self.meta(db, "boot"))
+                if receipt is not None:
+                    return self.mark_request_uncertain(db, event, previous, "legacyRequestReceiptUncertain")
+                if db.execute("SELECT 1 FROM request_receipt_filters WHERE task=?", (task_id,)).fetchone():
+                    bits, positions = self.receipt_bits(db, task_id, call, waiting)
+                    if all(bits[pos // 8] & (1 << (pos % 8)) for pos in positions):
+                        return self.mark_request_uncertain(db, event, previous, "requestReceiptUncertain")
+        if duplicate_tool and previous:
+            known = next((item for item in previous["activity"] if item["type"] == kind and
+                          item.get("callId") == event["data"].get("callId")), {})
+            data = event["data"]
+            for field in ("tool", "fileId", "fileAccess", "fileLabel"):
+                if data.get(field) is None and known.get(field) is not None:
+                    data[field] = known[field]
+        completed_tool = False
+        if kind == "tool.started" and event["provider"] == "claude" and event["data"].get("callId"):
+            completed = stable(self.host, "claude", "claude",
+                               stable(event["sessionId"], event["data"]["callId"], "tool.completed"))
+            completed_tool = bool(db.execute("SELECT 1 FROM seen WHERE id=?", (completed,)).fetchone())
+        task = reduce_task(previous, event, self.meta(db, "boot"), duplicate_tool=duplicate_tool,
+                           completed_tool=completed_tool)
         if task is None:
             return None
         db.execute("""INSERT INTO tasks VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -459,8 +528,12 @@ class Store:
                     task["endedAt"], encode(task)))
         ts = clock()
         if task["endedAt"] is not None:
+            if previous and previous["endedAt"] is None:
+                db.execute("DELETE FROM request_receipts WHERE task=?", (task_id,))
+                db.execute("DELETE FROM request_receipt_filters WHERE task=?", (task_id,))
             db.execute("DELETE FROM active_tasks WHERE task=?", (task_id,))
-        elif origin == "live" and (event.get("orderBasis") != "requestIdentity"
+        elif origin == "live" and not completed_tool and (not duplicate_tool or
+                previous is not None and event["sourceOrder"] > previous["sourceOrder"]) and (event.get("orderBasis") != "requestIdentity"
                                      or kind in {"approval.requested", "task.updated"}):
             self.expire_activity(db, ts)
             if not self.recent_at(db, task_id):
@@ -474,8 +547,8 @@ class Store:
             db.execute("INSERT OR REPLACE INTO active_tasks(task,observed,stale) VALUES (?,?,0)", (task_id, ts))
 
         alert = None
-        old_requests = {r["requestId"] for r in (previous or {}).get("requests", [])}
-        request = next((r for r in task.get("requests", []) if r["requestId"] not in old_requests), None)
+        old_requests = {request_key(r) for r in (previous or {}).get("requests", [])}
+        request = next((r for r in task.get("requests", []) if request_key(r) not in old_requests), None)
         terminal = task["state"] in TERMINAL and (previous or {}).get("state") != task["state"]
         if task.get("requestsOverflow") and not (previous or {}).get("requestsOverflow"):
             self.diagnose(db, "requestsOverflow")
@@ -523,10 +596,14 @@ class Store:
         priority = request is not None or task["state"] == "FAILED"
         count = db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
         normal = "json_extract(a.body,'$.kind') IN ('COMPLETED','CANCELLED')"
-        active_request = """EXISTS(SELECT 1 FROM tasks t,json_each(t.body,'$.requests') r
-                            WHERE t.id=a.task AND t.id IN (SELECT task FROM active_tasks) AND json_extract(r.value,'$.requestId')
-                            =json_extract(a.body,'$.requestId') AND t.ended IS NULL)"""
+        active_request = f"""EXISTS(SELECT 1 FROM tasks t,json_each(t.body,'$.requests') r
+                            WHERE t.id=a.task AND t.id IN (SELECT task FROM active_tasks)
+                            AND {ALERT_REQUEST_MATCH} AND t.ended IS NULL)"""
         ordinary = db.execute(f"SELECT COUNT(*) FROM alerts a WHERE {normal}").fetchone()[0]
+        request_id = request["requestId"] if request else None
+        identity = stable(task["taskId"], "wait", request["kind"], request_id) if request else stable(event["eventId"], "alert")
+        if db.execute("SELECT 1 FROM alerts WHERE id=?", (identity,)).fetchone():
+            return None
         if count >= MAX_ALERTS or (not priority and ordinary >= MAX_NORMAL_ALERTS):
             if priority:
                 predicate = f"({normal}) OR NOT ({active_request})"
@@ -538,8 +615,6 @@ class Store:
             if not victim:
                 return None
             self.remove_alert(db, victim[0])
-        request_id = request["requestId"] if request else None
-        identity = stable(task["taskId"], "wait", request_id) if request else stable(event["eventId"], "alert")
         alert = {"id": identity, "taskId": task["taskId"], "kind": request["kind"] if request else task["state"],
                  "requestId": request_id, "time": now, "acknowledged": False}
         inserted = db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?,?,?)",
@@ -552,15 +627,15 @@ class Store:
 
     @staticmethod
     def alert_status(db):
-        count, protected = db.execute("""SELECT COUNT(*),COUNT(CASE WHEN EXISTS(
+        count, protected = db.execute(f"""SELECT COUNT(*),COUNT(CASE WHEN EXISTS(
             SELECT 1 FROM active_tasks l JOIN tasks t ON t.id=l.task,json_each(t.body,'$.requests') r
-            WHERE t.id=a.task AND json_extract(r.value,'$.requestId')=json_extract(a.body,'$.requestId')
+            WHERE t.id=a.task AND {ALERT_REQUEST_MATCH}
         ) THEN 1 END) FROM alerts a""").fetchone()
-        gaps = db.execute("""SELECT COUNT(*) FROM active_tasks l JOIN tasks t ON t.id=l.task,
+        gaps = db.execute(f"""SELECT COUNT(*) FROM active_tasks l JOIN tasks t ON t.id=l.task,
             json_each(t.body,'$.requests') r
             WHERE json_extract(r.value,'$.alertEligible')=1 AND NOT EXISTS(
                 SELECT 1 FROM alerts a WHERE a.task=t.id AND
-                json_extract(a.body,'$.requestId')=json_extract(r.value,'$.requestId'))
+                {ALERT_REQUEST_MATCH})
         """).fetchone()[0]
         return {"alertsOverflow": gaps > 0, "alertCoverageGaps": gaps,
                 "alertCapacityPressure": count >= MAX_ALERTS and protected >= MAX_ALERTS}
@@ -579,6 +654,7 @@ class Store:
         task.pop("tokenCounterBase", None)
         task.pop("sessionCounterLast", None)
         task.pop("sessionCounterBroken", None)
+        task.pop("actionCallId", None)
         if not self.public_labels:
             for field in ("projectLabel", "taskTitle", "actionLabel", "resultSummary"):
                 task.pop(field, None)
@@ -701,9 +777,9 @@ class Store:
                               ON CONFLICT(id) DO UPDATE SET count=count+excluded.count""", (deleted_hooks,))
             db.execute("DELETE FROM claude_refs WHERE rowid IN "
                        "(SELECT rowid FROM claude_refs WHERE touched<? LIMIT 2048)", (floor,))
-            for row in db.execute("""SELECT a.id FROM alerts a WHERE a.created<?
+            for row in db.execute(f"""SELECT a.id FROM alerts a WHERE a.created<?
                 AND NOT EXISTS(SELECT 1 FROM tasks t,json_each(t.body,'$.requests') r WHERE t.id=a.task
-                    AND t.ended IS NULL AND json_extract(r.value,'$.requestId')=json_extract(a.body,'$.requestId')
+                    AND t.ended IS NULL AND {ALERT_REQUEST_MATCH}
                     AND json_extract(t.body,'$.updatedAt')>?) LIMIT 128""", (cutoff, cutoff)).fetchall():
                 self.remove_alert(db, row[0])
             rows = db.execute("""SELECT id,body FROM tasks WHERE (

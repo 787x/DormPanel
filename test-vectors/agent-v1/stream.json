@@ -550,5 +550,222 @@
       "actionLabel": null,
       "phase": "reasoning"
     }
+  },
+  "requestIdentity": {
+    "permissionAlertId": "1b06f0eb9094e751ac7056e5e85e1460b4b3d699c16ec214eeb10ea93394aaf7",
+    "inputAlertId": "c69f82913ceabb62a57a474eebbe94f9a949408f318400c84c29fa066bcee340",
+    "frames": [
+      {
+        "version": 1,
+        "hostId": "fixture-host",
+        "epoch": "fixture-epoch",
+        "seq": 14,
+        "type": "approval.requested",
+        "delivery": "live",
+        "referenceTime": 1796083200100,
+        "event": {
+          "version": 1,
+          "hostId": "fixture-host",
+          "type": "approval.requested",
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "eventId": "request-event-14",
+          "origin": "live"
+        },
+        "task": {
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "hostId": "fixture-host",
+          "provider": "custom",
+          "sessionId": "fixture-session",
+          "sessionKey": "a3095641e259f11171f82d9bdd430a77894eb924c1afcff8a8044d99e0bc1d61",
+          "turnId": "first-turn",
+          "taskKey": "first-turn",
+          "state": "WAITING_USER",
+          "startedOrder": 1,
+          "startedAt": 1796083200000,
+          "endedAt": null,
+          "wait": "PERMISSION",
+          "waitingSince": null,
+          "waitingMs": null,
+          "tokens": null,
+          "usageMode": null,
+          "toolCalls": null,
+          "plan": null,
+          "activity": [],
+          "files": [],
+          "verification": "UNKNOWN",
+          "projectId": null,
+          "modelId": null,
+          "providerVersion": null,
+          "action": null,
+          "sourceOrder": 1,
+          "updatedAt": 1796083200000,
+          "origin": "live",
+          "confidence": "reported",
+          "fresh": true,
+          "waitCallId": null,
+          "requests": [
+            {
+              "requestId": "call-A",
+              "kind": "PERMISSION",
+              "ambiguous": false
+            }
+          ],
+          "observation": "ACTIVE",
+          "observedAt": 1796083200000,
+          "taskTitle": "Agent task",
+          "actionLabel": null,
+          "phase": "reasoning"
+        },
+        "active": true,
+        "alert": {
+          "id": "1b06f0eb9094e751ac7056e5e85e1460b4b3d699c16ec214eeb10ea93394aaf7",
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "time": 1796083200100,
+          "kind": "PERMISSION",
+          "requestId": "call-A",
+          "acknowledged": false
+        }
+      },
+      {
+        "version": 1,
+        "hostId": "fixture-host",
+        "epoch": "fixture-epoch",
+        "seq": 15,
+        "type": "task.updated",
+        "delivery": "live",
+        "referenceTime": 1796083200100,
+        "event": {
+          "version": 1,
+          "hostId": "fixture-host",
+          "type": "task.updated",
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "eventId": "request-event-15",
+          "origin": "live"
+        },
+        "task": {
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "hostId": "fixture-host",
+          "provider": "custom",
+          "sessionId": "fixture-session",
+          "sessionKey": "a3095641e259f11171f82d9bdd430a77894eb924c1afcff8a8044d99e0bc1d61",
+          "turnId": "first-turn",
+          "taskKey": "first-turn",
+          "state": "WAITING_USER",
+          "startedOrder": 1,
+          "startedAt": 1796083200000,
+          "endedAt": null,
+          "wait": "INPUT",
+          "waitingSince": null,
+          "waitingMs": null,
+          "tokens": null,
+          "usageMode": null,
+          "toolCalls": null,
+          "plan": null,
+          "activity": [],
+          "files": [],
+          "verification": "UNKNOWN",
+          "projectId": null,
+          "modelId": null,
+          "providerVersion": null,
+          "action": null,
+          "sourceOrder": 1,
+          "updatedAt": 1796083200000,
+          "origin": "live",
+          "confidence": "reported",
+          "fresh": true,
+          "waitCallId": null,
+          "requests": [
+            {
+              "requestId": "call-A",
+              "kind": "PERMISSION",
+              "ambiguous": false
+            },
+            {
+              "requestId": "call-A",
+              "kind": "INPUT",
+              "ambiguous": false
+            }
+          ],
+          "observation": "ACTIVE",
+          "observedAt": 1796083200000,
+          "taskTitle": "Agent task",
+          "actionLabel": null,
+          "phase": "reasoning"
+        },
+        "active": true,
+        "alert": {
+          "id": "c69f82913ceabb62a57a474eebbe94f9a949408f318400c84c29fa066bcee340",
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "time": 1796083200100,
+          "kind": "INPUT",
+          "requestId": "call-A",
+          "acknowledged": false
+        }
+      },
+      {
+        "version": 1,
+        "hostId": "fixture-host",
+        "epoch": "fixture-epoch",
+        "seq": 16,
+        "type": "approval.resolved",
+        "delivery": "live",
+        "referenceTime": 1796083200100,
+        "event": {
+          "version": 1,
+          "hostId": "fixture-host",
+          "type": "approval.resolved",
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "eventId": "request-event-16",
+          "origin": "live"
+        },
+        "task": {
+          "taskId": "e8eb2bb950aa84d3e1300c66e236e5bf3d7bc93d2d3793315b0f65d83afe760a",
+          "hostId": "fixture-host",
+          "provider": "custom",
+          "sessionId": "fixture-session",
+          "sessionKey": "a3095641e259f11171f82d9bdd430a77894eb924c1afcff8a8044d99e0bc1d61",
+          "turnId": "first-turn",
+          "taskKey": "first-turn",
+          "state": "WAITING_USER",
+          "startedOrder": 1,
+          "startedAt": 1796083200000,
+          "endedAt": null,
+          "wait": "INPUT",
+          "waitingSince": null,
+          "waitingMs": null,
+          "tokens": null,
+          "usageMode": null,
+          "toolCalls": null,
+          "plan": null,
+          "activity": [],
+          "files": [],
+          "verification": "UNKNOWN",
+          "projectId": null,
+          "modelId": null,
+          "providerVersion": null,
+          "action": null,
+          "sourceOrder": 1,
+          "updatedAt": 1796083200000,
+          "origin": "live",
+          "confidence": "reported",
+          "fresh": true,
+          "waitCallId": null,
+          "requests": [
+            {
+              "requestId": "call-A",
+              "kind": "INPUT",
+              "ambiguous": false
+            }
+          ],
+          "observation": "ACTIVE",
+          "observedAt": 1796083200000,
+          "taskTitle": "Agent task",
+          "actionLabel": null,
+          "phase": "reasoning"
+        },
+        "active": true,
+        "alert": null
+      }
+    ]
   }
 }

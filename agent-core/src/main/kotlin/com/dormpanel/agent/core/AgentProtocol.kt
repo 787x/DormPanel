@@ -23,7 +23,10 @@ internal class AgentAuth : Exception("Agent authorization failed")
 enum class AgentObservation { ACTIVE, STALE, HISTORICAL, TERMINAL }
 data class AgentStep(val id: String, val status: String, val title: String?)
 data class AgentFile(val id: String, val access: String, val label: String?)
-data class AgentWaitRequest(val id: String, val kind: String, val ambiguous: Boolean)
+data class AgentRequestKey(val taskId: String, val requestId: String, val kind: String)
+data class AgentWaitRequest(val id: String, val kind: String, val ambiguous: Boolean) {
+    fun key(taskId: String): AgentRequestKey = AgentRequestKey(taskId, id, kind)
+}
 
 internal fun monotonicMillis(): Long = if (System.getProperty("java.vm.name") == "Dalvik") {
     android.os.SystemClock.elapsedRealtime()
@@ -79,6 +82,8 @@ data class AgentAlert(
     val id: String, val taskId: String, val kind: String, val time: Long,
     val acknowledged: Boolean, val requestId: String? = null,
 ) {
+    val requestKey: AgentRequestKey? get() = requestId?.let { AgentRequestKey(taskId, it, kind) }
+
     internal fun json(): JSONObject = JSONObject().put("id", id).put("taskId", taskId)
         .put("kind", kind).put("time", time).put("acknowledged", acknowledged).put("requestId", requestId)
 }

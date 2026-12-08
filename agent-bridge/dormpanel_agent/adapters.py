@@ -502,18 +502,29 @@ class Codex(Adapter):
                 ctx["turn"] = turn
                 ctx["turnVersion"] = ctx.get("turnVersion", 0) + 1
                 ctx["turnBase"] = ctx.get("boundaryTotal")
+                if ctx["turnBase"] is not None and (predecessor := ctx.get("boundaryTurn")):
+                    dependencies = ctx.setdefault("counterDependents", {})
+                    dependencies[predecessor] = [turn, ctx["turnBase"]]
+                    if len(dependencies) > 64:
+                        del dependencies[next(iter(dependencies))]
                 ctx["turnTotal"] = None
+                ctx["turnCounterTime"] = None
                 ctx["validCounter"] = True
                 ctx["boundaryTotal"] = None
+                ctx["boundaryTurn"] = None
                 return self.event(ctx, row, "task.started",
                                   {"projectId": ctx.get("project"), "modelId": ctx.get("model"),
                                    "projectLabel": ctx.get("projectLabel"), "tokenCounterBase": ctx["turnBase"]}, turn)
             if kind in ("task_complete", "turn_complete") and turn:
                 if turn == ctx.get("turn") and ctx.get("validCounter"):
                     ctx["boundaryTotal"] = ctx.get("turnTotal")
+                    ctx["boundaryTurn"] = turn
                 return self.event(ctx, row, "task.failed" if payload.get("error") else "task.completed",
                                   identity=turn, turn_id=turn)
             if kind in ("turn_aborted", "task_aborted") and turn:
+                if turn == ctx.get("turn") and ctx.get("validCounter"):
+                    ctx["boundaryTotal"] = ctx.get("turnTotal")
+                    ctx["boundaryTurn"] = turn
                 return self.event(ctx, row, "task.cancelled", identity=turn, turn_id=turn)
             if kind == "token_count":
                 usage = obj(payload.get("info"))
@@ -526,15 +537,35 @@ class Codex(Adapter):
                     if total == 0 and ctx.get("sawMeta"):
                         ctx["boundaryTotal"] = 0
                     return []
-                zero = (ctx.get("originPrefix") and ctx.get("turnVersion") == 1 and
+                zero = (bound_turn == ctx.get("turn") and ctx.get("originPrefix") and ctx.get("turnVersion") == 1 and
                         ctx.get("turnTotal") is None and type(last) is int and total == last and last > 0)
-                if bound_turn == ctx.get("turn"):
+                invalidation = []
+                timestamp = event_time(row)
+                if bound_turn == ctx.get("turn") and timestamp is not None and (
+                    ctx.get("turnCounterTime") is None or timestamp >= ctx["turnCounterTime"]
+                ):
                     previous = ctx.get("turnTotal")
                     if previous is not None and total < previous:
                         ctx["validCounter"] = False
+                        ctx["boundaryTotal"] = None
+                    ctx["turnCounterTime"] = timestamp
                     ctx["turnTotal"] = total
+                    # An explicitly or contextually attributed counter can complete a
+                    # boundary until another turn starts. Never inherit a broken counter.
+                    if ctx.get("boundaryTurn") == bound_turn and ctx["validCounter"]:
+                        ctx["boundaryTotal"] = total
+                elif turn and (dependency := ctx.get("counterDependents", {}).get(turn)):
+                    dependent, baseline = dependency
+                    # Keep the old turn's observation, but retract a dependent estimate
+                    # when the preceding turn's boundary is no longer established.
+                    if total > baseline:
+                        del ctx["counterDependents"][turn]
+                        invalidation = self.event(ctx, row, "usage.updated",
+                                                  {"mode": "cumulative", "tokens": 0, "sessionCounter": True,
+                                                   "baselineInvalidated": True},
+                                                  identity=stable(row, "ambiguous-boundary"), turn_id=dependent)
                 return self.event(ctx, row, "usage.updated", {"mode": "cumulative", "tokens": total,
-                                  "sessionCounter": True, "zeroEvidence": bool(zero)}, turn_id=bound_turn)
+                                  "sessionCounter": True, "zeroEvidence": bool(zero)}, turn_id=bound_turn) + invalidation
             if not ctx.get("turn") or (turn and turn != ctx["turn"]):
                 return []
             if kind == "user_message":

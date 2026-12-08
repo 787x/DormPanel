@@ -46,7 +46,10 @@ data class AgentHostState(
         if (current) snapshot?.notificationCandidates(monotonicNow).orEmpty() else emptyList()
 }
 
-/** A committed stream update. Consumers get durable alerts and cursor from hosts. */
+/**
+ * A committed stream update. newLiveAlert is true only for a candidate still eligible at this
+ * batch's commit. Read the current host candidates before dispatching a queued update.
+ */
 data class AgentNotice(
     val endpointId: String, val hostId: String, val cursor: Long,
     val alertId: String?, val newLiveAlert: Boolean,
@@ -278,7 +281,10 @@ class AgentRepository(
 
     @Synchronized
     private fun publishNotices(host: Host, applied: List<AgentNotice>) {
-        if (configured[host.endpoint.endpointId] === host) applied.forEach(notices::tryEmit)
+        if (configured[host.endpoint.endpointId] === host) {
+            val committed = state.value.getValue(host.endpoint.endpointId)
+            NotificationPolicy.committedNotices(applied, committed).forEach(notices::tryEmit)
+        }
     }
 
     private suspend fun persist(host: Host, key: String, snapshot: AgentSnapshot) {

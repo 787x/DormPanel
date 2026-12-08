@@ -67,6 +67,13 @@ elif action == "burst":
         for index in range(int(first), int(first) + int(count)):
             seq = store.ingest(db, event(index, "task.updated", turn, {"state": "WORKING"}), "custom", "test")
     print(json.dumps({"seq": seq}))
+elif action == "wait-batch":
+    first, turn = params
+    with store.tx() as db:
+        for index, (kind, extra) in enumerate((("approval.requested", {}), ("approval.resolved", {}),
+                                                ("task.updated", {"state": "WAITING_USER"})), int(first)):
+            seq = store.ingest(db, event(index, kind, turn, {"callId": "shared-kind", **extra}), "custom", "test")
+    print(json.dumps({"seq": seq}))
 elif action == "age":
     with store.tx() as db:
         db.execute("UPDATE active_tasks SET observed=? WHERE task=?", (clock() - 600_000, params[0]))

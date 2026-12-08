@@ -13,7 +13,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Isolated UI source using the same snapshot, frame and notification projection as a Bridge connection. */
-class FakeAgentRepository(private val now: () -> Long = System::currentTimeMillis) : AgentDataSource {
+class FakeAgentRepository(
+    private val elapsed: () -> Long = ::monotonicMillis,
+    private val now: () -> Long = System::currentTimeMillis,
+) : AgentDataSource {
     private val state = MutableStateFlow<Map<String, AgentHostState>>(emptyMap())
     override val hosts = state.asStateFlow()
     private val notices = MutableSharedFlow<AgentNotice>(extraBufferCapacity = 32,
@@ -24,12 +27,11 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
     @Synchronized
     fun replace(endpointId: String, snapshotJson: String, connection: AgentConnection = AgentConnection.ONLINE) {
         val value = parseAgentJson(snapshotJson, MAX_SNAPSHOT)
-        val snapshot = AgentProtocol.snapshot(value, value.getString("hostId"))
+        if (value.isNull("referenceTime")) value.put("referenceTime", now())
+        val snapshot = AgentProtocol.snapshot(value, value.getString("hostId"), received = elapsed())
         val previous = state.value[endpointId]
         if (previous?.hostId != snapshot.hostId) history.remove(endpointId)
-        val authority = if (snapshot.bridgeTime == null) snapshot.copy(
-            bridgeTime = AgentTimeAnchor(now(), monotonicMillis())) else snapshot
-        val next = NotificationPolicy.reconcile(authority, previous?.snapshot?.takeIf { it.hostId == snapshot.hostId })
+        val next = NotificationPolicy.reconcile(snapshot, previous?.snapshot?.takeIf { it.hostId == snapshot.hostId })
         history.getOrPut(endpointId, ::linkedMapOf).putAll(snapshot.tasks)
         state.value = state.value + (endpointId to AgentHostState(endpointId, snapshot.hostId, connection, next))
     }
@@ -40,35 +42,47 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
         state.value = state.value + (endpointId to host.copy(connection = status))
     }
 
+    fun replay(endpointId: String, frameJson: String) = replayBatch(endpointId, listOf(frameJson))
+
     @Synchronized
-    fun replay(endpointId: String, frameJson: String) {
+    fun replayBatch(endpointId: String, frames: List<String>) {
+        require(frames.size in 1..32)
         val host = state.value.getValue(endpointId)
-        val previous = checkNotNull(host.snapshot)
-        val frame = parseAgentJson(frameJson, MAX_FRAME)
-        if (frame.getString("type") == "ready") {
-            AgentProtocol.ready(frame, previous, host.current)
-            val ready = AgentProtocol.synchronize(frame, previous, !host.current)
-            state.value = state.value + (endpointId to host.copy(connection = AgentConnection.ONLINE, snapshot = ready))
-            return
-        }
-        val next = AgentProtocol.apply(frame, previous, host.current)
-        if (next === previous) return
-        val records = history.getOrPut(endpointId, ::linkedMapOf)
-        frame.optJSONObject("task")?.let {
-            val task = AgentProtocol.task(it, host.hostId)
-            records[task.id] = task
-        }
-        if (frame.getString("type") == "task.removed") {
-            val id = frame.getString("taskId")
-            records[id]?.let {
-                records[id] = AgentProtocol.task(it.details().put("fresh", false).put("observation", "STALE"), host.hostId)
+        var next = checkNotNull(host.snapshot)
+        var online = host.current
+        val applied = mutableListOf<AgentNotice>()
+        val records = LinkedHashMap(history.getValue(endpointId))
+        for (frameJson in frames) {
+            val frame = parseAgentJson(frameJson, MAX_FRAME)
+            val received = elapsed()
+            if (frame.getString("type") == "ready") {
+                AgentProtocol.ready(frame, next, online)
+                next = AgentProtocol.synchronize(frame, next, !online, received)
+                online = true
+                continue
             }
+            val previous = next
+            next = AgentProtocol.apply(frame, previous, online, received)
+            if (next === previous) continue
+            frame.optJSONObject("task")?.let {
+                val task = AgentProtocol.task(it, host.hostId, next.bridgeTime)
+                records[task.id] = task
+            }
+            if (frame.getString("type") == "task.removed") {
+                val id = frame.getString("taskId")
+                records[id]?.let {
+                    records[id] = AgentProtocol.task(it.details().put("fresh", false).put("observation", "STALE"), host.hostId)
+                }
+            }
+            val candidate = frame.optJSONObject("alert")?.optString("id")
+            applied += AgentNotice(endpointId, host.hostId, next.cursor, candidate,
+                candidate != null && candidate in next.pendingNotifications && candidate !in previous.pendingNotifications)
         }
-        if (records.size > 2048) records.remove(records.keys.first())
-        state.value = state.value + (endpointId to host.copy(snapshot = next))
-        val candidate = frame.optJSONObject("alert")?.optString("id")
-        notices.tryEmit(AgentNotice(endpointId, host.hostId, next.cursor, candidate,
-            candidate != null && candidate in next.pendingNotifications && candidate !in previous.pendingNotifications))
+        while (records.size > 2048) records.remove(records.keys.first())
+        history[endpointId] = records
+        val committed = host.copy(snapshot = next, connection = if (online) AgentConnection.ONLINE else host.connection)
+        state.value = state.value + (endpointId to committed)
+        NotificationPolicy.committedNotices(applied, committed, elapsed()).forEach(notices::tryEmit)
     }
 
     private fun snapshot(endpointId: String) = checkNotNull(state.value.getValue(endpointId).snapshot)
@@ -112,7 +126,9 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
         }?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: requireNotNull(filters.start)
         val end = if (filters.period == "range") requireNotNull(filters.end) else current + 1
         require(end - start in 1..366L * 86_400_000)
-        val active = snapshot(endpointId).tasks.values.filter { it.observation == AgentObservation.ACTIVE }.map { it.id }.toSet()
+        val observedTime = elapsed()
+        val active = snapshot(endpointId).tasks.values.filter { it.observedRecently(monotonicNow = observedTime) }
+            .map { it.id }.toSet()
         val tasks = rows(endpointId).filter { it.startedAt in start until end }
         fun aggregate(source: List<AgentTask>): JSONObject {
             val closed = source.filter { it.endedAt != null }
@@ -156,6 +172,6 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
     }
 
     override suspend fun consumeNotification(endpointId: String, id: String) = change(endpointId) {
-        NotificationPolicy.consume(it, id, it.bridgeTime?.estimate(monotonicMillis()))
+        NotificationPolicy.consume(it, id, it.bridgeTime?.estimate(elapsed()))
     }
 }

@@ -121,7 +121,7 @@ class ReviewRegressions(unittest.TestCase):
             self.ingest("task.completed", 2, "valid")
             self.assertEqual(self.store.page({}, 10, None)[0]["state"], "COMPLETED")
             with self.store.tx(False) as db:
-                self.assertLessEqual(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 3)
+                self.assertLessEqual(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 4)
         old = clock() - 3 * 86_400_000
         self.ingest("task.started", 1, "retained", origin="backfill", at=old)
         self.ingest("task.completed", 2, "retained", origin="backfill", at=old + 1)
@@ -269,7 +269,7 @@ class ReviewRegressions(unittest.TestCase):
         migrated = Store(path, disk_mib=1)
         self.assertEqual(migrated.host, "existing-host")
         with migrated.tx(False) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertEqual(db.execute("SELECT label FROM clients").fetchone()[0], "label")
             self.assertGreater(db.execute("SELECT event_time FROM seen").fetchone()[0], 0)
         old = clock() - 5 * 86_400_000
@@ -277,7 +277,7 @@ class ReviewRegressions(unittest.TestCase):
         for chunk in range(200):
             try:
                 with migrated.tx() as db:
-                    db.executemany("INSERT INTO seen VALUES (?,?)",
+                    db.executemany("INSERT INTO seen(id,event_time) VALUES (?,?)",
                                    ((f"old-{i:010d}" + "x" * 75, old) for i in range(chunk * 200, (chunk + 1) * 200)))
             except sqlite3.OperationalError as error:
                 self.assertEqual(error.sqlite_errorcode, sqlite3.SQLITE_FULL)

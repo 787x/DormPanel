@@ -12,9 +12,11 @@ internal object NotificationPolicy {
     fun valid(state: AgentSnapshot, now: Long): Map<String, AgentAlert> =
         state.pendingNotifications.filterValues { candidate ->
             val withinAge = now - candidate.time < if (ordinary(candidate)) NORMAL_TTL else IMPORTANT_TTL
-            val request = candidate.requestId
-            candidate.id in state.alerts && withinAge && (request == null ||
-                state.tasks[candidate.taskId]?.requests?.any { it.id == request } == true)
+            val request = candidate.requestKey
+            val authority = state.alerts[candidate.id]
+            authority != null && authority.taskId == candidate.taskId && authority.kind == candidate.kind &&
+                authority.requestKey == request && withinAge && (request == null ||
+                    state.tasks[candidate.taskId]?.requests?.any { it.key(candidate.taskId) == request } == true)
         }
 
     fun reconcile(authority: AgentSnapshot, previous: AgentSnapshot?): AgentSnapshot {
@@ -49,6 +51,15 @@ internal object NotificationPolicy {
         }
         return state.copy(pendingNotifications = queue, notificationDiscards = discarded,
             notificationsOverflow = overflow)
+    }
+
+    fun committedNotices(
+        notices: List<AgentNotice>, final: AgentHostState, monotonicNow: Long = monotonicMillis(),
+    ): List<AgentNotice> {
+        val candidates = final.notificationCandidates(monotonicNow).mapTo(mutableSetOf(), AgentAlert::id)
+        return notices.map { notice ->
+            notice.copy(newLiveAlert = notice.newLiveAlert && candidates.remove(notice.alertId))
+        }
     }
 
     fun consume(state: AgentSnapshot, id: String, now: Long?): AgentSnapshot =
