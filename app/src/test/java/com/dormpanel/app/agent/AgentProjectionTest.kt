@@ -24,11 +24,12 @@ class AgentProjectionTest {
         val confirmed = agentTasks(source.hosts.value, AgentSettings()).single()
         assertTrue(confirmed.waiting)
         assertEquals(0, confirmed.priority)
+        assertEquals("多个待处理请求", confirmed.compactStatus)
         assertTrue("权限" in confirmed.status && "输入" in confirmed.status)
         assertEquals(2, confirmed.task.requests.map { it.key(confirmed.task.id) }.distinct().size)
-        assertTrue("覆盖不完整" in taskText(confirmed))
-        assertTrue("Token 未知" in taskText(confirmed))
-        assertTrue("无可用计划" in taskText(confirmed))
+        assertTrue(confirmed.task.requestsOverflow)
+        assertNull(confirmed.task.tokens)
+        assertNull(confirmed.task.plan)
         val offline = AgentTaskUi(confirmed.task, online.copy(connection = AgentConnection.OFFLINE), "主机")
         assertFalse(offline.waiting)
         assertTrue(offline.status.startsWith("最后已知"))
@@ -36,6 +37,7 @@ class AgentProjectionTest {
         source.replace("endpoint", snapshot.toString())
         val stale = agentTasks(source.hosts.value, AgentSettings()).single()
         assertFalse(stale.active)
+        assertTrue(stale.compactStatus.endsWith("陈旧"))
         assertTrue(stale.status.startsWith("最后已知"))
     }
 

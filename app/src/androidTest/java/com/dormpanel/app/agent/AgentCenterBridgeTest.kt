@@ -10,6 +10,8 @@ import androidx.test.espresso.UiController
 import android.view.View
 import org.hamcrest.Matcher
 import androidx.test.espresso.action.ViewActions.replaceText
+import androidx.test.espresso.action.ViewActions.click
+import com.dormpanel.app.appearance.ThemeMode
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -74,6 +76,7 @@ class AgentCenterBridgeTest {
             assertTrue("acknowledge" in configs[0].scopes)
             assertFalse("acknowledge" in configs[1].scopes)
             SystemClock.sleep(2500)
+            onView(withText("测试主机 1")).perform(click())
             screenshot("ai-hosts")
             onView(withText("实时任务")).perform(press())
             await { model.agent.ui.value.tasks.count { it.active } >= 4 }
@@ -100,13 +103,17 @@ class AgentCenterBridgeTest {
             scenario.recreate()
             scenario.onActivity { assertSame(model, ViewModelProvider(it)[DashboardViewModel::class.java]) }
             await { model.agent.source.hosts.value.values.count { it.current } == 2 }
-            scenario.onActivity { it.openAgent(model.agent.source.hosts.value.values.flatMap { state ->
-                state.snapshot?.tasks?.values.orEmpty()
-            }.firstOrNull()?.let { AgentTaskRef(it.hostId, it.id) }) }
+            scenario.onActivity { it.openAgent(model.agent.ui.value.tasks.firstOrNull { row -> row.active }?.ref) }
             screenshot("ai-task")
+            scenario.onActivity { model.appearance.setTheme(ThemeMode.LIGHT) }
+            screenshot("ai-task-light")
+            scenario.onActivity { model.appearance.setTheme(ThemeMode.DARK) }
             onView(withText("返回")).perform(press())
             await(40_000) { model.agent.delivery.value != null }
             screenshot("ai-island")
+            onView(withContentDescription(org.hamcrest.Matchers.endsWith("展开"))).perform(click())
+            screenshot("ai-island-expanded")
+            onView(withContentDescription(org.hamcrest.Matchers.endsWith("收起"))).perform(click())
             val backupConfig = AgentCardConfig(AgentFilter(first.hostId, "codex", "demo"), elapsed = true)
             val cards = listOf(PlacedCard(id = "ai-1", providerType = AI_CARD, column = 0, row = 0,
                 size = CardSize(4, 3), configurationJson = backupConfig.encode().toString()))
@@ -137,10 +144,12 @@ class AgentCenterBridgeTest {
                     else -> emptyList()
                 }
                 assertTrue(text(activity.findViewById(com.dormpanel.app.R.id.page_container)).count {
-                    it.startsWith("AI · 活动")
-                } >= 2)
+                    it in setOf("AI 智能体", "主要任务", "近期任务", "AI 任务概览")
+                } == 4)
             }
+            runBlocking(Dispatchers.Main) { model.agent.configure { it.copy(popup = false, island = IslandMode.OFF) } }
             screenshot("ai-cards")
+            runBlocking(Dispatchers.Main) { model.agent.configure { it.copy(popup = true, island = IslandMode.ACTIVE) } }
             runBlocking(Dispatchers.Main) {
                 model.stateHolder.move("ai-2", 0, 1)
                 model.stateHolder.resize("ai-2", CardSize(2, 2))
@@ -210,6 +219,7 @@ class AgentCenterBridgeTest {
 
     private fun screenshot(name: String) {
         instrumentation.waitForIdleSync()
+        SystemClock.sleep(310)
         val shot = instrumentation.uiAutomation.takeScreenshot() ?: return
         instrumentation.targetContext.openFileOutput("$name.png", 0).use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
         shot.recycle()

@@ -116,30 +116,56 @@ internal fun Context.editAgentHost(scope: CoroutineScope, controller: AgentContr
 
 internal val agentKinds = listOf("PERMISSION", "INPUT", "COMPLETED", "FAILED", "CANCELLED", "OFFLINE")
 
-internal fun Context.agentPreferences(scope: CoroutineScope, controller: AgentController) {
+internal fun Context.agentPreferences(scope: CoroutineScope, controller: AgentController, palette: PanelPalette) {
     val old = controller.settings.value
-    val body = agentColumn()
-    val enabled = body.check("启用 AI 智能体监控", old.enabled)
-    val island = body.select("灵动岛", IslandMode.entries, old.island) { it.label }
-    val leftIsland = body.check("灵动岛靠左显示", old.leftIsland)
-    val popup = body.check("顶部提醒卡片", old.popup)
-    val edge = body.check("屏幕边缘光", old.edge)
-    val sound = body.check("提示音", old.sound)
+    val body = agentColumn().apply {
+        setPadding(agentDp(18), agentDp(10), agentDp(18), agentDp(9))
+    }
+    val display = agentColumn()
+    val rules = agentColumn()
+    val enabled = body.check("启用 AI 智能体监控", old.enabled).apply {
+        textSize = 17f
+    }
+    body.agentGap(8)
+    body.addView(agentRow().apply {
+        addView(display, LinearLayout.LayoutParams(0, -2, 1f))
+        agentGap(20)
+        addView(rules, LinearLayout.LayoutParams(0, -2, 1f))
+    })
+    fun LinearLayout.heading(title: String) {
+        addView(agentText(title, 19f, palette.accent, true))
+        agentGap(5)
+    }
+    display.heading("显示与提示")
+    val island = display.select("灵动岛", IslandMode.entries, old.island) { it.label }
+    val leftIsland = display.check("灵动岛靠左显示", old.leftIsland)
+    val popup = display.check("顶部提醒卡片", old.popup)
+    val edge = display.check("屏幕边缘光", old.edge)
+    val notification = display.check("发送静音系统通知", old.notification)
+    val delay = display.select("提醒与结束状态停留", listOf(5, 12, 30), old.islandSeconds) { "$it 秒" }
+    display.agentGap(7)
+    display.heading("提示音")
+    val sound = display.check("提示音", old.sound)
     val tones = com.dormpanel.app.today.ReminderTone.entries
     val volumes = com.dormpanel.app.today.ReminderVolume.entries
-    val tone = body.select("音效", tones, tones[old.tone]) { it.label }
-    val volume = body.select("音量", volumes, volumes[old.volume]) { it.label }
-    val notification = body.check("发送静音系统通知", old.notification)
-    val blackout = body.check("黑屏时允许发声", old.blackoutSound)
-    val kinds = agentKinds.associateWith { body.check(alertTitle(it), it in old.kinds) }
-    val merge = body.check("合并短时间内的普通结束提示", old.mergeCompletions)
-    val delay = body.select("提醒与结束状态停留", listOf(5, 12, 30), old.islandSeconds) { "$it 秒" }
+    val tone = display.select("音效", tones, tones[old.tone]) { it.label }
+    val volume = display.select("音量", volumes, volumes[old.volume]) { it.label }
+    val blackout = display.check("黑屏时允许发声", old.blackoutSound)
+    rules.heading("提醒类别")
+    val kinds = agentKinds.associateWith { rules.check(alertTitle(it), it in old.kinds) }
+    val merge = rules.check("合并普通结束提示", old.mergeCompletions)
+    rules.agentGap(7)
+    rules.heading("勿扰时段")
     val hours = (0..23).toList()
-    val quietStart = body.select("勿扰起始（与结束相同则关闭）", hours, old.quietStart) { "$it:00" }
-    val quietEnd = body.select("勿扰结束", hours, old.quietEnd) { "$it:00" }
+    val quietStart = rules.select("起始（与结束相同则关闭）", hours, old.quietStart) { "$it:00" }
+    val quietEnd = rules.select("结束", hours, old.quietEnd) { "$it:00" }
     val ids = (controller.source.hosts.value.values.flatMap { it.snapshot?.providers?.keys.orEmpty() } +
         old.mutedProviders).distinct().sorted()
-    val mute = ids.associateWith { body.check("屏蔽 $it 提醒", it in old.mutedProviders) }
+    if (ids.isNotEmpty()) {
+        rules.agentGap(7)
+        rules.heading("Provider 提醒")
+    }
+    val mute = ids.associateWith { rules.check("屏蔽 ${providerLabel(it)} 提醒", it in old.mutedProviders) }
     AlertDialog.Builder(this).setTitle("AI 设置").setView(ScrollView(this).apply { addView(body) })
         .setNegativeButton("取消", null).setPositiveButton("保存") { _, _ ->
             val next = old.copy(enabled = enabled.isChecked, island = island(), popup = popup.isChecked, edge = edge.isChecked,

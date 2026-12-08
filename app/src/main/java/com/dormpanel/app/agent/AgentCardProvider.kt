@@ -2,10 +2,10 @@ package com.dormpanel.app.agent
 
 import android.app.AlertDialog
 import android.content.Context
-import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
 import android.view.View
 import android.widget.ScrollView
-import android.widget.TextView
+import android.widget.LinearLayout
 import com.dormpanel.agent.core.AgentHistory
 import com.dormpanel.agent.core.AgentStatisticsQuery
 import com.dormpanel.app.appearance.*
@@ -65,35 +65,36 @@ internal class AgentCardProvider(private val controller: AgentController, privat
 
 private class AgentCardView(
     context: Context, private val controller: AgentController, appearance: AppearanceState,
-) : TextView(context), AppearanceAware {
+) : LinearLayout(context), AppearanceAware {
     private var job: Job? = null
     private var configuration: AgentCardConfig? = null
     private var size = CardSize(2, 2)
     private var target: AgentTaskRef? = null
     private var preview = false
+    private var palette = PanelPalette.forMode(appearance.themeMode)
+    private var lastRender: String? = null
 
     init {
-        setPadding(context.agentDp(12), context.agentDp(9), context.agentDp(12), context.agentDp(8))
-        ellipsize = android.text.TextUtils.TruncateAt.END
+        orientation = VERTICAL
+        setPadding(context.agentDp(13), context.agentDp(8), context.agentDp(13), context.agentDp(8))
         applyAppearance(appearance)
     }
 
     fun bind(card: PlacedCard, interactions: CardInteractionScope) {
-        configuration = runCatching { AgentCardConfig.decode(JSONObject(card.configurationJson)) }.getOrNull()
-        size = card.size
+        val nextConfig = runCatching { AgentCardConfig.decode(JSONObject(card.configurationJson)) }.getOrNull()
         val visualOnly = !interactions.enabled || interactions.isResizePreview
-        if (preview != visualOnly) {
+        if (preview != visualOnly || card.size != size || configuration != nextConfig) {
             preview = visualOnly
             job?.cancel()
             job = null
         }
+        configuration = nextConfig
+        size = card.size
         interactions.claimFromDown(this)
         if (interactions.enabled) setOnClickListener {
             interactions.claimGesture()
             (context as? AgentNavigation)?.openAgent(target)
         } else { setOnClickListener(null); isClickable = false }
-        textSize = if (size.rowSpan <= 1) 16f else 19f
-        maxLines = when (size.rowSpan) { 1 -> 3; 2 -> 7; else -> 12 }
         render(controller.ui.value, controller.statistics.value)
         observe()
     }
@@ -107,55 +108,137 @@ private class AgentCardView(
         target = main?.ref?.takeIf { config?.single == true || size.columnSpan == 2 }
         val binding = config?.filter?.host
         val failed = state.hosts.values.filter { binding == null || it.hostId == binding }.firstOrNull { !it.current }
-        val content = when {
-            preview -> "AI 智能体\n桌面卡片预览"
-            config == null -> "AI 智能体\n配置无效，打开卡片设置"
-            !state.settings.enabled -> "AI 智能体\n监控已关闭"
-            binding != null && state.settings.hosts.none { it.endpoint.hostId == binding } -> "AI 智能体\n原主机已移除，请重新绑定"
-            state.settings.hosts.isEmpty() -> "AI 智能体\n尚未配置主机"
-            shown.isEmpty() -> "AI 智能体\n${failed?.connection?.title() ?: "暂无匹配任务，检查筛选或主机状态"}"
-            else -> buildString {
-                appendLine("AI · 活动 ${shown.count { it.active }} · 等待 ${shown.count { it.waiting }}")
-                val max = if (size.columnSpan == 2 || config.single) 1 else if (size.rowSpan == 3) 5 else 3
-                shown.take(max).forEach { row ->
-                    val elapsed = if (config.elapsed) row.elapsedSeconds?.let { " · $it 秒" }.orEmpty() else ""
-                    appendLine("${row.task.provider} · ${row.status}$elapsed · ${row.task.actionLabel ?: row.name}")
-                }
-                if (size == CardSize(2, 2) && main != null) {
-                    appendLine("${main.hostName} · ${main.project}")
-                    main.task.phase?.let(::appendLine)
-                    main.task.plan?.let { appendLine("计划 ${it.count { step -> step.status == "completed" }}/${it.size} 步") }
-                }
-                if (size.rowSpan == 3 && config.statistics) {
-                    val endpoints = state.settings.hosts.filter { it.enabled && (binding == null || binding == it.endpoint.hostId) }
-                    val available = endpoints.mapNotNull { stats[it.endpoint.endpointId] }
-                    var executions = 0L
-                    var coveragePartial = false
-                    for (entry in available) {
-                        if (config.filter.project == null && config.filter.provider == null) {
-                            executions += entry.data.optJSONObject("total")?.optLong("executions") ?: 0
-                        } else {
-                            val groups = entry.data.optJSONArray("groups")
-                            coveragePartial = coveragePartial || entry.data.optBoolean("partialGroups")
-                            for (i in 0 until (groups?.length() ?: 0)) {
-                                val row = groups?.optJSONObject(i) ?: continue
-                                if ((config.filter.project == null || row.optString("project") == config.filter.project) &&
-                                    (config.filter.provider == null || row.optString("provider") == config.filter.provider)) executions += row.optLong("executions")
-                            }
-                        }
-                    }
-                    if (available.isEmpty()) appendLine("今日统计未知")
-                    else appendLine("今日执行 $executions · 数据 ${available.size}/${endpoints.size} 台" +
-                        (" · 部分分组".takeIf { coveragePartial }.orEmpty()) + (" · 含缓存".takeIf { available.any { it.cached } }.orEmpty()))
-                }
-            }.trimEnd()
+        val placeholder = when {
+            preview -> "桌面卡片预览"
+            config == null -> "配置无效，打开卡片设置"
+            !state.settings.enabled -> "监控已关闭"
+            binding != null && state.settings.hosts.none { it.endpoint.hostId == binding } -> "原主机已移除，请重新绑定"
+            state.settings.hosts.isEmpty() -> "尚未配置主机"
+            shown.isEmpty() -> failed?.connection?.title() ?: "暂无匹配任务"
+            else -> null
         }
-        if (text.toString() != content) {
-            text = android.text.SpannableString(content).apply {
-                val headingEnd = content.indexOf('\n').takeIf { it >= 0 } ?: content.length
-                setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, headingEnd, 0)
+        val active = shown.count { it.active }
+        val waiting = shown.count { it.waiting }
+        val rows = shown.take(if (size.columnSpan == 2 || config?.single == true) 1 else if (size.rowSpan == 3) 5 else 3)
+        val statsLabel = if (placeholder == null && config?.statistics == true && size.rowSpan == 3) statsLabel(state, stats, config) else null
+        val key = listOf(size, active, waiting, placeholder, statsLabel, rows.map { row ->
+            listOf(row.ref, row.name, row.status, row.hostName, row.project, row.task.actionLabel, row.task.plan, row.task.phase,
+                row.elapsedSeconds?.div(5).takeIf { config?.elapsed == true })
+        }).toString()
+        if (key == lastRender) return
+        lastRender = key
+        removeAllViews()
+        val mini = size.rowSpan == 1
+        val heading = when {
+            mini -> "AI 智能体"
+            size.rowSpan == 3 -> "AI 任务概览"
+            size.columnSpan == 4 -> "近期任务"
+            else -> "主要任务"
+        }
+        val bar = context.agentRow().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(context.agentText(heading, if (mini) 14f else 17f, palette.text, true, 1), LayoutParams(0, -2, 1f))
+            if (!mini && placeholder == null) {
+                addView(context.agentText("活动 $active", 13f, palette.text, true).apply { agentBadge(palette, AgentTone.ACTIVE) })
+                agentGap(5)
+                addView(context.agentText("等待 $waiting", 13f, palette.text, true).apply {
+                    agentBadge(palette, if (waiting > 0) AgentTone.ATTENTION else AgentTone.NEUTRAL)
+                })
             }
         }
+        addView(bar)
+        agentGap(if (mini) 3 else 7)
+        if (placeholder != null) {
+            addView(context.agentText(placeholder, if (mini) 18f else 21f, palette.secondary, true, 2))
+            return
+        }
+        if (mini && main != null) {
+            addView(context.agentRow().apply {
+                gravity = Gravity.CENTER_VERTICAL
+                miniMetric(active, "活动", AgentTone.ACTIVE)
+                agentGap(14)
+                miniMetric(waiting, "等待", if (waiting > 0) AgentTone.ATTENTION else AgentTone.NEUTRAL)
+            })
+            agentGap(2)
+            addView(context.agentText("${providerLabel(main.task.provider)} · ${main.compactStatus}", 13f, main.tone.color(palette), true, 1))
+        } else if (size.columnSpan == 2 && main != null) {
+            addView(context.agentText(main.name, 24f, palette.text, true, 2))
+            addView(context.agentText("${providerLabel(main.task.provider)} · ${main.hostName}", 14f, palette.secondary, false, 1))
+            agentGap(6)
+            val status = context.agentText(main.compactStatus, 14f, palette.text, true, 1).apply { agentBadge(palette, main.tone) }
+            addView(status, LayoutParams(-2, -2))
+            agentGap(6)
+            val action = main.task.actionLabel ?: main.task.phase ?: main.project
+            addView(context.agentText(action, 17f, palette.text, false, 1))
+            val plan = main.task.plan?.let { "计划 ${it.count { step -> step.status == "completed" }}/${it.size}" }
+            val elapsed = main.elapsedSeconds?.takeIf { config?.elapsed == true }?.let { "$it 秒" }
+            val footer = listOfNotNull(plan, elapsed).joinToString("  ·  ")
+            if (footer.isNotEmpty()) addView(context.agentText(footer, 13f, palette.secondary, false, 1))
+        } else {
+            addView(context.agentRow().apply {
+                addView(context.agentColumn().apply {
+                    rows.forEach { row ->
+                        addView(context.agentRow().apply {
+                            gravity = Gravity.CENTER_VERTICAL
+                            addView(context.agentColumn().apply {
+                                addView(context.agentText(row.name, 17f, palette.text, true, 1))
+                                val elapsed = row.elapsedSeconds?.takeIf { config?.elapsed == true }?.let { " · $it 秒" }.orEmpty()
+                                val action = row.task.actionLabel?.let { " · $it" }.orEmpty()
+                                addView(context.agentText("${providerLabel(row.task.provider)} · ${row.hostName}$elapsed$action", 13f, palette.secondary, false, 1))
+                            }, LayoutParams(0, -2, 1f))
+                            agentGap(5)
+                            addView(context.agentText(row.compactStatus, 13f, palette.text, true, 1).apply {
+                                maxWidth = context.agentDp(136)
+                                agentBadge(palette, row.tone)
+                            })
+                        }, LayoutParams(-1, context.agentDp(49)))
+                    }
+                }, LayoutParams(0, -2, 1f))
+                if (statsLabel != null) {
+                    agentGap(9)
+                    addView(context.agentColumn().apply {
+                        setPadding(context.agentDp(9), context.agentDp(8), context.agentDp(9), context.agentDp(8))
+                        background = context.agentSurface(mixAgentColor(palette.surface, palette.accent, 0.10f), 10)
+                        addView(context.agentText("今日执行", 14f, palette.secondary, true))
+                        addView(context.agentText(statsLabel.first, 27f, palette.accent, true, 1))
+                        addView(context.agentText(statsLabel.second, 13f, palette.secondary))
+                    }, LayoutParams(context.agentDp(106), -2))
+                }
+            })
+        }
+    }
+
+    private fun LinearLayout.miniMetric(number: Int, label: String, tone: AgentTone) {
+        gravity = Gravity.CENTER_VERTICAL
+        addView(context.agentText(number.toString(), 26f, tone.color(palette), true, 1))
+        agentGap(5)
+        addView(context.agentText(label, 14f, palette.secondary, false, 1))
+    }
+
+    private fun statsLabel(state: AgentUiState, stats: Map<String, AgentStats>, config: AgentCardConfig): Pair<String, String> {
+        val filter = config.filter
+        val endpoints = state.settings.hosts.filter { it.enabled && (filter.host == null || filter.host == it.endpoint.hostId) }
+        val available = endpoints.mapNotNull { stats[it.endpoint.endpointId] }
+        if (available.isEmpty()) return "未知" to "暂无统计"
+        var executions = 0L
+        var partial = false
+        for (entry in available) {
+            if (filter.project == null && filter.provider == null) {
+                executions += entry.data.optJSONObject("total")?.optLong("executions") ?: 0
+            } else {
+                val groups = entry.data.optJSONArray("groups")
+                partial = partial || entry.data.optBoolean("partialGroups")
+                for (i in 0 until (groups?.length() ?: 0)) {
+                    val row = groups?.optJSONObject(i) ?: continue
+                    if ((filter.project == null || row.optString("project") == filter.project) &&
+                        (filter.provider == null || row.optString("provider") == filter.provider)) executions += row.optLong("executions")
+                }
+            }
+        }
+        val label = "覆盖 ${available.size}/${endpoints.size} 台" +
+            ("\n部分分组".takeIf { partial }.orEmpty()) +
+            ("\n含缓存".takeIf { available.any { it.cached } }.orEmpty())
+        return executions.toString() to label
     }
 
     private fun observe() {
@@ -180,12 +263,10 @@ private class AgentCardView(
     override fun onAttachedToWindow() { super.onAttachedToWindow(); observe() }
     override fun onDetachedFromWindow() { job?.cancel(); job = null; super.onDetachedFromWindow() }
     override fun applyAppearance(state: AppearanceState) {
-        val palette = PanelPalette.forMode(state.themeMode)
-        setTextColor(palette.text)
-        background = GradientDrawable().apply {
-            cornerRadius = context.agentDp(14).toFloat()
-            setColor(palette.surface)
-        }
+        palette = PanelPalette.forMode(state.themeMode)
+        background = context.agentSurface(palette.surface, 14)
+        lastRender = null
+        if (isAttachedToWindow) render(controller.ui.value, controller.statistics.value)
     }
 }
 

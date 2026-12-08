@@ -4,6 +4,15 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
+import android.graphics.Typeface
+import android.content.res.ColorStateList
+import android.graphics.drawable.RippleDrawable
+import android.widget.Button
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -43,16 +52,22 @@ internal class AgentIsland(
     private val top get() = context.resources.getDimensionPixelSize(R.dimen.system_top_edge_gesture_zone) + context.agentDp(8)
 
     init {
-        val width = context.agentDp(396)
+        val width = context.agentDp(438)
         compact.textSize = 17f
         compact.maxLines = 2
+        compact.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        compact.setPadding(context.agentDp(18), context.agentDp(5), context.agentDp(18), context.agentDp(5))
+        compact.minimumHeight = context.agentDp(62)
+        panel.setPadding(context.agentDp(14), context.agentDp(12), context.agentDp(14), context.agentDp(10))
         banner.textSize = 17f
         banner.maxLines = 2
+        banner.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        banner.setPadding(context.agentDp(18), context.agentDp(5), context.agentDp(18), context.agentDp(5))
         compact.ellipsize = android.text.TextUtils.TruncateAt.END
         layer.addView(edge, FrameLayout.LayoutParams(-1, -1))
         layer.addView(banner, FrameLayout.LayoutParams(width, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         layer.addView(compact, FrameLayout.LayoutParams(width, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-        layer.addView(scroll, FrameLayout.LayoutParams(width, context.agentDp(262), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+        layer.addView(scroll, FrameLayout.LayoutParams(width, context.agentDp(318), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         layer.visibility = View.GONE
     }
 
@@ -98,8 +113,8 @@ internal class AgentIsland(
         palette = PanelPalette.forMode(appearance.themeMode)
         compact.setTextColor(palette.text)
         banner.setTextColor(palette.text)
-        banner.background = surface()
-        compact.background = surface()
+        compact.tag = null
+        banner.tag = null
         scroll.background = surface()
         panelBody = ""
         render()
@@ -108,7 +123,7 @@ internal class AgentIsland(
     private fun surface() = GradientDrawable().apply {
         cornerRadius = context.agentDp(16).toFloat()
         setColor(palette.surface)
-        setStroke(context.agentDp(1), palette.accent)
+        setStroke(context.agentDp(1), mixAgentColor(palette.surface, palette.accent, 0.48f))
     }
 
     fun contains(x: Float, y: Float): Boolean = visible && !timeReminderAt(x, y) &&
@@ -132,43 +147,98 @@ internal class AgentIsland(
         banner.visibility = if (visible && popup && (!expanded || !island)) View.VISIBLE else View.GONE
         if (!visible) scroll.visibility = View.GONE
         if (!visible) return
-        val hint = item?.let { "${alertTitle(it.kind)} · ${it.hostName}" }
-        val urgent = chosen != null && chosen.priority < 2
-        val display = when {
-            hint != null && !urgent && !popup -> hint
-            chosen != null -> "${chosen.task.provider} · ${chosen.status}\n${chosen.task.actionLabel ?: chosen.name}"
-            else -> if (popup) "AI 智能体" else hint.orEmpty()
-        }
-        val title = display + if (candidates.size > 1) "  +${candidates.size - 1}" else ""
-        if (compact.text.toString() != title) compact.text = title
-        compact.contentDescription = "$title，${if (expanded) "收起" else "展开"}"
+        val hint = item?.let { alertTitle(it.kind) }
+        val tone = if (chosen != null) chosen.tone else item?.let { alertTone(it.kind) } ?: AgentTone.NEUTRAL
+        val status = chosen?.status ?: hint ?: "AI 智能体"
+        val liveCount = candidates.count { it.priority <= 3 }
+        val shownCount = if (liveCount > 0) liveCount else candidates.size
+        val rest = if (shownCount > 1) "  ·  另有 ${shownCount - 1} 项" else ""
+        val heading = if (chosen == null) status else "${providerLabel(chosen.task.provider)}  ·  $status"
+        val action = chosen?.task?.actionLabel ?: chosen?.name ?: item?.hostName.orEmpty()
+        styleCapsule(compact, heading + rest, action, tone)
+        compact.contentDescription = "$heading$rest，$action，${if (expanded) "收起" else "展开"}"
         val gravity = Gravity.TOP or if (settings.leftIsland) Gravity.LEFT else Gravity.CENTER_HORIZONTAL
         place(compact, gravity, top)
-        banner.text = hint.orEmpty()
-        place(banner, gravity, if (island) top + maxOf(compact.height, context.agentDp(60)) + context.agentDp(6) else top)
-        place(scroll, gravity, top + maxOf(compact.height, context.agentDp(60)))
+        val below = top + maxOf(compact.height, context.agentDp(62)) + context.agentDp(6)
+        if (item != null) styleCapsule(banner, hint.orEmpty(), "${item.hostName}  ·  查看任务  ›", alertTone(item.kind))
+        place(banner, gravity, if (island) below else top)
+        place(scroll, gravity, below)
         scroll.visibility = if (expanded && island) View.VISIBLE else View.GONE
         if (!expanded || !island) return
-        val project = chosen?.let { "${it.hostName} · ${it.project}\n${it.name}" }.orEmpty()
-        val steps = chosen?.task?.plan.orEmpty().take(6).joinToString("\n") { "${it.title ?: "步骤 ${it.id}"} · ${it.status}" }
-        val waits = chosen?.task?.requests.orEmpty().joinToString("\n") { "${alertTitle(it.kind)} · ${it.id}" }
-        val body = listOf(project, chosen?.task?.phase.orEmpty(), steps, waits,
-            "等待覆盖不完整".takeIf { chosen?.task?.requestsOverflow == true }.orEmpty()).filter(String::isNotBlank).joinToString("\n")
-        val key = "$body|$item|${candidates.map { it.ref to it.status }}"
+        val key = "${chosen?.task?.details()}|$item|${candidates.map { it.ref to it.status }}"
         if (panelBody == key) return
         panelBody = key
         panel.removeAllViews()
-        if (body.isNotBlank()) panel.addView(context.agentLabel(body).apply { setTextColor(palette.text) })
-        if (item != null) {
-            panel.addView(context.agentButton(hint.orEmpty()) { open(item.task) })
-            panel.addView(context.agentButton("在本机消除提示") {
-                CoroutineScope(Dispatchers.Main.immediate).agentAction(context, "消除失败") { controller.dismiss(item) }
+        if (chosen != null) {
+            panel.agentDetailHeader(chosen.name, "${chosen.hostName}  ·  ${chosen.project}", palette)
+            panel.agentGap(7)
+            panel.addView(context.agentRow().apply {
+                addView(context.agentButton("查看当前任务") { open(chosen.ref) }.apply { agentButtonStyle(palette, selected = true) },
+                    LinearLayout.LayoutParams(0, -2, 1f))
+                agentGap(7)
+                addView(context.agentButton("智能体中心") { open(null) }.apply { agentButtonStyle(palette) },
+                    LinearLayout.LayoutParams(0, -2, 1f))
             })
+            panel.agentGap(9)
+            val steps = chosen.task.plan
+            if (!steps.isNullOrEmpty()) {
+                panel.agentSection("计划 · ${steps.count { it.status == "completed" }} / ${steps.size}", palette) {
+                    steps.take(3).forEach {
+                        addView(context.agentText("${it.title ?: "步骤 ${it.id}"} · ${planState(it.status)}", 15f, palette.secondary, false, 2))
+                    }
+                }
+            }
+            if (chosen.task.requests.isNotEmpty() || chosen.task.requestsOverflow) {
+                panel.agentGap(6)
+                val ink = AgentTone.ATTENTION.color(palette)
+                panel.addView(context.agentText(if (chosen.waiting) "等待处理" else "最后已知请求", 16f, ink, true))
+                chosen.task.requests.forEach {
+                    panel.addView(context.agentText("${alertTitle(it.kind)} · ${it.id}", 14f, palette.text, false, 2))
+                }
+                if (chosen.task.requestsOverflow) panel.addView(context.agentText("等待请求覆盖不完整", 14f, ink))
+            }
         }
-        candidates.take(6).forEach { row ->
-            panel.addView(context.agentButton("${row.status} · ${row.name}") { open(row.ref) })
+        if (item != null) {
+            if (item.task != chosen?.ref) panelButton(hint.orEmpty()) { open(item.task) }
+            panelButton("在本机消除提示") {
+                CoroutineScope(Dispatchers.Main.immediate).agentAction(context, "消除失败") { controller.dismiss(item) }
+            }
         }
-        panel.addView(context.agentButton("打开 AI 智能体中心") { open(null) })
+        val others = candidates.filter { it.ref != chosen?.ref }.take(5)
+        if (others.isNotEmpty()) {
+            panel.agentGap(9)
+            panel.agentSection("其他任务", palette) {
+                others.forEach { row ->
+                    panelButton("${providerLabel(row.task.provider)} · ${row.status}") { open(row.ref) }
+                }
+            }
+        }
+        if (chosen == null) panelButton("打开 AI 智能体中心") { open(null) }
+    }
+
+    private fun panelButton(label: String, click: () -> Unit) {
+        panel.agentGap(5)
+        panel.addView(context.agentButton(label, click).apply { agentButtonStyle(palette) })
+    }
+
+    private fun styleCapsule(view: Button, title: String, secondary: String, tone: AgentTone) {
+        val key = Triple(title, secondary, tone)
+        if (view.tag == key) return
+        view.tag = key
+        val ink = tone.color(palette)
+        val fill = mixAgentColor(palette.surface, ink, 0.12f)
+        view.background = RippleDrawable(ColorStateList.valueOf(mixAgentColor(fill, ink, 0.24f)),
+            context.agentSurface(fill, 19, mixAgentColor(fill, ink, 0.55f)), null)
+        view.setTextColor(palette.text)
+        view.text = SpannableString(if (secondary.isEmpty()) title else "$title\n$secondary").apply {
+            val flag = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            setSpan(ForegroundColorSpan(ink), 0, title.length, flag)
+            setSpan(StyleSpan(Typeface.BOLD), 0, title.length, flag)
+            if (secondary.isNotEmpty()) {
+                setSpan(ForegroundColorSpan(palette.text), title.length + 1, length, flag)
+                setSpan(RelativeSizeSpan(0.88f), title.length + 1, length, flag)
+            }
+        }
     }
 
     private fun place(view: View, gravity: Int, y: Int) {

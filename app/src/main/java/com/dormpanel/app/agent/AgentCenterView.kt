@@ -5,7 +5,9 @@ import android.content.Context
 import android.widget.*
 import android.view.View
 import android.view.ViewGroup
-import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.graphics.Typeface
+import android.graphics.Color
 import com.dormpanel.agent.core.*
 import com.dormpanel.app.appearance.*
 import java.time.*
@@ -33,7 +35,11 @@ internal class AgentCenterView(
     private var palette = PanelPalette.forMode(appearance.themeMode)
     private val title = context.agentLabel("AI 智能体中心", 28f)
     private val summary = context.agentLabel("", 17f)
-    private val tools = context.agentRow()
+    private val tools = context.agentRow().apply { gravity = Gravity.CENTER_VERTICAL }
+    private val metrics = context.agentRow()
+    private val metricTitles = listOf("已同步主机", "确认活动", "等待处理", "观测缺失")
+    private val metricValues = metricTitles.map { context.agentText("", 30f, palette.text, true) }
+    private val headerButtons = mutableListOf<Button>()
     private val detail = context.agentColumn()
     private val tabs = context.agentRow()
     private var entries = emptyList<Entry>()
@@ -43,24 +49,28 @@ internal class AgentCenterView(
         override fun getItemId(position: Int) = entries[position].key.hashCode().toLong()
         override fun hasStableIds() = true
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val cell = (convertView as? TextView) ?: context.agentLabel("", 18f).apply {
-                minHeight = context.agentDp(56)
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                maxLines = 2
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }
-            cell.text = getItem(position).text
-            cell.setTextColor(palette.text)
+            val cell = (convertView as? EntryCell) ?: EntryCell(context)
+            val entry = getItem(position)
+            cell.bind(entry, palette, entry.key == selectedEntry)
             return cell
         }
     }
     private val left = ListView(context).apply {
         adapter = this@AgentCenterView.adapter
-        setOnItemClickListener { _, _, position, _ -> entries[position].click() }
-        dividerHeight = context.agentDp(2)
+        setOnItemClickListener { _, _, position, _ ->
+            val entry = entries[position]
+            selectedEntry = entry.key
+            entry.click()
+            this@AgentCenterView.adapter.notifyDataSetChanged()
+        }
+        divider = null
+        clipToPadding = false
+        setPadding(context.agentDp(7), context.agentDp(7), context.agentDp(7), context.agentDp(7))
     }
     private val right = ScrollView(context).apply { addView(detail) }
+    private var selectedEntry = state.selected?.let { "${it.host}|${it.task}" }
     private var signature = ""
+    private var detailAppearanceChanged = false
     private var selectedHost: String? = null
     private var selectedProject: Pair<String, String>? = null
     private var remoteTask: AgentTask? = null
@@ -78,20 +88,42 @@ internal class AgentCenterView(
         val pad = context.agentDp(16)
         setPadding(pad, pad, pad, pad)
         addView(context.agentRow().apply {
-            addView(context.agentButton("返回", back))
+            gravity = Gravity.CENTER_VERTICAL
+            addView(context.agentButton("返回", back).also(headerButtons::add))
+            agentGap(12)
             addView(title, LayoutParams(0, -2, 1f))
-            addView(context.agentButton("AI 设置") { context.agentPreferences(scope, controller) })
+            addView(context.agentButton("AI 设置") { context.agentPreferences(scope, controller, palette) }.also(headerButtons::add))
         })
-        addView(summary)
-        addView(tabs.apply {
-            listOf("实时任务", "项目", "历史", "统计", "主机").forEachIndexed { index, label ->
-                addView(context.agentButton(label) { switch(index) }, LayoutParams(0, -2, 1f))
+        agentGap(10)
+        addView(metrics.apply {
+            metricTitles.forEachIndexed { index, label ->
+                if (index > 0) agentGap(10)
+                addView(context.agentColumn().apply {
+                    setPadding(context.agentDp(14), context.agentDp(7), context.agentDp(14), context.agentDp(7))
+                    addView(metricValues[index])
+                    addView(context.agentText(label, 14f, palette.secondary, true))
+                }, LayoutParams(0, -2, 1f))
             }
         })
-        addView(tools)
+        addView(summary)
+        agentGap(10)
+        tabs.apply {
+            listOf("实时任务", "项目", "历史", "统计", "主机").forEachIndexed { index, label ->
+                if (index > 0) agentGap(6)
+                addView(context.agentButton(label) { switch(index) }, LayoutParams(0, context.agentDp(48), 1f))
+            }
+        }
         addView(context.agentRow().apply {
-            addView(this@AgentCenterView.left, LayoutParams(0, -1, 0.42f))
-            addView(this@AgentCenterView.right, LayoutParams(0, -1, 0.58f))
+            gravity = Gravity.CENTER_VERTICAL
+            addView(tabs, LayoutParams(0, -2, 1f))
+            agentGap(16)
+            addView(tools, LayoutParams(-2, -2))
+        })
+        agentGap(10)
+        addView(context.agentRow().apply {
+            addView(this@AgentCenterView.left, LayoutParams(0, -1, 0.36f))
+            agentGap(12)
+            addView(this@AgentCenterView.right, LayoutParams(0, -1, 0.64f))
         }, LayoutParams(-1, 0, 1f))
         applyAppearance(appearance)
         toolbar()
@@ -134,14 +166,26 @@ internal class AgentCenterView(
 
     override fun applyAppearance(state: AppearanceState) {
         palette = PanelPalette.forMode(state.themeMode)
-        title.setTextColor(palette.text)
+        title.apply {
+            textSize = 29f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(palette.text)
+        }
         summary.setTextColor(palette.secondary)
-        left.background = roundedSurface()
-        right.background = roundedSurface()
-        right.setPadding(context.agentDp(12), context.agentDp(4), context.agentDp(8), context.agentDp(4))
+        left.background = context.agentSurface(palette.surface, 14)
+        right.background = context.agentSurface(palette.surface, 14)
+        right.setPadding(context.agentDp(20), context.agentDp(16), context.agentDp(20), context.agentDp(14))
+        headerButtons.forEach { it.agentButtonStyle(palette) }
+        for (index in 0 until tools.childCount) (tools.getChildAt(index) as? Button)?.agentButtonStyle(palette)
+        updateMetrics()
         adapter.notifyDataSetChanged()
         styleTabs()
-        (0 until detail.childCount).forEach { (detail.getChildAt(it) as? TextView)?.setTextColor(palette.text) }
+        if (detail.childCount > 0) {
+            detailAppearanceChanged = true
+            recolorDetail(detail)
+            this.state.selected?.let(::showTask)
+        }
+
     }
 
     fun open(ref: AgentTaskRef?) {
@@ -164,6 +208,7 @@ internal class AgentCenterView(
         requestedTask = null
         state.tab = index
         state.selected = null
+        selectedEntry = null
         reset()
         toolbar()
         styleTabs()
@@ -174,7 +219,10 @@ internal class AgentCenterView(
 
     private fun toolbar() {
         tools.removeAllViews()
-        fun action(label: String, click: () -> Unit) { tools.addView(context.agentButton(label, click)) }
+        fun action(label: String, click: () -> Unit) {
+            if (tools.childCount > 0) tools.agentGap(7)
+            tools.addView(context.agentButton(label, click).apply { agentButtonStyle(palette) }, LayoutParams(-2, context.agentDp(48)))
+        }
         when (state.tab) {
             0 -> action("筛选") { filters() }
             1 -> {
@@ -251,17 +299,23 @@ internal class AgentCenterView(
     private fun render() {
         val tasks = ui.tasks
         val config = ui.settings
+        updateMetrics()
         summary.text = when {
             !config.ready -> "正在读取配置"
             !config.enabled -> "AI 监控已关闭"
             config.hosts.isEmpty() -> "请在「主机」添加 Agent Bridge"
-            else -> "已同步 ${ui.hosts.values.count { it.current }}/${config.hosts.size}   ·   确认活动 ${tasks.count { it.active }}   ·   确认等待 ${tasks.count { it.waiting }}   ·   观测缺失 ${tasks.count { it.priority == 4 }}"
+            else -> ""
         }
+        summary.visibility = if (summary.text.isEmpty()) View.GONE else View.VISIBLE
         when (state.tab) {
             0 -> {
                 setRows(tasks.filter { state.filter.matches(it.task) && (state.execution == null || it.task.state == state.execution) }
                     .map(::taskEntry))
-                if (state.selected == null) note("实时任务", if (tasks.isEmpty()) "暂无活动任务。\n${coverage()}" else coverage())
+                if (state.selected == null) {
+                    val first = tasks.firstOrNull { state.filter.matches(it.task) && (state.execution == null || it.task.state == state.execution) }
+                    if (first != null) select(first.ref)
+                    else note("暂无匹配任务", coverage().ifBlank { "当前未观测到匹配的任务，可调整筛选。" })
+                }
             }
             1 -> projects()
             2 -> renderHistory()
@@ -286,15 +340,18 @@ internal class AgentCenterView(
             .groupBy { it.ref.host to checkNotNull(it.task.projectId) }
         setRows(groups.map { (key, values) ->
             val row = values.first()
-            Entry("${key.first}|${key.second}", "${row.project} · ${row.hostName}\n确认活动 ${values.count { it.active }}") {
+            val count = values.count { it.active }
+            Entry("${key.first}|${key.second}", "${row.project}\n${row.hostName}", "活动 $count",
+                if (count > 0) AgentTone.ACTIVE else AgentTone.NEUTRAL) {
                 state.selected = null
                 selectedProject = key
                 renderProject(key, values)
             }
         })
         val key = selectedProject
-        if (state.selected == null && key != null && key in groups) renderProject(key, groups.getValue(key))
-        else if (state.selected == null) note("项目", "按源主机及项目 ID 分组。列表覆盖已同步的近期任务。")
+        if (state.selected != null) return
+        if (key != null && key in groups) renderProject(key, groups.getValue(key))
+        else note("项目", "从左侧选择项目查看当前任务、统计与工作区状态。")
     }
 
     private fun cachedProjects() = projectHistory.flatMap { (endpoint, tasks) ->
@@ -326,9 +383,14 @@ internal class AgentCenterView(
 
     private fun renderProject(key: Pair<String, String>, tasks: List<AgentTaskUi>) {
         val row = tasks.first()
-        if (!note(row.project, "${row.hostName} · ${key.second}\nProvider ${tasks.map { it.task.provider }.distinct().joinToString()}",
-                "project|$key|${tasks.map { it.ref to it.status }}")) return
-        tasks.take(40).forEach { item -> action("${item.name} · ${item.status}") { select(item.ref) } }
+        if (!replaceDetail("project|$key|${tasks.map { it.ref to it.status }}") {
+            val providers = tasks.map { providerLabel(it.task.provider) }.distinct().joinToString(" · ")
+            agentDetailHeader(row.project, "${row.hostName}  ·  $providers", palette)
+            agentGap(12)
+            agentFacts(palette, "确认活动" to tasks.count { it.active }.toString(),
+                "等待处理" to tasks.count { it.waiting }.toString(), "近期记录" to tasks.size.toString())
+            agentGap(13)
+        }) return
         action("查看项目历史") {
             state.filter = AgentFilter(host = key.first, project = key.second)
             state.execution = null
@@ -355,6 +417,13 @@ internal class AgentCenterView(
             request = scope.agentAction(context, "Git 信息不可用，请检查 Bridge 项目授权") {
                 showMessage(row.project, gitText(controller.source.git(endpoint, key.second)))
             }
+        }
+        detail.agentGap(14)
+        detail.agentSection("近期任务", palette) {
+            tasks.take(40).forEach { item ->
+                action("${providerLabel(item.task.provider)} · ${item.name} · ${item.status}") { select(item.ref) }
+            }
+            addView(context.agentText("项目 ID  ${key.second}", 14f, palette.secondary))
         }
     }
 
@@ -484,29 +553,57 @@ internal class AgentCenterView(
             statistics = ui.settings.hosts.filter { it.enabled }.map { config ->
                 val endpoint = config.endpoint.endpointId
                 val name = ui.hosts[endpoint]?.let(ui.settings::hostName) ?: config.name.ifBlank { config.endpoint.hostId }
-                val content = try {
-                    val result = controller.queryStatistics(endpoint, query)
-                    val groups = result.data.optJSONArray("groups")
-                    buildString {
-                        if (result.cached) appendLine("离线缓存")
-                        appendLine(statsText(result.data.getJSONObject("total")))
-                        if (result.data.optBoolean("partialGroups")) appendLine("分组覆盖不完整")
-                        for (i in 0 until (groups?.length() ?: 0)) {
-                            val row = checkNotNull(groups).getJSONObject(i)
-                            val project = row.optString("project")
-                            val label = ui.tasks.find { it.ref.host == config.endpoint.hostId && it.task.projectId == project }?.project
-                                ?: if (row.isNull("project")) "项目未知" else "项目 ${project.take(8)}"
-                            appendLine("\n${row.optString("provider")} · $label\n${statsText(row)}")
-                        }
-                    }
+                val result = try {
+                    controller.queryStatistics(endpoint, query)
                 } catch (error: Exception) {
                     currentCoroutineContext().ensureActive()
-                    "统计未知 · 查询失败或主机离线"
+                    null
                 }
-                Entry(endpoint, name) { note(name, content) }
+                val source = when {
+                    result == null -> "统计未知"
+                    result.cached -> "离线缓存"
+                    else -> "查询成功"
+                }
+                val tone = if (result != null && !result.cached) AgentTone.COMPLETE else AgentTone.NEUTRAL
+                Entry(endpoint, name, source, tone) {
+                    if (result == null) note(name, "统计未知 · 查询失败或主机离线")
+                    else showStatistics(endpoint, name, source, config.endpoint.hostId, result)
+                }
             }
             note("使用统计", "选择主机查看详情。各主机的查询状态单独显示。")
             render()
+        }
+    }
+
+    private fun showStatistics(endpoint: String, name: String, source: String, hostId: String, result: AgentStats) {
+        val data = result.data
+        replaceDetail("$endpoint|$source|$data") {
+            agentDetailHeader(name, "$source · ${agentDate(data.optLong("start"))} 至 ${agentDate(data.optLong("end"))}", palette)
+            agentGap(12)
+            val total = data.getJSONObject("total")
+            agentFacts(palette, "执行次数" to total.optLong("executions").toString(),
+                "确认活动" to total.optLong("observedActive").toString(),
+                "异常" to total.optLong("failed").toString())
+            agentGap(12)
+            agentSection("汇总", palette) {
+                addView(context.agentText(statsText(total), 16f, palette.text))
+            }
+            val groups = data.optJSONArray("groups")
+            if (data.optBoolean("partialGroups")) addView(context.agentText("分组覆盖不完整", 15f, AgentTone.ATTENTION.color(palette), true))
+            if (groups != null && groups.length() > 0) {
+                agentGap(14)
+                agentSection("Provider 与项目", palette) {
+                    for (i in 0 until groups.length()) {
+                        val row = groups.getJSONObject(i)
+                        val project = row.optString("project")
+                        val label = ui.tasks.find { it.ref.host == hostId && it.task.projectId == project }?.project
+                            ?: if (row.isNull("project")) "项目未知" else "项目 ${project.take(8)}"
+                        addView(context.agentText("${providerLabel(row.optString("provider"))} · $label", 18f, palette.text, true))
+                        addView(context.agentText(statsText(row), 15f, palette.secondary))
+                        agentGap(11)
+                    }
+                }
+            }
         }
     }
 
@@ -532,7 +629,7 @@ internal class AgentCenterView(
 
     private fun hosts() {
         val configs = ui.settings.hosts
-        setRows(configs.map { config -> Entry(config.endpoint.hostId, "${hostName(config)}\n${hostStatus(config)}") {
+        setRows(configs.map { config -> Entry(config.endpoint.hostId, "${hostName(config)}\n${config.endpoint.url}", hostStatus(config), hostTone(config)) {
             selectedHost = config.endpoint.hostId
             hostDetail(config)
         } })
@@ -548,28 +645,62 @@ internal class AgentCenterView(
         else -> (ui.hosts[config.endpoint.endpointId]?.connection ?: AgentConnection.UNCONFIGURED).title()
     }
 
+    private fun hostTone(config: AgentHostConfig): AgentTone {
+        if (!config.enabled || !ui.settings.enabled) return AgentTone.NEUTRAL
+        return when (ui.hosts[config.endpoint.endpointId]?.connection) {
+            AgentConnection.ONLINE -> AgentTone.COMPLETE
+            AgentConnection.CONNECTING, AgentConnection.SYNCHRONIZING -> AgentTone.ACTIVE
+            AgentConnection.RECONNECTING, AgentConnection.OFFLINE -> AgentTone.ATTENTION
+            AgentConnection.AUTH_FAILED, AgentConnection.TLS_FAILED, AgentConnection.CACHE_FAILED, AgentConnection.INCOMPATIBLE -> AgentTone.ERROR
+            else -> AgentTone.NEUTRAL
+        }
+    }
+
     private fun hostDetail(config: AgentHostConfig) {
         val endpoint = config.endpoint
         val host = ui.hosts[endpoint.endpointId]
-        val content = buildString {
-            appendLine(hostStatus(config))
-            appendLine(endpoint.url)
-            appendLine("主机 ID ${endpoint.hostId}")
-            appendLine("SHA-256 ${endpoint.sha256}")
-            appendLine("授权 ${config.scopes.sorted().joinToString().ifBlank { "未配对或凭据不可读" }}")
-            appendLine("最近同步 ${agentDate(host?.lastSynchronizedAt)}")
-            host?.snapshot?.providers?.values.orEmpty().forEach { appendLine("${it.id} · ${it.state} · ${it.capabilities.joinToString()}") }
-            append(coverage())
-        }
-        if (!note(hostName(config), content, "$content|${config.muted}")) return
-        action("编辑、换证书或重新配对") { context.editAgentHost(scope, controller, config) }
-        action("测试 TLS 与主机身份") {
-            scope.agentAction(context, "连接测试失败，请检查地址、主机身份和证书") {
-                controller.test(config)
-                context.agentToast("TLS 与主机身份已核验")
+        val providers = host?.snapshot?.providers
+        val scopeLabel = config.scopes.sorted().joinToString().ifBlank { "未配对或凭据不可读" }
+        val warning = coverage()
+        val key = listOf(endpoint, hostName(config), hostStatus(config), config.muted, scopeLabel,
+            host?.lastSynchronizedAt?.div(10_000), providers, warning).toString()
+        if (!replaceDetail(key) {
+            agentDetailHeader(hostName(config), endpoint.url, palette)
+            agentGap(10)
+            addView(context.agentText(hostStatus(config), 15f, palette.text, true).apply {
+                agentBadge(palette, hostTone(config))
+            }, LayoutParams(-2, -2))
+            agentGap(10)
+            agentFacts(palette, "最近同步" to agentDate(host?.lastSynchronizedAt), "设备授权" to scopeLabel)
+            agentGap(12)
+            addView(context.agentRow().apply {
+                addView(context.agentButton("编辑连接") { context.editAgentHost(scope, controller, config) }.apply { agentButtonStyle(palette) })
+                agentGap(8)
+                addView(context.agentButton("测试连接") {
+                    scope.agentAction(context, "连接测试失败，请检查地址、主机身份和证书") {
+                        controller.test(config)
+                        context.agentToast("TLS 与主机身份已核验")
+                    }
+                }.apply { agentButtonStyle(palette) })
+                agentGap(8)
+                addView(context.agentButton("重新连接") { controller.reconnect(config) }.apply { agentButtonStyle(palette) })
+            })
+            agentGap(13)
+            agentSection("Provider 采集", palette) {
+                if (providers.isNullOrEmpty()) addView(context.agentText("暂无采集状态", 15f, palette.secondary))
+                providers?.values.orEmpty().forEach {
+                    addView(context.agentText("${providerLabel(it.id)}  ·  ${it.state}", 16f, palette.text, true))
+                    if (it.capabilities.isNotEmpty()) addView(context.agentText(it.capabilities.joinToString(" · "), 14f, palette.secondary))
+                    agentGap(5)
+                }
             }
-        }
-        action("重新连接") { controller.reconnect(config) }
+            if (warning.isNotBlank()) addView(context.agentText(warning, 14f, AgentTone.ATTENTION.color(palette)))
+            agentGap(13)
+            agentSection("可信连接", palette) {
+                addView(context.agentText("主机 ID  ${endpoint.hostId}", 14f, palette.secondary))
+                addView(context.agentText("SHA-256  ${endpoint.sha256}", 14f, palette.secondary))
+            }
+        }) return
         action(if (config.enabled) "停用主机" else "启用主机") { changeHost(config) { it.copy(enabled = !it.enabled) } }
         action(if (config.muted) "恢复主机提醒" else "静音主机提醒") { changeHost(config) { it.copy(muted = !it.muted) } }
         action("解除本机绑定") {
@@ -590,34 +721,87 @@ internal class AgentCenterView(
         }
     }
 
-    private data class Entry(val key: String, val text: String, val click: () -> Unit)
+    private data class Entry(
+        val key: String, val text: String, val status: String = "", val tone: AgentTone = AgentTone.NEUTRAL,
+        val click: () -> Unit,
+    )
+
+    private class EntryCell(context: Context) : LinearLayout(context) {
+        private val heading = context.agentText("", 19f, Color.WHITE, true, 2)
+        private val caption = context.agentText("", 14f, Color.WHITE, false, 2)
+        private val badge = context.agentText("", 13f, Color.WHITE, true, 2).apply { maxWidth = context.agentDp(152) }
+        init {
+            orientation = VERTICAL
+            setPadding(context.agentDp(12), context.agentDp(8), context.agentDp(10), context.agentDp(8))
+            addView(heading)
+            addView(context.agentRow().apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(caption, LayoutParams(0, -2, 1f))
+                addView(badge)
+            })
+        }
+        fun bind(entry: Entry, palette: PanelPalette, selected: Boolean) {
+            val lines = entry.text.split('\n', limit = 2)
+            heading.text = lines.first()
+            heading.setTextColor(palette.text)
+            caption.text = lines.getOrElse(1) { "" }
+            caption.setTextColor(palette.secondary)
+            badge.text = entry.status
+            badge.visibility = if (entry.status.isEmpty()) View.GONE else View.VISIBLE
+            badge.agentBadge(palette, entry.tone)
+            background = context.agentSurface(
+                mixAgentColor(palette.surface, if (selected) palette.accent else palette.text, if (selected) 0.14f else 0.025f),
+                10, palette.accent.takeIf { selected })
+        }
+    }
     private fun setRows(next: List<Entry>) {
         val changed = entries.size != next.size || entries.indices.any {
-            entries[it].key != next[it].key || entries[it].text != next[it].text
+            entries[it].key != next[it].key || entries[it].text != next[it].text ||
+                entries[it].status != next[it].status || entries[it].tone != next[it].tone
         }
         entries = next
         if (changed) adapter.notifyDataSetChanged()
     }
 
-    private fun roundedSurface() = GradientDrawable().apply {
-        cornerRadius = context.agentDp(12).toFloat()
-        setColor(palette.surface)
+    private fun updateMetrics() {
+        val visible = ui.settings.ready && ui.settings.enabled && ui.settings.hosts.isNotEmpty()
+        metrics.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) return
+        val values = listOf(
+            "${ui.hosts.values.count { it.current }} / ${ui.settings.hosts.size}",
+            ui.tasks.count { it.active }.toString(), ui.tasks.count { it.waiting }.toString(),
+            ui.tasks.count { it.priority == 4 }.toString(),
+        )
+        val tones = listOf(AgentTone.COMPLETE, AgentTone.ACTIVE, AgentTone.ATTENTION, AgentTone.NEUTRAL)
+        metricValues.forEachIndexed { index, value ->
+            val tile = value.parent as LinearLayout
+            val ink = tones[index].color(palette)
+            if (value.text.toString() != values[index]) value.text = values[index]
+            if (value.currentTextColor != ink || tile.background == null) {
+                value.setTextColor(ink)
+                (tile.getChildAt(1) as TextView).setTextColor(palette.secondary)
+                tile.background = context.agentSurface(mixAgentColor(palette.surface, ink, 0.08f), 12)
+            }
+        }
     }
 
     private fun styleTabs() {
+        var index = 0
         for (i in 0 until tabs.childCount) {
-            val tab = tabs.getChildAt(i) as Button
-            tab.isSelected = i == state.tab
-            tab.textSize = 17f
-            tab.setTextColor(if (i == state.tab) palette.accent else palette.text)
+            val tab = tabs.getChildAt(i) as? Button ?: continue
+            val selected = index++ == state.tab
+            tab.isSelected = selected
+            tab.agentButtonStyle(palette, selected)
         }
     }
 
     private fun taskEntry(row: AgentTaskUi) = Entry("${row.ref.host}|${row.ref.task}",
-        "${row.name}\n${row.status} · ${row.hostName} · ${row.task.provider}") { select(row.ref) }
+        "${row.name}\n${providerLabel(row.task.provider)} · ${row.hostName}", row.compactStatus, row.tone) { select(row.ref) }
 
     private fun select(ref: AgentTaskRef) {
         state.selected = ref
+        selectedEntry = "${ref.host}|${ref.task}"
+        adapter.notifyDataSetChanged()
         requestedTask = null
         remoteTask = null
         detailRequest?.cancel()
@@ -632,12 +816,16 @@ internal class AgentCenterView(
         val task = live ?: remoteTask?.takeIf { it.hostId == ref.host && it.id == ref.task } ?: history[endpoint]?.items?.get(ref.task) ?: projectHistory[endpoint]?.find { it.id == ref.task }
         if (task != null) {
             val row = AgentTaskUi(task, host, host?.let(ui.settings::hostName) ?: "主机 ${ref.host.take(8)}")
-            val text = taskText(row)
             val prior = controller.archived(ref)
-            if (note(row.name, text, "$ref|$text|$prior")) action(if (prior) "移出本机归档" else "归档到本机") {
-                scope.agentAction(context, "归档保存失败") {
-                    controller.archive(ref, !prior)
-                    render()
+            val key = "$ref|${task.details()}|${row.status}|${row.elapsedSeconds?.div(5)}|$prior"
+            replaceDetail(key) {
+                agentTaskDetails(row, palette)
+                agentGap(14)
+                action(if (prior) "移出本机归档" else "归档到本机") {
+                    scope.agentAction(context, "归档保存失败") {
+                        controller.archive(ref, !prior)
+                        render()
+                    }
                 }
             }
         } else note("任务详情", if (host?.current == true) "正在查询任务" else "当前无可用任务记录")
@@ -655,18 +843,44 @@ internal class AgentCenterView(
         }
     }
 
-    private fun note(title: String, body: String, key: String = "$title|$body"): Boolean {
-        if (signature == key) return false
+    private fun note(title: String, body: String, key: String = "$title|$body"): Boolean = replaceDetail(key) {
+        agentDetailHeader(title, "", palette)
+        if (body.isNotBlank()) {
+            agentGap(11)
+            body.split("\n\n").forEach { section ->
+                val lines = section.lines().filter(String::isNotBlank)
+                lines.forEachIndexed { index, line ->
+                    val size = if (lines.size > 1 && index == 0) 17f else 15f
+                    addView(context.agentText(line, size, if (index == 0) palette.text else palette.secondary, index == 0))
+                }
+                agentGap(8)
+            }
+        }
+    }
+
+    private inline fun replaceDetail(key: String, renderBody: LinearLayout.() -> Unit): Boolean {
+        if (signature == key && !detailAppearanceChanged) return false
         signature = key
+        detailAppearanceChanged = false
         val scroll = right.scrollY
         detail.removeAllViews()
-        detail.addView(context.agentLabel(title, 25f).apply { setTextColor(palette.text) })
-        if (body.isNotBlank()) detail.addView(context.agentLabel(body).apply { setTextColor(palette.text) })
+        detail.renderBody()
         right.post { right.scrollTo(0, scroll) }
         return true
     }
 
-    private fun action(label: String, click: () -> Unit) { detail.addView(context.agentButton(label, click)) }
+    private fun recolorDetail(group: ViewGroup) {
+        for (index in 0 until group.childCount) when (val child = group.getChildAt(index)) {
+            is Button -> child.agentButtonStyle(palette)
+            is TextView -> child.setTextColor(if (child.textSize / resources.displayMetrics.scaledDensity < 17f) palette.secondary else palette.text)
+            is ViewGroup -> recolorDetail(child)
+        }
+    }
+
+    private fun action(label: String, click: () -> Unit) {
+        detail.agentGap(6)
+        detail.addView(context.agentButton(label, click).apply { agentButtonStyle(palette) }, LayoutParams(-2, -2))
+    }
     private fun showMessage(title: String, text: String) {
         AlertDialog.Builder(context).setTitle(title).setMessage(text).setPositiveButton("关闭", null).show()
     }
