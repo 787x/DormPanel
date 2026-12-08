@@ -53,3 +53,5 @@ uv run --project agent-bridge --locked --group test python -m unittest discover 
 将 `DORMPANEL_AGENT_PYTHON` 设为项目虚拟环境 Python 的绝对路径（Windows 为 `agent-bridge/.venv/Scripts/python.exe`；macOS/Linux 为 `agent-bridge/.venv/bin/python`），再执行 `./gradlew :agent-core:testDebugUnitTest :app:assembleDebug :phone-app:assembleDebug`。不提供解释器时 JVM 仍运行向量测试，实际 Bridge 集成测试会跳过。
 
 API 28 实机可单独构建 `:agent-core:assembleDebugAndroidTest`，安装测试 APK，使用隔离 Demo 的短效配对材料运行 `com.dormpanel.agent.core.test/androidx.test.runner.AndroidJUnitRunner`。传入 instrumentation arguments `agentUrl`、`agentSha256`、`agentHostId`、`agentPairCode`，测试配对使用 `pair --ack`。USB 环境可使用临时 ADB reverse 到回环 HTTPS，测试结束撤去映射。这个入口与 DormPanel 的正式应用及业务数据隔离。
+
+开发版已在 Windows、WSL Ubuntu 验证依赖安装和 TLS 启停，在 X08E Android 9/API 28 用 USB 临时转发验证 Agent Core。macOS、Phone 真机及 X08E Wi-Fi 直连仍待实测。

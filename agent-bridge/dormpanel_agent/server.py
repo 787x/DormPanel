@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .adapters import scan_all
+from .demo import CAPABILITIES, advance
 from .protocol import MAX_INPUT, STATES, TERMINAL, VERSION, clock, decode, identifier, integer, stable
 from .store import BudgetError, digest, statistics, statistics_range
 
@@ -63,7 +64,6 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
             await changed.wait_for(lambda: revision != previous)
 
     async def collect():
-        from .demo import advance
         tick = 0
         while True:
             try:
@@ -86,8 +86,7 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
         await asyncio.to_thread(store.restart)
         if demo:
             for provider in ("codex", "claude", "antigravity", "custom"):
-                await asyncio.to_thread(store.status, provider, "DEMO",
-                                        ["state", "tools", "plan", "tokens", "waitInput", "permissionObservation"])
+                await asyncio.to_thread(store.status, provider, "DEMO", CAPABILITIES)
         else:
             await asyncio.to_thread(store.status, "custom", "AVAILABLE",
                                     ["state", "tools", "plan", "tokens", "waitInput", "permissionObservation"])

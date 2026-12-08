@@ -7,6 +7,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from dormpanel_agent.adapters import Codex, Claude, Antigravity
+from dormpanel_agent.demo import advance
 from dormpanel_agent.protocol import clock, decode, normalize, reduce_task, stable
 from dormpanel_agent.server import create_app
 from dormpanel_agent.store import BudgetError, Store, statistics
@@ -50,6 +51,18 @@ class BridgeTest(unittest.TestCase):
         for case in fixture["invalidInputs"]:
             with self.assertRaises(ValueError):
                 normalize(case, event["hostId"], "custom", "fixture")
+
+    def test_demo_uses_projection_and_distinguishes_unavailable_provider(self):
+        advance(self.store, 0)
+        first = self.store.snapshot("")
+        self.assertEqual(len(first["tasks"]), 4)
+        self.assertEqual(len({task["taskId"] for task in first["tasks"]}), 4)
+        advance(self.store, 1)
+        state = self.store.snapshot("")
+        self.assertEqual({task["state"] for task in state["tasks"]}, {"UNKNOWN"})
+        self.assertEqual(state["providers"][0]["state"], "UNAVAILABLE")
+        advance(self.store, 2)
+        self.assertEqual(self.store.snapshot("")["providers"][0]["state"], "DEMO")
 
     def test_state_usage_and_rollback(self):
         start = raw("task.started", 1)

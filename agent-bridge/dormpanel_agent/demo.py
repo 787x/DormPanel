@@ -1,6 +1,8 @@
 """Deterministic events through the production transaction and publication path."""
 from .protocol import clock, stable
 
+CAPABILITIES = ["state", "tools", "plan", "tokens", "waitInput", "permissionObservation"]
+
 STAGES = (
     ("task.started", {}), ("task.updated", {"state": "UNKNOWN"}),
     ("plan.updated", {"steps": [{"id": "prepare", "status": "in_progress"}]}),
@@ -14,6 +16,10 @@ STAGES = (
 
 def advance(store, tick):
     cycle, phase = divmod(tick, len(STAGES) + 1)
+    if phase == 1:
+        store.status("antigravity", "UNAVAILABLE", [])
+    elif phase == 2:
+        store.status("antigravity", "DEMO", CAPABILITIES)
     with store.tx() as db:
         boot = store.meta(db, "boot")
         for index, provider in enumerate(("codex", "claude", "antigravity", "custom")):
