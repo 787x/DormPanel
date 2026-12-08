@@ -111,6 +111,7 @@ class AgentRepository(
         var committed: AgentSnapshot? = null
         @Volatile var credential: AgentCredential? = null
         @Volatile var rejected = false
+        @Volatile var synchronizedGrant = false
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -177,7 +178,8 @@ class AgentRepository(
         val previous = state.value[endpoint.endpointId]
         val now = if (connection == AgentConnection.ONLINE && fromStream) System.currentTimeMillis() else previous?.lastSynchronizedAt
         state.value = state.value + (endpoint.endpointId to AgentHostState(
-            endpoint.endpointId, endpoint.hostId, connection, snapshot, now,
+            endpoint.endpointId, endpoint.hostId, connection,
+            snapshot.takeIf { host.synchronizedGrant && !host.rejected && connection != AgentConnection.AUTH_FAILED }, now,
         ))
     }
 
@@ -262,7 +264,8 @@ class AgentRepository(
                                     next.notificationsOverflow != previous.notificationsOverflow
                                 ) persist(host, cacheKey, next)
                                 else host.committed = next
-                                publish(host, if (online) AgentConnection.ONLINE else AgentConnection.SYNCHRONIZING, host.committed)
+                                if (online && protocolError == null) host.synchronizedGrant = true
+                                publish(host, if (online && host.synchronizedGrant) AgentConnection.ONLINE else AgentConnection.SYNCHRONIZING, host.committed)
                                 publishNotices(host, applied)
                                 protocolError?.let { throw it }
                             }
@@ -361,7 +364,7 @@ class AgentRepository(
                               body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
-            val credential = host.credential?.takeUnless { host.rejected } ?: throw AgentAuth()
+            val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
             try {
                 AgentTransport(host.endpoint).use {
                     val result = it.rest(path, credential, values, body)

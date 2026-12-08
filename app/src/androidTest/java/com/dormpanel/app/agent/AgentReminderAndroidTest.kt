@@ -30,8 +30,15 @@ class AgentReminderAndroidTest {
             override val updates = MutableSharedFlow<com.dormpanel.agent.core.AgentNotice>()
         }
         val received = CopyOnWriteArrayList<String>()
+        val tried = java.util.concurrent.atomic.AtomicInteger()
+        val soundWorks = java.util.concurrent.atomic.AtomicBoolean()
+        val notificationAttempts = java.util.concurrent.atomic.AtomicInteger()
         val controller = withContext(Dispatchers.Main) {
-            AgentController(context.applicationContext as Application, fake = source) { delivery, _, _ -> received += delivery.id }
+            AgentController(context.applicationContext as Application, fake = source,
+                soundChannel = { _, allowed, started ->
+                    tried.incrementAndGet()
+                    if (soundWorks.get() && allowed()) started()
+                }, notificationChannel = { notificationAttempts.incrementAndGet(); false }) { delivery, _, _ -> received += delivery.id }
         }
         val host = "fixture-" + UUID.randomUUID()
         val now = System.currentTimeMillis()
@@ -91,10 +98,30 @@ class AgentReminderAndroidTest {
             withContext(Dispatchers.Main) { controller.configure { it.copy(mutedProviders = emptySet()) } }
             delay(200)
             assertEquals(listOf("live"), received)
-            withContext(Dispatchers.Main) { controller.configure { it.copy(enabled = false) } }
-            fake.replay("fake", frame(8, "disabled", "disabled"))
+            withContext(Dispatchers.Main) {
+                controller.visibility(true, false, canDraw = false)
+                controller.configure { it.copy(sound = true, notification = true) }
+            }
+            fake.replay("fake", frame(8, "sound-failed", "sound-failed"))
+            await { tried.get() > 0 }
             delay(200)
+            assertTrue(notificationAttempts.get() > 0)
+            assertTrue(fake.hosts.value.getValue("fake").notificationCandidates().any { it.id == "sound-failed" })
             assertEquals(listOf("live"), received)
+            withContext(Dispatchers.Main) { controller.visibility(true, false, canDraw = true) }
+            await { controller.delivery.value?.id == "sound-failed" }
+            withContext(Dispatchers.Main) {
+                controller.framePresented(checkNotNull(controller.delivery.value))
+            }
+            await { received.contains("sound-failed") && fake.hosts.value.getValue("fake").notificationCandidates().isEmpty() }
+            withContext(Dispatchers.Main) { controller.visibility(true, false, canDraw = false) }
+            soundWorks.set(true)
+            fake.replay("fake", frame(9, "sound-started", "sound-started"))
+            await { received.contains("sound-started") && fake.hosts.value.getValue("fake").notificationCandidates().isEmpty() }
+            withContext(Dispatchers.Main) { controller.configure { it.copy(enabled = false) } }
+            fake.replay("fake", frame(10, "disabled", "disabled"))
+            delay(200)
+            assertEquals(listOf("live", "sound-failed", "sound-started"), received)
             assertNull(controller.delivery.value)
         } finally {
             withContext(Dispatchers.Main) {
@@ -231,11 +258,11 @@ class AgentReminderAndroidTest {
         val host = com.dormpanel.agent.core.AgentHostState(item.endpoint, item.host, com.dormpanel.agent.core.AgentConnection.ONLINE,
             com.dormpanel.agent.core.AgentSnapshot(item.host, "epoch", 0, emptyMap(), emptyMap(), emptyMap()))
         try {
-            notifications.post(item)
+            assertTrue(notifications.post(item))
             await { manager.activeNotifications.any { it.tag == item.key } }
             notifications.reconcile(mapOf(item.endpoint to item.host), mapOf(item.endpoint to host), allowed = true)
             await { manager.activeNotifications.none { it.tag == item.key } }
-            notifications.post(item.copy(kind = "COMPLETED"))
+            assertTrue(notifications.post(item.copy(kind = "COMPLETED")))
             await { manager.activeNotifications.any { it.tag == item.key } }
             notifications.reconcile(emptyMap(), emptyMap(), allowed = true)
             await { manager.activeNotifications.none { it.tag == item.key } }
@@ -248,6 +275,9 @@ class AgentReminderAndroidTest {
     fun statisticsResponseCannotRepublishAfterBindingRetires() = runBlocking {
         val entered = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
+        val refreshing = CompletableDeferred<Unit>()
+        val refreshReply = CompletableDeferred<Unit>()
+        var bQueries = 0
         val fake = FakeAgentRepository()
         val zone = java.time.ZoneId.systemDefault().id
         val query = com.dormpanel.agent.core.AgentStatisticsQuery(zone = zone)
@@ -259,7 +289,9 @@ class AgentReminderAndroidTest {
         val source = object : AgentDataSource by fake {
             override suspend fun statistics(endpointId: String, filters: com.dormpanel.agent.core.AgentStatisticsQuery): JSONObject {
                 if (endpointId == "a") { entered.complete(Unit); resume.await() }
-                return JSONObject().put("start", start).put("zone", zone).put("total", JSONObject().put("executions", 12))
+                if (endpointId == "b" && ++bQueries > 1) { refreshing.complete(Unit); refreshReply.await() }
+                return JSONObject().put("start", start).put("zone", zone)
+                    .put("total", JSONObject().put("executions", if (bQueries > 1) 19 else 12))
             }
         }
         withContext(Dispatchers.Main) {
@@ -276,6 +308,15 @@ class AgentReminderAndroidTest {
             fake.connection("b", com.dormpanel.agent.core.AgentConnection.OFFLINE)
             cache.reconcile(setOf("a", "b"), zone, start)
             assertTrue(cache.today.value.getValue("b").cached)
+            fake.connection("b", com.dormpanel.agent.core.AgentConnection.ONLINE)
+            cache.reconcile(setOf("a", "b"), zone, start)
+            val refresh = async { cache.load("b", query, automatic = true) }
+            refreshing.await()
+            assertTrue(cache.today.value.getValue("b").cached)
+            assertEquals(12, cache.today.value.getValue("b").data.getJSONObject("total").getInt("executions"))
+            refreshReply.complete(Unit)
+            assertFalse(refresh.await().cached)
+            assertEquals(19, cache.today.value.getValue("b").data.getJSONObject("total").getInt("executions"))
             cache.reconcile(setOf("a", "b"), zone, start + 86_400_000)
             assertTrue(cache.today.value.isEmpty())
         }
@@ -315,6 +356,47 @@ class AgentReminderAndroidTest {
         } finally {
             withContext(Dispatchers.Main) { controller.close() }
         }
+    }
+
+    @Test
+    fun notificationTargetsKeepStableHostAndTaskIdentities() {
+        val host = AgentNoticeTarget("endpoint-a", "source-a", null, "offline-a")
+        val task = AgentNoticeTarget("endpoint-b", "source-b", AgentTaskRef("source-b", "task-b"), "result-b")
+        assertEquals(host, AgentNoticeTarget.parse(host.uri()))
+        assertEquals(task, AgentNoticeTarget.parse(task.uri()))
+        assertNotEquals(host.uri(), host.copy(endpoint = "endpoint-a-new").uri())
+        assertNull(AgentNoticeTarget.parse(android.net.Uri.parse("dormpanel-agent://task/endpoint-a/source-a/offline-a")))
+    }
+
+    @Test
+    fun resultExpiresWithoutAnActiveTaskOrNewFrame() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.packageName.endsWith(".agentpr2.testbed"))
+        val fake = FakeAgentRepository()
+        val controller = withContext(Dispatchers.Main) { AgentController(context.applicationContext as Application, fake = fake) { _, _, _ -> } }
+        val now = System.currentTimeMillis()
+        val ended = now - 86_400_000 + 2_500
+        val task = JSONObject().put("taskId", "recent").put("provider", "codex").put("hostId", "recent-host")
+            .put("sessionId", "session").put("turnId", "turn").put("state", "COMPLETED").put("origin", "live")
+            .put("confidence", "reported").put("verification", "UNKNOWN").put("startedAt", ended - 10L)
+            .put("updatedAt", ended).put("endedAt", ended).put("fresh", false).put("observation", "TERMINAL")
+        val snapshot = JSONObject().put("version", 1).put("hostId", "recent-host").put("epoch", "epoch")
+            .put("cursor", 0).put("tasks", JSONArray()).put("alerts", JSONArray()).put("providers", JSONArray())
+            .put("referenceTime", now).put("recentResults", JSONArray(listOf(task)))
+        try {
+            withContext(Dispatchers.Main) {
+                controller.configure { it.copy(enabled = true) }
+                controller.visibility(true, false)
+            }
+            fake.replace("recent-endpoint", snapshot.toString())
+            val subscription = launch(Dispatchers.Main) { controller.ui.collect {} }
+            try {
+                await { controller.ui.value.results.any { it.task.id == "recent" } }
+                assertTrue(controller.ui.value.tasks.isEmpty())
+                await { controller.ui.value.results.isEmpty() }
+                assertTrue(fake.hosts.value.getValue("recent-endpoint").snapshot!!.recentResults.containsKey("recent"))
+            } finally { subscription.cancel() }
+        } finally { withContext(Dispatchers.Main) { controller.configure { it.copy(enabled = false) }; controller.close() } }
     }
 
     private suspend fun await(predicate: () -> Boolean) {

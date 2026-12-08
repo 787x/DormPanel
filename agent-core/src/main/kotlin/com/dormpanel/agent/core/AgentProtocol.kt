@@ -111,6 +111,14 @@ data class AgentSnapshot(
     fun notificationCandidates(monotonicNow: Long = monotonicMillis()): List<AgentAlert> =
         bridgeTime?.let { NotificationPolicy.valid(this, it.estimate(monotonicNow)).values.toList() }.orEmpty()
 
+    /** Milliseconds until the next result exits the display window, in Bridge time. */
+    fun nextResultExpiry(monotonicNow: Long = monotonicMillis()): Long? {
+        val now = bridgeTime?.estimate(monotonicNow) ?: return null
+        return recentResults.values.mapNotNull { it.endedAt?.plus(86_400_001L)?.minus(now)?.takeIf { age -> age > 0 } }.minOrNull()
+    }
+
+    val recentResultsTimeConfirmed get() = bridgeTime != null
+
     fun recentResultsForDisplay(monotonicNow: Long = monotonicMillis()): List<AgentTask> {
         val floor = bridgeTime?.estimate(monotonicNow)?.minus(86_400_000) ?: return recentResults.values.toList()
         return recentResults.values.filter { (it.endedAt ?: 0) >= floor }

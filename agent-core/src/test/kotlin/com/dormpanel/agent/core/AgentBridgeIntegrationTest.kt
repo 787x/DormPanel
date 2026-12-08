@@ -9,6 +9,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -125,7 +128,7 @@ class AgentBridgeIntegrationTest {
                     assertTrue("Untrusted certificate must fail", rejected is SSLException)
                     val client = AgentPairing.pair(a.endpoint, a.code, "test")
                     credentials.write("a", client)
-                    credentials.write("b", AgentPairing.pair(b.endpoint, b.code, "test"))
+                    credentials.write("b", AgentPairing.pair(b.endpoint, b.command("pair-observe").getString("code"), "test"))
                     AgentRepository(credentials, cache).use { repository ->
                         var checkpoint = 0
                         suspend fun wait(id: String, predicate: (AgentHostState) -> Boolean): AgentHostState {
@@ -208,6 +211,8 @@ class AgentBridgeIntegrationTest {
                         val twoKinds = waiting.snapshot!!.alerts.values.filter { it.requestId == "shared-kind" }
                         assertEquals(setOf("PERMISSION", "INPUT"), twoKinds.map(AgentAlert::kind).toSet())
                         assertEquals(2, twoKinds.map(AgentAlert::id).distinct().size)
+                        assertTrue(runCatching { repository.acknowledge("b", twoKinds.first().id) }.isFailure)
+                        assertTrue(repository.hosts.value.getValue("b").current)
                         assertEquals(listOf("INPUT"), waiting.notificationCandidates()
                             .filter { it.requestId == "shared-kind" }.map(AgentAlert::kind))
 
@@ -243,7 +248,31 @@ class AgentBridgeIntegrationTest {
                         assertEquals(39, repository.statistics("a").getJSONObject("total").getInt("tokens"))
 
                         a.command("revoke", client.clientId)
-                        wait("a") { it.connection == AgentConnection.AUTH_FAILED }
+                        assertEquals(null, wait("a") { it.connection == AgentConnection.AUTH_FAILED }.snapshot)
+                        suspend fun rejectsWithoutProjection(target: AgentRepository, restart: () -> Unit) {
+                            val visible = mutableListOf<AgentSnapshot>()
+                            val observer = launch(start = CoroutineStart.UNDISPATCHED) {
+                                target.hosts.collect { it["a"]?.snapshot?.let(visible::add) }
+                            }
+                            try {
+                                restart()
+                                withTimeout(15_000) {
+                                    target.hosts.first { it["a"]?.connection == AgentConnection.AUTH_FAILED }
+                                }
+                                assertTrue(visible.isEmpty())
+                            } finally { observer.cancel() }
+                        }
+                        rejectsWithoutProjection(repository) { repository.enable(a.endpoint) }
+                        rejectsWithoutProjection(repository) { repository.disable("a"); repository.enable(a.endpoint) }
+                        AgentRepository(credentials, cache).use { cold ->
+                            rejectsWithoutProjection(cold) { cold.enable(a.endpoint) }
+                            val newCode = a.command("pair").getString("code")
+                            credentials.write("new-a", AgentPairing.pair(a.endpoint, newCode, "replacement"))
+                            cold.disable("a")
+                            cold.enable(a.endpoint.copy(endpointId = "new-a"))
+                            val fresh = withTimeout(15_000) { cold.hosts.first { it["new-a"]?.current == true } }
+                            assertEquals("COMPLETED", fresh.getValue("new-a").snapshot!!.recentResults[aTask.id]?.state)
+                        }
                         assertTrue(wait("b", ::online).snapshot!!.tasks.containsKey(bTask.id))
 
                         repository.disable("b")

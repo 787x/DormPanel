@@ -19,15 +19,14 @@ internal class AgentNotifications(private val context: Context) {
     fun canPost() = manager.areNotificationsEnabled() &&
         manager.getNotificationChannel(channel)?.importance != NotificationManager.IMPORTANCE_NONE
 
-    fun post(item: AgentDelivery) {
-        if (!manager.areNotificationsEnabled()) return
+    fun post(item: AgentDelivery): Boolean = runCatching {
+        if (!canPost()) return@runCatching false
         manager.createNotificationChannel(NotificationChannel(channel, "AI 智能体任务", NotificationManager.IMPORTANCE_LOW)
             .apply { lockscreenVisibility = Notification.VISIBILITY_PRIVATE })
-        if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return
+        if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return@runCatching false
         val action = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-            data = android.net.Uri.Builder().scheme("dormpanel-agent").authority("task")
-                .appendPath(item.endpoint).appendPath(item.host).appendPath(item.task?.task.orEmpty()).appendPath(item.id).build()
+            data = AgentNoticeTarget(item.endpoint, item.host, item.task, item.id).uri()
         }
         val target = PendingIntent.getActivity(context, 0, action, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notice = Notification.Builder(context, channel).setSmallIcon(android.R.drawable.stat_notify_more)
@@ -40,8 +39,10 @@ internal class AgentNotifications(private val context: Context) {
                 putString("agentAlert", item.id)
                 putString("agentKind", item.kind)
             }).setVisibility(Notification.VISIBILITY_PRIVATE).build()
+        if (!canPost()) return@runCatching false
         manager.notify(item.key, 1, notice)
-    }
+        canPost()
+    }.getOrDefault(false)
 
     fun reconcile(bindings: Map<String, String>, hosts: Map<String, AgentHostState>, allowed: Boolean) {
         runCatching {
@@ -61,6 +62,25 @@ internal class AgentNotifications(private val context: Context) {
                 if (!valid) manager.cancel(active.tag, active.id)
             }
         }
+    }
+}
+
+internal data class AgentNoticeTarget(val endpoint: String, val host: String, val task: AgentTaskRef?, val id: String) {
+    fun uri(): android.net.Uri = android.net.Uri.Builder().scheme("dormpanel-agent")
+        .authority(if (task == null) "host" else "task")
+        .appendPath(endpoint).appendPath(host).apply { task?.let { appendPath(it.task) } }.appendPath(id).build()
+
+    companion object {
+        fun parse(uri: android.net.Uri): AgentNoticeTarget? = runCatching {
+            if (uri.scheme != "dormpanel-agent") return null
+            val parts = uri.pathSegments.map(com.dormpanel.agent.core.AgentHistory::identity)
+            when {
+                uri.authority == "host" && parts.size == 3 -> AgentNoticeTarget(parts[0], parts[1], null, parts[2])
+                uri.authority == "task" && parts.size == 4 ->
+                    AgentNoticeTarget(parts[0], parts[1], AgentTaskRef(parts[1], parts[2]), parts[3])
+                else -> null
+            }
+        }.getOrNull()
     }
 }
 

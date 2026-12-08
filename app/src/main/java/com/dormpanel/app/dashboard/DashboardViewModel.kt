@@ -43,11 +43,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     internal val productivityData = AndroidProductivity(application, schedule.syncStore)
     internal val todayAgenda = TodayAgenda(application, schedule, cloudCalendar, importedCalendars, f1Calendar)
     internal val reminders = ReminderRuntime.get(application).also { it.ensureChannels() }
-    internal val agent = com.dormpanel.app.agent.AgentController(application, onDisabled = reminders::stopAgentSound) { item, rules, blackout ->
-        if (rules.sound && (!blackout || rules.blackoutSound)) reminders.playAgentSound(
-            ReminderPresentation(tone = ReminderTone.entries[rules.tone], volume = ReminderVolume.entries[rules.volume],
-                blackoutSound = rules.blackoutSound))
-    }
+    internal val agent = com.dormpanel.app.agent.AgentController(application, onDisabled = reminders::stopAgentSound,
+        soundChannel = { rules, allowed, started ->
+            reminders.playAgentSound(ReminderPresentation(tone = ReminderTone.entries[rules.tone],
+                volume = ReminderVolume.entries[rules.volume], blackoutSound = rules.blackoutSound), allowed, started)
+        }) { _, _, _ -> }
     internal val agentCenter = com.dormpanel.app.agent.AgentCenterState()
     private val reminderFeed = reminders.attach(schedule, todayAgenda)
     internal val today = TodayController(application, schedule, todayAgenda, productivity, productivityData, dataSource)

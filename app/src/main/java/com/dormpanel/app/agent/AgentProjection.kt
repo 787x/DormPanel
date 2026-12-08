@@ -49,6 +49,8 @@ internal data class AgentTaskUi(
     val waiting = active && (task.requests.isNotEmpty() || task.wait != null)
     val status = when {
         waiting -> task.requests.map { alertTitle(it.kind) }.distinct().joinToString(" · ").ifEmpty { agentState(task.state) }
+        task.observation == AgentObservation.TERMINAL && host?.snapshot?.recentResultsTimeConfirmed == false ->
+            "缓存 · ${agentState(task.state)}"
         task.observation == AgentObservation.TERMINAL -> agentState(task.state)
         active -> agentState(task.state)
         task.observation == AgentObservation.HISTORICAL -> "历史 · ${agentState(task.state)}"

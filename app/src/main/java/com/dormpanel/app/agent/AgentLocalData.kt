@@ -20,6 +20,10 @@ internal class AgentLocalJournal(private val store: SharedPreferences) {
         true
     }
 
+    suspend fun releaseUnsent(item: AgentDelivery) = withContext(Dispatchers.IO) {
+        check(store.edit().remove(key(item.host, item.id)).commit())
+    }
+
     fun claimed(item: AgentDelivery) = store.contains(key(item.host, item.id))
 
     suspend fun suppress(items: List<Pair<String, String>>, protected: Set<String>) = withContext(Dispatchers.IO) {
@@ -59,7 +63,7 @@ internal class AgentLocalJournal(private val store: SharedPreferences) {
     }
 }
 
-internal data class AgentStats(val data: JSONObject, val cached: Boolean, val fetchedAt: Long = 0L)
+internal data class AgentStats(val data: JSONObject, val cached: Boolean, val fetchedAt: Long = 0L, val fetchedWallTime: Long? = null)
 internal fun statisticsPeriodStart(query: AgentStatisticsQuery, now: java.time.Instant): Long? {
     if (query.period == "range") return query.start
     val zone = java.time.ZoneId.of(query.zone)
@@ -75,7 +79,7 @@ internal fun statisticsPeriodStart(query: AgentStatisticsQuery, now: java.time.I
 /** Cache writes and generation reconciliation are confined to the controller's Main dispatcher. */
 internal class AgentStatisticsCache(private val source: AgentDataSource) {
     private data class Key(val endpoint: String, val query: AgentStatisticsQuery, val start: Long?)
-    private data class Entry(val value: JSONObject, val time: Long)
+    private data class Entry(val value: JSONObject, val time: Long, val wall: Long, val stale: Boolean = false)
     private val cache = linkedMapOf<Key, Entry>()
     private val gates = mutableMapOf<String, Mutex>()
     private val generations = mutableMapOf<String, Long>()
@@ -87,6 +91,9 @@ internal class AgentStatisticsCache(private val source: AgentDataSource) {
         removed.forEach { generations.remove(it); gates.remove(it) }
         valid.forEach { if (it !in generations) generations[it] = ++serial }
         cache.keys.removeAll { it.endpoint in removed }
+        cache.replaceAll { key, entry ->
+            if (source.hosts.value[key.endpoint]?.current != true) entry.copy(stale = true) else entry
+        }
         today.value = today.value.filterKeys { it in valid }.mapNotNull { (endpoint, stats) ->
             if (stats.data.optString("zone") != zone || stats.data.optLong("start") != start) null
             else endpoint to stats.copy(cached = stats.cached || source.hosts.value[endpoint]?.current != true)
@@ -103,21 +110,24 @@ internal class AgentStatisticsCache(private val source: AgentDataSource) {
             val now = SystemClock.elapsedRealtime()
             val current = source.hosts.value[endpoint]?.current == true
             val result = when {
-                previous != null && current && now - previous.time < (if (automatic) 20_000L else 1_000L) ->
-                    AgentStats(previous.value, false, previous.time)
-                !current && previous != null -> AgentStats(previous.value, true, previous.time)
+                previous != null && !previous.stale && current && now - previous.time < (if (automatic) 20_000L else 1_000L) ->
+                    AgentStats(previous.value, false, previous.time, previous.wall)
+                !current && previous != null -> AgentStats(previous.value, true, previous.time, previous.wall)
                 !current -> error("主机统计暂不可用")
                 else -> try {
                     val value = source.statistics(endpoint, query)
                     check(generations[endpoint] == generation && statisticsPeriodStart(query, java.time.Instant.now()) == start)
                     check(value.optLong("start") == start)
-                    cache[key] = Entry(value, now)
+                    val wall = System.currentTimeMillis()
+                    val stale = source.hosts.value[endpoint]?.current != true
+                    cache[key] = Entry(value, now, wall, stale)
                     while (cache.size > 48) cache.remove(cache.keys.first())
-                    AgentStats(value, source.hosts.value[endpoint]?.current != true, now)
+                    AgentStats(value, stale, now, wall)
                 } catch (error: Exception) {
                     if (error is kotlinx.coroutines.CancellationException || previous == null || generations[endpoint] != generation ||
                         statisticsPeriodStart(query, java.time.Instant.now()) != start) throw error
-                    AgentStats(previous.value, true, previous.time)
+                    cache[key] = previous.copy(stale = true)
+                    AgentStats(previous.value, true, previous.time, previous.wall)
                 }
             }
             check(generations[endpoint] == generation && source.hosts.value[endpoint]?.connection !=

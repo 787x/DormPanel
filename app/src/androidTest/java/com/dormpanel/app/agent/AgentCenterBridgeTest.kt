@@ -237,7 +237,7 @@ class AgentCenterBridgeTest {
             val second = hosts[1].endpoint.endpointId
             await(18_000) {
                 val states = model.agent.source.hosts.value
-                states[first]?.let { !it.current && it.snapshot != null } == true && states[second]?.current == true
+                states[first]?.let { !it.current && it.snapshot == null } == true && states[second]?.current == true
             }
             var previous = ""
             await(75_000) {
@@ -383,6 +383,60 @@ class AgentCenterBridgeTest {
                 await(28_000) { model.agent.delivery.value?.let(model.agent::isVisualPresented) == true }
             } finally {
                 withContextUi { model.agent.configure { it.copy(enabled = false) } }
+            }
+        }
+    }
+
+    @Test
+    fun offlineNotificationRoutesColdAndWarmWithoutCrossingBindings() {
+        assumeTrue(instrumentation.targetContext.packageName.endsWith(".agentpr2.testbed") && args.getString("checkRouting") == "true")
+        lateinit var endpoints: List<com.dormpanel.agent.core.AgentEndpoint>
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: DashboardViewModel
+            scenario.onActivity { model = ViewModelProvider(it)[DashboardViewModel::class.java] }
+            await { model.agent.settings.value.ready }
+            endpoints = model.agent.settings.value.hosts.map { it.endpoint }
+            assertEquals(2, endpoints.size)
+            withContextUi { model.agent.configure { it.copy(enabled = true) } }
+        }
+        fun intent(endpoint: com.dormpanel.agent.core.AgentEndpoint, binding: String = endpoint.endpointId) =
+            android.content.Intent(instrumentation.targetContext, MainActivity::class.java)
+                .setData(AgentNoticeTarget(binding, endpoint.hostId, null, "offline-fixture").uri())
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val (first, second) = endpoints
+        ActivityScenario.launch<MainActivity>(intent(first)).use { scenario ->
+            fun deliver(activity: MainActivity, next: android.content.Intent) {
+                val launchIntent = activity.intent
+                MainActivity::class.java.getDeclaredMethod("onNewIntent", android.content.Intent::class.java)
+                    .apply { isAccessible = true }.invoke(activity, next)
+                // ActivityScenario matches its launch intent when tearing down this Activity.
+                activity.intent = launchIntent
+            }
+            fun verify(endpoint: com.dormpanel.agent.core.AgentEndpoint) {
+                await {
+                    var matched = false
+                    scenario.onActivity {
+                        matched = ViewModelProvider(it)[DashboardViewModel::class.java].agentCenter.notificationHost ==
+                            (endpoint.endpointId to endpoint.hostId)
+                    }
+                    matched
+                }
+            }
+            verify(first)
+            scenario.onActivity {
+                assertEquals(first.endpointId to first.hostId, ViewModelProvider(it)[DashboardViewModel::class.java].agentCenter.notificationHost)
+                deliver(it, intent(second))
+            }
+            instrumentation.waitForIdleSync()
+            verify(second)
+            scenario.onActivity {
+                assertEquals(second.endpointId to second.hostId, ViewModelProvider(it)[DashboardViewModel::class.java].agentCenter.notificationHost)
+                deliver(it, intent(first, "retired-endpoint"))
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                assertEquals(second.endpointId to second.hostId, model.agentCenter.notificationHost)
             }
         }
     }

@@ -110,12 +110,34 @@ internal class ReminderRuntime internal constructor(
     private var agentPlaying = false
     private var agentBlackoutSound = false
 
-    fun playAgentSound(options: ReminderPresentation) {
-        if (activeAudioBatch != null || !audio.canAlertSafely()) return
-        agentPlaying = true
-        agentBlackoutSound = options.blackoutSound
-        audio.play(options) { agentPlaying = false }
-    }
+    private var agentPlayback: Any? = null
+
+    suspend fun playAgentSound(options: ReminderPresentation, allowed: () -> Boolean, started: () -> Unit) =
+        kotlinx.coroutines.suspendCancellableCoroutine<ReminderAudioResult> { continuation ->
+            if (!allowed() || activeAudioBatch != null || !audio.canAlertSafely()) {
+                continuation.resumeWith(Result.success(ReminderAudioResult.OCCUPIED))
+                return@suspendCancellableCoroutine
+            }
+            val playback = Any()
+            agentPlayback = playback
+            agentPlaying = true
+            agentBlackoutSound = options.blackoutSound
+            continuation.invokeOnCancellation {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (agentPlayback === playback) stopAgentSound()
+                }
+            }
+            var began = false
+            audio.play(options, started = {
+                began = true
+                started()
+                if (continuation.isActive) continuation.resumeWith(Result.success(ReminderAudioResult.PLAYING))
+            }, done = { result ->
+                agentPlayback = null
+                agentPlaying = false
+                if (!began && continuation.isActive) continuation.resumeWith(Result.success(result))
+            }, allowStart = { continuation.isActive && allowed() })
+        }
 
     fun stopAgentSound() { if (agentPlaying) audio.stop() }
 

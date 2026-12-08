@@ -73,7 +73,10 @@ internal class ReminderAudio(private val context: Context) {
 
     fun play(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) = play(options, {}, done)
 
-    fun play(options: ReminderPresentation, started: () -> Unit, done: (ReminderAudioResult) -> Unit) {
+    fun play(
+        options: ReminderPresentation, started: () -> Unit, done: (ReminderAudioResult) -> Unit,
+        allowStart: () -> Boolean = { true },
+    ) {
         if (active != null) {
             done(ReminderAudioResult.OCCUPIED)
             return
@@ -109,7 +112,8 @@ internal class ReminderAudio(private val context: Context) {
             player.setVolume(options.volume.gain, options.volume.gain)
             player.setOnPreparedListener { if (active === playback) {
                 runCatching {
-                    if (manager.mode != AudioManager.MODE_NORMAL || manager.isMusicActive && !options.mixMedia)
+                    if (!allowStart()) playback.close(ReminderAudioResult.STOPPED)
+                    else if (manager.mode != AudioManager.MODE_NORMAL || manager.isMusicActive && !options.mixMedia)
                         playback.close(ReminderAudioResult.OCCUPIED)
                     else {
                         it.start()

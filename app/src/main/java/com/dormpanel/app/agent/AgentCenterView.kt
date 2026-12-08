@@ -14,6 +14,8 @@ import java.time.*
 import kotlinx.coroutines.*
 
 internal class AgentCenterState {
+    var notificationTarget: AgentNoticeTarget? = null
+    var notificationHost: Pair<String, String>? = null
     var tab = 0
     var selected: AgentTaskRef? = null
     var filter = AgentFilter()
@@ -71,7 +73,7 @@ internal class AgentCenterView(
     private var selectedEntry = state.selected?.let { "${it.host}|${it.task}" }
     private var signature = ""
     private var detailAppearanceChanged = false
-    private var selectedHost: String? = null
+    private var selectedHost: String? = state.notificationHost?.second
     private var selectedProject: Pair<String, String>? = null
     private var remoteTask: AgentTask? = null
     private var requestedTask: AgentTaskRef? = null
@@ -187,6 +189,7 @@ internal class AgentCenterView(
         requestedTask = null
         selectedProject = selectedProject?.takeUnless { it.first in hosts }
         if (selectedHost in hosts) selectedHost = null
+        if (state.notificationHost?.first in retired) state.notificationHost = null
         selectedEntry = null
         reset()
     }
@@ -219,6 +222,12 @@ internal class AgentCenterView(
             this.state.selected?.let(::showTask)
         }
 
+    }
+
+    fun openHost(endpoint: String, host: String) {
+        state.notificationHost = endpoint to host
+        selectedHost = host
+        switch(4)
     }
 
     fun open(ref: AgentTaskRef?) {
@@ -601,8 +610,8 @@ internal class AgentCenterView(
                 }
                 val source = when {
                     result == null -> "统计未知"
-                    result.cached -> "离线缓存"
-                    else -> "查询成功"
+                    result.cached -> "缓存结果"
+                    else -> "上次查询"
                 }
                 val tone = if (result != null && !result.cached) AgentTone.COMPLETE else AgentTone.NEUTRAL
                 Entry(endpoint, name, source, tone) {
@@ -620,14 +629,14 @@ internal class AgentCenterView(
     }
 
     private fun showSelectedStatistics(entry: OpenStatistics) {
-        val cached = entry.result.cached || ui.hosts[entry.endpoint]?.current != true
-        showStatistics(entry.endpoint, entry.name, if (cached) "离线缓存" else "查询成功", entry.host, entry.result)
+        val cached = ui.hosts[entry.endpoint]?.current != true
+        showStatistics(entry.endpoint, entry.name, if (cached) "离线缓存" else if (entry.result.cached) "缓存结果" else "上次查询", entry.host, entry.result)
     }
 
     private fun showStatistics(endpoint: String, name: String, source: String, hostId: String, result: AgentStats) {
         val data = result.data
         replaceDetail("$endpoint|$source|$data") {
-            agentDetailHeader(name, "$source · ${agentDate(data.optLong("start"))} 至 ${agentDate(data.optLong("end"))}", palette)
+            agentDetailHeader(name, "$source · 获取于 ${agentDate(result.fetchedWallTime)}\n${agentDate(data.optLong("start"))} 至 ${agentDate(data.optLong("end"))}", palette)
             agentGap(12)
             val total = data.getJSONObject("total")
             agentFacts(palette, "执行次数" to total.optLong("executions").toString(),
@@ -680,9 +689,10 @@ internal class AgentCenterView(
         val configs = ui.settings.hosts
         setRows(configs.map { config -> Entry(config.endpoint.hostId, "${hostName(config)}\n${config.endpoint.url}", hostStatus(config), hostTone(config)) {
             selectedHost = config.endpoint.hostId
+            state.notificationHost = config.endpoint.endpointId to config.endpoint.hostId
             hostDetail(config)
         } })
-        configs.find { it.endpoint.hostId == selectedHost }?.let(::hostDetail) ?: note("主机管理", controller.issue.value.orEmpty())
+        configs.find { it.endpoint.hostId == selectedHost && (state.notificationHost == null || state.notificationHost?.first == it.endpoint.endpointId) }?.let(::hostDetail) ?: note("主机管理", controller.issue.value.orEmpty())
     }
 
     private fun hostName(config: AgentHostConfig) = ui.hosts[config.endpoint.endpointId]?.let(ui.settings::hostName)

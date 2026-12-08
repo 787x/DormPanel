@@ -45,6 +45,8 @@ internal class AgentController(
     application: Application,
     fake: AgentDataSource? = null,
     private val onDisabled: () -> Unit = {},
+    private val soundChannel: suspend (AgentSettings, () -> Boolean, () -> Unit) -> Unit = { _, _, _ -> },
+    private val notificationChannel: ((AgentDelivery) -> Boolean)? = null,
     private val notify: (AgentDelivery, AgentSettings, Boolean) -> Unit,
 ) : AutoCloseable {
     private val applicationContext = application.applicationContext
@@ -66,6 +68,8 @@ internal class AgentController(
     private val localOffline = linkedMapOf<String, AgentDelivery>()
     private val excludedUntil = mutableMapOf<String, Long>()
     private val drawRetry = mutableMapOf<String, Long>()
+    private val channelRetry = mutableMapOf<String, Long>()
+    private val knownUnsent = mutableSetOf<String>()
     private val completing = mutableMapOf<String, Job>()
     private var visualReady = false
     private var completionBatchAt: Long? = null
@@ -198,16 +202,17 @@ internal class AgentController(
             combine(mutableVisible, settings) { visible, config -> visible && config.enabled }
                 .distinctUntilChanged().collectLatest { visible ->
                     if (!visible) return@collectLatest
-                    // Refresh only at an observation expiry boundary or for visible elapsed times.
-                    while (true) {
-                        val tasks = source.hosts.value.values.filter { it.current }
-                            .flatMap { it.snapshot?.tasks?.values.orEmpty() }.filter { it.observedRecently() }
-                        mutablePulse.value = SystemClock.elapsedRealtime()
-                        if (tasks.isEmpty()) {
-                            source.hosts.first { hosts -> hosts.values.any { host ->
-                                host.current && host.snapshot?.tasks?.values?.any { it.observedRecently() } == true
-                            } }
-                        } else delay(tasks.minOf { (120_001L - (it.observationAgeMillis() ?: 0)).coerceIn(1L, 15_000L) })
+                    source.hosts.collectLatest { hosts ->
+                        while (true) {
+                            val snapshots = hosts.values.mapNotNull { it.snapshot }
+                            val active = hosts.values.filter { it.current }.flatMap { it.snapshot?.tasks?.values.orEmpty() }
+                                .filter { it.observedRecently() }
+                            mutablePulse.value = SystemClock.elapsedRealtime()
+                            val next = (active.mapNotNull { it.observationAgeMillis()?.let { age -> (120_001L - age).coerceIn(1L, 15_000L) } } +
+                                snapshots.mapNotNull { it.nextResultExpiry() }).minOrNull()
+                            if (next == null) awaitCancellation()
+                            delay(next)
+                        }
                     }
                 }
         }
@@ -239,6 +244,7 @@ internal class AgentController(
             nextPresentation?.cancel()
             excludedUntil.clear()
             drawRetry.clear()
+            channelRetry.clear()
             completing.values.toList().forEach { it.cancel() }
             localOffline.clear()
             serviceOrder.clear()
@@ -267,6 +273,9 @@ internal class AgentController(
                             host.snapshot?.pendingNotifications?.keys.orEmpty().map { journal.key(host.hostId, it) }
                         }.toSet()
                         journal.suppress(claims, protected)
+                        retired.forEach { host ->
+                            host.snapshot?.pendingNotifications?.keys.orEmpty().forEach { knownUnsent.remove(host.endpointId + "|" + it) }
+                        }
                     }
                 } catch (_: Exception) { mutableIssue.value = "停用已保存，候选消除记录写入失败" }
             }
@@ -471,13 +480,21 @@ internal class AgentController(
         } + localOffline.values
         serviceOrder.keys.retainAll(hosts.keys)
         val activeKeys = queue.mapTo(hashSetOf()) { it.key }
+        val recoverable = hosts.values.flatMap { host -> host.snapshot?.pendingNotifications?.keys.orEmpty()
+            .map { host.endpointId + "|" + it } }.toSet()
+        val configured = rules.hosts.mapTo(hashSetOf()) { it.endpoint.endpointId }
+        knownUnsent.removeAll { key ->
+            val endpoint = key.substringBefore('|')
+            key !in recoverable && key !in activeKeys && (endpoint in hosts || endpoint !in configured)
+        }
         excludedUntil.keys.retainAll(activeKeys)
+        channelRetry.entries.removeAll { (key, expiry) -> key !in activeKeys || expiry <= now }
         drawRetry.entries.removeAll { (key, expiry) -> key !in activeKeys || expiry <= now }
         completing.entries.toList().filter { it.key !in activeKeys }.forEach { (_, job) -> job.cancel() }
         val protected = hosts.values.flatMap { host -> host.snapshot?.pendingNotifications?.keys.orEmpty()
             .map { journal.key(host.hostId, it) } }.toSet()
         val ready = queue.filter { eligible(it) && it.key !in completing && (excludedUntil[it.key] ?: 0) <= now }
-        val already = ready.filter(journal::claimed)
+        val already = ready.filter { it.key !in knownUnsent && journal.claimed(it) }
         val suppressed = ready.filterNot { it in already }.filter {
             !allowed(it, rules) || (blackout && !(rules.sound && rules.blackoutSound)) ||
                 (!rules.popup && !rules.edge && !rules.notification && !rules.sound)
@@ -491,7 +508,7 @@ internal class AgentController(
                 else if (visualAcknowledged == onScreen) {
                     visualDeadline = now + rules.islandSeconds * 1_000
                     onScreen.members.forEachIndexed { index, item ->
-                        settle(owner, item, protected, effects = true, quietGroup = index != 0)
+                        settle(owner, item, protected, effects = true, visual = true, quietGroup = index != 0)
                     }
                     onScreen.members.map { it.endpoint }.distinct().forEach { serviceOrder[it] = ++served }
                 } else if (now - visualQueuedAt > 2_000) {
@@ -527,27 +544,36 @@ internal class AgentController(
         if (!visual || !visualReady) {
             // Popup/edge-only notices remain authoritative until a window can draw them.
             if ((!blackout && rules.notification && notifications.canPost()) || (rules.sound && (!blackout || rules.blackoutSound))) {
-                fresh.forEach { settle(owner, it, protected, effects = true) }
+                fresh.filter { it.key !in channelRetry }.forEach { settle(owner, it, protected, effects = true) }
             }
         }
         if (fresh.none { it.kind == "COMPLETED" }) completionBatchAt = null
         val deadline = listOfNotNull(visualDeadline.takeIf { it > now },
             completionBatchAt?.plus(850)?.takeIf { it > now }, excludedUntil.values.filter { it > now }.minOrNull(),
-            drawRetry.values.minOrNull(),
+            drawRetry.values.minOrNull(), channelRetry.values.minOrNull(),
             (now + 1_000).takeIf { mutableDelivery.value != null || fresh.isNotEmpty() }).minOrNull()
         if (deadline != null) wakeAt(deadline - now) else nextPresentation?.cancel()
         updateDeliveryIssue()
     }
 
-    private fun settle(owner: CoroutineScope, item: AgentDelivery, protected: Set<String>, effects: Boolean, quietGroup: Boolean = false) {
+    private fun settle(owner: CoroutineScope, item: AgentDelivery, protected: Set<String>, effects: Boolean, visual: Boolean = false, quietGroup: Boolean = false) {
         if (item.key in completing) return
         val job = owner.launch(start = CoroutineStart.LAZY) {
+            var reserved = false
+            var delivered = visual || !effects
+            fun permitted() = eligible(item) && allowed(item, settings.value)
             try {
                 if (!eligible(item)) return@launch
                 val first = deliveryLock.withLock {
                     if (!eligible(item)) return@withLock false
                     try {
-                        journal.claim(item, protected).also { journalFailed = false }
+                        withContext(NonCancellable) {
+                            if (item.key in knownUnsent) {
+                                journal.releaseUnsent(item)
+                                knownUnsent.remove(item.key)
+                            }
+                            journal.claim(item, protected).also { reserved = it; journalFailed = false }
+                        }
                     } catch (failure: Exception) {
                         if (failure is CancellationException) throw failure
                         journalFailed = true
@@ -557,9 +583,23 @@ internal class AgentController(
                 if (!eligible(item)) return@launch
                 val rules = settings.value
                 if (first && effects && allowed(item, rules)) {
-                    if (rules.notification && !blackout) notifications.post(item)
-                    notify(item, if (quietGroup) rules.copy(sound = false) else rules, blackout)
+                    if (rules.notification && !blackout) {
+                        delivered = (notificationChannel?.invoke(item) ?: notifications.post(item)) || delivered
+                    }
+                    fun soundAllowed() = permitted() && settings.value.sound && (!blackout || settings.value.blackoutSound)
+                    if (!quietGroup && soundAllowed()) {
+                        withTimeoutOrNull(2_500) {
+                            soundChannel(rules, ::soundAllowed) { delivered = true }
+                        }
+                    }
+                    if (delivered) notify(item, if (quietGroup) rules.copy(sound = false) else rules, blackout)
                 }
+                if (first && !delivered && permitted()) {
+                    channelRetry[item.key] = SystemClock.elapsedRealtime() + 5_000
+                    return@launch
+                }
+                if (!eligible(item)) return@launch
+                if (!permitted()) delivered = true // Explicit policy suppression.
                 if (item.kind == "OFFLINE") localOffline.remove(item.endpoint, item)
                 else source.consumeNotification(item.endpoint, item.id)
                 excludedUntil.remove(item.key)
@@ -567,6 +607,16 @@ internal class AgentController(
                 currentCoroutineContext().ensureActive()
                 if (eligible(item)) excludedUntil[item.key] = SystemClock.elapsedRealtime() + 30_000
             } finally {
+                if (reserved && !delivered) {
+                    withContext(NonCancellable) {
+                        try { deliveryLock.withLock { journal.releaseUnsent(item) } }
+                        catch (_: Exception) {
+                            knownUnsent.add(item.key)
+                            excludedUntil[item.key] = SystemClock.elapsedRealtime() + 30_000
+                            journalFailed = true
+                        }
+                    }
+                }
                 completing.remove(item.key)
                 signal.trySend(Unit)
             }

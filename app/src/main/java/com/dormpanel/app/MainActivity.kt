@@ -145,18 +145,37 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     }
 
     private fun openAgentIntent(intent: Intent) {
-        val uri = intent.data ?: return
-        if (uri.scheme != "dormpanel-agent" || uri.authority != "task") return
-        val segments = uri.pathSegments
-        if (segments.size != 4) return
-        val ref = runCatching { AgentTaskRef(com.dormpanel.agent.core.AgentHistory.identity(segments[1]),
-            com.dormpanel.agent.core.AgentHistory.identity(segments[2])) }.getOrNull()
+        val target = intent.data?.let(AgentNoticeTarget::parse) ?: return
+        dashboardViewModel.agentCenter.notificationTarget = target
+        resumeAgentNotification()
+    }
+
+    private fun resumeAgentNotification() {
+        val state = dashboardViewModel.agentCenter
+        val target = state.notificationTarget ?: return
         lifecycleScope.launch {
-            val valid = dashboardViewModel.agent.notificationBinding(segments[0], segments[1])
-            if (valid && ref != null) openAgent(ref)
-            else android.widget.Toast.makeText(this@MainActivity, "此提醒的任务或主机绑定已不可用", android.widget.Toast.LENGTH_LONG).show()
+            val valid = dashboardViewModel.agent.notificationBinding(target.endpoint, target.host)
+            while (transitionInProgress) kotlinx.coroutines.delay(32)
+            if (state.notificationTarget != target) return@launch
+            state.notificationTarget = null
+            if (!valid || !dashboardViewModel.agent.notificationBinding(target.endpoint, target.host)) {
+                android.widget.Toast.makeText(this@MainActivity, "此提醒对应的主机绑定已不可用", android.widget.Toast.LENGTH_LONG).show()
+            } else if (target.task != null) {
+                openAgent(target.task)
+            } else {
+                if (currentPage != PanelPage.AI_CENTER) {
+                    agentReturn = currentPage
+                    state.selected = null
+                    state.tab = 4
+                    state.notificationHost = target.endpoint to target.host
+                    showPage(PanelPage.AI_CENTER, direction = null, animate = false)
+                } else {
+                    (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.openHost(target.endpoint, target.host)
+                }
+            }
         }
     }
+
     private var weatherReturnPage = PanelPage.HOME
     private var weatherReturnView: View? = null
     private var transitionInProgress = false
@@ -354,6 +373,11 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         if (savedInstanceState == null) {
             openReminderIntent(intent)
             openAgentIntent(intent)
+        } else {
+            savedInstanceState.getString("pending_agent_notification")?.let(android.net.Uri::parse)?.let(AgentNoticeTarget::parse)?.let {
+                if (dashboardViewModel.agentCenter.notificationTarget == null) dashboardViewModel.agentCenter.notificationTarget = it
+            }
+            resumeAgentNotification()
         }
         dashboardViewModel.appearance.addListener(appearanceListener)
         dashboardViewModel.deviceControls.addListener(deviceListener)
@@ -420,6 +444,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("agent_expanded", agentIsland.wasExpanded)
+        outState.putString("pending_agent_notification", dashboardViewModel.agentCenter.notificationTarget?.uri()?.toString())
         outState.putString("agent_return", agentReturn.name)
         outState.putBoolean("calendar_replacing", calendarReplacing)
         outState.putString(STATE_CURRENT_PAGE, currentPage.name)
