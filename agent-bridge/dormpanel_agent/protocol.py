@@ -158,6 +158,8 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported",
         projected.update(mode=data["mode"], tokens=integer(data["tokens"]))
         if provider == "codex" and data.get("sessionCounter") is True:
             projected["sessionCounter"] = True
+            if data.get("zeroEvidence") is True:
+                projected["zeroEvidence"] = True
     return {
         "version": VERSION, "eventId": stable(host, provider, source, upstream),
         "providerEventId": upstream, "type": kind, "hostId": host, "provider": provider,
@@ -173,9 +175,10 @@ def reduce_task(previous, event, boot):
     if previous is None and kind != "task.started":
         return None
     order = event["sourceOrder"]
+    independent = event.get("orderBasis") == "requestIdentity"
     if previous is not None:
         late_resolution = kind == "approval.resolved" and any(
-            r["requestId"] == data["callId"] and r["order"] <= order for r in previous.get("requests", [])
+            r["requestId"] == data["callId"] and (independent or r["order"] <= order) for r in previous.get("requests", [])
         )
         if order <= previous["startedOrder"] or kind == "task.started":
             return None
@@ -185,7 +188,7 @@ def reduce_task(previous, event, boot):
             return None
         if kind == "plan.updated" and order <= previous.get("planOrder", 0):
             return None
-        if order <= previous["sourceOrder"] and not late_resolution and kind not in (
+        if order <= previous["sourceOrder"] and not independent and not late_resolution and kind not in (
             set(OUTCOME) | {"usage.updated", "plan.updated", "tool.started", "tool.completed"}
         ):
             return None
@@ -206,8 +209,8 @@ def reduce_task(previous, event, boot):
         task["requests"] = [{"requestId": key, "kind": task["wait"], "ambiguous": not task.get("waitCallId"),
                              "order": task["sourceOrder"]}]
     timestamp = max(event["time"], task["startedAt"])
-    newest = order > task.get("sourceOrder", 0)
-    task.update(sourceOrder=max(order, task.get("sourceOrder", 0)),
+    newest = not independent and order > task.get("sourceOrder", 0)
+    task.update(sourceOrder=max(order if not independent else 0, task.get("sourceOrder", 0)),
                 updatedAt=max(timestamp, task.get("updatedAt", timestamp)))
     if (newest and kind != "usage.updated") or kind in OUTCOME:
         task.update(origin=event["origin"], confidence=event["confidence"])
@@ -242,14 +245,14 @@ def reduce_task(previous, event, boot):
             if len(requests) >= MAX_REQUESTS:
                 task["requestsOverflow"] = True
             else:
-                requests.append({"requestId": key, "kind": wait, "ambiguous": call is None, "order": order})
+                requests.append({"requestId": key, "kind": wait, "ambiguous": call is None, "order": order,
+                                 "alertEligible": event["origin"] == "live"})
     elif task["state"] not in TERMINAL and kind in ("tool.started", "tool.completed", "approval.resolved"):
         if kind in ("tool.completed", "approval.resolved") and (call := data.get("callId")):
-            eligible = [r for r in requests if r["requestId"] == call and r["order"] <= order and
+            eligible = [r for r in requests if r["requestId"] == call and (independent or r["order"] <= order) and
                         (kind != "approval.resolved" or r["kind"] == "PERMISSION")]
             if eligible:
                 requests[:] = [r for r in requests if r not in eligible]
-                task["resolvedRequests"] = (task["resolvedRequests"] + [call])[-32:]
         if (newest and kind != "approval.resolved") or (not requests and task["state"] == "WAITING_USER"):
             task.update(state="WORKING", action=data["tool"] or task.get("action"))
     if requests:
@@ -269,6 +272,18 @@ def reduce_task(previous, event, boot):
         task["planOrder"] = order
     if kind == "usage.updated" and task["usageMode"] in (None, data["mode"]):
         counter_base = task.get("tokenCounterBase") if data.get("sessionCounter") else 0
+        if data.get("sessionCounter"):
+            prior = task.get("sessionCounterLast")
+            if (prior is not None and data["tokens"] < prior or
+                    counter_base is not None and data["tokens"] < counter_base):
+                task["sessionCounterBroken"] = True
+                task["tokensPartial"] = task["tokens"] is not None
+            if prior is None and counter_base is None and data.get("zeroEvidence"):
+                task["tokenCounterBase"] = counter_base = 0
+            task["sessionCounterLast"] = data["tokens"]
+            task["usageOrder"] = max(order, task.get("usageOrder", 0))
+            if task.get("sessionCounterBroken"):
+                counter_base = None
         if counter_base is not None and data["tokens"] >= counter_base:
             increment = data["tokens"] - counter_base
             task["usageMode"] = data["mode"]

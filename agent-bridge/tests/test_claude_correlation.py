@@ -70,6 +70,31 @@ class ClaudeCorrelationTest(unittest.TestCase):
             finally:
                 adapter.close()
 
+    def test_permission_denial_before_request_does_not_reopen_on_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "bridge.db")
+            from dormpanel_agent.protocol import clock
+            def hook(name, prompt, call):
+                return observation({"hook_event_name": name, "session_id": "claude", "prompt_id": prompt,
+                                    "tool_use_id": call, "tool_name": "Read"})
+            with store.tx() as db:
+                for turn in ("one", "two"):
+                    store.ingest(db, {"version": 1, "id": turn, "type": "task.started", "sessionId": "claude",
+                                      "turnId": turn, "time": clock(), "order": 1}, "claude", "claude")
+                    store.claude_link(db, "claude", "prompt:" + turn, turn)
+                store.claude_link(db, "claude", "call:A", "one")
+                store.claude_hook(db, hook("PermissionDenied", "one", "A"), False)
+                store.claude_hook(db, hook("PermissionRequest", "two", "B"), False)
+                store.claude_hook(db, hook("PermissionRequest", "two", "A"), False)  # conflicting native IDs
+                store.claude_hook(db, hook("PermissionRequest", "one", "A"), False)
+            store.restart()
+            with store.tx() as db:
+                store.claude_hook(db, hook("PermissionRequest", "one", "A"), False)
+            tasks = {row["turnId"]: row for row in store.page({}, 10, None)}
+            self.assertEqual(tasks["one"]["requests"], [])
+            self.assertEqual([r["requestId"] for r in tasks["two"]["requests"]], ["B"])
+            self.assertEqual([a["requestId"] for a in store.snapshot("")["alerts"]], ["B"])
+
     def test_cli_hook_network_failure_returns_success_without_details(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -32,7 +32,7 @@ class AndroidAgentBridgeTest {
     }
 
     @Test
-    fun androidNineCanPairSynchronizeAndAcknowledge(): Unit = runBlocking {
+    fun androidNineRestoresEligibleNotificationAndUsesBridgeAge(): Unit = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val url = args.getString("agentUrl")
         assumeTrue("Live Bridge arguments are required", url != null)
@@ -55,10 +55,15 @@ class AndroidAgentBridgeTest {
                 val later = withTimeout(30_000) {
                     repository.hosts.first {
                         val state = it[endpoint.endpointId]?.snapshot
-                        state != null && state.cursor > first.snapshot!!.cursor && state.pendingNotifications.isNotEmpty()
+                        state != null && state.cursor > first.snapshot!!.cursor &&
+                            it[endpoint.endpointId]?.notificationCandidates().orEmpty().any { candidate ->
+                                candidate.requestId != null && state.tasks[candidate.taskId]?.observedRecently() == true
+                            }
                     }.getValue(endpoint.endpointId)
                 }
-                val alert = later.snapshot!!.pendingNotifications.values.first()
+                val alert = later.notificationCandidates().first { it.requestId != null }
+                assertTrue(later.snapshot!!.tasks.getValue(alert.taskId).observationAgeMillis()!! < 120_000)
+                assertTrue(later.notificationCandidates(monotonicMillis() + 1_900_000).isEmpty())
                 repository.acknowledge(endpoint.endpointId, alert.id)
                 withTimeout(10_000) {
                     repository.hosts.first { it[endpoint.endpointId]?.snapshot?.alerts?.get(alert.id)?.acknowledged == true }
@@ -73,7 +78,7 @@ class AndroidAgentBridgeTest {
                 withTimeout(15_000) {
                     restored.hosts.first {
                         it[endpoint.endpointId]?.connection == AgentConnection.ONLINE &&
-                            notificationId in it[endpoint.endpointId]?.snapshot?.pendingNotifications.orEmpty()
+                            it[endpoint.endpointId]?.notificationCandidates().orEmpty().any { candidate -> candidate.id == notificationId }
                     }
                 }
                 restored.consumeNotification(endpoint.endpointId, notificationId)

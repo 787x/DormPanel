@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from uuid import UUID
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from itertools import islice
@@ -66,11 +67,16 @@ class Adapter:
         self.cold_done = OrderedDict()
         self.covered = False
         self.recent_covered = set()
+        self.hot_pages = {}
+        self.new_paths = OrderedDict()
         self.priority_root = None
         self.priority_dirs = OrderedDict()
         self.started = None
 
     def close(self):
+        for entry in self.hot_pages.values():
+            entry.close()
+        self.hot_pages.clear()
         if self.discovery is not None:
             self.discovery.close()
             self.discovery = None
@@ -98,22 +104,45 @@ class Adapter:
             return path.name.startswith("rollout-") and path.suffix == ".jsonl"
         return path.suffix == ".jsonl" and "subagents" not in path.relative_to(self.root).parts
 
+    def hot_page(self, directory, budget):
+        iterator = self.hot_pages.get(directory)
+        covered = directory in self.recent_covered or self.covered
+        try:
+            if iterator is None:
+                iterator = self.hot_pages[directory] = os.scandir(directory)
+            for _ in range(budget):
+                entry = next(iterator, None)
+                if entry is None:
+                    self.recent_covered.add(directory)
+                    self.hot_pages.pop(directory).close()
+                    break
+                try:
+                    path = Path(entry.path)
+                    if entry.is_file(follow_symlinks=False) and self.matches(path):
+                        if entry.stat(follow_symlinks=False).st_mtime_ns // 1_000_000 >= self.started - 120_000:
+                            yield path, covered
+                except OSError:
+                    continue
+        except FileNotFoundError:
+            self.recent_covered.add(directory)
+        except OSError:
+            old = self.hot_pages.pop(directory, None)
+            if old is not None:
+                old.close()
+
+    def trim_discovery(self, directories):
+        for path in set(self.hot_pages) - directories:
+            self.hot_pages.pop(path).close()
+        self.recent_covered.intersection_update(directories)
+
     def discover_recent(self):
         if self.id != "codex":
             return
         today = datetime.now()
-        for day in (today, today - timedelta(days=1)):
-            directory = self.root / day.strftime("%Y/%m/%d")
-            if not directory.is_dir():
-                self.recent_covered.add(directory)
-            else:
-                items = list(islice(self.walk(directory), 129))
-                covered = directory in self.recent_covered
-                if len(items) <= 128:
-                    self.recent_covered.add(directory)
-                yield from ((path, covered) for path in items[:128] if path is not None)
-        self.recent_covered.intersection_update({self.root / day.strftime("%Y/%m/%d")
-                                                for day in (today, today - timedelta(days=1))})
+        directories = [self.root / day.strftime("%Y/%m/%d") for day in (today, today - timedelta(days=1))]
+        self.trim_discovery(set(directories))
+        for directory in directories:
+            yield from self.hot_page(directory, 128)
 
     def discover_active_dirs(self):
         if self.id == "codex":
@@ -141,29 +170,12 @@ class Adapter:
                 continue
         while len(self.priority_dirs) > 8:
             self.priority_dirs.popitem(last=False)
-        for directory, cursor in list(self.priority_dirs.items()):
-            try:
-                with os.scandir(directory) as entries:
-                    # Each hot pass inspects at most the newest project directories'
-                    # bounded first page. The independent history iterator owns the rest.
-                    page = list(islice(entries, 65))
-            except OSError:
-                self.priority_dirs.pop(directory, None)
-                continue
-            covered = cursor == 1 or self.covered
-            self.priority_dirs[directory] = int(len(page) <= 64)
-            for entry in page[:64]:
-                path = Path(entry.path)
-                try:
-                    if entry.is_file(follow_symlinks=False) and self.matches(path) and (
-                        entry.stat(follow_symlinks=False).st_mtime_ns // 1_000_000 >= self.started - 120_000
-                    ):
-                        yield path, covered
-                except OSError:
-                    continue
+        self.trim_discovery(set(self.priority_dirs))
+        for directory in self.priority_dirs:
+            yield from self.hot_page(directory, 64)
 
     def queue(self, path, discovered_live, prefer_hot=False):
-        if path in self.hot:
+        if path in self.hot or path in self.new_paths:
             return
         try:
             stat = path.stat()
@@ -175,11 +187,17 @@ class Adapter:
             return
         if prefer_hot or stat.st_mtime_ns // 1_000_000 >= self.started - 120_000:
             self.pending.pop(path, None)
-            self.hot[path] = (None, discovered_live)
-            if len(self.hot) > HOT_PATHS:
-                old, (_, live) = self.hot.popitem(last=False)
-                if len(self.pending) < 256:
-                    self.pending.setdefault(old, live)
+            if len(self.hot) < HOT_PATHS:
+                self.hot[path] = (None, discovered_live)
+            else:
+                if len(self.new_paths) >= HOT_PATHS:
+                    victim, (_, oldest) = min(self.new_paths.items(), key=lambda item: item[1][1])
+                    if oldest >= stat.st_mtime_ns:
+                        return
+                    self.new_paths.pop(victim)
+                    if len(self.pending) < 256:
+                        self.pending.setdefault(victim, False)
+                self.new_paths[path] = (discovered_live, stat.st_mtime_ns)
         elif len(self.pending) < 256:
             self.pending.setdefault(path, discovered_live)
 
@@ -225,10 +243,18 @@ class Adapter:
                 continue
             if fingerprint != current:
                 active.append((path, current, discovered_live))
-        selected = active[:12]
+        newest = sorted(active, key=lambda item: item[1][1], reverse=True)[:2]
+        selected = newest + [item for item in active if item not in newest][:8 - len(newest)]
+        arrivals = list(self.new_paths.items())
+        oldest = arrivals[:1]
+        latest = sorted(arrivals[1:], key=lambda item: item[1][1], reverse=True)[:3]
+        for path, (discovered_live, _) in oldest + latest:
+            self.new_paths.pop(path)
+            selected.append((path, None, discovered_live))
         for path, discovered_live in list(self.pending.items())[:4]:
             self.pending.pop(path)
-            selected.append((path, None, discovered_live))
+            if path not in self.hot and path not in self.new_paths:
+                selected.append((path, None, discovered_live))
         for path, fingerprint, discovered_live in selected:
             try:
                 bad, more, inspected = self.tail(path, store, notify, discovered_live)
@@ -238,6 +264,17 @@ class Adapter:
                     self.hot.move_to_end(path)
                 elif more:
                     self.pending[path] = discovered_live
+                elif fingerprint is None and len(self.hot) >= HOT_PATHS and inspected:
+                    # Replace only a path whose latest observed generation has been read.
+                    victim = next((key for key, (stamp, _) in self.hot.items() if stamp is not None), None)
+                    if victim is not None:
+                        stamp, _ = self.hot.pop(victim)
+                        self.cold_done[victim] = stamp
+                        self.hot[path] = (inspected, discovered_live)
+                    else:
+                        self.cold_done[path] = inspected
+                    if len(self.cold_done) > COLD_CACHE_PATHS:
+                        self.cold_done.popitem(last=False)
                 else:
                     self.cold_done[path] = inspected
                     if len(self.cold_done) > COLD_CACHE_PATHS:
@@ -245,7 +282,7 @@ class Adapter:
             except OSError:
                 degraded = True
                 self.pending.pop(path, None)
-        partial = self.discovery is not None or bool(self.pending) or degraded
+        partial = self.discovery is not None or bool(self.pending) or bool(self.new_paths) or degraded
         state = "PARTIAL" if partial else "OBSERVING" if self.hot or selected else "UNAVAILABLE"
         store.status(self.id, state, self.capabilities)
 
@@ -280,12 +317,10 @@ class Adapter:
                               and stat.st_mtime_ns // 1_000_000 >= self.started)
                 prior_context = cursor.get("context", {})
                 context = {}
-                if prior and (
-                    cursor.get("inode") == inode and cursor.get("head") == head and probe >= 128 or
-                    self.id == "codex" and prior_context.get("session") and
-                    path.stem.endswith(prior_context["session"]) and len(prior_context["session"]) == 36
-                ):
-                    context = prior_context.copy()
+                if prior and cursor.get("inode") == inode and cursor.get("head") == head and probe >= 128:
+                    # The prefix identifies the session, not necessarily the turn at the cut.
+                    context = {k: prior_context[k] for k in ("session", "toolOwners") if k in prior_context}
+                context["replacement"] = bool(prior or known)
                 cursor = {"generation": cursor.get("generation", 0) + 1,
                           "recovered": bool(prior or known), "inode": inode, "offset": 0, "probe": 0, "baseline": 0 if admit_live else stat.st_size,
                           "newLiveAfter": self.started if admit_live else None, "boot": boot,
@@ -297,6 +332,15 @@ class Adapter:
             context["labels"] = getattr(self, "public_labels", False)
             if self.id == "antigravity":
                 context["session"] = valid_id(path.relative_to(self.root).parts[0])
+            elif self.id == "codex" and not context.get("session"):
+                try:
+                    session = str(UUID(path.stem[-36:]))
+                except ValueError:
+                    session = None
+                if session and db.execute("SELECT 1 FROM sessions WHERE id=?",
+                                          (stable(store.host, self.id, self.id, session),)).fetchone():
+                    context["session"] = session
+                    context["replacement"] = True
             file.seek(probe)
             chunk = file.read(CHUNK)
             index = 0
@@ -330,6 +374,23 @@ class Adapter:
                 index = newline + 1
                 try:
                     record = obj(json.loads(row))
+                    if self.id == "codex":
+                        payload = obj(record.get("payload"))
+                        native_session = valid_id(payload.get("session_id") or record.get("session_id"))
+                        if native_session and record.get("type") != "session_meta":
+                            if context.get("session") and context["session"] != native_session:
+                                degraded = True
+                                continue
+                            context.setdefault("session", native_session)
+                            if not context.get("sawMeta"):
+                                context["replacement"] = True
+                        if start == 0:
+                            context["originPrefix"] = record.get("type") == "session_meta" and not context.get("replacement")
+                        if not context.get("turn") and record.get("type") != "session_meta" and (
+                            not valid_id(payload.get("turn_id")) and not payload.get("call_id")
+                            and payload.get("type") != "token_count"
+                        ):
+                            degraded = True
                     if self.id == "claude":
                         links = []
                         def lookup(ref):
@@ -349,7 +410,11 @@ class Adapter:
                     try:
                         emitted |= store.ingest(db, raw, self.id, self.id, origin, "observed",
                                                 log_record=True, trusted_order=unchanged or
-                                                origin == "live", display=context["labels"]) is not None
+                                                origin == "live", display=context["labels"],
+                                                continuation=self.id == "codex" and context.get("replacement") and
+                                                bool(valid_id(obj(record.get("payload")).get("turn_id"))),
+                                                unproven_order=self.id == "codex" and
+                                                bool(context.get("replacement"))) is not None
                     except ValueError:
                         degraded = True
                 if self.id == "claude" and links:
@@ -421,6 +486,7 @@ class Codex(Adapter):
         category, payload = row.get("type"), obj(row.get("payload"))
         kind = payload.get("type")
         if category == "session_meta" and valid_id(payload.get("id")):
+            ctx["sawMeta"] = True
             ctx.update(session=payload["id"], project=pseudonym(payload.get("cwd")),
                        projectLabel=filename(payload.get("cwd")) if ctx.get("labels") else None)
             version = valid_id(payload.get("cli_version"))
@@ -435,26 +501,44 @@ class Codex(Adapter):
             if kind in ("task_started", "turn_started") and turn:
                 ctx["turn"] = turn
                 ctx["turnVersion"] = ctx.get("turnVersion", 0) + 1
-                ctx["turnBase"] = ctx.get("lastTotal", 0 if ctx["turnVersion"] == 1 else None)
+                ctx["turnBase"] = ctx.get("boundaryTotal")
+                ctx["turnTotal"] = None
+                ctx["validCounter"] = True
+                ctx["boundaryTotal"] = None
                 return self.event(ctx, row, "task.started",
                                   {"projectId": ctx.get("project"), "modelId": ctx.get("model"),
                                    "projectLabel": ctx.get("projectLabel"), "tokenCounterBase": ctx["turnBase"]}, turn)
             if kind in ("task_complete", "turn_complete") and turn:
+                if turn == ctx.get("turn") and ctx.get("validCounter"):
+                    ctx["boundaryTotal"] = ctx.get("turnTotal")
                 return self.event(ctx, row, "task.failed" if payload.get("error") else "task.completed",
                                   identity=turn, turn_id=turn)
             if kind in ("turn_aborted", "task_aborted") and turn:
                 return self.event(ctx, row, "task.cancelled", identity=turn, turn_id=turn)
+            if kind == "token_count":
+                usage = obj(payload.get("info"))
+                total = obj(usage.get("total_token_usage")).get("total_tokens")
+                last = obj(usage.get("last_token_usage")).get("total_tokens")
+                bound_turn = turn or ctx.get("turn")
+                if type(total) is not int or total < 0:
+                    return []
+                if not bound_turn:
+                    if total == 0 and ctx.get("sawMeta"):
+                        ctx["boundaryTotal"] = 0
+                    return []
+                zero = (ctx.get("originPrefix") and ctx.get("turnVersion") == 1 and
+                        ctx.get("turnTotal") is None and type(last) is int and total == last and last > 0)
+                if bound_turn == ctx.get("turn"):
+                    previous = ctx.get("turnTotal")
+                    if previous is not None and total < previous:
+                        ctx["validCounter"] = False
+                    ctx["turnTotal"] = total
+                return self.event(ctx, row, "usage.updated", {"mode": "cumulative", "tokens": total,
+                                  "sessionCounter": True, "zeroEvidence": bool(zero)}, turn_id=bound_turn)
             if not ctx.get("turn") or (turn and turn != ctx["turn"]):
                 return []
             if kind == "user_message":
                 return self.event(ctx, row, "task.updated", {"state": "THINKING"})
-            if kind == "token_count":
-                usage = obj(payload.get("info"))
-                total = obj(usage.get("total_token_usage")).get("total_tokens")
-                if type(total) is int and total >= 0:
-                    ctx["lastTotal"] = total
-                    return self.event(ctx, row, "usage.updated",
-                                      {"mode": "cumulative", "tokens": total, "sessionCounter": True})
         if category != "response_item":
             return []
         if kind in ("function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"):

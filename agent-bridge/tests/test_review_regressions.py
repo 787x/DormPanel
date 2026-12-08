@@ -72,7 +72,7 @@ class ReviewRegressions(unittest.TestCase):
         self.ingest("task.updated", 2, "old-0", {"state": "WORKING"})
         self.assertEqual({task["turnId"] for task in self.store.snapshot("")["tasks"]}, {"new", "old-0"})
         self.store.restart()
-        self.assertEqual(self.store.snapshot("")["tasks"], [])
+        self.assertEqual({row["observation"] for row in self.store.snapshot("")["tasks"]}, {"STALE"})
         self.ingest("task.completed", 3, "old-0")
         row = next(row for row in self.store.page({}, 100, None) if row["turnId"] == "old-0")
         self.assertEqual(row["state"], "COMPLETED")
@@ -187,12 +187,14 @@ class ReviewRegressions(unittest.TestCase):
                                            "arguments": json.dumps(arguments), "input": input_value}}).encode() + b"\n"
         p = self.logs / "rollout-rotate.jsonl"
         meta, start = self.row("meta", "session", cwd="/parent/Label"), self.row("task_started")
-        p.write_bytes(meta + start + tool("pre", "Read"))
+        p.write_bytes(meta + start + tool("pre", "Read") + self.row(
+            "token_count", info={"total_token_usage": {"total_tokens": 1}, "last_token_usage": {"total_tokens": 1}}))
+
         self.scan()
         p.rename(self.logs / "rollout-old.jsonl")
         plan = tool("plan", "update_plan", {"plan": [{"step": "Safe step", "status": "completed"}]})
         patch_row = tool("patch", "apply_patch", input_value="*** Update File: /private/safe.txt\nignored code")
-        usage = self.row("token_count", info={"total_token_usage": {"total_tokens": 10}})
+        usage = self.row("token_count", info={"total_token_usage": {"total_tokens": 10}, "last_token_usage": {"total_tokens": 10}})
         self.adapter.public_labels = True
         self.store.public_labels = True
         p.write_bytes(meta + start + plan + patch_row + usage + self.row("task_complete"))
@@ -214,7 +216,8 @@ class ReviewRegressions(unittest.TestCase):
     def test_codex_session_counter_baseline_survives_second_turn_rotation(self):
         p = self.logs / "rollout-counter.jsonl"
         def usage(turn, total):
-            return self.row("token_count", turn, info={"total_token_usage": {"total_tokens": total}})
+            return self.row("token_count", turn, info={"total_token_usage": {"total_tokens": total},
+                                                      "last_token_usage": {"total_tokens": 10}})
         meta = self.row("meta", "session")
         first, second = self.row("task_started", "first"), self.row("task_started", "second")
         p.write_bytes(meta + first + usage("first", 10) + self.row("task_complete", "first") +
@@ -246,7 +249,8 @@ class ReviewRegressions(unittest.TestCase):
             self.ingest("approval.resolved", 6, data={"callId": "req-0"})
             self.ingest("approval.requested", 7, data={"callId": "req-new"})
             current = self.store.snapshot(first)
-            self.assertFalse(current["alertsOverflow"])
+            self.assertTrue(current["alertsOverflow"])
+            self.assertEqual(current["alertCoverageGaps"], 1)
             alert = next(a for a in current["alerts"] if a["requestId"] == "req-new")
             self.assertTrue(self.store.acknowledge(first, alert["id"]))
             self.assertFalse(next(a for a in self.store.snapshot(second)["alerts"]
@@ -265,7 +269,7 @@ class ReviewRegressions(unittest.TestCase):
         migrated = Store(path, disk_mib=1)
         self.assertEqual(migrated.host, "existing-host")
         with migrated.tx(False) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(db.execute("SELECT label FROM clients").fetchone()[0], "label")
             self.assertGreater(db.execute("SELECT event_time FROM seen").fetchone()[0], 0)
         old = clock() - 5 * 86_400_000

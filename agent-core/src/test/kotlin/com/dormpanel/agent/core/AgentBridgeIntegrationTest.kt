@@ -214,13 +214,19 @@ class AgentBridgeIntegrationTest {
                         val reset = wait("a") { online(it) && it.snapshot?.cursor == final }
                         assertEquals(listOf("a" to final), cache.commits.drop(resetStart).filter { it.first == "a" })
                         val epoch = reset.snapshot!!.epoch
+                        val staleCursor = a.command("age", aTask.id).getLong("seq")
+                        val stale = wait("a") { online(it) && it.snapshot?.cursor == staleCursor }
+                        val staleTask = stale.snapshot!!.tasks.getValue(aTask.id)
+                        assertEquals(AgentObservation.STALE, staleTask.observation)
+                        assertFalse(staleTask.observedRecently())
+                        assertTrue(staleTask.observationAgeMillis()!! >= 600_000)
                         a.close()
                         val offline = wait("a") { !online(it) }
                         assertFalse(offline.current)
                         assertNotNull(offline.snapshot?.tasks?.get(aTask.id))
                         a.start()
                         val restarted = wait("a") { online(it) && it.snapshot?.epoch != epoch }
-                        assertTrue(restarted.snapshot!!.tasks.isEmpty())
+                        assertEquals(AgentObservation.STALE, restarted.snapshot!!.tasks.getValue(aTask.id).observation)
                         assertEquals("STALE", repository.task("a", aTask.id).getString("observation"))
                         assertTrue(restarted.snapshot.alerts.getValue(alert.id).acknowledged)
                         val completed = a.emit(17, "task.completed", "shared-turn")

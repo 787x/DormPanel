@@ -25,6 +25,11 @@ class AgentProtocolTest {
         AgentProtocol.ready(ready, final, false)
         assertThrows(AgentGap::class.java) { AgentProtocol.ready(ready, snapshot, false) }
         assertThrows(AgentGap::class.java) { AgentProtocol.ready(ready, final, true) }
+        val stale = AgentProtocol.apply(fixture.getJSONObject("observationFrame"), final, received = 10_000)
+        val recent = stale.tasks.values.single()
+        assertEquals(AgentObservation.STALE, recent.observation)
+        assertEquals(600_000L, recent.observationAgeMillis(10_000))
+        assertEquals(14L + 1, stale.cursor)
         val task = final.tasks.getValue(expected.getString("taskId"))
         assertEquals(expected.getString("state"), task.state)
         assertEquals("fixture-session", task.sessionId)

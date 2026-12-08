@@ -27,8 +27,9 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
         val snapshot = AgentProtocol.snapshot(value, value.getString("hostId"))
         val previous = state.value[endpointId]
         if (previous?.hostId != snapshot.hostId) history.remove(endpointId)
-        val next = snapshot.copy(pendingNotifications =
-            previous?.snapshot?.takeIf { it.hostId == snapshot.hostId }?.pendingNotifications.orEmpty())
+        val authority = if (snapshot.bridgeTime == null) snapshot.copy(
+            bridgeTime = AgentTimeAnchor(now(), monotonicMillis())) else snapshot
+        val next = NotificationPolicy.reconcile(authority, previous?.snapshot?.takeIf { it.hostId == snapshot.hostId })
         history.getOrPut(endpointId, ::linkedMapOf).putAll(snapshot.tasks)
         state.value = state.value + (endpointId to AgentHostState(endpointId, snapshot.hostId, connection, next))
     }
@@ -46,7 +47,8 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
         val frame = parseAgentJson(frameJson, MAX_FRAME)
         if (frame.getString("type") == "ready") {
             AgentProtocol.ready(frame, previous, host.current)
-            connection(endpointId, AgentConnection.ONLINE)
+            val ready = AgentProtocol.synchronize(frame, previous, !host.current)
+            state.value = state.value + (endpointId to host.copy(connection = AgentConnection.ONLINE, snapshot = ready))
             return
         }
         val next = AgentProtocol.apply(frame, previous, host.current)
@@ -110,7 +112,7 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
         }?.atStartOfDay(zone)?.toInstant()?.toEpochMilli() ?: requireNotNull(filters.start)
         val end = if (filters.period == "range") requireNotNull(filters.end) else current + 1
         require(end - start in 1..366L * 86_400_000)
-        val active = snapshot(endpointId).tasks.keys
+        val active = snapshot(endpointId).tasks.values.filter { it.observation == AgentObservation.ACTIVE }.map { it.id }.toSet()
         val tasks = rows(endpointId).filter { it.startedAt in start until end }
         fun aggregate(source: List<AgentTask>): JSONObject {
             val closed = source.filter { it.endedAt != null }
@@ -124,6 +126,7 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
                 .put("active", observed).put("observedActive", observed).put("unknownOutcome", source.size - closed.size - observed)
                 .put("executionMs", metric(closed.map { checkNotNull(it.endedAt) - it.startedAt }))
                 .put("executionSamples", closed.size).put("tokens", metric(tokens)).put("tokenSamples", tokens.size)
+                .put("partialTokenSamples", source.count { it.tokensPartial })
                 .put("waitingMs", metric(wait)).put("waitingSamples", wait.size)
                 .put("toolCalls", metric(tools)).put("toolSamples", tools.size)
         }
@@ -153,6 +156,6 @@ class FakeAgentRepository(private val now: () -> Long = System::currentTimeMilli
     }
 
     override suspend fun consumeNotification(endpointId: String, id: String) = change(endpointId) {
-        it.copy(pendingNotifications = it.pendingNotifications - id)
+        NotificationPolicy.consume(it, id, it.bridgeTime?.estimate(monotonicMillis()))
     }
 }

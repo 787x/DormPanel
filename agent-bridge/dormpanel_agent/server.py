@@ -232,7 +232,7 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
             import json
             with store.tx(False) as db:
                 row = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
-                return store.visible_task(json.loads(row[0]), store.meta(db, "boot"), store.active_at(db, task_id)) if row else None
+                return store.visible_task(json.loads(row[0]), store.recent_at(db, task_id)) if row else None
 
         result = await asyncio.to_thread(load)
         if result is None:
@@ -313,7 +313,7 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
 
             async def send_ready(initial):
                 await asyncio.wait_for(ws.send_json({"type": "ready", "version": VERSION, "epoch": epoch,
-                                                     "hostId": store.host, "cursor": cursor, "initial": initial}), 3)
+                                                     "hostId": store.host, "cursor": cursor, "initial": initial, "referenceTime": clock()}), 3)
 
             while not receive.done():
                 previous_revision = revision
@@ -338,6 +338,7 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
                         await ws.close(4401)
                         return
                     frame["delivery"] = "live" if synchronized else "replay"
+                    frame["referenceTime"] = clock()
                     await asyncio.wait_for(ws.send_json(frame), 3)
                     cursor = frame["seq"]
                     if not synchronized and cursor == initial_head:

@@ -45,8 +45,8 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(event, fixture["frames"][0]["event"])
         with patch("dormpanel_agent.protocol.clock", return_value=event["time"]):
             reduced = reduce_task(None, event, "fixture-boot")
-        reduced = self.store.visible_task(reduced, "fixture-boot", event["time"])
-        reduced["fresh"] = True
+        with patch("dormpanel_agent.store.clock", return_value=event["time"]):
+            reduced = self.store.visible_task(reduced, (event["time"], 0))
         self.assertEqual(reduced, fixture["frames"][0]["task"])
         self.assertEqual(event["taskId"], fixture["expected"]["taskId"])
         self.assertIsNone(fixture["frames"][0]["task"]["tokens"])
@@ -83,7 +83,7 @@ class BridgeTest(unittest.TestCase):
         self.ingest(raw("usage.updated", 5, {"mode": "cumulative", "tokens": 6}))
         self.ingest(raw("usage.updated", 6, {"mode": "cumulative", "tokens": 5}))
         self.ingest(raw("usage.updated", 7, {"mode": "delta", "tokens": 9}))
-        self.ingest(raw("approval.requested", 8, {"callId": "call"}))
+        self.ingest(raw("approval.requested", 8, {"callId": "new-call"}))
         self.assertEqual(self.task()["wait"], "PERMISSION")
         unrelated = raw("tool.completed", 9, {"callId": "unrelated"})
         self.ingest(unrelated)
@@ -104,7 +104,7 @@ class BridgeTest(unittest.TestCase):
         second = self.store.snapshot("")
         self.assertEqual(first["hostId"], second["hostId"])
         self.assertNotEqual(first["epoch"], second["epoch"])
-        self.assertEqual(second["tasks"], [])
+        self.assertEqual([row["observation"] for row in second["tasks"]], ["STALE"])
         self.assertEqual(next(row for row in self.store.page({}, 10, None)
                               if row["turnId"] == "second")["observation"], "STALE")
         self.assertIsNone(self.ingest(delta))

@@ -42,6 +42,8 @@ data class AgentHostState(
     val lastSynchronizedAt: Long? = null,
 ) {
     val current: Boolean get() = connection == AgentConnection.ONLINE
+    fun notificationCandidates(monotonicNow: Long = monotonicMillis()): List<AgentAlert> =
+        if (current) snapshot?.notificationCandidates(monotonicNow).orEmpty() else emptyList()
 }
 
 /** A committed stream update. Consumers get durable alerts and cursor from hosts. */
@@ -194,10 +196,7 @@ class AgentRepository(
                         val full = transport.rest("snapshot", credential)
                         val replacement = AgentProtocol.snapshot(full, endpoint.hostId)
                         host.write.withLock {
-                            val snapshot = replacement.copy(
-                                pendingNotifications = host.committed?.pendingNotifications.orEmpty(),
-                                notificationsOverflow = host.committed?.notificationsOverflow == true,
-                            )
+                            val snapshot = NotificationPolicy.reconcile(replacement, host.committed)
                             persist(host, cacheKey, snapshot)
                         }
                         cursorValid = true
@@ -222,6 +221,7 @@ class AgentRepository(
                                         val frame = parseAgentJson(raw, MAX_FRAME)
                                         if (frame.getString("type") == "ready") {
                                             AgentProtocol.ready(frame, next, online)
+                                            next = AgentProtocol.synchronize(frame, next, !online)
                                             online = true
                                             failures = 0
                                         } else {
@@ -239,7 +239,12 @@ class AgentRepository(
                                         break
                                     }
                                 }
-                                if (next != host.committed) persist(host, cacheKey, next)
+                                val previous = checkNotNull(host.committed)
+                                if (next.cursor != previous.cursor || next.pendingNotifications != previous.pendingNotifications ||
+                                    next.notificationDiscards != previous.notificationDiscards ||
+                                    next.notificationsOverflow != previous.notificationsOverflow
+                                ) persist(host, cacheKey, next)
+                                else host.committed = next
                                 publish(host, if (online) AgentConnection.ONLINE else AgentConnection.SYNCHRONIZING, host.committed)
                                 publishNotices(host, applied)
                                 protocolError?.let { throw it }
@@ -295,7 +300,8 @@ class AgentRepository(
             host.write.withLock {
                 val snapshot = host.committed ?: return@withLock
                 if (id !in snapshot.pendingNotifications) return@withLock
-                val consumed = snapshot.copy(pendingNotifications = snapshot.pendingNotifications - id)
+                val consumed = NotificationPolicy.consume(snapshot, id,
+                    snapshot.bridgeTime?.estimate(monotonicMillis()))
                 try {
                     persist(host, checkNotNull(host.cacheKey), consumed)
                 } catch (error: AgentCacheException) {

@@ -67,6 +67,12 @@ elif action == "burst":
         for index in range(int(first), int(first) + int(count)):
             seq = store.ingest(db, event(index, "task.updated", turn, {"state": "WORKING"}), "custom", "test")
     print(json.dumps({"seq": seq}))
+elif action == "age":
+    with store.tx() as db:
+        db.execute("UPDATE active_tasks SET observed=? WHERE task=?", (clock() - 600_000, params[0]))
+    store.sweep_activity()
+    with store.tx(False) as db:
+        print(json.dumps({"seq": store.head(db)}))
 elif action == "revoke":
     with store.tx() as db:
         db.execute("DELETE FROM clients WHERE id=?", (params[0],))
