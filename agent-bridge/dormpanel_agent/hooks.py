@@ -6,8 +6,8 @@ import shlex
 import sys
 import tempfile
 
-from .adapters import obj, pseudonym, valid_id
-from .protocol import clock, encode, stable
+from .adapters import filename, obj, pseudonym, valid_id
+from .protocol import encode
 
 event_types = {
     "SessionStart": "session.started", "SessionEnd": "session.ended",
@@ -70,26 +70,34 @@ def manage(home, settings, action, store):
     return {"configured": sorted(event_types) if action == "install" else []}
 
 
-def anchor(transcript, root, session):
-    path = Path(transcript).resolve()
-    if not path.is_relative_to(root.resolve()) or path.suffix != ".jsonl":
+def observation(values, labels=False):
+    hook = values.get("hook_event_name")
+    kind = event_types.get(hook) if isinstance(hook, str) else None
+    session = valid_id(values.get("session_id"))
+    if not session or kind is None:
         return None
-    with path.open("rb") as file:
-        size = file.seek(0, os.SEEK_END)
-        file.seek(max(0, size - 128 * 1024))
-        lines = file.read(128 * 1024).splitlines()
-    for line in reversed(lines):
-        try:
-            row = obj(json.loads(line))
-        except (ValueError, RecursionError):
-            continue
-        if row.get("sessionId") != session or row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
-            continue
-        content = obj(row.get("message")).get("content")
-        kinds = {obj(block).get("type") for block in content if isinstance(obj(block).get("type"), str)} if isinstance(content, list) else set()
-        if isinstance(content, str) or ("text" in kinds and "tool_result" not in kinds):
-            return valid_id(row.get("uuid"))
-    return None
+    call = valid_id(values.get("tool_use_id"))
+    prompt = valid_id(values.get("prompt_id"))
+    if not kind.startswith("session.") and not (call or prompt):
+        return None
+    data = {}
+    if kind.startswith(("tool.", "approval.")):
+        if not call and kind != "approval.requested":
+            return None
+        name = values.get("tool_name")
+        if not isinstance(name, str):
+            name = None
+        data.update(callId=call, tool=name, error=hook in ("PostToolUseFailure", "PermissionDenied"))
+        path = obj(values.get("tool_input")).get("file_path")
+        if (file_id := pseudonym(path)) and kind == "tool.started" and name in ("Read", "Write", "Edit"):
+            data.update(fileId=file_id, fileAccess="READ" if name == "Read" else "INTENDED_WRITE")
+            if labels:
+                data["fileLabel"] = filename(path)
+    if hook == "Notification":
+        if values.get("notification_type") != "idle_prompt":
+            return None
+        data["state"] = "WAITING_USER"
+    return {"sessionId": session, "promptId": prompt, "callId": call, "type": kind, "data": data}
 
 
 def report(home, config, payload):
@@ -97,35 +105,5 @@ def report(home, config, payload):
     if len(payload) > 1024 * 1024:
         return
     values = obj(json.loads(payload))
-    hook = values.get("hook_event_name")
-    kind = event_types.get(hook)
-    session = valid_id(values.get("session_id"))
-    if not session or kind is None:
-        return
-    now = clock()
-    data = {}
-    raw = {"version": 1, "type": kind, "time": now, "order": now * 1000 + 750,
-           "sessionId": session, "data": data}
-    if not kind.startswith("session."):
-        transcript, base = values.get("transcript_path"), config["adapters"].get("claude")
-        turn = anchor(transcript, Path(base), session) if isinstance(transcript, str) and base else None
-        if not turn:
-            return
-        raw["turnId"] = turn
-    if kind.startswith(("tool.", "approval.")):
-        call = valid_id(values.get("tool_use_id"))
-        if not call and kind != "approval.requested":
-            return
-        name = values.get("tool_name")
-        data.update(callId=call, tool=name, error=hook in ("PostToolUseFailure", "PermissionDenied"))
-        file_id = pseudonym(obj(values.get("tool_input")).get("file_path"))
-        if file_id and kind == "tool.started" and name in ("Read", "Write", "Edit"):
-            data.update(fileId=file_id, fileAccess="READ" if name == "Read" else "INTENDED_WRITE")
-    if hook == "Notification":
-        if values.get("notification_type") != "idle_prompt":
-            return
-        data["state"] = "WAITING_USER"
-    # Native tool and Stop observations share their IDs with transcript observations.
-    key = data.get("callId") or (raw.get("turnId") if kind == "task.completed" else None)
-    raw["id"] = stable(session, key or stable(hook, now), kind)
-    send(home, config, "claude-hook", encode(raw).encode("ascii"))
+    if event := observation(values, config.get("publicLabels") is True):
+        send(home, config, "claude-hook", encode(event).encode("ascii"))

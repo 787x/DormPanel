@@ -5,8 +5,9 @@ CAPABILITIES = ["state", "tools", "plan", "tokens", "waitInput", "permissionObse
 
 STAGES = (
     ("task.started", {}), ("task.updated", {"state": "UNKNOWN"}),
-    ("plan.updated", {"steps": [{"id": "prepare", "status": "in_progress"}]}),
-    ("tool.started", {"callId": "demo", "tool": "Read"}),
+    ("plan.updated", {"steps": [{"id": "prepare", "status": "in_progress", "title": "Prepare demo input"}]}),
+    ("tool.started", {"callId": "demo", "tool": "Read", "fileId": "demo-notes",
+                       "fileAccess": "READ", "fileLabel": "notes.md"}),
     ("approval.requested", {"callId": "demo", "tool": "Read"}),
     ("approval.resolved", {"callId": "demo", "tool": "Read"}),
     ("task.updated", {"state": "WAITING_USER"}),
@@ -28,6 +29,7 @@ def advance(store, tick):
             turn = f"turn-{boot}-{cycle}"
             raw = {"version": 1, "id": stable(turn, phase, provider), "type": kind,
                    "sessionId": "demo-session", "turnId": turn, "order": phase + 1,
-                   "data": {"projectId": "demo", **data}, "time": clock()}
-            store.ingest(db, raw, provider, "demo")
-            store.ingest(db, raw, provider, "demo")
+                   "data": {"projectId": "demo", "projectLabel": "Demo project",
+                            "taskTitle": "Inspect the demo project", **data}, "time": clock()}
+            store.ingest(db, raw, provider, "demo", display=True)
+            store.ingest(db, raw, provider, "demo", display=True)

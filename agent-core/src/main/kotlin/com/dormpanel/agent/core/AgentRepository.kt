@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,6 +62,9 @@ interface AgentCache {
 
 interface AgentDataSource {
     val hosts: StateFlow<Map<String, AgentHostState>>
+    val updates: SharedFlow<AgentNotice>
+    /** Remove an already-dispatched local candidate. This does not acknowledge it on the Bridge. */
+    suspend fun consumeNotification(endpointId: String, id: String)
     suspend fun tasks(endpointId: String, filters: AgentTaskQuery = AgentTaskQuery()): JSONObject
     suspend fun task(endpointId: String, id: String): JSONObject
     suspend fun statistics(endpointId: String, filters: AgentStatisticsQuery = AgentStatisticsQuery()): JSONObject
@@ -93,8 +97,11 @@ class AgentRepository(
     private val credentials: AgentCredentials,
     private val cache: AgentCache,
 ) : AgentDataSource, AutoCloseable {
-    private class Host(val endpoint: AgentEndpoint, val generation: Long, val lifecycle: Job) {
+    private class Host(val endpoint: AgentEndpoint, val generation: Long, val lifecycle: Job, val write: Mutex) {
         var job: Job? = null
+        @Volatile var cacheKey: String? = null
+        var committed: AgentSnapshot? = null
+        @Volatile var credential: AgentCredential? = null
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -102,8 +109,8 @@ class AgentRepository(
     override val hosts: StateFlow<Map<String, AgentHostState>> = state.asStateFlow()
     private val notices = MutableSharedFlow<AgentNotice>(extraBufferCapacity = 32,
         onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    val updates = notices.asSharedFlow()
-    private val cacheLock = Mutex()
+    override val updates = notices.asSharedFlow()
+    private val retiring = mutableMapOf<String, Host>()
     private val configured = ConcurrentHashMap<String, Host>()
     private var generation = 0L
     private var closed = false
@@ -112,22 +119,35 @@ class AgentRepository(
     fun enable(endpoint: AgentEndpoint) {
         check(!closed)
         val current = configured[endpoint.endpointId]
-        if (current?.endpoint == endpoint && current.job?.isActive == true) return
+        val connection = state.value[endpoint.endpointId]?.connection
+        val retryable = connection in setOf(AgentConnection.UNCONFIGURED, AgentConnection.AUTH_FAILED,
+            AgentConnection.INCOMPATIBLE, AgentConnection.TLS_FAILED, AgentConnection.CACHE_FAILED)
+        if (current?.endpoint == endpoint && current.job?.isActive == true && !retryable) return
         require(current != null || configured.size < 8)
         require(configured.values.none { it !== current && it.endpoint.hostId == endpoint.hostId })
-        val host = Host(endpoint, ++generation, SupervisorJob(scope.coroutineContext[Job]))
+        val write = (current ?: retiring[endpoint.endpointId])?.write ?: Mutex()
+        val host = Host(endpoint, ++generation, SupervisorJob(scope.coroutineContext[Job]), write)
         val old = configured.put(endpoint.endpointId, host)
-        old?.lifecycle?.cancel()
+        val preceding = old?.lifecycle ?: retiring[endpoint.endpointId]?.lifecycle
+        preceding?.cancel()
         publish(host, AgentConnection.CONNECTING)
         host.job = scope.launch(host.lifecycle) {
-            old?.job?.join()
+            preceding?.join()
             collect(host)
         }
     }
 
     @Synchronized
     fun disable(endpointId: String) {
-        configured.remove(endpointId)?.lifecycle?.cancel()
+        configured.remove(endpointId)?.let { old ->
+            retiring[endpointId] = old
+            old.lifecycle.invokeOnCompletion {
+                synchronized(this) {
+                    if (retiring[endpointId] === old) retiring.remove(endpointId)
+                }
+            }
+            old.lifecycle.cancel()
+        }
         state.value = state.value - endpointId
     }
 
@@ -150,48 +170,79 @@ class AgentRepository(
             publish(host, AgentConnection.CACHE_FAILED)
             return
         }
-        if (credential == null) {
+        if (credential == null || credential.hostId != endpoint.hostId) {
             publish(host, AgentConnection.UNCONFIGURED)
             return
         }
         val cacheKey = "${endpoint.endpointId}|${endpoint.hostId}|${credential.clientId}"
-        var snapshot = runCatching {
-            cache.read(cacheKey)?.let { AgentProtocol.snapshot(parseAgentJson(it, MAX_SNAPSHOT), endpoint.hostId) }
-        }.getOrNull()
-        var cursorValid = snapshot != null
+        host.cacheKey = cacheKey
+        host.credential = credential
+        val checkpoint = host.write.withLock {
+            runCatching {
+                cache.read(cacheKey)?.let {
+                    AgentProtocol.snapshot(parseAgentJson(it, MAX_SNAPSHOT), endpoint.hostId, cached = true)
+                }
+            }.getOrNull().also { host.committed = it }
+        }
+        var cursorValid = checkpoint != null
         var failures = 0
         AgentTransport(endpoint).use { transport ->
             while (scope.isActive) {
                 try {
-                    publish(host, AgentConnection.SYNCHRONIZING, snapshot)
+                    publish(host, AgentConnection.SYNCHRONIZING, host.committed)
                     if (!cursorValid) {
                         val full = transport.rest("snapshot", credential)
-                        snapshot = AgentProtocol.snapshot(full, endpoint.hostId)
-                        persist(host, cacheKey, snapshot)
+                        val replacement = AgentProtocol.snapshot(full, endpoint.hostId)
+                        host.write.withLock {
+                            val snapshot = replacement.copy(
+                                pendingNotifications = host.committed?.pendingNotifications.orEmpty(),
+                                notificationsOverflow = host.committed?.notificationsOverflow == true,
+                            )
+                            persist(host, cacheKey, snapshot)
+                        }
                         cursorValid = true
-                        publish(host, AgentConnection.SYNCHRONIZING, snapshot)
+                        publish(host, AgentConnection.SYNCHRONIZING, host.committed)
                     }
-                    transport.connect(checkNotNull(snapshot), credential).use { stream ->
+                    transport.connect(checkNotNull(host.committed), credential).use { stream ->
                         var online = false
                         while (true) {
-                            val raw = withTimeout(32_000) { stream.frames.receive() }
-                            val frame = parseAgentJson(raw, MAX_FRAME)
-                            val current = checkNotNull(snapshot)
-                            if (frame.getString("type") == "ready") {
-                                AgentProtocol.checkFrame(frame, current)
-                                val cursor = with(AgentProtocol) { frame.number("cursor") }
-                                if (cursor != current.cursor) throw AgentGap()
-                                if (!online) publish(host, AgentConnection.ONLINE, current)
-                                online = true
-                                failures = 0
-                            } else {
-                                val next = AgentProtocol.apply(frame, current)
-                                if (next != current) {
-                                    persist(host, cacheKey, next)
-                                    snapshot = next
-                                    publish(host, if (online) AgentConnection.ONLINE else AgentConnection.SYNCHRONIZING, next)
-                                    notice(host, frame, next, online)
+                            val first = withTimeout(32_000) { stream.frames.receive() }
+                            val batch = mutableListOf(first)
+                            // Read one bounded burst, then publish one consistent cache checkpoint.
+                            delay(45)
+                            repeat(31) {
+                                stream.frames.tryReceive().getOrNull()?.let(batch::add)
+                            }
+                            host.write.withLock {
+                                var next = checkNotNull(host.committed)
+                                val applied = mutableListOf<AgentNotice>()
+                                var protocolError: Exception? = null
+                                for (raw in batch) {
+                                    try {
+                                        val frame = parseAgentJson(raw, MAX_FRAME)
+                                        if (frame.getString("type") == "ready") {
+                                            AgentProtocol.ready(frame, next, online)
+                                            online = true
+                                            failures = 0
+                                        } else {
+                                            val updated = AgentProtocol.apply(frame, next, online)
+                                            if (updated != next) {
+                                                val alert = frame.optJSONObject("alert")?.optString("id")
+                                                val live = alert != null && alert in updated.pendingNotifications &&
+                                                    alert !in next.pendingNotifications
+                                                applied += AgentNotice(endpoint.endpointId, next.hostId, updated.cursor, alert, live)
+                                                next = updated
+                                            }
+                                        }
+                                    } catch (error: Exception) {
+                                        protocolError = error
+                                        break
+                                    }
                                 }
+                                if (next != host.committed) persist(host, cacheKey, next)
+                                publish(host, if (online) AgentConnection.ONLINE else AgentConnection.SYNCHRONIZING, host.committed)
+                                publishNotices(host, applied)
+                                protocolError?.let { throw it }
                             }
                         }
                     }
@@ -204,14 +255,14 @@ class AgentRepository(
                         else -> null
                     }
                     if (terminal != null) {
-                        publish(host, terminal, snapshot)
+                        publish(host, terminal, host.committed)
                         return
                     }
                     if (exception is CancellationException && exception !is TimeoutCancellationException) throw exception
                     if (exception is AgentGap || exception is JSONException || exception is IllegalArgumentException) {
                         cursorValid = false
                     }
-                    publish(host, if (failures == 0) AgentConnection.RECONNECTING else AgentConnection.OFFLINE, snapshot)
+                    publish(host, if (failures == 0) AgentConnection.RECONNECTING else AgentConnection.OFFLINE, host.committed)
                     val base = minOf(30_000L, 500L shl failures.coerceAtMost(6))
                     failures = (failures + 1).coerceAtMost(7)
                     delay(base + Random.nextLong(base / 2 + 1))
@@ -221,27 +272,44 @@ class AgentRepository(
     }
 
     @Synchronized
-    private fun notice(host: Host, frame: JSONObject, snapshot: AgentSnapshot, online: Boolean) {
-        if (configured[host.endpoint.endpointId]?.generation != host.generation) return
-        val alertId = frame.optJSONObject("alert")?.optString("id")
-        val live = alertId != null && online && frame.optString("delivery") == "live" &&
-            frame.optJSONObject("event")?.optString("origin") == "live"
-        notices.tryEmit(AgentNotice(host.endpoint.endpointId, snapshot.hostId, snapshot.cursor, alertId, live))
+    private fun publishNotices(host: Host, applied: List<AgentNotice>) {
+        if (configured[host.endpoint.endpointId] === host) applied.forEach(notices::tryEmit)
     }
 
     private suspend fun persist(host: Host, key: String, snapshot: AgentSnapshot) {
-        cacheLock.withLock {
-            if (configured[host.endpoint.endpointId]?.generation != host.generation) {
-                throw CancellationException("Endpoint changed")
+        if (configured[host.endpoint.endpointId] !== host) throw CancellationException("Endpoint changed")
+        kotlin.coroutines.coroutineContext.ensureActive()
+        val serialized = snapshot.json()
+        if (serialized.length > MAX_SNAPSHOT) throw AgentCacheException()
+        try {
+            cache.write(key, serialized)
+        } catch (_: Exception) {
+            throw AgentCacheException()
+        }
+        host.committed = snapshot
+    }
+
+    override suspend fun consumeNotification(endpointId: String, id: String) = withContext(Dispatchers.IO) {
+        val host = configured[endpointId] ?: throw AgentAuth()
+        val request = scope.async(host.lifecycle) {
+            host.write.withLock {
+                val snapshot = host.committed ?: return@withLock
+                if (id !in snapshot.pendingNotifications) return@withLock
+                val consumed = snapshot.copy(pendingNotifications = snapshot.pendingNotifications - id)
+                try {
+                    persist(host, checkNotNull(host.cacheKey), consumed)
+                } catch (error: AgentCacheException) {
+                    publish(host, AgentConnection.CACHE_FAILED, snapshot)
+                    throw error
+                }
+                val connection = state.value[endpointId]?.connection ?: AgentConnection.OFFLINE
+                publish(host, connection, consumed)
             }
-            kotlin.coroutines.coroutineContext.ensureActive()
-            val serialized = snapshot.json()
-            if (serialized.length > MAX_SNAPSHOT) throw AgentCacheException()
-            try {
-                cache.write(key, serialized)
-            } catch (_: Exception) {
-                throw AgentCacheException()
-            }
+        }
+        try {
+            request.await()
+        } finally {
+            request.cancel()
         }
     }
 
@@ -249,7 +317,7 @@ class AgentRepository(
                               body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
-            val credential = credentials.read(endpointId) ?: throw AgentAuth()
+            val credential = host.credential ?: throw AgentAuth()
             AgentTransport(host.endpoint).use {
                 val result = it.rest(path, credential, values, body)
                 if (configured[endpointId]?.generation != host.generation) throw CancellationException("Endpoint changed")
@@ -278,6 +346,7 @@ class AgentRepository(
     override fun close() {
         closed = true
         configured.clear()
+        retiring.clear()
         scope.cancel()
         state.value = emptyMap()
     }

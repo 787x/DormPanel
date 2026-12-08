@@ -79,10 +79,17 @@
         "origin": "live",
         "confidence": "reported",
         "fresh": true,
-        "waitCallId": null
+        "waitCallId": null,
+        "requests": [],
+        "observation": "ACTIVE",
+        "observedAt": 1796083200000,
+        "taskTitle": "Agent task",
+        "actionLabel": null,
+        "phase": "reasoning"
       },
       "alert": null,
-      "delivery": "replay"
+      "delivery": "replay",
+      "active": true
     },
     {
       "version": 1,
@@ -142,10 +149,17 @@
         "origin": "live",
         "confidence": "reported",
         "fresh": true,
-        "waitCallId": null
+        "waitCallId": null,
+        "requests": [],
+        "observation": "ACTIVE",
+        "observedAt": 1796083200000,
+        "taskTitle": "Agent task",
+        "actionLabel": null,
+        "phase": "reasoning"
       },
       "alert": null,
-      "delivery": "replay"
+      "delivery": "replay",
+      "active": true
     },
     {
       "version": 1,
@@ -259,10 +273,17 @@
         "origin": "live",
         "confidence": "reported",
         "fresh": true,
-        "waitCallId": null
+        "waitCallId": null,
+        "requests": [],
+        "observation": "ACTIVE",
+        "observedAt": 1796083200000,
+        "taskTitle": "Agent task",
+        "actionLabel": null,
+        "phase": "reasoning"
       },
       "alert": null,
-      "delivery": "replay"
+      "delivery": "replay",
+      "active": true
     },
     {
       "version": 2,
@@ -322,10 +343,17 @@
         "origin": "live",
         "confidence": "reported",
         "fresh": true,
-        "waitCallId": null
+        "waitCallId": null,
+        "requests": [],
+        "observation": "ACTIVE",
+        "observedAt": 1796083200000,
+        "taskTitle": "Agent task",
+        "actionLabel": null,
+        "phase": "reasoning"
       },
       "alert": null,
-      "delivery": "replay"
+      "delivery": "replay",
+      "active": true
     },
     {
       "version": 1,
@@ -385,10 +413,17 @@
         "origin": "live",
         "confidence": "reported",
         "fresh": true,
-        "waitCallId": null
+        "waitCallId": null,
+        "requests": [],
+        "observation": "ACTIVE",
+        "observedAt": 1796083200000,
+        "taskTitle": "Agent task",
+        "actionLabel": null,
+        "phase": "reasoning"
       },
       "alert": null,
-      "delivery": "replay"
+      "delivery": "replay",
+      "active": true
     },
     {
       "version": 1,
@@ -448,10 +483,25 @@
         "origin": "live",
         "confidence": "reported",
         "fresh": true,
-        "waitCallId": null
+        "waitCallId": null,
+        "requests": [],
+        "observation": "ACTIVE",
+        "observedAt": 1796083200000,
+        "taskTitle": "Agent task",
+        "actionLabel": null,
+        "phase": "reasoning"
       },
       "alert": null,
-      "delivery": "replay"
+      "delivery": "replay",
+      "active": true
     }
-  ]
+  ],
+  "initialReady": {
+    "version": 1,
+    "type": "ready",
+    "initial": true,
+    "epoch": "fixture-epoch",
+    "hostId": "fixture-host",
+    "cursor": 14
+  }
 }

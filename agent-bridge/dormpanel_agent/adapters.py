@@ -2,7 +2,8 @@
 import hashlib
 import json
 import os
-from datetime import datetime
+from collections import OrderedDict
+from datetime import datetime, timedelta
 from itertools import islice
 from pathlib import Path
 import sqlite3
@@ -11,7 +12,11 @@ from .protocol import clock, identifier, stable
 from .store import BudgetError
 
 CHUNK = 256 * 1024
-MAX_FILES = 2048
+MAX_RECORD = 512 * 1024
+DISCOVERY = 512
+HOT_PATHS = 128
+COLD_CACHE_PATHS = 4096
+MAX_LINES = 128
 
 
 def obj(value):
@@ -27,6 +32,12 @@ def valid_id(value):
 
 def pseudonym(value):
     return stable(value) if isinstance(value, str) and value else None
+
+
+def filename(value):
+    if isinstance(value, str):
+        return value.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1][:96]
+    return None
 
 
 def event_time(row):
@@ -49,93 +60,319 @@ class Adapter:
 
     def __init__(self, root, enabled=True):
         self.root, self.enabled = Path(root), enabled
-        self.next_file = 0
+        self.discovery = None
+        self.pending = OrderedDict()
+        self.hot = OrderedDict()
+        self.cold_done = OrderedDict()
+        self.covered = False
+        self.recent_covered = set()
+        self.priority_root = None
+        self.priority_dirs = OrderedDict()
+        self.started = None
+
+    def close(self):
+        if self.discovery is not None:
+            self.discovery.close()
+            self.discovery = None
+        if self.priority_root is not None:
+            self.priority_root.close()
+            self.priority_root = None
+
+    def walk(self, directory, depth=0):
+        # Include directories and irrelevant entries in the traversal budget.
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    yield path if entry.is_file(follow_symlinks=False) and self.matches(path) else None
+                    if depth < 7 and entry.is_dir(follow_symlinks=False):
+                        yield from self.walk(path, depth + 1)
+        except OSError:
+            yield None
+
+    def matches(self, path):
+        if self.id == "antigravity":
+            return (len(path.relative_to(self.root).parts) == 4
+                    and path.parts[-3:] == (".system_generated", "logs", "transcript.jsonl"))
+        if self.id == "codex":
+            return path.name.startswith("rollout-") and path.suffix == ".jsonl"
+        return path.suffix == ".jsonl" and "subagents" not in path.relative_to(self.root).parts
+
+    def discover_recent(self):
+        if self.id != "codex":
+            return
+        today = datetime.now()
+        for day in (today, today - timedelta(days=1)):
+            directory = self.root / day.strftime("%Y/%m/%d")
+            if not directory.is_dir():
+                self.recent_covered.add(directory)
+            else:
+                items = list(islice(self.walk(directory), 129))
+                covered = directory in self.recent_covered
+                if len(items) <= 128:
+                    self.recent_covered.add(directory)
+                yield from ((path, covered) for path in items[:128] if path is not None)
+        self.recent_covered.intersection_update({self.root / day.strftime("%Y/%m/%d")
+                                                for day in (today, today - timedelta(days=1))})
+
+    def discover_active_dirs(self):
+        if self.id == "codex":
+            return
+        if self.priority_root is None:
+            self.priority_root = os.scandir(self.root)
+        for _ in range(96):
+            entry = next(self.priority_root, None)
+            if entry is None:
+                self.priority_root.close()
+                self.priority_root = None
+                break
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if self.id == "antigravity":
+                    transcript = Path(entry.path).joinpath(".system_generated", "logs", "transcript.jsonl")
+                    if transcript.is_file() and transcript.stat().st_mtime_ns // 1_000_000 >= self.started - 120_000:
+                        yield transcript, self.covered
+                elif entry.stat(follow_symlinks=False).st_mtime_ns // 1_000_000 >= self.started - 120_000:
+                    directory = Path(entry.path)
+                    self.priority_dirs.setdefault(directory, 0)
+                    self.priority_dirs.move_to_end(directory)
+            except OSError:
+                continue
+        while len(self.priority_dirs) > 8:
+            self.priority_dirs.popitem(last=False)
+        for directory, cursor in list(self.priority_dirs.items()):
+            try:
+                with os.scandir(directory) as entries:
+                    # Each hot pass inspects at most the newest project directories'
+                    # bounded first page. The independent history iterator owns the rest.
+                    page = list(islice(entries, 65))
+            except OSError:
+                self.priority_dirs.pop(directory, None)
+                continue
+            covered = cursor == 1 or self.covered
+            self.priority_dirs[directory] = int(len(page) <= 64)
+            for entry in page[:64]:
+                path = Path(entry.path)
+                try:
+                    if entry.is_file(follow_symlinks=False) and self.matches(path) and (
+                        entry.stat(follow_symlinks=False).st_mtime_ns // 1_000_000 >= self.started - 120_000
+                    ):
+                        yield path, covered
+                except OSError:
+                    continue
+
+    def queue(self, path, discovered_live, prefer_hot=False):
+        if path in self.hot:
+            return
+        try:
+            stat = path.stat()
+        except OSError:
+            return
+        current = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if self.cold_done.get(path) == current:
+            self.cold_done.move_to_end(path)
+            return
+        if prefer_hot or stat.st_mtime_ns // 1_000_000 >= self.started - 120_000:
+            self.pending.pop(path, None)
+            self.hot[path] = (None, discovered_live)
+            if len(self.hot) > HOT_PATHS:
+                old, (_, live) = self.hot.popitem(last=False)
+                if len(self.pending) < 256:
+                    self.pending.setdefault(old, live)
+        elif len(self.pending) < 256:
+            self.pending.setdefault(path, discovered_live)
 
     def scan(self, store, notify):
         if not self.enabled:
             store.status(self.id, "DISABLED", [])
             return
-        roots = self.root
-        if not roots.is_dir():
+        if not self.root.is_dir():
+            self.covered = False
+            self.close()
             store.status(self.id, "UNAVAILABLE", [])
             return
-        paths = sorted(islice((p for p in roots.glob(self.pattern) if not p.is_symlink()), MAX_FILES + 1))
-        if not paths:
-            store.status(self.id, "UNAVAILABLE", [])
-            return
-        if len(paths) > MAX_FILES:
-            store.status(self.id, "BUDGET", [])
-            return
-        index = self.next_file
-        selected = (paths[index:] + paths[:index])[:16]
-        self.next_file = (index + len(selected)) % len(paths)
-        degraded = False
-        for path in selected:
+        if self.started is None:
+            self.started = clock()
+        first_covered = self.covered
+        if self.discovery is None:
+            self.discovery = self.walk(self.root)
+        for path, covered in self.discover_recent():
+            self.queue(path, covered, prefer_hot=True)
+        for path, covered in self.discover_active_dirs():
+            self.queue(path, covered, prefer_hot=True)
+        for _ in range(min(DISCOVERY, 256 - len(self.pending)) if len(self.pending) > 192 else DISCOVERY):
             try:
-                degraded |= self.tail(path, store, notify)
+                path = next(self.discovery)
+            except StopIteration:
+                self.covered = True
+                self.discovery = None
+                break
+            if path is not None:
+                self.queue(path, first_covered)
+            if len(self.pending) >= 256:
+                break
+
+        # Dated Codex sessions and previously active files are checked ahead of backfill.
+        active = []
+        degraded = False
+        for path, (fingerprint, discovered_live) in list(self.hot.items()):
+            try:
+                st = path.stat()
+                current = (st.st_ino, st.st_mtime_ns, st.st_size)
+            except OSError:
+                self.hot.pop(path, None)
+                continue
+            if fingerprint != current:
+                active.append((path, current, discovered_live))
+        selected = active[:12]
+        for path, discovered_live in list(self.pending.items())[:4]:
+            self.pending.pop(path)
+            selected.append((path, None, discovered_live))
+        for path, fingerprint, discovered_live in selected:
+            try:
+                bad, more, inspected = self.tail(path, store, notify, discovered_live)
+                degraded |= bad
+                if path in self.hot:
+                    self.hot[path] = (None if more else fingerprint, discovered_live)
+                    self.hot.move_to_end(path)
+                elif more:
+                    self.pending[path] = discovered_live
+                else:
+                    self.cold_done[path] = inspected
+                    if len(self.cold_done) > COLD_CACHE_PATHS:
+                        self.cold_done.popitem(last=False)
             except OSError:
                 degraded = True
-        store.status(self.id, "PARTIAL" if degraded else "OBSERVING", self.capabilities)
+                self.pending.pop(path, None)
+        partial = self.discovery is not None or bool(self.pending) or degraded
+        state = "PARTIAL" if partial else "OBSERVING" if self.hot or selected else "UNAVAILABLE"
+        store.status(self.id, state, self.capabilities)
 
-    def tail(self, path, store, notify):
-        key = stable(self.id, str(path.resolve()))
+    def tail(self, path, store, notify, discovered_live=False):
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.root.resolve()) or path.is_symlink():
+            return True, False, None
+        key = stable(self.id, str(resolved))
         emitted = False
         with path.open("rb") as file, store.tx() as db:
             stat = os.fstat(file.fileno())
-            if not path.resolve().is_relative_to(self.root.resolve()):
-                return True
             inode = [stat.st_dev, stat.st_ino]
-            previous = db.execute("SELECT body FROM sources WHERE id=?", (key,)).fetchone()
-            cursor = json.loads(previous[0]) if previous else {}
-            offset = cursor.get("offset", 0)
-            file.seek(max(0, offset - 128))
-            signature = hashlib.sha256(file.read(min(offset, 128))).hexdigest()
-            if cursor.get("inode") != inode or offset > stat.st_size or cursor.get("signature") != signature:
-                cursor = {"inode": inode, "offset": 0, "baseline": stat.st_size, "context": {}, "skip": False}
-                offset = 0
+            file_id = stable(self.id, *inode)
+            prior = db.execute("SELECT body,touched FROM sources WHERE id=?", (key,)).fetchone()
+            moved = False
+            if prior is None:
+                prior = db.execute("SELECT body,touched FROM sources WHERE file_id=? ORDER BY touched DESC LIMIT 1",
+                                   (file_id,)).fetchone()
+                moved = prior is not None
+            cursor = json.loads(prior[0]) if prior else {}
+            boot = store.meta(db, "boot")
+            offset, probe = cursor.get("offset", 0), cursor.get("probe", cursor.get("offset", 0))
+            file.seek(max(0, probe - 128))
+            signature = hashlib.sha256(file.read(min(probe, 128))).hexdigest()
+            file.seek(0)
+            head = hashlib.sha256(file.read(min(probe, 128))).hexdigest()
+            unchanged = (cursor.get("head", head) == head and cursor.get("inode") == inode and probe <= stat.st_size
+                         and cursor.get("signature") == signature)
+            if not unchanged:
+                known = db.execute("SELECT 1 FROM sources WHERE file_id=? LIMIT 1", (file_id,)).fetchone()
+                admit_live = (not prior and not known and discovered_live and self.started is not None
+                              and stat.st_mtime_ns // 1_000_000 >= self.started)
+                prior_context = cursor.get("context", {})
+                context = {}
+                if prior and (
+                    cursor.get("inode") == inode and cursor.get("head") == head and probe >= 128 or
+                    self.id == "codex" and prior_context.get("session") and
+                    path.stem.endswith(prior_context["session"]) and len(prior_context["session"]) == 36
+                ):
+                    context = prior_context.copy()
+                cursor = {"generation": cursor.get("generation", 0) + 1,
+                          "recovered": bool(prior or known), "inode": inode, "offset": 0, "probe": 0, "baseline": 0 if admit_live else stat.st_size,
+                          "newLiveAfter": self.started if admit_live else None, "boot": boot,
+                          "context": context, "skip": False}
+                offset = probe = 0
+            elif cursor.get("boot") != boot or moved:
+                cursor.update(baseline=stat.st_size, newLiveAfter=None, boot=boot, recovered=True)
+            context = cursor["context"]
+            context["labels"] = getattr(self, "public_labels", False)
             if self.id == "antigravity":
-                cursor["context"]["session"] = valid_id(path.relative_to(self.root).parts[0])
-            file.seek(offset)
+                context["session"] = valid_id(path.relative_to(self.root).parts[0])
+            file.seek(probe)
             chunk = file.read(CHUNK)
             index = 0
             processed = 0
+            extra = 0
             degraded = cursor.get("bad", False)
-            while index < len(chunk) and processed < 256:
+            while index < len(chunk) and processed < MAX_LINES:
                 newline = chunk.find(b"\n", index)
                 if newline < 0:
-                    if len(chunk) == CHUNK:
-                        index = len(chunk)
+                    index = len(chunk)
+                    if probe + index - offset > MAX_RECORD:
                         cursor["skip"] = degraded = True
+                        offset = probe + index
                     break
-                row_start = offset + index
-                row = chunk[index:newline]
+                end = probe + newline + 1
                 processed += 1
-                index = newline + 1
-                if cursor["skip"]:
+                start = offset
+                offset = end
+                if cursor["skip"] or end - start > MAX_RECORD + 1:
                     cursor["skip"] = False
+                    degraded = True
+                    index = newline + 1
                     continue
+                if start < probe:
+                    # Re-read one spanning record. No raw bytes are stored in SQLite.
+                    extra += probe - start
+                    file.seek(start)
+                    row = file.read(end - start - 1)
+                else:
+                    row = chunk[start - probe:newline]
+                index = newline + 1
                 try:
-                    record = json.loads(row)
-                    events = self.project(obj(record), cursor["context"])
+                    record = obj(json.loads(row))
+                    if self.id == "claude":
+                        links = []
+                        def lookup(ref):
+                            return store.claude_turn(db, context.get("session"), ref)
+                        events = self.project(record, context, lookup, links)
+                    else:
+                        events = self.project(record, context)
                 except (ValueError, RecursionError, TypeError, KeyError, AttributeError):
                     degraded = True
                     continue
-                origin = "backfill" if row_start < cursor["baseline"] else "live"
                 for raw in events:
+                    live_after = cursor.get("newLiveAfter")
+                    origin = ("live" if start >= cursor["baseline"] else
+                              "recovered" if cursor.get("recovered") else "backfill")
+                    if origin == "live" and live_after is not None and raw["time"] < live_after:
+                        origin = "backfill"
                     try:
-                        emitted |= store.ingest(db, raw, self.id, self.id, origin, "observed") is not None
+                        emitted |= store.ingest(db, raw, self.id, self.id, origin, "observed",
+                                                log_record=True, trusted_order=unchanged or
+                                                origin == "live", display=context["labels"]) is not None
                     except ValueError:
                         degraded = True
-            cursor["offset"] = offset + index
-            file.seek(max(0, cursor["offset"] - 128))
-            cursor["signature"] = hashlib.sha256(file.read(min(cursor["offset"], 128))).hexdigest()
-            if cursor["offset"] and not cursor["context"].get("order"):
-                degraded = True
-            cursor["bad"] = degraded
-            db.execute("INSERT OR REPLACE INTO sources VALUES (?,?)", (key, json.dumps(cursor)))
+                if self.id == "claude" and links:
+                    for ref, turn in links:
+                        store.claude_link(db, context["session"], ref, turn)
+                    emitted |= store.resolve_claude_hooks(db, context["session"], context["labels"]) is not None
+                if extra:
+                    # A pass reads at most CHUNK plus one spanning record.
+                    break
+            cursor["offset"] = offset
+            cursor["probe"] = probe + index
+            file.seek(max(0, cursor["probe"] - 128))
+            cursor["signature"] = hashlib.sha256(file.read(min(cursor["probe"], 128))).hexdigest()
+            file.seek(0)
+            cursor["head"] = hashlib.sha256(file.read(min(cursor["probe"], 128))).hexdigest()
+            cursor["bad"] = degraded or bool(offset and not context.get("order"))
+            touched = clock() if not unchanged or moved or cursor["probe"] > probe else prior["touched"]
+            db.execute("""INSERT INTO sources(id,body,touched,file_id) VALUES (?,?,?,?)
+                          ON CONFLICT(id) DO UPDATE SET body=excluded.body,touched=excluded.touched,
+                          file_id=excluded.file_id""", (key, json.dumps(cursor), touched, file_id))
         if emitted:
             notify()
-        return degraded
+        return cursor["bad"], cursor["probe"] < stat.st_size, (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
     @staticmethod
     def event(ctx, row, kind, data=None, identity=None, session_only=False, turn_id=None):
@@ -144,15 +381,18 @@ class Adapter:
         if when is None or not ctx.get("session") or (not session_only and not turn):
             return []
         ctx["order"] = ctx.get("order", 0) + 1
+        if ctx.get("recordTime") != when:
+            ctx["recordTime"], ctx["recordTie"] = when, 0
+        ctx["recordTie"] = min(1023, ctx["recordTie"] + 1)
         base = {"version": 1, "type": kind, "time": when,
-                "order": ctx["order"], "sessionId": ctx["session"],
+                "order": when * 1024 + ctx["recordTie"], "sessionId": ctx["session"],
                 "id": stable(ctx["session"], identity or stable(row), kind), "data": data or {}}
         if not session_only:
             base["turnId"] = turn
         return [base]
 
 
-def steps(items):
+def steps(items, labels=False):
     if not isinstance(items, list):
         return []
     output = []
@@ -165,7 +405,10 @@ def steps(items):
         if status == "done":
             status = "completed"
         allowed = ("pending", "in_progress", "completed", "failed", "skipped")
-        output.append({"id": stable(index, title), "status": status if status in allowed else "unknown"})
+        item = {"id": stable(index, title), "status": status if status in allowed else "unknown"}
+        if labels:
+            item["title"] = title[:96]
+        output.append(item)
     return output
 
 
@@ -178,7 +421,8 @@ class Codex(Adapter):
         category, payload = row.get("type"), obj(row.get("payload"))
         kind = payload.get("type")
         if category == "session_meta" and valid_id(payload.get("id")):
-            ctx.update(session=payload["id"], project=pseudonym(payload.get("cwd")))
+            ctx.update(session=payload["id"], project=pseudonym(payload.get("cwd")),
+                       projectLabel=filename(payload.get("cwd")) if ctx.get("labels") else None)
             version = valid_id(payload.get("cli_version"))
             return self.event(ctx, row, "session.started",
                               {"projectId": ctx["project"], "providerVersion": version}, session_only=True)
@@ -193,7 +437,8 @@ class Codex(Adapter):
                 ctx["turnVersion"] = ctx.get("turnVersion", 0) + 1
                 ctx["turnBase"] = ctx.get("lastTotal", 0 if ctx["turnVersion"] == 1 else None)
                 return self.event(ctx, row, "task.started",
-                                  {"projectId": ctx.get("project"), "modelId": ctx.get("model")}, turn)
+                                  {"projectId": ctx.get("project"), "modelId": ctx.get("model"),
+                                   "projectLabel": ctx.get("projectLabel"), "tokenCounterBase": ctx["turnBase"]}, turn)
             if kind in ("task_complete", "turn_complete") and turn:
                 return self.event(ctx, row, "task.failed" if payload.get("error") else "task.completed",
                                   identity=turn, turn_id=turn)
@@ -208,31 +453,40 @@ class Codex(Adapter):
                 total = obj(usage.get("total_token_usage")).get("total_tokens")
                 if type(total) is int and total >= 0:
                     ctx["lastTotal"] = total
-                    base = ctx.get("turnBase")
-                    if base is not None and total >= base:
-                        return self.event(ctx, row, "usage.updated",
-                                          {"mode": "cumulative", "tokens": total - base})
+                    return self.event(ctx, row, "usage.updated",
+                                      {"mode": "cumulative", "tokens": total, "sessionCounter": True})
         if category != "response_item":
             return []
         if kind in ("function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"):
             call = valid_id(payload.get("call_id"))
             if not call:
                 return []
+            owners = ctx.setdefault("toolOwners", {})
+            explicit = valid_id(payload.get("turn_id"))
             if kind.endswith("_output"):
-                return self.event(ctx, row, "tool.completed", {"callId": call}, call)
+                owner = explicit or owners.get(call)
+                return self.event(ctx, row, "tool.completed", {"callId": call}, call, turn_id=owner) if owner else []
+            owner = explicit or ctx.get("turn")
+            if not owner:
+                return []
+            owners[call] = owner
+            if len(owners) > 128:
+                del owners[next(iter(owners))]
             name = payload.get("name")
-            result = self.event(ctx, row, "tool.started", {"callId": call, "tool": name}, call)
+            result = self.event(ctx, row, "tool.started", {"callId": call, "tool": name}, call, turn_id=owner)
             if name == "update_plan":
                 args = obj(json.loads(payload.get("arguments", "{}")))
-                result += self.event(ctx, row, "plan.updated", {"steps": steps(args.get("plan"))}, call)
+                result += self.event(ctx, row, "plan.updated", {"steps": steps(args.get("plan"), ctx.get("labels"))}, call, turn_id=owner)
             if name == "request_user_input":
-                result += self.event(ctx, row, "task.updated", {"state": "WAITING_USER", "callId": call}, call)
+                result += self.event(ctx, row, "task.updated", {"state": "WAITING_USER", "callId": call}, call, turn_id=owner)
             if name == "apply_patch" and isinstance(payload.get("input"), str):
                 for part in payload["input"].splitlines()[:200]:
                     if part.startswith(("*** Update File: ", "*** Add File: ", "*** Delete File: ")):
                         file_id = pseudonym(part.split(": ", 1)[1])
                         if file_id and result:
                             result[0]["data"].update(fileId=file_id, fileAccess="INTENDED_WRITE")
+                            if ctx.get("labels"):
+                                result[0]["data"]["fileLabel"] = filename(part.split(": ", 1)[1])
                             break
             return result
         return []
@@ -242,7 +496,9 @@ class Claude(Adapter):
     id = "claude"
     capabilities = ("state", "tools", "tokens", "files", "permissionObservation", "waitInput")
 
-    def project(self, row, ctx):
+    def project(self, row, ctx, lookup=None, links=None):
+        lookup = lookup or (lambda _: None)
+        links = [] if links is None else links
         session, uid = valid_id(row.get("sessionId")), valid_id(row.get("uuid"))
         if session is None or uid is None or row.get("isSidechain") is True:
             return []
@@ -251,49 +507,55 @@ class Claude(Adapter):
         ctx["session"] = session
         message = obj(row.get("message"))
         content = message.get("content")
-        blocks = content if isinstance(content, list) else []
+        blocks = content[:64] if isinstance(content, list) else []
         results = [obj(block) for block in blocks if obj(block).get("type") == "tool_result"]
         if row.get("type") == "user" and not results and row.get("isMeta") is not True and (
             isinstance(content, str) or any(obj(b).get("type") == "text" for b in blocks)
         ):
             ctx["turn"] = uid
-            output = self.event(ctx, row, "task.started", {"projectId": pseudonym(row.get("cwd"))}, uid)
-            return self.with_order(output, ctx)
+            links.append(("row:" + uid, uid))
+            prompt = valid_id(row.get("promptId") or row.get("prompt_id"))
+            if prompt:
+                links.append(("prompt:" + prompt, uid))
+            return self.event(ctx, row, "task.started", {"projectId": pseudonym(row.get("cwd")),
+                              "projectLabel": filename(row.get("cwd")) if ctx.get("labels") else None}, uid)
         output = []
+        parent = valid_id(row.get("parentUuid"))
+        parent_turn = lookup("row:" + parent) if parent else ctx.get("turn")
+        if parent_turn:
+            links.append(("row:" + uid, parent_turn))
         for block in [obj(b) for b in blocks]:
             kind = block.get("type")
             call = valid_id(block.get("tool_use_id" if kind == "tool_result" else "id"))
             if not call:
                 continue
-            if kind == "tool_use":
+            if kind == "tool_use" and parent_turn:
+                links.append(("call:" + call, parent_turn))
                 name = block.get("name")
                 data = {"callId": call, "tool": name}
-                file_id = pseudonym(obj(block.get("input")).get("file_path"))
-                if file_id and name in ("Read", "Write", "Edit"):
+                path = obj(block.get("input")).get("file_path")
+                if (file_id := pseudonym(path)) and name in ("Read", "Write", "Edit"):
                     data.update(fileId=file_id, fileAccess="READ" if name == "Read" else "INTENDED_WRITE")
-                output += self.event(ctx, row, "tool.started", data, call)
+                    if ctx.get("labels"):
+                        data["fileLabel"] = filename(path)
+                output += self.event(ctx, row, "tool.started", data, call, turn_id=parent_turn)
             if kind == "tool_result":
-                output += self.event(ctx, row, "tool.completed",
-                                     {"callId": call, "error": block.get("is_error") is True}, call)
+                owner = lookup("call:" + call)
+                if owner:
+                    links.append(("row:" + uid, owner))
+                    output += self.event(ctx, row, "tool.completed",
+                                         {"callId": call, "error": block.get("is_error") is True},
+                                         call, turn_id=owner)
         usage = obj(message.get("usage"))
         numbers = [usage.get("input_tokens"), usage.get("output_tokens")]
-        # Streaming records can repeat message IDs with revised counts. No delta is reported
-        # until a final stop reason exists.
-        if message.get("stop_reason") and valid_id(message.get("id")) and all(type(n) is int for n in numbers):
-            output += self.event(ctx, row, "usage.updated", {"mode": "delta", "tokens": sum(numbers)}, message["id"])
-        if message.get("stop_reason") == "end_turn":
-            output += self.event(ctx, row, "task.completed", identity=ctx.get("turn"))
-        return self.with_order(output, ctx)
-
-    @staticmethod
-    def with_order(events, context):
-        for event in events:
-            base = event["time"] * 1000
-            if context.get("orderTime") != base:
-                context["orderTime"], context["orderTie"] = base, 0
-            event["order"] = base + context["orderTie"]
-            context["orderTie"] = min(749, context["orderTie"] + 1)
-        return events
+        if parent_turn and message.get("stop_reason") and valid_id(message.get("id")) and all(
+            type(n) is int for n in numbers
+        ):
+            output += self.event(ctx, row, "usage.updated", {"mode": "delta", "tokens": sum(numbers)},
+                                 message["id"], turn_id=parent_turn)
+        if parent_turn and message.get("stop_reason") == "end_turn":
+            output += self.event(ctx, row, "task.completed", identity=parent_turn, turn_id=parent_turn)
+        return output
 
 
 class Antigravity(Adapter):
@@ -304,17 +566,17 @@ class Antigravity(Adapter):
     def project(self, row, ctx):
         kind = row.get("type")
         upstream = valid_id(row.get("id")) or stable(row)
+        native_turn = valid_id(row.get("turn_id") or row.get("turnId"))
         if kind == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
-            ctx["turn"] = upstream
-            ctx["waiting"] = False
+            ctx["turn"] = native_turn or upstream
             return self.event(ctx, row, "task.started", identity=upstream)
-        if kind in ("task_complete", "completed", "error"):
-            return self.event(ctx, row, "task.failed" if kind == "error" else "task.completed", identity=upstream)
-        calls = row.get("tool_calls")
-        if kind == "PLANNER_RESPONSE" and row.get("source") == "MODEL" and row.get("status") == "DONE" and (
-            not calls and isinstance(row.get("content"), str) and row["content"].strip() and not ctx.get("waiting")
+        if kind in ("task_complete", "completed", "task_failed", "task_cancelled") or (
+            kind == "error" and row.get("scope") == "turn"
         ):
-            return self.event(ctx, row, "task.completed", identity=upstream)
+            outcome = ("task.failed" if kind in ("task_failed", "error") else
+                       "task.cancelled" if kind == "task_cancelled" else "task.completed")
+            return self.event(ctx, row, outcome, identity=upstream, turn_id=native_turn)
+        calls = row.get("tool_calls")
         output = []
         for index, call in enumerate(calls[:16] if isinstance(calls, list) else []):
             call = obj(call)
@@ -322,18 +584,17 @@ class Antigravity(Adapter):
             if not isinstance(name, str):
                 continue
             call_id = valid_id(call.get("id")) or stable(upstream, index)
-            output += self.event(ctx, row, "tool.started", {"callId": call_id, "tool": name}, call_id)
+            output += self.event(ctx, row, "tool.started", {"callId": call_id, "tool": name}, call_id, turn_id=native_turn)
             if name == "ask_question":
-                ctx["waiting"] = True
-                output += self.event(ctx, row, "task.updated", {"state": "WAITING_USER", "callId": call_id}, call_id)
+                output += self.event(ctx, row, "task.updated", {"state": "WAITING_USER", "callId": call_id}, call_id, turn_id=native_turn)
             if name == "update_steps":
                 args = call.get("args")
                 args = obj(json.loads(args)) if isinstance(args, str) else obj(args)
                 plan = args.get("steps")
                 if isinstance(plan, str):
                     plan = json.loads(plan)
-                if plan := steps(plan):
-                    output += self.event(ctx, row, "plan.updated", {"steps": plan}, call_id)
+                if plan := steps(plan, ctx.get("labels")):
+                    output += self.event(ctx, row, "plan.updated", {"steps": plan}, call_id, turn_id=native_turn)
         if not output and row.get("status") == "RUNNING" and kind in ("GENERIC", "PLANNER_RESPONSE"):
             state = "THINKING" if kind == "PLANNER_RESPONSE" else "WORKING"
             output += self.event(ctx, row, "task.updated", {"state": state})

@@ -1,8 +1,8 @@
-import asyncio
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -10,7 +10,7 @@ from dormpanel_agent.adapters import Codex, Claude, Antigravity
 from dormpanel_agent.demo import advance
 from dormpanel_agent.protocol import clock, decode, normalize, reduce_task, stable
 from dormpanel_agent.server import create_app
-from dormpanel_agent.store import BudgetError, Store, statistics
+from dormpanel_agent.store import Store, statistics
 
 VECTORS = Path(__file__).resolve().parents[2] / "test-vectors" / "agent-v1"
 STAMP = "2026-12-01T00:00:00.000Z"
@@ -43,8 +43,10 @@ class BridgeTest(unittest.TestCase):
         start = fixture["input"]
         event = normalize(start, fixture["snapshot"]["hostId"], "custom", "fixture")
         self.assertEqual(event, fixture["frames"][0]["event"])
-        reduced = reduce_task(None, event, "fixture-boot")
-        del reduced["boot"]
+        with patch("dormpanel_agent.protocol.clock", return_value=event["time"]):
+            reduced = reduce_task(None, event, "fixture-boot")
+        reduced = self.store.visible_task(reduced, "fixture-boot", event["time"])
+        reduced["fresh"] = True
         self.assertEqual(reduced, fixture["frames"][0]["task"])
         self.assertEqual(event["taskId"], fixture["expected"]["taskId"])
         self.assertIsNone(fixture["frames"][0]["task"]["tokens"])
@@ -102,7 +104,9 @@ class BridgeTest(unittest.TestCase):
         second = self.store.snapshot("")
         self.assertEqual(first["hostId"], second["hostId"])
         self.assertNotEqual(first["epoch"], second["epoch"])
-        self.assertFalse(second["tasks"][0]["fresh"])
+        self.assertEqual(second["tasks"], [])
+        self.assertEqual(next(row for row in self.store.page({}, 10, None)
+                              if row["turnId"] == "second")["observation"], "STALE")
         self.assertIsNone(self.ingest(delta))
         with self.store.tx(False) as db:
             result = statistics(db, 0, clock() + 2000)["total"]
@@ -116,7 +120,7 @@ class BridgeTest(unittest.TestCase):
         start = raw("task.started", 1, turn="old")
         self.ingest(start, "backfill")
         self.assertEqual(self.task("old")["state"], "FAILED")
-        self.ingest(raw("task.started", 1, turn="active"), "backfill")
+        self.ingest(raw("task.started", 1, turn="active"))
         self.store.prune(0)
         self.assertIsNone(self.task("old"))
         self.assertIsNotNone(self.task("active"))
@@ -134,8 +138,8 @@ class BridgeTest(unittest.TestCase):
         path.write_bytes(meta + b"\n" + start + b"\n" + finish[:25])
         adapter.scan(self.store, lambda: None)
         state = self.store.snapshot("")
-        self.assertEqual(len(state["tasks"]), 1)
-        self.assertEqual(state["tasks"][0]["origin"], "backfill")
+        self.assertEqual(state["tasks"], [])
+        self.assertEqual(self.store.page({}, 10, None)[0]["origin"], "backfill")
         with path.open("ab") as f:
             f.write(finish[25:] + b"\n")
         Codex(self.root).scan(self.store, lambda: None)
@@ -147,13 +151,14 @@ class BridgeTest(unittest.TestCase):
         path.write_bytes(meta + b"\n" + next_start + b"\n{bad}\n")
         Codex(self.root).scan(self.store, lambda: None)
         state = self.store.snapshot("")
-        self.assertEqual([task["turnId"] for task in state["tasks"]], ["t2"])
+        self.assertEqual(state["tasks"], [])
+        self.assertIn("t2", {row["turnId"] for row in self.store.page({}, 10, None)})
         self.assertEqual(len(state["alerts"]), 0)
         self.assertNotIn("/secret/project", json.dumps(state))
         self.assertEqual(state["providers"][0]["state"], "PARTIAL")
         path.write_bytes(meta + b"\n" + row("event_msg", {"type": "task_started", "turn_id": "t3"}) + b"\n")
         Codex(self.root).scan(self.store, lambda: None)
-        self.assertEqual({task["turnId"] for task in self.store.snapshot("")["tasks"]}, {"t2", "t3"})
+        self.assertEqual({task["turnId"] for task in self.store.page({}, 10, None)}, {"t1", "t2", "t3"})
 
     def test_codex_late_terminal_uses_explicit_turn(self):
         adapter, context = Codex(self.root), {}
@@ -184,12 +189,11 @@ class BridgeTest(unittest.TestCase):
         ]
         path.write_text("".join(json.dumps(dict(row, timestamp=STAMP, sessionId="claude-session")) + "\n"
                               for row in rows))
-        moment = 1796083200000
-        hook = {"version": 1, "time": moment + 50, "order": (moment + 50) * 1000 + 750,
-                "sessionId": "claude-session", "turnId": "u1", "type": "tool.completed",
-                "id": stable("claude-session", "tool1", "tool.completed"), "data": {"callId": "tool1", "error": True}}
         with self.store.tx() as db:
-            self.store.ingest(db, hook, "claude", "claude", "backfill")
+            self.assertIsNone(self.store.claude_hook(db, {
+                "sessionId": "claude-session", "promptId": "prompt1", "type": "tool.completed", "callId": "tool1",
+                "data": {"callId": "tool1", "error": True},
+            }, False))
         claude.scan(self.store, lambda: None)
         result = self.store.page({"provider": "claude"}, 10, None)
         self.assertEqual({task["turnId"] for task in result}, {"u1", "u3"})

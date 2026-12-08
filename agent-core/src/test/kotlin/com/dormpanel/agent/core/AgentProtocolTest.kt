@@ -21,6 +21,10 @@ class AgentProtocolTest {
         val final = AgentProtocol.apply(frames.getJSONObject(2), duplicate)
         val expected = fixture.getJSONObject("expected")
         assertEquals(expected.getLong("cursor"), final.cursor)
+        val ready = fixture.getJSONObject("initialReady")
+        AgentProtocol.ready(ready, final, false)
+        assertThrows(AgentGap::class.java) { AgentProtocol.ready(ready, snapshot, false) }
+        assertThrows(AgentGap::class.java) { AgentProtocol.ready(ready, final, true) }
         val task = final.tasks.getValue(expected.getString("taskId"))
         assertEquals(expected.getString("state"), task.state)
         assertEquals("fixture-session", task.sessionId)

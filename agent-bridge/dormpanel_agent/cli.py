@@ -10,6 +10,8 @@ from pathlib import Path
 import platform
 import re
 import sqlite3
+import stat
+import subprocess
 import socket
 import sys
 import urllib.request
@@ -141,6 +143,9 @@ def parser():
         commands.add_parser(command)
     pair = commands.add_parser("pair")
     pair.add_argument("--ack", action="store_true")
+    maintenance = commands.add_parser("maintain")
+    maintenance.add_argument("--days", type=int)
+    maintenance.add_argument("--compact", action="store_true")
     commands.add_parser("revoke").add_argument("client")
     commands.add_parser("publisher").add_argument("name")
     commands.add_parser("revoke-publisher").add_argument("name")
@@ -152,6 +157,44 @@ def parser():
     return cli
 
 
+def workspace_security(root, config=None):
+    paths = [root, root / "config.json", root / "agent.sqlite", root / "agent.sqlite-wal",
+             root / "agent.sqlite-shm", *root.glob("*.publisher")]
+    if config is not None:
+        tls = tls_directory(root, config)
+        paths.extend((tls, tls / "tls.key"))
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError("symbolic links are unsupported for private workspace entries")
+        if os.name != "nt" and path.exists():
+            info = path.stat()
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                raise ValueError("workspace entries must be restricted to the current user")
+
+    if os.name == "nt":
+        script = ("$ErrorActionPreference='Stop'; "
+                  "$sids=@('S-1-1-0','S-1-5-11','S-1-5-32-545','S-1-5-32-546'); "
+                  "$rules=(Get-Acl -LiteralPath $env:DORMPANEL_AGENT_ACL_PATH).GetAccessRules("
+                  "$true,$true,[System.Security.Principal.SecurityIdentifier]); "
+                  "if($rules | Where-Object {$_.AccessControlType -eq 'Allow' -and "
+                  "$_.IdentityReference.Value -in $sids}) { exit 3 }")
+        env = dict(os.environ)
+        for path in dict.fromkeys(paths):
+            if not path.exists():
+                continue
+            env["DORMPANEL_AGENT_ACL_PATH"] = str(path)
+            try:
+                result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                        env=env, timeout=4, capture_output=True,
+                                        creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                return "unverified"
+            if result.returncode:
+                return "broadAccess" if result.returncode == 3 else "unverified"
+        return "noCommonBroadRules"
+    return "ownerOnly"
+
+
 def run(args):
     root = args.home.resolve()
     if args.command == "init":
@@ -160,12 +203,19 @@ def run(args):
         init(root, args.lan, args.port, args.demo)
         return connectivity(root, {"lan": args.lan, "port": args.port})
     config = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    security = None
+    if args.command in ("serve", "doctor", "renew-tls", "maintain"):
+        security = workspace_security(root, config)
+        if security in ("broadAccess", "unverified"):
+            print("Agent Bridge workspace ACL needs administrator review.", file=sys.stderr)
     if not 1 <= config["days"] <= 366 or not 32 <= config["diskMiB"] <= 8192 or not 1 <= config["scanSeconds"] <= 60:
         raise ValueError("invalid retention or budget")
     lan_address(config["lan"])
     if config["demo"] and config["adapters"]:
         raise ValueError("demo data may not use real adapters")
     adapters = [cls(config["adapters"].get(cls.id, root), cls.id in config["adapters"]) for cls in ADAPTERS]
+    for adapter in adapters:
+        adapter.public_labels = config.get("publicLabels") is True
     if args.command == "renew-tls":
         with server_lock(root):
             lan = None if args.local_only else args.lan or config["lan"]
@@ -192,13 +242,27 @@ def run(args):
     store = Store(root / "agent.sqlite", config["diskMiB"])
     if args.command == "info":
         return dict(conn, version=VERSION, hostId=store.host, platform=platform.system(), demo=config["demo"])
+    if args.command == "maintain":
+        days = config["days"] if args.days is None else args.days
+        if not 1 <= days <= config["days"]:
+            raise ValueError("invalid maintenance retention")
+        with server_lock(root):
+            for _ in range(32):
+                store.prune(days)
+            with store.connect() as db:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if args.compact:
+                    db.execute("VACUUM")
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return store.diagnostics()
     if args.command == "doctor":
         import shutil
         from .hooks import event_types
         settings = Path.home() / ".claude" / "settings.json"
         hook_configured = (settings.is_file() and "claude-event" in settings.read_text(encoding="utf-8")
                            and (root / "claude-hook.publisher").is_file())
-        return {"adapters": {a.id: {"enabled": a.enabled, "directoryAvailable": a.root.is_dir() if a.enabled else None}
+        return {"workspaceSecurity": security, "storage": store.diagnostics(),
+                "adapters": {a.id: {"enabled": a.enabled, "directoryAvailable": a.root.is_dir() if a.enabled else None}
                              for a in adapters}, "codexExecutable": shutil.which("codex") is not None,
                 "claudeExecutable": shutil.which("claude") is not None,
                 "claudeHookConfigured": hook_configured, "claudeHookEvents": sorted(event_types)}
@@ -246,7 +310,9 @@ def run(args):
                     listener.bind((host, config["port"]))
                     listener.listen(64)
                 server = uvicorn.Server(uvicorn.Config(
-                    create_app(store, () if config["demo"] else adapters, config["days"], config["demo"], config["scanSeconds"]),
+                    create_app(store, () if config["demo"] else adapters, config["days"], config["demo"],
+                               config["scanSeconds"], host_label=config.get("hostLabel"),
+                               public_labels=config.get("publicLabels") is True),
                     ssl_certfile=str(tls_directory(root, config) / "tls.pem"),
                     ssl_keyfile=str(tls_directory(root, config) / "tls.key"),
                     proxy_headers=False, access_log=False, ws="websockets", ws_max_size=1024,
@@ -261,6 +327,8 @@ def run(args):
 
 
 def main():
+    if os.name != "nt":
+        os.umask(0o077)
     args = parser().parse_args()
     try:
         result = run(args)

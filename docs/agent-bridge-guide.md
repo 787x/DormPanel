@@ -9,13 +9,14 @@ uv run --project agent-bridge --locked dormpanel-agent --home ./artifacts/agent-
 uv run --project agent-bridge --locked dormpanel-agent --home ./artifacts/agent-local serve
 ```
 
-`serve` 在前台运行，按 Ctrl+C 停止。 `init` 只在新目录运行，重启继续使用同一工作目录。默认路径为用户目录下 `.dormpanel-agent`。配置 `config.json`、SQLite 文件 `agent.sqlite` 和 TLS 材料均在该目录中。可以停止后编辑保留天数 `days`、数据库预算 `diskMiB`、扫描间隔 `scanSeconds` 及 `adapters`。移除单个 Adapter 路径即可停用该来源。相对路径以服务当前工作目录解析，长期部署建议使用绝对路径。采用当前主机监听的私网 IP 初始化 LAN，如 `init --lan 192.168.1.20`。已初始化目录可以停止服务后用 `renew-tls --lan 192.168.1.20` 修改监听地址并签发新证书，或用 `renew-tls --local-only` 恢复回环。此操作保留 DB 和客户端授权；客户端须重新核对指纹和地址。服务启动时不代替用户修改防火墙或系统服务。
+`serve` 在前台运行，按 Ctrl+C 停止。 `init` 只在新目录运行，重启继续使用同一工作目录。默认路径为用户目录下 `.dormpanel-agent`。配置 `config.json`、SQLite 文件 `agent.sqlite` 和 TLS 材料均在该目录中。可以停止后编辑保留天数 `days`、数据库预算 `diskMiB`、扫描间隔 `scanSeconds` 、`hostLabel`、`publicLabels` 及 `adapters`。移除单个 Adapter 路径即可停用该来源。相对路径以服务当前工作目录解析，长期部署建议使用绝对路径。采用当前主机监听的私网 IP 初始化 LAN，如 `init --lan 192.168.1.20`。已初始化目录可以停止服务后用 `renew-tls --lan 192.168.1.20` 修改监听地址并签发新证书，或用 `renew-tls --local-only` 恢复回环。此操作保留 DB 和客户端授权；客户端须重新核对指纹和地址。服务启动时不代替用户修改防火墙或系统服务。
 
 以下命令均带前缀 `uv run --project agent-bridge --locked dormpanel-agent --home <工作目录>`。
 
 | 命令 | 操作 |
 | --- | --- |
-| `info`, `doctor` | 查看版本、主机身份、证书指纹、路径是否存在及 Hook 配置诊断 |
+| `info`, `doctor` | 查看版本、主机身份、证书指纹、Adapter、Hook、ACL 检查及存储诊断 |
+| `maintain --days N [--compact]` | 停服务后分批缩短保留期、释放逻辑空间并截断 WAL。可选 VACUUM 回收物理文件空间 |
 | `pair`, `pair --ack` | 生成短效配对材料；后者同时授权提醒已读 |
 | `clients`, `revoke <clientId>` | 查询或撤销显示设备 |
 | `publisher <name>`, `revoke-publisher <name>` | 配置或撤销本机自定义发布者 |
@@ -29,8 +30,8 @@ uv run --project agent-bridge --locked dormpanel-agent --home ./artifacts/agent-
 | Provider | 输入与限制 |
 | --- | --- |
 | Codex CLI / Desktop | `$CODEX_HOME/sessions`（默认用户目录 `.codex/sessions`）下带 `session_meta`、显式轮次事件的本地 `rollout-*.jsonl`。Desktop 使用相同兼容 rollout 时自动支持；云会话、没有轮次身份的旧记录、未持久化的审批、以及不同 Desktop 存储结构的状态可能不可用。 |
-| Claude Code | `~/.claude/projects/**/*.jsonl` 的用户消息 UUID、工具 ID、显式 `end_turn` 与最终消息用量。Hook 补充等待、Stop、工具和会话生命周期。子代理 transcript 及已知命令元消息单独跳过。Hook 用已写出的用户 UUID 关联当前轮次，无法锚定时由日志投影，不生成推测的轮次。 |
-| Antigravity IDE | `~/.gemini/antigravity/brain/<conversation>/.system_generated/logs/transcript.jsonl`。采用显式用户输入、Planner 记录、已知工具以及可识别的终结记录。无法读取的版本、仅包含 Protobuf 或 SQLite 的快照、未知等待或错误记录保持不确定。 |
+| Claude Code | `~/.claude/projects/**/*.jsonl` 的用户消息 UUID、工具 ID、显式 `end_turn` 与最终消息用量。Hook 补充等待、Stop、工具和会话生命周期。子代理 transcript 及已知命令元消息单独跳过。Hook 使用官方 prompt_id、工具调用 ID 及 transcript 的原生消息链关联；相同工具事件补全字段且只计数一次。缺少可靠身份的 Stop、Notification 或权限观察可延后或缺失，日志 end_turn 仍独立生效。 |
+| Antigravity IDE | `~/.gemini/antigravity/brain/<conversation>/.system_generated/logs/transcript.jsonl`。采用显式用户输入、Planner 记录、已知工具以及明确的任务终结记录。普通 Planner DONE 回复可能是中间步骤。无法读取的版本、仅包含 Protobuf 或 SQLite 的快照、未知等待或错误记录保持不确定。 |
 | Custom Agent | 本机 HTTPS 及独立上报凭据，支持任务、工具、计划、两类等待和实际使用量。事件格式使用统一 v1。 |
 
 Claude Hook 安装时只添加本工具的精确命令条目。卸载移除对应条目并撤销专用发布者。配置编辑完成后通过 Claude 的 `/hooks` 检查并按 Claude 版本要求重启会话。Hook 上报使用回环 HTTPS、短超时及无输出的成功退出，网络不可用时允许 Claude 继续运行。上报中无审批决定。Windows 使用 Claude 支持的 Git Bash 命令 Hook 环境。权限事件字段不足时可保留未关联权限观察，已读不解除等待。参考 [Claude Code Hooks](https://code.claude.com/docs/en/hooks)、[Codex v1 rollout 约定](https://github.com/openai/codex/blob/main/codex-rs/docs/protocol_v1.md)、[Antigravity IDE Hooks](https://antigravity.google/docs/ide/hooks/?app=antigravity-ide-) 及 [AirDesk 采集设计](https://github.com/1105355879zzy/AirDesk/blob/main/backend/collectors/ai_monitor.py)。实现独立编写。
@@ -55,3 +56,11 @@ uv run --project agent-bridge --locked --group test python -m unittest discover 
 API 28 实机可单独构建 `:agent-core:assembleDebugAndroidTest`，安装测试 APK，使用隔离 Demo 的短效配对材料运行 `com.dormpanel.agent.core.test/androidx.test.runner.AndroidJUnitRunner`。传入 instrumentation arguments `agentUrl`、`agentSha256`、`agentHostId`、`agentPairCode`，测试配对使用 `pair --ack`。USB 环境可使用临时 ADB reverse 到回环 HTTPS，测试结束撤去映射。这个入口与 DormPanel 的正式应用及业务数据隔离。
 
 开发版已在 Windows、WSL Ubuntu 验证依赖安装和 TLS 启停，在 X08E Android 9/API 28 用 USB 临时转发验证 Agent Core。macOS、Phone 真机及 X08E Wi-Fi 直连仍待实测。
+
+## 升级、历史回填与维护
+
+保留原工作目录，停服务后做完整备份再升级。SQLite schema 1 原位迁移至 2，保留 Host ID、已配对授权、任务和来源游标，轮换事件流代次。未知数据库版本拒绝打开。Android 开发版旧缓存可独立重建；v1 Android 凭据需要本地重新配对。保存的新凭据绑定已验证源主机，变更 IP 或证书时从可信渠道更换端点配置即可保留同一主机配对。
+
+已知活动文件与 Codex 当前及前一日目录优先。Claude/Antigravity 优先探测变化的项目及会话路径。超大型、无日期索引的目录仍依赖分段枚举，初次发现的延迟取决于目录位置和更新预算。PARTIAL 表示回填覆盖可能不完整。现有文件的初始字节或无法证明实时性的记录进入历史；已知文件重启期间的追加及移动/替换已经存在的字节采用恢复语义。已经完成发现边界、具有时间佐证的新会话可以直接产生实时提醒。日志格式缺少身份或顺序证据时不会猜测。
+
+压力下可先使用 doctor 检查诊断计数和主库剩余空间。停服务、备份一致的完整工作目录后，可用 maintain --days N 提前收紧有效保留范围，删除达到边界的历史和辅助索引，清理 WAL。此接收截止线单调前进，调大天数不会让旧数据重新被接收。`--compact` 可在磁盘有足够临时空间时缩小文件；物理文件已满时，优先为 SQLite 释放临时空间，再运行维护。操作保留授权和主机身份。

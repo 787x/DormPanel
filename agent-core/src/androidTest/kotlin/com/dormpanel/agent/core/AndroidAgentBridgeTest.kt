@@ -19,7 +19,7 @@ class AndroidAgentBridgeTest {
         withContext(Dispatchers.IO) {
             val context = InstrumentationRegistry.getInstrumentation().targetContext
             val key = "keystore-instrumentation"
-            val expected = AgentCredential("instrumentation-client", "a".repeat(43), setOf("observe"))
+            val expected = AgentCredential("instrumentation-client", "a".repeat(43), setOf("observe"), "instrumentation-host")
             val storage = AndroidAgentCredentials(context)
             try {
                 storage.write(key, expected)
@@ -32,7 +32,7 @@ class AndroidAgentBridgeTest {
     }
 
     @Test
-    fun androidNineCanPairSynchronizeAndAcknowledge() = runBlocking {
+    fun androidNineCanPairSynchronizeAndAcknowledge(): Unit = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val url = args.getString("agentUrl")
         assumeTrue("Live Bridge arguments are required", url != null)
@@ -44,7 +44,7 @@ class AndroidAgentBridgeTest {
         val credential = AgentPairing.pair(endpoint, checkNotNull(args.getString("agentPairCode")), "x08e-instrumentation")
         withContext(Dispatchers.IO) { stored.write(endpoint.endpointId, credential) }
         try {
-            AgentRepository(stored, cache).use { repository ->
+            val notificationId = AgentRepository(stored, cache).use { repository ->
                 repository.enable(endpoint)
                 val first = withTimeout(20_000) {
                     repository.hosts.first {
@@ -55,16 +55,34 @@ class AndroidAgentBridgeTest {
                 val later = withTimeout(30_000) {
                     repository.hosts.first {
                         val state = it[endpoint.endpointId]?.snapshot
-                        state != null && state.cursor > first.snapshot!!.cursor && state.alerts.isNotEmpty()
+                        state != null && state.cursor > first.snapshot!!.cursor && state.pendingNotifications.isNotEmpty()
                     }.getValue(endpoint.endpointId)
                 }
-                val alert = later.snapshot!!.alerts.values.first()
+                val alert = later.snapshot!!.pendingNotifications.values.first()
                 repository.acknowledge(endpoint.endpointId, alert.id)
                 withTimeout(10_000) {
                     repository.hosts.first { it[endpoint.endpointId]?.snapshot?.alerts?.get(alert.id)?.acknowledged == true }
                 }
                 assertNotNull(repository.task(endpoint.endpointId, alert.taskId).getString("taskId"))
                 assertTrue(repository.statistics(endpoint.endpointId).getJSONObject("total").getInt("executions") > 0)
+                assertTrue(alert.id in repository.hosts.value.getValue(endpoint.endpointId).snapshot!!.pendingNotifications)
+                alert.id
+            }
+            AgentRepository(stored, cache).use { restored ->
+                restored.enable(endpoint)
+                withTimeout(15_000) {
+                    restored.hosts.first {
+                        it[endpoint.endpointId]?.connection == AgentConnection.ONLINE &&
+                            notificationId in it[endpoint.endpointId]?.snapshot?.pendingNotifications.orEmpty()
+                    }
+                }
+                restored.consumeNotification(endpoint.endpointId, notificationId)
+                assertTrue(notificationId !in restored.hosts.value.getValue(endpoint.endpointId)
+                    .snapshot!!.pendingNotifications)
+                restored.enable(endpoint.copy(hostId = "different-host"))
+                withTimeout(5_000) {
+                    restored.hosts.first { it[endpoint.endpointId]?.connection == AgentConnection.UNCONFIGURED }
+                }
             }
         } finally {
             withContext(Dispatchers.IO) { stored.write(endpoint.endpointId, null) }

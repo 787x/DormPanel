@@ -3,12 +3,15 @@ import hashlib
 import json
 import re
 import time
+import unicodedata
 
 VERSION = 1
 MAX_INPUT = 16_384
 MAX_ACTIVE = 64
 MAX_ALERTS = 128
 MAX_ACTIVITY = 12
+MAX_REQUESTS = 8
+DISPLAY_FIELDS = ('projectLabel', 'taskTitle', 'actionLabel', 'resultSummary')
 WINDOW = 2048
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
 STATES = TERMINAL | {"IDLE", "THINKING", "WORKING", "WAITING_USER", "UNKNOWN"}
@@ -79,7 +82,16 @@ def decode(raw):
     return value
 
 
-def normalize(raw, host, provider, source, origin="live", confidence="reported"):
+def display_text(value, limit=96):
+    if not isinstance(value, str):
+        return None
+    # Formatting controls and line breaks are excluded. This is a length/shape limit,
+    # not a secret detector. Only opt-in native fields are eligible.
+    cleaned = "".join(c if not unicodedata.category(c).startswith("C") else " " for c in value[:512])
+    return " ".join(cleaned.split())[:limit] or None
+
+
+def normalize(raw, host, provider, source, origin="live", confidence="reported", *, display=False):
     """Provider and source are supplied by the authenticated caller, never JSON."""
     allowed = {"version", "id", "type", "sessionId", "turnId", "taskKey", "time", "order", "data"}
     if set(raw) - allowed or integer(raw.get("version")) != VERSION:
@@ -93,6 +105,10 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported")
     if not isinstance(data, dict):
         raise ValueError("invalid event data")
     projected = {}
+    if display:
+        for field in DISPLAY_FIELDS:
+            if text := display_text(data.get(field)):
+                projected[field] = text
     for field in ("projectId", "modelId", "providerVersion"):
         if field in data:
             projected[field] = None if data[field] is None else identifier(data[field])
@@ -102,6 +118,8 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported")
         task_id = stable(host, provider, source, session, turn, task)
     else:
         turn = task = task_id = None
+    if provider == "codex" and kind == "task.started" and data.get("tokenCounterBase") is not None:
+        projected["tokenCounterBase"] = integer(data["tokenCounterBase"])
     if kind == "task.updated":
         state = data.get("state")
         if not isinstance(state, str) or state not in STATES - TERMINAL:
@@ -118,6 +136,8 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported")
         if access in ("READ", "INTENDED_WRITE", "REPORTED_WRITE"):
             projected["fileAccess"] = access
             projected["fileId"] = identifier(data["fileId"])
+            if display and (label := display_text(data.get("fileLabel"))):
+                projected["fileLabel"] = label
     if kind == "plan.updated":
         steps = data.get("steps")
         if not isinstance(steps, list) or len(steps) > 16:
@@ -128,11 +148,16 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported")
                 "pending", "in_progress", "completed", "failed", "skipped", "unknown"
             ):
                 raise ValueError("invalid step")
-            projected["steps"].append({"id": identifier(step.get("id")), "status": step["status"]})
+            item = {"id": identifier(step.get("id")), "status": step["status"]}
+            if display and (title := display_text(step.get("title"))):
+                item["title"] = title
+            projected["steps"].append(item)
     if kind == "usage.updated":
         if data.get("mode") not in ("cumulative", "delta"):
             raise ValueError("invalid usage mode")
         projected.update(mode=data["mode"], tokens=integer(data["tokens"]))
+        if provider == "codex" and data.get("sessionCounter") is True:
+            projected["sessionCounter"] = True
     return {
         "version": VERSION, "eventId": stable(host, provider, source, upstream),
         "providerEventId": upstream, "type": kind, "hostId": host, "provider": provider,
@@ -149,6 +174,9 @@ def reduce_task(previous, event, boot):
         return None
     order = event["sourceOrder"]
     if previous is not None:
+        late_resolution = kind == "approval.resolved" and any(
+            r["requestId"] == data["callId"] and r["order"] <= order for r in previous.get("requests", [])
+        )
         if order <= previous["startedOrder"] or kind == "task.started":
             return None
         if previous["state"] in TERMINAL and kind not in {"usage.updated", "tool.started", "tool.completed"}:
@@ -157,18 +185,26 @@ def reduce_task(previous, event, boot):
             return None
         if kind == "plan.updated" and order <= previous.get("planOrder", 0):
             return None
-        if order <= previous["sourceOrder"] and kind not in (
+        if order <= previous["sourceOrder"] and not late_resolution and kind not in (
             set(OUTCOME) | {"usage.updated", "plan.updated", "tool.started", "tool.completed"}
         ):
             return None
     if previous is None:
         previous = {key: event[key] for key in ("taskId", "hostId", "provider", "sessionId",
                                                "sessionKey", "turnId", "taskKey")}
+        if "tokenCounterBase" in data:
+            previous["tokenCounterBase"] = data["tokenCounterBase"]
         previous.update(state="THINKING", startedOrder=order, startedAt=event["time"], endedAt=None, wait=None,
                         waitCallId=None, waitingSince=None, waitingMs=None, tokens=None, usageMode=None,
                         toolCalls=None, plan=None, activity=[], files=[], verification="UNKNOWN",
                         projectId=None, modelId=None, providerVersion=None, action=None)
     task = previous.copy()
+    task["requests"] = [r.copy() for r in task.get("requests", [])]
+    task["resolvedRequests"] = list(task.get("resolvedRequests", []))
+    if task.get("wait") and not task["requests"] and "requests" not in previous:
+        key = task.get("waitCallId") or "unidentified-" + task["wait"].lower()
+        task["requests"] = [{"requestId": key, "kind": task["wait"], "ambiguous": not task.get("waitCallId"),
+                             "order": task["sourceOrder"]}]
     timestamp = max(event["time"], task["startedAt"])
     newest = order > task.get("sourceOrder", 0)
     task.update(sourceOrder=max(order, task.get("sourceOrder", 0)),
@@ -176,25 +212,53 @@ def reduce_task(previous, event, boot):
     if (newest and kind != "usage.updated") or kind in OUTCOME:
         task.update(origin=event["origin"], confidence=event["confidence"])
     if (newest and kind != "usage.updated") or kind in OUTCOME:
+        if event["origin"] == "live":
+            task["observedAt"] = clock()
         task["fresh"] = event["origin"] == "live"
         task["boot"] = boot
+    if "logTime" in event:
+        task["logTime"] = event["logTime"]
     for field in ("projectId", "modelId", "providerVersion"):
         if field in data:
             task[field] = data[field]
+    for field in DISPLAY_FIELDS:
+        if field in data and (newest or field not in task):
+            task[field] = data[field]
+
+    requests = task["requests"]
     if kind in OUTCOME:
-        task.update(state=OUTCOME[kind], endedAt=timestamp, wait=None, waitCallId=None, action=None)
-    elif kind == "task.updated":
-        state = data["state"]
-        task.update(state=state, wait="INPUT" if state == "WAITING_USER" else None, waitCallId=data.get("callId"))
-    elif kind == "approval.requested":
-        task.update(state="WAITING_USER", wait="PERMISSION", waitCallId=data["callId"])
-    elif newest and task["state"] not in TERMINAL and kind in ("tool.started", "tool.completed", "approval.resolved"):
-        matching_call = task.get("waitCallId") is not None and task["waitCallId"] == data["callId"]
-        resumed = matching_call and (task["wait"] == "PERMISSION" or kind == "tool.completed")
-        if task["wait"] is None or resumed:
-            task.update(state="WORKING", wait=None, waitCallId=None, action=data["tool"])
-        elif task["wait"] == "PERMISSION" and kind == "approval.resolved" and task.get("waitCallId") is None:
-            task.update(state="WORKING", wait=None, waitCallId=None, action=data["tool"])
+        task.update(state=OUTCOME[kind], endedAt=timestamp, action=None)
+        requests.clear()
+        task["requestsOverflow"] = False
+    elif kind == "task.updated" and data["state"] != "WAITING_USER":
+        task["state"] = data["state"]
+        requests[:] = [r for r in requests if r["kind"] == "PERMISSION"]
+    elif kind == "approval.requested" or kind == "task.updated" and data["state"] == "WAITING_USER":
+        wait = "PERMISSION" if kind == "approval.requested" else "INPUT"
+        call = data.get("callId")
+        key = call or "unidentified-" + wait.lower()
+        known = key in task["resolvedRequests"] or any(r["requestId"] == key for r in requests)
+        if not known:
+            if len(requests) >= MAX_REQUESTS:
+                task["requestsOverflow"] = True
+            else:
+                requests.append({"requestId": key, "kind": wait, "ambiguous": call is None, "order": order})
+    elif task["state"] not in TERMINAL and kind in ("tool.started", "tool.completed", "approval.resolved"):
+        if kind in ("tool.completed", "approval.resolved") and (call := data.get("callId")):
+            eligible = [r for r in requests if r["requestId"] == call and r["order"] <= order and
+                        (kind != "approval.resolved" or r["kind"] == "PERMISSION")]
+            if eligible:
+                requests[:] = [r for r in requests if r not in eligible]
+                task["resolvedRequests"] = (task["resolvedRequests"] + [call])[-32:]
+        if (newest and kind != "approval.resolved") or (not requests and task["state"] == "WAITING_USER"):
+            task.update(state="WORKING", action=data["tool"] or task.get("action"))
+    if requests:
+        task.update(state="WAITING_USER", wait=requests[-1]["kind"],
+                    waitCallId=None if requests[-1]["ambiguous"] else requests[-1]["requestId"])
+    elif task.get("requestsOverflow"):
+        task.update(state="UNKNOWN", wait=None, waitCallId=None)
+    else:
+        task.update(wait=None, waitCallId=None)
     if task["wait"] is not None and task["waitingSince"] is None:
         task["waitingSince"] = timestamp
     if task["wait"] is None and task["waitingSince"] is not None:
@@ -204,10 +268,13 @@ def reduce_task(previous, event, boot):
         task["plan"] = data["steps"]
         task["planOrder"] = order
     if kind == "usage.updated" and task["usageMode"] in (None, data["mode"]):
-        task["usageMode"] = data["mode"]
-        task["usageOrder"] = max(order, task.get("usageOrder", 0))
-        base = task["tokens"] or 0
-        task["tokens"] = min(MAX_NUMBER, base + data["tokens"]) if data["mode"] == "delta" else max(base, data["tokens"])
+        counter_base = task.get("tokenCounterBase") if data.get("sessionCounter") else 0
+        if counter_base is not None and data["tokens"] >= counter_base:
+            increment = data["tokens"] - counter_base
+            task["usageMode"] = data["mode"]
+            task["usageOrder"] = max(order, task.get("usageOrder", 0))
+            base = task["tokens"] or 0
+            task["tokens"] = min(MAX_NUMBER, base + increment) if data["mode"] == "delta" else max(base, increment)
     if kind.startswith("tool.") or kind.startswith("approval."):
         activity = {"type": kind, "time": timestamp, **data}
         task["activity"] = (task["activity"] + [activity])[-MAX_ACTIVITY:]
@@ -215,5 +282,7 @@ def reduce_task(previous, event, boot):
             task["toolCalls"] = (task["toolCalls"] or 0) + 1
         if "fileId" in data:
             file = {"id": data["fileId"], "access": data["fileAccess"]}
+            if data.get("fileLabel"):
+                file["label"] = data["fileLabel"]
             task["files"] = ([item for item in task["files"] if item != file] + [file])[-MAX_ACTIVITY:]
     return task

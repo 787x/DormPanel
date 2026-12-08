@@ -37,9 +37,10 @@ data class AgentEndpoint(val endpointId: String, val url: String, val sha256: St
     }
 }
 
-data class AgentCredential(val clientId: String, val token: String, val scopes: Set<String>) {
+data class AgentCredential(val clientId: String, val token: String, val scopes: Set<String>, val hostId: String) {
     init {
         AgentProtocol.identity(clientId)
+        AgentProtocol.identity(hostId)
         require(token.matches(Regex("[a-zA-Z0-9_-]{43,128}")))
         require("observe" in scopes)
     }
@@ -82,6 +83,7 @@ internal class AgentTransport(private val endpoint: AgentEndpoint) : AutoCloseab
         .build()
 
     private fun request(path: String, credential: AgentCredential?, query: Map<String, String>): Request.Builder {
+        if (credential != null && credential.hostId != endpoint.hostId) throw AgentAuth()
         val url = endpoint.address.newBuilder().addPathSegment("v1")
         path.split('/').forEach { url.addPathSegment(it) }
         query.forEach { (key, value) -> url.addQueryParameter(key, value) }
@@ -124,7 +126,7 @@ internal class AgentTransport(private val endpoint: AgentEndpoint) : AutoCloseab
     }
 
     fun connect(snapshot: AgentSnapshot, credential: AgentCredential): AgentStream {
-        val frames = Channel<String>(capacity = 16, onBufferOverflow = BufferOverflow.SUSPEND)
+        val frames = Channel<String>(capacity = 128, onBufferOverflow = BufferOverflow.SUSPEND)
         val request = request("events", credential, mapOf("epoch" to snapshot.epoch, "cursor" to snapshot.cursor.toString()))
         val socket = client.newWebSocket(request.build(), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -203,7 +205,7 @@ object AgentPairing {
             val scopes = result.getJSONArray("scopes")
             require(scopes.length() <= 8)
             AgentCredential(result.getString("clientId"), result.getString("token"),
-                List(scopes.length()) { scopes.getString(it) }.toSet())
+                List(scopes.length()) { scopes.getString(it) }.toSet(), endpoint.hostId)
         }
     }
 }

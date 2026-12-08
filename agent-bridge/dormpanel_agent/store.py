@@ -9,9 +9,16 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .protocol import (
-    MAX_ACTIVE, MAX_ALERTS, SESSION_EVENTS, TERMINAL, VERSION, WINDOW, clock, encode,
+    MAX_ACTIVE, MAX_ALERTS, SESSION_EVENTS, TERMINAL, VERSION, WINDOW, clock, encode, identifier,
     normalize, reduce_task, stable,
 )
+
+DAY = 86_400_000
+ACTIVE_AGE = 120_000
+PENDING_AGE = 900_000
+MAX_PENDING = 1024
+MAX_NORMAL_ALERTS = 96
+TERMINAL_EVENT_TYPES = {"task.completed", "task.failed", "task.cancelled"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -46,6 +53,21 @@ CREATE TABLE IF NOT EXISTS pairing (
 CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS providers (id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS publishers (id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS active_tasks (
+    task TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, observed INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS active_age ON active_tasks(observed);
+CREATE TABLE IF NOT EXISTS diagnostics (id TEXT PRIMARY KEY, count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS claude_refs (
+    session TEXT NOT NULL, ref TEXT NOT NULL, turn TEXT, touched INTEGER NOT NULL,
+    PRIMARY KEY(session,ref)
+);
+CREATE INDEX IF NOT EXISTS claude_ref_age ON claude_refs(touched);
+CREATE TABLE IF NOT EXISTS claude_hooks (
+    id TEXT PRIMARY KEY, session TEXT NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS claude_hook_session ON claude_hooks(session,received);
+CREATE INDEX IF NOT EXISTS claude_hook_age ON claude_hooks(received);
 """
 
 
@@ -60,19 +82,39 @@ def digest(secret):
 class Store:
     def __init__(self, path, disk_mib=128, window=WINDOW):
         self.path = path
+        self.public_labels = False
         self.window = window
         self.disk_bytes = disk_mib * 1024 * 1024
         with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        with self.tx() as db:
             schema = db.execute("PRAGMA user_version").fetchone()[0]
-            if schema not in (0, 1) or (schema == 0 and db.execute(
+            if schema not in (0, 1, 2) or (schema == 0 and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
             ).fetchone()):
                 raise ValueError("unsupported database schema")
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1;\nCOMMIT;")
-        with self.tx() as db:
-            for key in ("host", "epoch", "boot"):
-                db.execute("INSERT OR IGNORE INTO meta VALUES (?,?)", (key, str(uuid4())))
+            if schema < 2:
+                for statement in SCHEMA.split(";"):
+                    if statement.strip():
+                        db.execute(statement)
+                for table, column in (("seen", "event_time INTEGER"), ("pending", "received INTEGER"),
+                                      ("sources", "touched INTEGER"), ("sources", "file_id TEXT"),
+                                      ("publishers_history", "retired INTEGER")):
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                for table, column in (("seen", "event_time"), ("pending", "received"), ("sources", "touched"),
+                                      ("publishers_history", "retired")):
+                    db.execute(f"UPDATE {table} SET {column}=? WHERE {column} IS NULL", (clock(),))
+                    db.execute(f"CREATE INDEX {table}_age ON {table}({column})")
+                db.execute("CREATE INDEX sources_file ON sources(file_id)")
+                db.execute("CREATE INDEX pending_task ON pending(task)")
+                db.execute("PRAGMA user_version=2")
+                if schema == 1:
+                    db.execute("DELETE FROM stream")
+                    db.execute("UPDATE meta SET value=? WHERE key='epoch'", (str(uuid4()),))
+                    # Until the first new publication the migrated stream starts at cursor zero.
+                    db.execute("DELETE FROM sqlite_sequence WHERE name='stream'")
+            for key in ("host", "epoch", "boot", "replayFloor"):
+                db.execute("INSERT OR IGNORE INTO meta VALUES (?,?)", (key, "0" if key == "replayFloor" else str(uuid4())))
             self.host = self.meta(db, "host")
 
     @contextmanager
@@ -83,6 +125,7 @@ class Store:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA journal_size_limit=4194304")
+            db.execute("PRAGMA wal_autocheckpoint=256")
             page = db.execute("PRAGMA page_size").fetchone()[0]
             db.execute(f"PRAGMA max_page_count={self.disk_bytes // page}")
             yield db
@@ -110,6 +153,7 @@ class Store:
             db.execute("DELETE FROM stream")
             db.execute("UPDATE meta SET value=? WHERE key='epoch'", (str(uuid4()),))
             db.execute("DELETE FROM providers")
+            db.execute("DELETE FROM active_tasks")
             self.publish(db, {"type": "host.status"})
 
     def head(self, db):
@@ -121,75 +165,335 @@ class Store:
         db.execute("DELETE FROM stream WHERE seq<=?", (cursor.lastrowid - self.window,))
         return cursor.lastrowid
 
-    def ingest(self, db, raw, provider, source, origin="live", confidence="reported"):
-        event = normalize(raw, self.host, provider, source, origin, confidence)
-        inserted = db.execute("INSERT OR IGNORE INTO seen VALUES (?)", (event["eventId"],))
-        if not inserted.rowcount:
+    @staticmethod
+    def diagnose(db, reason):
+        db.execute("""INSERT INTO diagnostics VALUES (?,1)
+                      ON CONFLICT(id) DO UPDATE SET count=count+1""", (reason,))
+
+    def diagnostics(self):
+        from pathlib import Path
+        counts = {}
+        for key, suffix in (("walBytes", "-wal"), ("shmBytes", "-shm")):
+            scrubbed = Path(str(self.path) + suffix)
+            try:
+                counts[key] = scrubbed.stat().st_size
+            except FileNotFoundError:
+                counts[key] = 0
+        with self.tx(False) as db:
+            return {**counts, "counts": dict(db.execute("SELECT id,count FROM diagnostics")),
+                    "replayFloor": int(self.meta(db, "replayFloor")),
+                    "pending": db.execute("SELECT COUNT(*) FROM pending").fetchone()[0],
+                    "sqliteBytes": db.execute("PRAGMA page_count").fetchone()[0] *
+                    db.execute("PRAGMA page_size").fetchone()[0],
+                    "sqliteLimitBytes": self.disk_bytes,
+                    "freePages": db.execute("PRAGMA freelist_count").fetchone()[0]}
+
+    @staticmethod
+    def remember(db, event):
+        db.execute("INSERT OR IGNORE INTO seen(id,event_time) VALUES (?,?)",
+                   (event["eventId"], event["time"]))
+
+    def drop_pending(self, db, rows, reason):
+        for row in rows:
+            event = json.loads(row[1])
+            self.remember(db, event)
+            db.execute("DELETE FROM pending WHERE id=?", (row[0],))
+            self.diagnose(db, reason)
+
+    def ingest(self, db, raw, provider, source, origin="live", confidence="reported", *, log_record=False,
+               trusted_order=False, display=False):
+        event = normalize(raw, self.host, provider, source, origin, confidence, display=display)
+        if event["time"] <= int(self.meta(db, "replayFloor")):
             return None
-        kind = event["type"]
+        if not log_record and event["time"] > clock() + 300_000:
+            raise ValueError("event time outside admission window")
+        event_id, kind = event["eventId"], event["type"]
+        event["_log"] = log_record
+        event["_trustedOrder"] = trusted_order
+        duplicate = db.execute("SELECT 1 FROM seen WHERE id=?", (event_id,)).fetchone()
+        if duplicate and not (provider == "claude" and kind.startswith("tool.")):
+            return None
         if kind in SESSION_EVENTS:
             old = db.execute("SELECT body FROM sessions WHERE id=?", (event["sessionKey"],)).fetchone()
+            self.remember(db, event)
             if old and json.loads(old[0])["sourceOrder"] >= event["sourceOrder"]:
                 return None
             session = {key: event[key] for key in ("sessionKey", "sessionId", "provider", "sourceOrder")}
             session.update(state=kind.split(".")[1], data=event["data"])
             db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?)",
                        (event["sessionKey"], event["time"], encode(session)))
+            event.pop("_log", None)
+            event.pop("_trustedOrder", None)
             return self.publish(db, {"type": kind, "event": event})
         task_id = event["taskId"]
         old = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not old and db.execute("SELECT 1 FROM publishers_history WHERE task=?", (task_id,)).fetchone():
+            self.remember(db, event)
             return None
         if not old and kind != "task.started":
-            if db.execute("SELECT COUNT(*) FROM pending").fetchone()[0] >= 1024:
-                raise BudgetError("pending event budget")
-            db.execute("INSERT INTO pending VALUES (?,?,?)", (event["eventId"], task_id, encode(event)))
+            if db.execute("SELECT 1 FROM pending WHERE id=?", (event_id,)).fetchone():
+                return None
+            if db.execute("SELECT COUNT(*) FROM pending").fetchone()[0] >= MAX_PENDING:
+                self.drop_pending(db, db.execute("SELECT id,body FROM pending ORDER BY received,id LIMIT 1"),
+                                  "pendingEvicted")
+            event["_pendingBoot"] = self.meta(db, "boot")
+            db.execute("INSERT INTO pending(id,task,body,received) VALUES (?,?,?,?)",
+                       (event_id, task_id, encode(event), clock()))
             return None
+        if duplicate:
+            event.pop("_log", None)
+            event.pop("_trustedOrder", None)
+            return self.enrich_tool(db, event, old)
         seq = self.apply_task(db, event, old)
-        if not old and seq is not None:
-            staged = db.execute("SELECT body FROM pending WHERE task=? ORDER BY json_extract(body,'$.sourceOrder')",
-                                (task_id,)).fetchall()
+        self.remember(db, event)
+        if not old:
+            staged = db.execute("""SELECT body FROM pending WHERE task=?
+                                   ORDER BY json_extract(body,'$.sourceOrder'),id""", (task_id,)).fetchall()
             db.execute("DELETE FROM pending WHERE task=?", (task_id,))
             for row in staged:
                 next_event = json.loads(row[0])
+                boot = next_event.pop("_pendingBoot", None)
+                if boot != self.meta(db, "boot") and next_event["origin"] == "live":
+                    next_event["origin"] = "recovered"
                 current = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
                 seq = self.apply_task(db, next_event, current) or seq
+                self.remember(db, next_event)
         return seq
+
+    @staticmethod
+    def claude_turn(db, session, ref):
+        row = db.execute("SELECT turn FROM claude_refs WHERE session=? AND ref=?", (session, ref)).fetchone()
+        return row[0] if row else None
+
+    def claude_link(self, db, session, ref, turn):
+        db.execute("""INSERT INTO claude_refs VALUES (?,?,?,?) ON CONFLICT(session,ref) DO UPDATE SET
+                      turn=CASE WHEN turn=excluded.turn THEN turn ELSE NULL END,touched=excluded.touched""",
+                   (session, ref, turn, clock()))
+
+    def claude_hook(self, db, raw, display):
+        if set(raw) != {"sessionId", "promptId", "callId", "type", "data"}:
+            raise ValueError("invalid hook envelope")
+        session = identifier(raw["sessionId"])
+        prompt, call, kind = raw["promptId"], raw["callId"], raw["type"]
+        if prompt is not None:
+            identifier(prompt)
+        if call is not None:
+            identifier(call)
+        if kind not in {"session.started", "session.ended", "task.completed", "task.failed",
+                        "tool.started", "tool.completed", "approval.requested", "approval.resolved", "task.updated"}:
+            raise ValueError("invalid hook type")
+        data = raw["data"]
+        if not isinstance(data, dict) or data.get("callId") != call:
+            raise ValueError("invalid hook correlation")
+        now = clock()
+        identity = stable(session, prompt, call, kind, now if kind.startswith("session.") else None)
+        if kind.startswith("session."):
+            return self.ingest(db, {"version": VERSION, "id": identity, "type": kind, "sessionId": session,
+                                   "order": now * 1024, "time": now},
+                               "claude", "claude", confidence="observed")
+        if not (call or prompt):
+            self.diagnose(db, "hookUnlinked")
+            return None
+        # Validate and project before storing a pending Hook.
+        pseudo = {"version": VERSION, "id": identity, "type": kind, "sessionId": session,
+                  "turnId": "unlinked", "order": now * 1024, "time": now, "data": data}
+        raw = dict(raw, data=normalize(pseudo, self.host, "claude", "claude", display=display)["data"],
+                   _boot=self.meta(db, "boot"))
+        if db.execute("SELECT COUNT(*) FROM claude_hooks").fetchone()[0] >= 512:
+            db.execute("DELETE FROM claude_hooks WHERE id=(SELECT id FROM claude_hooks ORDER BY received,id LIMIT 1)")
+            self.diagnose(db, "hookEvicted")
+        db.execute("INSERT OR IGNORE INTO claude_hooks VALUES (?,?,?,?)", (identity, session, now, encode(raw)))
+        return self.resolve_claude_hooks(db, session, display)
+
+    def resolve_claude_hooks(self, db, session, display):
+        seq = None
+        for item in db.execute("SELECT * FROM claude_hooks WHERE session=? ORDER BY received,id LIMIT 64",
+                               (session,)).fetchall():
+            raw = json.loads(item["body"])
+            call, prompt, kind = raw["callId"], raw["promptId"], raw["type"]
+            by_call = self.claude_turn(db, session, "call:" + call) if call else None
+            by_prompt = self.claude_turn(db, session, "prompt:" + prompt) if prompt else None
+            if by_call and by_prompt and by_call != by_prompt:
+                db.execute("DELETE FROM claude_hooks WHERE id=?", (item["id"],))
+                self.diagnose(db, "hookAmbiguous")
+                continue
+            turn = by_call or by_prompt
+            if not turn:
+                continue
+            if by_call and prompt:
+                self.claude_link(db, session, "prompt:" + prompt, by_call)
+            task_id = stable(self.host, "claude", "claude", session, turn, turn)
+            row = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                continue
+            task = json.loads(row[0])
+            db.execute("DELETE FROM claude_hooks WHERE id=?", (item["id"],))
+            if kind == "approval.requested" and call:
+                completed = stable(self.host, "claude", "claude", stable(session, call, "tool.completed"))
+                if db.execute("SELECT 1 FROM seen WHERE id=?", (completed,)).fetchone():
+                    continue
+            native = (call if kind.startswith(("tool.", "approval.")) else
+                      turn if kind in TERMINAL_EVENT_TYPES else prompt)
+            raw_event = {"version": VERSION, "type": kind, "sessionId": session, "turnId": turn,
+                         "id": stable(session, native or item["id"], kind), "time": item["received"],
+                         "order": max(task["sourceOrder"] + 1, item["received"] * 1024),
+                         "data": raw["data"]}
+            origin = ("live" if raw.get("_boot") == self.meta(db, "boot")
+                      and item["received"] >= clock() - ACTIVE_AGE else "recovered")
+            seq = self.ingest(db, raw_event, "claude", "claude", origin,
+                              confidence="observed", display=display) or seq
+        return seq
+
+    def enrich_tool(self, db, event, old):
+        if old is None:
+            return None
+        task = json.loads(old[0])
+        data = event["data"]
+        observed = next((entry for entry in task.get("activity", []) if entry.get("type") == event["type"]
+                         and entry.get("callId") == data.get("callId")), None)
+        if observed is None:
+            return None
+        additions = {key: val for key, val in data.items() if val is not None and (
+            observed.get(key) is None or key == "error" and val and not observed.get(key)
+        )}
+        if not additions:
+            return None
+        observed.update(additions)
+        if data.get("fileId"):
+            file = {"id": data["fileId"], "access": data["fileAccess"]}
+            if data.get("fileLabel"):
+                file["label"] = data["fileLabel"]
+            task["files"] = ([item for item in task["files"] if item["id"] != file["id"]] + [file])[-12:]
+        db.execute("UPDATE tasks SET body=? WHERE id=?", (encode(task), event["taskId"]))
+        return self.task_frame(db, event, task)
 
     def apply_task(self, db, event, old):
         task_id, origin, kind = event["taskId"], event["origin"], event["type"]
-        provider = event["provider"]
         previous = json.loads(old[0]) if old else None
+        trusted_order = event.pop("_trustedOrder", False)
+        if event.pop("_log", False) and previous and event["time"] >= previous.get("logTime", previous["updatedAt"]):
+            # Within a native turn, advance equal timestamp records in committed order.
+            # Replayed IDs are filtered before allocating a new order.
+            if trusted_order and event["time"] == previous.get("logTime"):
+                event["sourceOrder"] = max(event["sourceOrder"], previous["sourceOrder"] + 1)
+            event["logTime"] = event["time"]
+        elif previous is None and event["confidence"] == "observed":
+            event["logTime"] = event["time"]
         task = reduce_task(previous, event, self.meta(db, "boot"))
         if task is None:
             return None
-        if previous is None and db.execute("SELECT COUNT(*) FROM tasks WHERE ended IS NULL").fetchone()[0] >= MAX_ACTIVE:
-            raise BudgetError("active task budget")
         db.execute("""INSERT INTO tasks VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                    project=excluded.project,state=excluded.state,ended=excluded.ended,body=excluded.body""",
-                   (task_id, provider, task["projectId"], task["state"], task["startedAt"], task["endedAt"],
-                    encode(task)))
+                   (task_id, event["provider"], task["projectId"], task["state"], task["startedAt"],
+                    task["endedAt"], encode(task)))
+        ts = clock()
+        if task["endedAt"] is not None:
+            db.execute("DELETE FROM active_tasks WHERE task=?", (task_id,))
+        elif origin == "live":
+            self.expire_activity(db, ts)
+            if not db.execute("SELECT 1 FROM active_tasks WHERE task=?", (task_id,)).fetchone():
+                if db.execute("SELECT COUNT(*) FROM active_tasks").fetchone()[0] >= MAX_ACTIVE:
+                    victim = db.execute("SELECT task FROM active_tasks ORDER BY observed,task LIMIT 1").fetchone()[0]
+                    self.remove_active(db, victim)
+                    self.diagnose(db, "activeEvicted")
+            db.execute("INSERT OR REPLACE INTO active_tasks VALUES (?,?)", (task_id, ts))
+
         alert = None
-        changed_attention = not previous or (task["state"], task["wait"]) != (previous["state"], previous["wait"])
-        if origin == "live" and changed_attention and task["state"] in TERMINAL | {"WAITING_USER"}:
-            if db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] >= MAX_ALERTS:
-                db.execute("INSERT OR IGNORE INTO meta VALUES ('alertsOverflow','1')")
+        old_requests = {r["requestId"] for r in (previous or {}).get("requests", [])}
+        request = next((r for r in task.get("requests", []) if r["requestId"] not in old_requests), None)
+        terminal = task["state"] in TERMINAL and (previous or {}).get("state") != task["state"]
+        if task.get("requestsOverflow") and not (previous or {}).get("requestsOverflow"):
+            self.diagnose(db, "requestsOverflow")
+        if origin == "live" and (request or terminal):
+            alert = self.add_alert(db, event, task, request, ts)
+        return self.task_frame(db, event, task, alert)
+
+    def task_frame(self, db, event, task, alert=None):
+        active = self.active_at(db, task["taskId"])
+        return self.publish(db, {"type": event["type"], "event": event,
+                                 "task": self.visible_task(task, self.meta(db, "boot"), active),
+                                 "active": active is not None, "alert": alert,
+                                 "alertsOverflow": self.alert_overflow(db)})
+
+    def remove_active(self, db, task):
+        db.execute("DELETE FROM active_tasks WHERE task=?", (task,))
+        self.publish(db, {"type": "task.removed", "taskId": task})
+
+    def expire_activity(self, db, now):
+        for row in db.execute("SELECT task FROM active_tasks WHERE observed<=?", (now - ACTIVE_AGE,)).fetchall():
+            self.remove_active(db, row[0])
+
+    @staticmethod
+    def active_at(db, task):
+        row = db.execute("SELECT observed FROM active_tasks WHERE task=?", (task,)).fetchone()
+        return row[0] if row else None
+
+    def sweep_activity(self):
+        with self.tx() as db:
+            self.expire_activity(db, clock())
+
+    def add_alert(self, db, event, task, request, now):
+        priority = request is not None or task["state"] == "FAILED"
+        count = db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+        normal = "json_extract(a.body,'$.kind') IN ('COMPLETED','CANCELLED')"
+        active_request = """EXISTS(SELECT 1 FROM tasks t,json_each(t.body,'$.requests') r
+                            WHERE t.id=a.task AND t.id IN (SELECT task FROM active_tasks) AND json_extract(r.value,'$.requestId')
+                            =json_extract(a.body,'$.requestId') AND t.ended IS NULL)"""
+        ordinary = db.execute(f"SELECT COUNT(*) FROM alerts a WHERE {normal}").fetchone()[0]
+        if count >= MAX_ALERTS or (not priority and ordinary >= MAX_NORMAL_ALERTS):
+            if priority:
+                predicate = f"({normal}) OR NOT ({active_request})"
+                order = f"CASE WHEN ({normal}) THEN 0 ELSE 1 END,a.created,a.id"
             else:
-                alert = {"id": stable(event["eventId"], "alert"), "taskId": task_id,
-                     "kind": task["wait"] or task["state"], "time": clock(), "acknowledged": False}
-                db.execute("INSERT INTO alerts VALUES (?,?,?,?)", (alert["id"], task_id, alert["time"], encode(alert)))
-        return self.publish(db, {"type": kind, "event": event, "task": self.visible_task(task, self.meta(db, "boot")),
-                                 "alert": alert, "alertsOverflow": self.alert_overflow(db)})
+                predicate, order = normal, "a.created,a.id"
+            victim = db.execute(f"SELECT a.id FROM alerts a WHERE {predicate} ORDER BY {order} LIMIT 1").fetchone()
+            self.diagnose(db, "alertsDisplaced" if victim else "alertsDropped")
+            if not victim:
+                db.execute("INSERT OR IGNORE INTO meta VALUES ('alertsOverflow','1')")
+                return None
+            self.remove_alert(db, victim[0])
+        db.execute("DELETE FROM meta WHERE key='alertsOverflow'")
+        request_id = request["requestId"] if request else None
+        identity = stable(task["taskId"], "wait", request_id) if request else stable(event["eventId"], "alert")
+        alert = {"id": identity, "taskId": task["taskId"], "kind": request["kind"] if request else task["state"],
+                 "requestId": request_id, "time": now, "acknowledged": False}
+        inserted = db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?,?,?)",
+                              (identity, task["taskId"], now, encode(alert)))
+        return alert if inserted.rowcount else None
+
+    def remove_alert(self, db, alert):
+        db.execute("DELETE FROM alerts WHERE id=?", (alert,))
+        self.publish(db, {"type": "alert.removed", "alertId": alert})
 
     @staticmethod
     def alert_overflow(db):
         return db.execute("SELECT 1 FROM meta WHERE key='alertsOverflow'").fetchone() is not None
 
-    @staticmethod
-    def visible_task(task, boot):
+    def visible_task(self, task, boot, active=None):
         task = task.copy()
-        task["fresh"] = task["fresh"] and task.pop("boot") == boot
+        task["observation"] = ("TERMINAL" if task["endedAt"] is not None else
+                               "ACTIVE" if active is not None else
+                               "STALE" if task.get("observedAt") or task.get("fresh") else "HISTORICAL")
+        task["fresh"] = active is not None and active > clock() - ACTIVE_AGE
+        task["observedAt"] = active if active is not None else task.get("observedAt")
         task.pop("boot", None)
+        task.pop("resolvedRequests", None)
+        task.pop("tokenCounterBase", None)
+        if not self.public_labels:
+            for field in ("projectLabel", "taskTitle", "actionLabel", "resultSummary"):
+                task.pop(field, None)
+            for field in ("plan", "files", "activity"):
+                if task.get(field) is not None:
+                    task[field] = [{k: v for k, v in item.items() if k not in ("title", "label", "fileLabel")}
+                                   for item in task[field]]
+        provider_label = {"codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity"}
+        task.setdefault("taskTitle", provider_label.get(task["provider"], "Agent") + " task")
+        task.setdefault("actionLabel", task.get("action"))
+        if task["endedAt"] is not None:
+            task.setdefault("resultSummary", {"COMPLETED": "Agent turn ended", "FAILED": "Agent reported failure",
+                                             "CANCELLED": "Agent turn cancelled"}[task["state"]])
+        task.setdefault("phase", {"THINKING": "reasoning", "WORKING": "execution",
+                                  "WAITING_USER": "waiting"}.get(task["state"]))
         return task
 
     def status(self, provider, status, capabilities):
@@ -205,8 +509,9 @@ class Store:
         with self.tx(False) as db:
             return {"version": VERSION, "hostId": self.host, "epoch": self.meta(db, "epoch"),
                     "cursor": self.head(db), "tasks": [
-                        self.visible_task(json.loads(row[0]), self.meta(db, "boot"))
-                        for row in db.execute("SELECT body FROM tasks WHERE ended IS NULL ORDER BY id")
+                        self.visible_task(json.loads(row[0]), self.meta(db, "boot"), row[1])
+                        for row in db.execute("""SELECT tasks.body,active_tasks.observed
+                            FROM active_tasks JOIN tasks ON tasks.id=active_tasks.task ORDER BY tasks.id""")
                     ], "providers": [json.loads(row[0]) for row in db.execute("SELECT body FROM providers ORDER BY id")],
                     "alerts": self.alerts(db, client), "alertsOverflow": self.alert_overflow(db)}
 
@@ -280,21 +585,41 @@ class Store:
         return token
 
     def prune(self, days):
-        cutoff = clock() - days * 86_400_000
+        now = clock()
+        cutoff = now - days * DAY
         with self.tx() as db:
-            removable = db.execute("""SELECT id FROM alerts WHERE created<?
-                AND NOT EXISTS (SELECT 1 FROM clients c WHERE c.ack=1 AND NOT EXISTS
-                    (SELECT 1 FROM acknowledgements k WHERE k.alert=alerts.id AND k.client=c.id)) LIMIT 128""",
-                                   (cutoff,)).fetchall()
-            for row in removable:
-                db.execute("DELETE FROM alerts WHERE id=?", (row[0],))
-                self.publish(db, {"type": "alert.removed", "alertId": row[0]})
-            rows = db.execute("""SELECT id,body FROM tasks WHERE ended<?
-                AND NOT EXISTS (SELECT 1 FROM alerts WHERE task=tasks.id) LIMIT 256""", (cutoff,)).fetchall()
-            db.executemany("INSERT OR IGNORE INTO publishers_history VALUES (?,?)",
-                           [(r[0], json.loads(r[1])["sourceOrder"]) for r in rows])
+            self.expire_activity(db, now)
+            floor = max(cutoff, int(self.meta(db, "replayFloor")))
+            db.execute("UPDATE meta SET value=? WHERE key='replayFloor'", (str(floor),))
+            expired = db.execute("""SELECT id,body FROM pending WHERE received<=?
+                                    OR json_extract(body,'$.time')<=? LIMIT 256""",
+                                 (now - PENDING_AGE, floor)).fetchall()
+            self.drop_pending(db, expired, "pendingExpired")
+            deleted_hooks = db.execute("DELETE FROM claude_hooks WHERE received<?", (now - PENDING_AGE,)).rowcount
+            if deleted_hooks:
+                db.execute("""INSERT INTO diagnostics VALUES ('hookExpired',?)
+                              ON CONFLICT(id) DO UPDATE SET count=count+excluded.count""", (deleted_hooks,))
+            db.execute("DELETE FROM claude_refs WHERE rowid IN "
+                       "(SELECT rowid FROM claude_refs WHERE touched<? LIMIT 2048)", (floor,))
+            for row in db.execute("""SELECT a.id FROM alerts a WHERE a.created<?
+                AND NOT EXISTS(SELECT 1 FROM tasks t,json_each(t.body,'$.requests') r WHERE t.id=a.task
+                    AND t.ended IS NULL AND json_extract(r.value,'$.requestId')=json_extract(a.body,'$.requestId')
+                    AND json_extract(t.body,'$.updatedAt')>?) LIMIT 128""", (cutoff, cutoff)).fetchall():
+                self.remove_alert(db, row[0])
+            if self.alert_overflow(db) and db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] < MAX_ALERTS:
+                db.execute("DELETE FROM meta WHERE key='alertsOverflow'")
+                self.publish(db, {"type": "host.status", "alertsOverflow": False})
+            rows = db.execute("""SELECT id,body FROM tasks WHERE (
+                       ended<=? OR (ended IS NULL AND json_extract(body,'$.updatedAt')<=?))
+                AND NOT EXISTS(SELECT 1 FROM active_tasks WHERE task=tasks.id)
+                AND NOT EXISTS(SELECT 1 FROM alerts WHERE task=tasks.id) LIMIT 256""", (cutoff, cutoff)).fetchall()
+            db.executemany("INSERT OR IGNORE INTO publishers_history(task,source_order,retired) VALUES (?,?,?)",
+                           [(r[0], json.loads(r[1])["sourceOrder"], cutoff) for r in rows])
             db.executemany("DELETE FROM tasks WHERE id=?", [(r[0],) for r in rows])
-            db.execute("DELETE FROM sessions WHERE updated<? AND json_extract(body,'$.state')='ended'", (cutoff,))
+            db.execute("DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE updated<=? LIMIT 256)", (cutoff,))
+            for table, column in (("seen", "event_time"), ("publishers_history", "retired"), ("sources", "touched")):
+                db.execute(f"DELETE FROM {table} WHERE rowid IN "
+                           f"(SELECT rowid FROM {table} WHERE {column}<? LIMIT 2048)", (floor,))
 
     def page(self, filters, limit, before):
         terms, params = [], []
@@ -308,8 +633,8 @@ class Store:
             params.extend(before)
         sql = "SELECT body FROM tasks" + (" WHERE " + " AND ".join(terms) if terms else "")
         with self.tx(False) as db:
-            results = [self.visible_task(json.loads(r[0]), self.meta(db, "boot"))
-                       for r in db.execute(sql + " ORDER BY started DESC,id DESC LIMIT ?", (*params, limit + 1))]
+            results = [self.visible_task(json.loads(r[0]), self.meta(db, "boot"), self.active_at(db, r[1]))
+                       for r in db.execute(sql.replace("SELECT body", "SELECT body,id", 1) + " ORDER BY started DESC,id DESC LIMIT ?", (*params, limit + 1))]
         return results
 
 
@@ -327,17 +652,17 @@ def statistics(db, start, end):
     sql = """SELECT provider, project, COUNT(*) executions,
         COUNT(ended) ended, COUNT(CASE WHEN state='FAILED' THEN 1 END) failed,
         COUNT(CASE WHEN state='CANCELLED' THEN 1 END) cancelled,
-        COUNT(CASE WHEN ended IS NULL THEN 1 END) active,
-        COUNT(CASE WHEN ended IS NULL AND json_extract(body,'$.fresh')=1
-            AND json_extract(body,'$.boot')=? AND json_extract(body,'$.updatedAt') BETWEEN ? AND ? THEN 1 END)
-                observedActive,
+        COUNT(CASE WHEN tasks.id IN (SELECT task FROM active_tasks WHERE observed>?) THEN 1 END) active,
+        COUNT(CASE WHEN tasks.id IN (SELECT task FROM active_tasks WHERE observed>?) THEN 1 END) observedActive,
+        COUNT(CASE WHEN ended IS NULL AND tasks.id NOT IN
+                  (SELECT task FROM active_tasks WHERE observed>?) THEN 1 END) unknownOutcome,
         SUM(ended-started) executionMs, COUNT(ended) executionSamples,
         SUM(json_extract(body,'$.waitingMs')) waitingMs, COUNT(json_extract(body,'$.waitingMs')) waitingSamples,
         SUM(CAST(json_extract(body,'$.tokens') AS REAL)) tokens, COUNT(json_extract(body,'$.tokens')) tokenSamples,
         SUM(json_extract(body,'$.toolCalls')) toolCalls, COUNT(json_extract(body,'$.toolCalls')) toolSamples
         FROM tasks WHERE started>=? AND started<?"""
     now = clock()
-    params = (Store.meta(db, "boot"), now - 120_000, now, start, end)
+    params = (now - ACTIVE_AGE, now - ACTIVE_AGE, now - ACTIVE_AGE, start, end)
     total = dict(db.execute(sql, params).fetchone())
     groups = [dict(row) for row in db.execute(
         sql + " GROUP BY provider,project ORDER BY COUNT(*) DESC,provider,project LIMIT 101", params)]

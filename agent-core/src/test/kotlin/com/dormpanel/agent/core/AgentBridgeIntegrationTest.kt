@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.delay
@@ -64,6 +65,8 @@ class AgentBridgeIntegrationTest {
             return result.getLong("seq")
         }
 
+        fun authenticatedRequests(): Long = home.resolve("authenticated-requests").length()
+
         override fun close() {
             process?.let {
                 it.destroy()
@@ -86,11 +89,21 @@ class AgentBridgeIntegrationTest {
 
     private class Cache : AgentCache {
         private val values = ConcurrentHashMap<String, String>()
+        val failure = ConcurrentHashMap<String, Boolean>()
+        val hold = ConcurrentHashMap<String, Pair<CountDownLatch, CountDownLatch>>()
         val commits = Collections.synchronizedList(mutableListOf<Pair<String, Long>>())
         override fun read(key: String): String? = values[key]
         override fun write(key: String, snapshot: String) {
+            val endpoint = key.substringBefore('|')
+            hold.remove(endpoint)?.let { (entered, release) ->
+                entered.countDown()
+                check(release.await(10, TimeUnit.SECONDS)) { "Test cache was not released" }
+            }
+            val fail = failure.remove(endpoint)
+            if (fail == false) error("injected before commit")
             values[key] = snapshot
-            commits.add(key.substringBefore('|') to JSONObject(snapshot).getLong("cursor"))
+            commits.add(endpoint to JSONObject(snapshot).getLong("cursor"))
+            if (fail == true) error("injected after commit")
         }
     }
 
@@ -114,8 +127,17 @@ class AgentBridgeIntegrationTest {
                     credentials.write("a", client)
                     credentials.write("b", AgentPairing.pair(b.endpoint, b.code, "test"))
                     AgentRepository(credentials, cache).use { repository ->
-                        suspend fun wait(id: String, predicate: (AgentHostState) -> Boolean): AgentHostState =
-                            withTimeout(15_000) { repository.hosts.first { it[id]?.let(predicate) == true }.getValue(id) }
+                        var checkpoint = 0
+                        suspend fun wait(id: String, predicate: (AgentHostState) -> Boolean): AgentHostState {
+                            checkpoint++
+                            return try {
+                                withTimeout(15_000) { repository.hosts.first { it[id]?.let(predicate) == true }.getValue(id) }
+                            } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+                                val last = repository.hosts.value[id]
+                                throw AssertionError("Checkpoint $checkpoint, endpoint $id: ${last?.connection}, " +
+                                    "cursor ${last?.snapshot?.cursor}", error)
+                            }
+                        }
                         fun online(host: AgentHostState) = host.connection == AgentConnection.ONLINE
                         repository.enable(a.endpoint)
                         repository.enable(b.endpoint)
@@ -133,19 +155,58 @@ class AgentBridgeIntegrationTest {
                         assertTrue(repository.alerts("a").getJSONArray("items").getJSONObject(0).getBoolean("acknowledged"))
 
                         repository.disable("a")
-                        val seq3 = a.emit(3, "approval.resolved", "shared-turn", JSONObject().put("callId", "approve"))
+                        a.emit(3, "approval.resolved", "shared-turn", JSONObject().put("callId", "approve"))
                         val seq4 = a.emit(4, "usage.updated", "shared-turn",
                             JSONObject().put("mode", "cumulative").put("tokens", 39))
+                        a.command("inject", "shared-turn", "5")
                         val replayStart = cache.commits.size
                         repository.enable(a.endpoint)
-                        val reconnected = wait("a") { online(it) && it.snapshot?.cursor == seq4 }
+                        val reconnected = wait("a") { online(it) && it.snapshot?.cursor == seq4 + 1 }
+                        val liveAtBoundary = reconnected.snapshot!!.pendingNotifications.values
+                            .single { it.requestId == "boundary-new" }
+                        repository.consumeNotification("a", liveAtBoundary.id)
+                        assertTrue(liveAtBoundary.id !in repository.hosts.value.getValue("a").snapshot!!.pendingNotifications)
                         assertEquals(39L, reconnected.snapshot!!.tasks.getValue(aTask.id).tokens)
-                        assertTrue(cache.commits.drop(replayStart).contains("a" to seq3))
+                        assertTrue(cache.commits.drop(replayStart).contains("a" to (seq4 + 1)))
+
+                        val beforeBurst = cache.commits.toList().count { it.first == "b" }
+                        val burstHead = b.command("burst", "2", "48", "shared-turn").getLong("seq")
+                        val burst = wait("b") { online(it) && it.snapshot?.cursor == burstHead }
+                        val checkpoints = cache.commits.toList().count { it.first == "b" } - beforeBurst
+                        println("Burst projection 48 frames, $checkpoints cache writes (previous policy 48)")
+                        assertTrue("48 frames must be committed in substantially fewer writes", checkpoints in 1..24)
+                        assertEquals(repository.task("b", bTask.id).getLong("sourceOrder"),
+                            burst.snapshot!!.tasks.getValue(bTask.id).details().getLong("sourceOrder"))
+
+                        cache.failure["b"] = false
+                        val firstFailure = b.emit(50, "task.updated", "shared-turn", JSONObject().put("state", "THINKING"))
+                        assertEquals(burstHead, wait("b") { it.connection == AgentConnection.CACHE_FAILED }.snapshot!!.cursor)
+                        repository.enable(b.endpoint)
+                        wait("b") { online(it) && it.snapshot?.cursor == firstFailure }
+                        cache.failure["b"] = true
+                        val secondFailure = b.emit(51, "task.updated", "shared-turn", JSONObject().put("state", "WORKING"))
+                        wait("b") { it.connection == AgentConnection.CACHE_FAILED }
+                        repository.enable(b.endpoint)
+                        wait("b") { online(it) && it.snapshot?.cursor == secondFailure }
                         assertTrue(wait("b", ::online).snapshot!!.tasks.containsKey(bTask.id))
+
+                        val entered = CountDownLatch(1)
+                        val release = CountDownLatch(1)
+                        cache.hold["b"] = entered to release
+                        val blockedHead = b.emit(52, "task.updated", "shared-turn", JSONObject().put("state", "WORKING"))
+                        try {
+                            assertTrue(entered.await(8, TimeUnit.SECONDS))
+                            val independent = a.emit(6, "task.updated", "shared-turn", JSONObject().put("state", "WORKING"))
+                            wait("a") { online(it) && it.snapshot?.cursor == independent }
+                            assertEquals(secondFailure, repository.hosts.value.getValue("b").snapshot!!.cursor)
+                        } finally {
+                            release.countDown()
+                        }
+                        wait("b") { online(it) && it.snapshot?.cursor == blockedHead }
 
                         repository.disable("a")
                         var final = seq4
-                        for (order in 5..14) {
+                        for (order in 7..16) {
                             final = a.emit(order, "task.updated", "shared-turn", JSONObject().put("state", "WORKING"))
                         }
                         val resetStart = cache.commits.size
@@ -159,9 +220,10 @@ class AgentBridgeIntegrationTest {
                         assertNotNull(offline.snapshot?.tasks?.get(aTask.id))
                         a.start()
                         val restarted = wait("a") { online(it) && it.snapshot?.epoch != epoch }
-                        assertFalse(restarted.snapshot!!.tasks.getValue(aTask.id).fresh)
+                        assertTrue(restarted.snapshot!!.tasks.isEmpty())
+                        assertEquals("STALE", repository.task("a", aTask.id).getString("observation"))
                         assertTrue(restarted.snapshot.alerts.getValue(alert.id).acknowledged)
-                        val completed = a.emit(15, "task.completed", "shared-turn")
+                        val completed = a.emit(17, "task.completed", "shared-turn")
                         wait("a") { online(it) && it.snapshot?.cursor == completed && it.snapshot.tasks.isEmpty() }
                         assertEquals("COMPLETED", repository.task("a", aTask.id).getString("state"))
                         assertEquals(1, repository.tasks("a").getJSONArray("items").length())
@@ -173,6 +235,11 @@ class AgentBridgeIntegrationTest {
 
                         repository.disable("b")
                         val moved = b.endpoint.copy(endpointId = "a")
+                        val priorRequests = b.authenticatedRequests()
+                        repository.enable(moved)
+                        wait("a") { it.connection == AgentConnection.UNCONFIGURED }
+                        assertTrue(runCatching { repository.tasks("a") }.exceptionOrNull() is AgentAuth)
+                        assertEquals(priorRequests, b.authenticatedRequests())
                         credentials.write("a", credentials.read("b"))
                         repository.enable(moved)
                         val replaced = wait("a") { online(it) && it.hostId == moved.hostId }

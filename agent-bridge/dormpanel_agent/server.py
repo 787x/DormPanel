@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from .adapters import scan_all
 from .demo import CAPABILITIES, advance
-from .protocol import MAX_INPUT, STATES, TERMINAL, VERSION, clock, decode, identifier, integer, stable
+from .protocol import MAX_INPUT, STATES, VERSION, clock, decode, display_text, identifier, integer
 from .store import BudgetError, digest, statistics, statistics_range
 
 LOG = logging.getLogger("dormpanel.agent")
@@ -43,7 +43,9 @@ async def body(request):
         raise HTTPException(400, "invalid JSON") from exc
 
 
-def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
+def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host_label=None, public_labels=False):
+    store.public_labels = public_labels or demo
+    host_label = display_text(host_label, 64) or "DormPanel Agent"
     loop = None
     changed = asyncio.Condition()
     revision = 0
@@ -56,8 +58,9 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
             changed.notify_all()
 
     def wake():
-        if loop is not None:
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(changed_now()))
+        active_loop = loop
+        if active_loop is not None and not active_loop.is_closed():
+            active_loop.call_soon_threadsafe(lambda: asyncio.create_task(changed_now()))
 
     async def wait_after(previous):
         async with changed:
@@ -67,12 +70,20 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
         tick = 0
         while True:
             try:
-                await asyncio.to_thread(scan_all, adapters, store, wake)
+                scanning = asyncio.create_task(asyncio.to_thread(scan_all, adapters, store, wake))
+                try:
+                    await asyncio.shield(scanning)
+                except asyncio.CancelledError:
+                    await asyncio.gather(scanning, return_exceptions=True)
+                    raise
                 if demo:
                     await asyncio.to_thread(advance, store, tick)
                     wake()
                 if tick % 20 == 0:
                     await asyncio.to_thread(store.prune, days)
+                    wake()
+                elif tick % 4 == 0:
+                    await asyncio.to_thread(store.sweep_activity)
                     wake()
             except (sqlite3.Error, BudgetError, ValueError, OSError):
                 LOG.warning("collector or maintenance paused due to storage or resource limits")
@@ -96,6 +107,8 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+            for adapter in adapters:
+                adapter.close()
             loop = None
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -133,8 +146,8 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
     async def capabilities(request: Request):
         client = await observe(request)
         snapshot = await asyncio.to_thread(store.snapshot, client)
-        return {"version": VERSION, "supportedVersions": [VERSION], "hostId": store.host,
-                "providers": snapshot["providers"], "features": {"history": True, "alerts": True}, "controls": CONTROLS}
+        return {"version": VERSION, "supportedVersions": [VERSION], "hostId": store.host, "hostLabel": host_label,
+                "providers": snapshot["providers"], "features": {"history": True, "alerts": True, "fixedInitialBoundary": True, "activityProjection": True}, "controls": CONTROLS}
 
     @app.post("/v1/pair")
     async def pair(request: Request):
@@ -152,7 +165,7 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
 
     @app.get("/v1/snapshot")
     async def snapshot(request: Request):
-        return await asyncio.to_thread(store.snapshot, await observe(request))
+        return dict(await asyncio.to_thread(store.snapshot, await observe(request)), hostLabel=host_label)
 
     @app.post("/v1/events")
     async def ingest(request: Request):
@@ -175,11 +188,8 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
                                   (source, digest(secret))).fetchone():
                     raise HTTPException(401)
                 if source == "claude-hook":
-                    if raw.get("type") not in {"session.started", "session.ended", "task.completed", "task.failed",
-                                              "tool.started", "tool.completed", "approval.requested", "approval.resolved", "task.updated"}:
-                        raise ValueError("invalid hook event")
-                    return store.ingest(db, raw, "claude", "claude", confidence="observed")
-                return store.ingest(db, raw, "custom", source)
+                    return store.claude_hook(db, raw, public_labels)
+                return store.ingest(db, raw, "custom", source, display=public_labels)
 
         try:
             seq = await asyncio.to_thread(commit)
@@ -222,7 +232,7 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
             import json
             with store.tx(False) as db:
                 row = db.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()
-                return store.visible_task(json.loads(row[0]), store.meta(db, "boot")) if row else None
+                return store.visible_task(json.loads(row[0]), store.meta(db, "boot"), store.active_at(db, task_id)) if row else None
 
         result = await asyncio.to_thread(load)
         if result is None:
@@ -298,7 +308,13 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
             receive = asyncio.create_task(ws.receive())
 
             initial_head = None
+            synchronized = False
             heartbeat_at = 0
+
+            async def send_ready(initial):
+                await asyncio.wait_for(ws.send_json({"type": "ready", "version": VERSION, "epoch": epoch,
+                                                     "hostId": store.host, "cursor": cursor, "initial": initial}), 3)
+
             while not receive.done():
                 previous_revision = revision
                 state, head, frames = await asyncio.to_thread(store.batch, epoch, cursor, client[0])
@@ -311,20 +327,26 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3):
                     return
                 if initial_head is None:
                     initial_head = head
-                if frames:
-                    for frame in frames:
-                        if receive.done():
-                            return
-                        if not await asyncio.to_thread(store.auth, token(ws.headers)):
-                            await ws.close(4401)
-                            return
-                        frame["delivery"] = "replay" if frame["seq"] <= initial_head else "live"
-                        await asyncio.wait_for(ws.send_json(frame), 3)
-                        cursor = frame["seq"]
-                else:
-                    if time.monotonic() >= heartbeat_at:
-                        await asyncio.wait_for(ws.send_json({"type": "ready", "version": VERSION, "epoch": epoch,
-                                                            "hostId": store.host, "cursor": head}), 3)
+                if not synchronized and cursor == initial_head:
+                    await send_ready(True)
+                    synchronized = True
+                    heartbeat_at = time.monotonic() + 20
+                for frame in frames:
+                    if receive.done():
+                        return
+                    if not await asyncio.to_thread(store.auth, token(ws.headers)):
+                        await ws.close(4401)
+                        return
+                    frame["delivery"] = "live" if synchronized else "replay"
+                    await asyncio.wait_for(ws.send_json(frame), 3)
+                    cursor = frame["seq"]
+                    if not synchronized and cursor == initial_head:
+                        await send_ready(True)
+                        synchronized = True
+                        heartbeat_at = time.monotonic() + 20
+                if not frames:
+                    if synchronized and time.monotonic() >= heartbeat_at:
+                        await send_ready(False)
                         heartbeat_at = time.monotonic() + 20
                     waiter = asyncio.create_task(wait_after(previous_revision))
                     try:
