@@ -281,10 +281,14 @@ X08E 的 HA、WebDAV 和和风天气可在同一个限时手机网页会话中�
 | `app/` | X08E Android 应用、卡片、天气、家居控制与界面 |
 | `phone-app/` | Android Phone 课表、Todo、备忘、桌面小部件和课程通知 |
 | `schedule-core/` | 双 Android 端共用的课表数据模型、投影与同步逻辑 |
+| `agent-bridge/` | 开发版 Agent Bridge、Provider 采集与 HTTPS/WSS 服务 |
+| `agent-core/` | 双 Android 端共用的 Agent 配对、状态、历史和统计客户端 |
 | `fnos-app/` | fnOS 网页、Workspace、CLI/MCP、FPK 构建与测试 |
 | `homeassistant/custom_components/dormpanel/` | 可选的 Home Assistant 自定义集成 |
 | `tools/` | 构建、发布、签名和设备验证脚本 |
 | `docs/` | 功能说明、协议、设计与验收记录 |
+
+开发版 AI 智能体基础设施可单独部署。参阅 [Bridge 部署指南](docs/agent-bridge-guide.md)、[架构](docs/agent-architecture.md)、[Agent Protocol v1](docs/agent-protocol-v1.md) 和 [安全与隐私](docs/agent-security.md)。
 
 开发环境示例（Windows）：
 

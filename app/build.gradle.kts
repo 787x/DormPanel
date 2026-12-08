@@ -103,6 +103,7 @@ tasks.configureEach {
 
 dependencies {
     implementation(project(":schedule-core"))
+    implementation(project(":agent-core"))
     implementation("androidx.recyclerview:recyclerview:1.2.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("net.sf.biweekly:biweekly:0.6.8") { exclude(group = "com.fasterxml.jackson.core") }
