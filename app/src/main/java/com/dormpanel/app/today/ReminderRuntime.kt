@@ -104,8 +104,20 @@ internal class ReminderRuntime internal constructor(
 
     fun setBlackout(value: Boolean) {
         blackout = value
-        if (value && !presentation().blackoutSound) audio.stop()
+        if (value && (if (agentPlaying) !agentBlackoutSound else !presentation().blackoutSound)) audio.stop()
     }
+
+    private var agentPlaying = false
+    private var agentBlackoutSound = false
+
+    fun playAgentSound(options: ReminderPresentation) {
+        if (activeAudioBatch != null || !audio.canAlertSafely()) return
+        agentPlaying = true
+        agentBlackoutSound = options.blackoutSound
+        audio.play(options) { agentPlaying = false }
+    }
+
+    fun stopAgentSound() { if (agentPlaying) audio.stop() }
 
     fun previewSound(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) = audio.play(options, done)
 
@@ -516,6 +528,7 @@ internal class ReminderRuntime internal constructor(
         }
         val events = runCatching { journal.append(incoming) }.onFailure(::logJournalFailure).getOrNull() ?: return false
         if (events.isEmpty()) return true
+        stopAgentSound()
         val options = presentation()
         val visible = options.visual && !blackout && runCatching { popup?.invoke(events) == true }.getOrDefault(false)
         val ids = events.mapTo(hashSetOf()) { it.id }

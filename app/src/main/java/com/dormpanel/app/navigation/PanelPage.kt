@@ -7,4 +7,5 @@ enum class PanelPage {
     CALENDAR,
     HOME_CONTROL,
     WEATHER,
+    AI_CENTER,
 }

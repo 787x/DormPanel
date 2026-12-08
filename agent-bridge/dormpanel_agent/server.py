@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from .adapters import scan_all
 from .demo import CAPABILITIES, advance
 from .protocol import MAX_INPUT, STATES, VERSION, clock, decode, display_text, identifier, integer
+from .git_projects import GitProjects, GitUnavailable
 from .store import BudgetError, digest, statistics, statistics_range
 
 LOG = logging.getLogger("dormpanel.agent")
@@ -43,9 +44,10 @@ async def body(request):
         raise HTTPException(400, "invalid JSON") from exc
 
 
-def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host_label=None, public_labels=False):
+def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host_label=None, public_labels=False, git_projects=None):
     store.public_labels = public_labels or demo
-    host_label = display_text(host_label, 64) or "DormPanel Agent"
+    host_label = (display_text(host_label, 64) or "DormPanel Agent") if store.public_labels else None
+    projects = GitProjects(git_projects if git_projects is not None else {}, store.host, store.public_labels)
     loop = None
     changed = asyncio.Condition()
     revision = 0
@@ -140,14 +142,14 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
     @app.get("/v1/health")
     def health():
         with store.tx(False) as db:
-            return {"version": VERSION, "healthy": db.execute("SELECT 1").fetchone()[0] == 1}
+            return {"version": VERSION, "hostId": store.host, "healthy": db.execute("SELECT 1").fetchone()[0] == 1}
 
     @app.get("/v1/capabilities")
     async def capabilities(request: Request):
         client = await observe(request)
         snapshot = await asyncio.to_thread(store.snapshot, client)
         return {"version": VERSION, "supportedVersions": [VERSION], "hostId": store.host, "hostLabel": host_label,
-                "providers": snapshot["providers"], "features": {"history": True, "alerts": True, "fixedInitialBoundary": True, "activityProjection": True}, "controls": CONTROLS}
+                "providers": snapshot["providers"], "features": {"history": True, "alerts": True, "fixedInitialBoundary": True, "activityProjection": True, "projectGit": bool(projects.roots)}, "controls": CONTROLS}
 
     @app.post("/v1/pair")
     async def pair(request: Request):
@@ -237,6 +239,22 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
         result = await asyncio.to_thread(load)
         if result is None:
             raise HTTPException(404)
+        return result
+
+    @app.get("/v1/projects/{project_id}/git")
+    async def project_git(request: Request, project_id: str):
+        await observe(request)
+        if request.query_params:
+            raise HTTPException(400, "project Git accepts only a project identity")
+        try:
+            project = identifier(project_id)
+            result = await asyncio.to_thread(projects.query, project)
+        except ValueError as exc:
+            raise HTTPException(400, "invalid project identity") from exc
+        except GitUnavailable as exc:
+            raise HTTPException(503, "Git information unavailable") from exc
+        if result is None:
+            raise HTTPException(404, "project Git is not configured")
         return result
 
     @app.get("/v1/statistics")

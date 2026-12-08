@@ -43,6 +43,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     internal val productivityData = AndroidProductivity(application, schedule.syncStore)
     internal val todayAgenda = TodayAgenda(application, schedule, cloudCalendar, importedCalendars, f1Calendar)
     internal val reminders = ReminderRuntime.get(application).also { it.ensureChannels() }
+    private val agentNotifications = com.dormpanel.app.agent.AgentNotifications(application)
+    internal val agent = com.dormpanel.app.agent.AgentController(application, onDisabled = reminders::stopAgentSound) { item, rules, blackout ->
+        if (rules.notification) agentNotifications.post(item)
+        if (rules.sound && (!blackout || rules.blackoutSound)) reminders.playAgentSound(
+            ReminderPresentation(tone = ReminderTone.entries[rules.tone], volume = ReminderVolume.entries[rules.volume],
+                blackoutSound = rules.blackoutSound))
+    }
+    internal val agentCenter = com.dormpanel.app.agent.AgentCenterState()
     private val reminderFeed = reminders.attach(schedule, todayAgenda)
     internal val today = TodayController(application, schedule, todayAgenda, productivity, productivityData, dataSource)
     private val todayCard = TodayCardProvider(appearance, today)
@@ -69,9 +77,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         com.dormpanel.app.apps.AppCardProvider(apps, apps.icons, appearance) + listOf("todo", "memo", "timer").map { ProductivityCardProvider(it, productivity, appearance, productivityData, productivityBindings) } +
         ScheduleCardProvider("calendar", schedule, appearance, cloudCalendar, f1Calendar, importedCalendars) + ScheduleCardProvider("timetable", schedule, appearance) +
         listOf(false, true).map { CourseListCardProvider(it, schedule, appearance) } +
-        com.dormpanel.app.airplay.AirPlayCardProvider(appearance, airPlay) + todayCard)
+        com.dormpanel.app.airplay.AirPlayCardProvider(appearance, airPlay) + todayCard + com.dormpanel.app.agent.AgentCardProvider(agent, appearance))
     val catalog: CardCatalog = CombinedCardCatalog(dataSource.catalog, com.dormpanel.app.apps.AppCardCatalog(apps),
-        ProductivityCatalog(application), ScheduleCatalog(application), com.dormpanel.app.airplay.AirPlayCatalog(application), todayCard.catalog)
+        ProductivityCatalog(application), ScheduleCatalog(application), com.dormpanel.app.airplay.AirPlayCatalog(application), todayCard.catalog, com.dormpanel.app.agent.AgentCardCatalog)
     val stateHolder = DashboardStateHolder(
         registry = registry,
         store = DashboardStores.create(application),
@@ -114,6 +122,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        agent.close()
+        reminders.stopAgentSound()
         dataSource.ha.onNativeProtocolSupported = null
         nativeControls.close()
         sharedSchedule.close()

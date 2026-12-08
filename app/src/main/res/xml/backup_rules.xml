@@ -9,6 +9,9 @@
     <exclude domain="database" path="x08e-calendar-webcal.db-journal" />
     <exclude domain="sharedpref" path="x08e_birthdays_v1.xml" />
     <exclude domain="sharedpref" path="webdav_credentials.xml" />
+    <exclude domain="sharedpref" path="agent-secret-v2.xml" />
+    <exclude domain="sharedpref" path="agent-endpoints-v1.xml" />
+    <exclude domain="sharedpref" path="agent-x08e-local-v1.xml" />
     <!-- Pending PackageInstaller session metadata is meaningless after restore. -->
     <exclude domain="sharedpref" path="pending_install.xml" />
 </full-backup-content>

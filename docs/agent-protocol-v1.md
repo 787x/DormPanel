@@ -46,3 +46,9 @@ Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产�
 - `POST /v1/events` 只接受回环发布者凭据。常规上报含 `version,id,type,sessionId,turnId,time,order,data`，可含 `taskKey`。不允许自报来源或能力。较早到达的关联事件进入有界暂存，等待相同任务的开始事件；过期及淘汰产生审计计数和去重保护。`applied=false` 表示未形成新投影。
 
 共享 Python/Kotlin 向量位于 `test-vectors/agent-v1`。
+
+## X08E 可选项目 Git 接口
+
+`GET /v1/health` 可返回 `hostId`。客户端在更换地址或指纹并保留凭据时，先在经过证书指纹及 SAN 验证的连接上读取该身份，核对成功后再建立有凭据连接。常规配对仍使用原有 v1 流程。
+
+`GET /v1/projects/{projectId}/git` 需要 `observe`，只接受明确授权的项目 ID。能力字段为 `features.projectGit`。结果包含 `repositoryId`、`worktreeId`、`checkedAt`、短 `head`、可选 `branch`、`dirty`、`changed`、`staged`、`untracked`、`conflicted`、`diffAvailable`。当差异统计可用时返回 `insertions`、`deletions` 和 `binary`。修改数为查询时的跟踪变更条目，暂存数为其中已有暂存变更的条目，未跟踪和冲突单独计数。子模块内容及重命名推断未纳入。结果中的 `verification` 保持 `UNKNOWN`，Git 状态无法证明测试通过。未授权项目返回 404，当前工作区查询不可用返回 503。旧 Bridge 可继续配对、同步和读取历史，缺失的可选查询显示不可用。

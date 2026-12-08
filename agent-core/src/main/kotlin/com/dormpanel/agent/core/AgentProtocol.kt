@@ -281,3 +281,9 @@ internal object AgentProtocol {
         return NotificationPolicy.update(state.copy(tasks = tasks, bridgeTime = clock), ref)
     }
 }
+
+/** Validate identifiers and decode task rows returned by the history endpoints. */
+object AgentHistory {
+    fun identity(value: String) = AgentProtocol.identity(value)
+    fun task(value: JSONObject, hostId: String) = AgentProtocol.task(value, hostId)
+}

@@ -146,7 +146,7 @@ document.addEventListener("visibilitychange", () => scheduleConfigRead(300));
 window.addEventListener("online", () => scheduleConfigRead(300));
 
 const managementPages = {device:"设备设置", reminders:"提醒", todo:"待办", memo:"备忘", academic:"作业与考试",
-  dashboard:"桌面管理", preferences:"非敏感配置备份", courses:"课程与同步"};
+  agent:"AI 智能体", dashboard:"桌面管理", preferences:"非敏感配置备份", courses:"课程与同步"};
 const moduleCache = new Map();
 let modulePending;
 let modulePoll;
@@ -228,6 +228,7 @@ function renderModule(module, data) {
     return article;
   }));
   moduleCache.set(module, {data, editors});
+  if (module === "agent") renderAgentHosts(data);
   if (module !== "reminders") return;
   $("reminder_unread").textContent = data.unread === null ? "提醒记录暂不可读取" : "最近提醒 · " + data.unread + " 条未读";
   const recordPicks = [];
@@ -412,7 +413,7 @@ function renderDiagnosticSnapshot(snapshot) {
   $("diagnostic_summary").textContent = new Date(snapshot.capturedAt).toLocaleString() + " · " +
     snapshot.counts.map(row => row.label + " " + row.count).join(" · ");
   const destinations = {HA:"ha", WEATHER:"weather", SYNC:"courses", CALENDAR:"calendar",
-    LAYOUT:"layout", DEVICE:"device", AIRPLAY:"device", REMINDERS:"reminders"};
+    LAYOUT:"layout", DEVICE:"device", AIRPLAY:"device", REMINDERS:"reminders", AGENT:"agent"};
   $("diagnostic_modules").replaceChildren(...snapshot.modules.map(module => {
     const details = document.createElement("details");
     const title = document.createElement("summary");

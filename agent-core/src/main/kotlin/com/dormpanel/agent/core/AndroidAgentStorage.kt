@@ -21,6 +21,8 @@ import org.json.JSONObject
 class AndroidAgentCredentials(context: Context) : AgentCredentials {
     private val preferences = context.applicationContext.getSharedPreferences("agent-secret-v2", Context.MODE_PRIVATE)
 
+    fun endpointIds(): Set<String> = preferences.all.keys.toSet()
+
     private fun key(create: Boolean): SecretKey {
         val alias = "dormpanel-agent-device-v1"
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -79,6 +81,8 @@ class AndroidAgentCache(context: Context) : AgentCache {
         val name = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
         return File(directory, "$name.json")
     }
+
+    fun remove(key: String) { Files.deleteIfExists(path(key).toPath()) }
 
     override fun read(key: String): String? {
         val file = path(key)
@@ -147,12 +151,17 @@ class AndroidAgentEndpoints(context: Context) {
     }
 
     @Synchronized
-    fun write(endpoints: List<AgentEndpoint>) {
+    fun write(endpoints: List<AgentEndpoint>) = write(endpoints, metadata())
+
+    fun metadata(): String = preferences.getString("metadata", "{}") ?: "{}"
+
+    @Synchronized
+    fun write(endpoints: List<AgentEndpoint>, metadata: String) {
         require(endpoints.size <= 8 && endpoints.distinctBy { it.endpointId }.size == endpoints.size)
         val rows = JSONArray(endpoints.map {
             JSONObject().put("endpointId", it.endpointId).put("url", it.url)
                 .put("sha256", it.sha256).put("hostId", it.hostId)
         })
-        check(preferences.edit().putString("hosts", rows.toString()).commit())
+        check(preferences.edit().putString("hosts", rows.toString()).putString("metadata", metadata).commit())
     }
 }

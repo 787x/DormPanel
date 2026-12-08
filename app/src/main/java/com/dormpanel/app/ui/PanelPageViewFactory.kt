@@ -50,6 +50,10 @@ internal class PanelPageViewFactory(
     private val observeReminderRecords: ((() -> Unit) -> AutoCloseable)? = null,
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
     private val management: com.dormpanel.app.lan.ManagementPortal? = null,
+    private val createAgentCenter: () -> View,
+    private val openAgentCenter: () -> Unit,
+    private val configureAgentCard: (String, (String) -> Boolean) -> Unit,
+    private val agentDashboardEditing: (Boolean) -> Unit,
     private val incomingFiles: (() -> com.dormpanel.app.lan.IncomingManagementFiles)? = null,
 ) {
     private val portal = if (webDavSettings != null && webDavSync != null)
@@ -66,6 +70,7 @@ internal class PanelPageViewFactory(
     internal var backFromWeather: () -> Unit = {}
 
     fun create(page: PanelPage, parent: ViewGroup): View {
+        if (page == PanelPage.AI_CENTER) return createAgentCenter()
         if (page == PanelPage.WEATHER) return com.dormpanel.app.weather.WeatherCenterView(inflater.context, backend, appearance,
             weatherSelection, backFromWeather, openPortal = openPortal, closePortal = closePortal)
         if (page == PanelPage.CALENDAR) return com.dormpanel.app.schedule.SchedulePageView(inflater.context, schedule, scheduleSession, appearance, onReturnHome, importTimetable, receiveTimetable, manageTimetables, scheduleViewport, sharedSchedule, cloudCalendar, f1Calendar, importedCalendars, calendarFiles,
@@ -92,10 +97,13 @@ internal class PanelPageViewFactory(
             closePortal = closePortal,
             onReturnHome = onReturnHome,
         ).apply {
+            setAgentCenterAction(openAgentCenter)
             setWeatherCenterAction { openWeather(com.dormpanel.app.weather.WeatherCenterSelection()) }
         }
         if (page == PanelPage.HOME) {
             return (inflater.inflate(R.layout.view_home_page, parent, false) as DashboardPageView).apply {
+                agentSettings = configureAgentCard
+                onDashboardEditing = agentDashboardEditing
                 setWeatherNavigation { openWeather(com.dormpanel.app.weather.WeatherCenterSelection.fromCard(it)) }
                 bind(dashboardStateHolder, cardRegistry, onPageGestureClaimed, catalog, appearance, backend, cloudCalendar)
                 today?.let { bindToday(it, openToday) }
@@ -136,7 +144,7 @@ internal class PanelPageViewFactory(
             R.string.home_control_description,
             R.string.home_control_return_hint,
         )
-        PanelPage.HOME, PanelPage.WEATHER -> error("Page uses its dedicated layout")
+        PanelPage.HOME, PanelPage.WEATHER, PanelPage.AI_CENTER -> error("Page uses its dedicated layout")
     }
 
     private data class PageContent(
