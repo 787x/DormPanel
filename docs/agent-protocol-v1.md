@@ -1,0 +1,48 @@
+# Agent Protocol v1
+
+输出是 UTF-8 JSON，通过 HTTPS 及 WSS 传输。PR #122 审查修复保留 v1 版本号，固定同步边界和活动投影是本 PR 的最终 v1 语义。预览客户端和 Bridge 应成对升级。能力接口标明 `fixedInitialBoundary` 与 `activityProjection`。
+
+## 身份、时间与持久性
+
+- `hostId` 是数据库首次初始化时生成的 UUID。主机显示名称、地址和证书可以独立更新。
+- `provider`、`source` 由服务端指定。自定义发布者凭据决定来源命名空间。
+- `sessionId`、`turnId`、`taskKey` 保留上游身份。任务键缺省为 Turn ID。全局 `taskId` 是 `SHA256(JSON([hostId,provider,source,sessionId,turnId,taskKey]))`，使用紧凑 ASCII JSON。项目显示名称、任务标题和文件标签不参与身份计算。
+- `providerEventId` 是上游事件键，`eventId` 按主机、Provider、来源和上游键派生。事件重试须保留 ID、时间和业务负载。
+- `time` 是 UTC Unix 毫秒。日志内容的原生时间配合已验证的会话、Turn、调用 ID 和同一来源记录先后解释 `sourceOrder`。不同主机的时间不能决定状态先后。文件代次、已探测偏移和已解析的完整记录偏移只用于主机恢复。代次切换本身不给旧事件更高优先级。
+- `epoch`、`seq`、`cursor` 分别是 Bridge 流代次、发布帧序号和客户端最后应用的序号。数据库事务和快照边界使用这一序列，独立于日志顺序。
+
+整数限制在 0–9007199254740991。身份使用 1–128 个 ASCII 字符 `[A-Za-z0-9_.:-]`。未知值为 `null`。正式长期回放受单调保留边界限制，截止点及更早的原时间事件退出可接收范围。过期的历史记录无法通过重新扫描复活。
+
+## 观测与活动集合
+
+事件 `session.started/updated/ended` 记录会话变化。`task.started/updated/completed/failed/cancelled` 更新任务。`tool.started/completed`、`plan.updated`、`usage.updated` 分别保存工具、真实计划和用量。权限观察使用 `approval.requested/resolved`。
+
+`origin=backfill` 表示启动时已发现的历史或缺少实时来源证据的已有文件。`recovered` 表示已知来源重启、移动或换代时捕获的已有字节。`live` 表示已观测来源的在线追加，或在已建立发现边界之后出现、且有采集时间佐证的新会话。回填和恢复形成历史证据。未知来源采用历史语义。
+
+`state` 描述最后一条可验证的业务状态。独立的 `observation` 表示 `ACTIVE`、`STALE`、`HISTORICAL` 或 `TERMINAL`。`observedAt` 和 `fresh` 描述实时观察。没有终结证据的任务保留空 `endedAt`。观测年龄达到 120 秒后 Bridge 发布 `task.observation`，同一任务保留在最近投影并转为 `STALE`。普通任务在 24 小时后、最后已知等待在 72 小时后退出最近投影。容量压力也可使项目提前退出。此时用 `task.removed` 从最近集合移出。历史接口可继续查询。新的可信实时事件可恢复未终结任务，真实终态仍可在没有活动记录时追加。任务帧的 `active` 表示是否进入最近 Snapshot 投影，其中可同时包含 ACTIVE 和 STALE。已终结包含历史，工具错误和 Agent 终态独立于业务验证状态 `verification`。
+
+任务含已知工具、计划、文件和可读标题等有限结构。文件访问级别区分读取、拟写入和已报告写入。Token 支持累计和增量，增量按事件 ID 去重。Codex 会话累计值仅在已知基线时折算成 Turn 用量。完整可识别起始序列中显式零计数或首个累计值与原生本次增量相等可支持零基线。后续轮次使用已知的前一终结轮次会话计数。可靠归属于前一轮的迟到计数可在下一轮开始前更新基线。已经使用该边界时，冲突证据撤下受影响的后续用量估计，直到有可靠边界。没有可靠基线时返回未知。检测到回退或计数重置时保留已证实的部分，`tokensPartial` 和 `partialTokenSamples` 标注覆盖边界。Provider 的不可观察能力由能力接口和采集状态报告。
+
+## 提醒与固定同步边界
+
+任务投影中的 `requests` 保存并列等待。完整身份为任务 ID、原生 `requestId` 和 `kind`（PERMISSION 或 INPUT）。提醒和客户端候选使用相同三元组，等待提醒 ID 包含类别。历史提醒原 ID 继续可查询，按其负载中的类别匹配，升级不生成补播。解决凭证先于 requested 到达时也会保留。迟到的 requested 无法重新打开已解决的同一原生调用，解决事件只影响匹配的请求。已知请求按任务与等待类别隔离。普通 `tool.completed` 只有在同一调用且唯一匹配一个已知等待时记录解决凭证。提供可靠类别的源可在 `tool.completed` 提供 `requestKind`，即使请求尚未到达。未分类的完成事件不批量占用请求凭证。Hook 的本机接收时间用于暂存和诊断。Hook 与 transcript 共用工具事件身份，可靠的原生 transcript 顺序可补齐暂定工具证据，不增加同一调用的计数。缺少可靠身份的等待使用同一任务内的保守占位并标识 `ambiguous`。容量缺口显示 `requestsOverflow`。任务终态清除正在等待的请求。已读确认只更新当前客户端的提醒状态。
+
+Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产生稳定 ID。终态提醒按终结事件身份生成。回收通过 `alert.removed` 发布。仅发起确认的客户端看到 `alert.acknowledged`，其他订阅者收到保有同一序号的 `cursor`。普通提醒会先回收，活跃阻塞保留优先级。`alertCapacityPressure` 表示当前提醒容量完全被有优先级保护的等待占用。`alertCoverageGaps` 与 `alertsOverflow` 表示最近投影里仍未解决且缺少提醒的实时请求。插入新提醒只改变实际覆盖的请求，历史丢弃及淘汰保留在主机诊断计数。等待状态仍以任务投影为准。
+
+1. 客户端从 `GET /v1/snapshot` 获取活动任务、提醒、Provider 状态和一致性游标。
+2. `WS /v1/events?epoch=…&cursor=…` 在首次读事务固定初始边界。发送至该边界的帧标为 `delivery=replay`。
+3. Bridge 在恰好到达边界时发送 `ready`，包含 `initial:true` 和此边界游标。之后的帧标为 `delivery=live`。积压后持续有新事件也不改变边界。
+4. 空闲时的 `ready` 心跳带 `initial:false` 和已发送游标。Snapshot、增量和 ready 携带 Bridge 的 `referenceTime`。客户端以 `referenceTime-observedAt` 为起始年龄，并锚定自己的单调时钟。客户端仅在已应用初始边界后进入 ONLINE。重复序号无副作用，序号缺口或代次变化需要重取快照。`reset` 后关闭码为 4409，撤销授权用 4401。
+
+状态和提醒记录可以从快照与补发恢复。实时通知候选必须来自初始边界后的 `delivery=live` 和采集 `origin=live`；Kotlin 客户端将候选及游标一起提交。候选消费、Bridge 已读和请求实际解决是独立语义。提醒回收、请求解决或候选过期会撤下派送资格，完整快照仅协调已持久化候选。尚未进入客户端原子提交的帧仍能恢复服务器记录，但补发时没有新提醒资格。未知必需事件和不支持的版本会停止连接，显式 `optional:true` 的扩展允许推进游标。
+
+## 接口
+
+- `GET /v1/health`、`GET /v1/capabilities` 提供健康、协议与能力。后者及显示接口需要授权。
+- `POST /v1/pair` 读取 `{code,label}`，返回源主机、客户端 ID、随机凭据及权限。
+- `GET /v1/tasks` 使用 `host`、`provider`、`project`、`state`、UTC `[start,end)`、`before`、`limit` 过滤。分页以开始时间和任务 ID 的倒序复合键为边界。`GET /v1/tasks/{id}` 提供详情。
+- `GET /v1/statistics` 支持 `period=today|week|month|range`、IANA `zone` 和自定义区间。以任务开始时间纳入统计。执行时长累计可包含并发时间，`active` 与 `unknownOutcome` 分别表示实时观察和没有终结证据的历史任务。指标样本数标明已知覆盖，未知指标为 `null`。
+- `GET /v1/alerts`、`POST /v1/alerts/{id}/ack` 查询及确认提醒。确认需要 `acknowledge`。
+- `POST /v1/events` 只接受回环发布者凭据。常规上报含 `version,id,type,sessionId,turnId,time,order,data`，可含 `taskKey`。不允许自报来源或能力。较早到达的关联事件进入有界暂存，等待相同任务的开始事件；过期及淘汰产生审计计数和去重保护。`applied=false` 表示未形成新投影。
+
+共享 Python/Kotlin 向量位于 `test-vectors/agent-v1`。
