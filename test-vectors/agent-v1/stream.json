@@ -78,7 +78,8 @@
         "updatedAt": 1796083200000,
         "origin": "live",
         "confidence": "reported",
-        "fresh": true
+        "fresh": true,
+        "waitCallId": null
       },
       "alert": null,
       "delivery": "replay"
@@ -140,7 +141,8 @@
         "updatedAt": 1796083200000,
         "origin": "live",
         "confidence": "reported",
-        "fresh": true
+        "fresh": true,
+        "waitCallId": null
       },
       "alert": null,
       "delivery": "replay"
@@ -256,7 +258,8 @@
         "updatedAt": 1796083200000,
         "origin": "live",
         "confidence": "reported",
-        "fresh": true
+        "fresh": true,
+        "waitCallId": null
       },
       "alert": null,
       "delivery": "replay"
@@ -318,7 +321,8 @@
         "updatedAt": 1796083200000,
         "origin": "live",
         "confidence": "reported",
-        "fresh": true
+        "fresh": true,
+        "waitCallId": null
       },
       "alert": null,
       "delivery": "replay"
@@ -380,7 +384,8 @@
         "updatedAt": 1796083200000,
         "origin": "live",
         "confidence": "reported",
-        "fresh": true
+        "fresh": true,
+        "waitCallId": null
       },
       "alert": null,
       "delivery": "replay"
@@ -442,7 +447,8 @@
         "updatedAt": 1796083200000,
         "origin": "live",
         "confidence": "reported",
-        "fresh": true
+        "fresh": true,
+        "waitCallId": null
       },
       "alert": null,
       "delivery": "replay"

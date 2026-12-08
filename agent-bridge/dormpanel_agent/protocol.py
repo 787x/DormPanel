@@ -107,6 +107,8 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported")
         if not isinstance(state, str) or state not in STATES - TERMINAL:
             raise ValueError("invalid task state")
         projected["state"] = state
+        if state == "WAITING_USER" and data.get("callId") is not None:
+            projected["callId"] = identifier(data["callId"])
     if kind in {"tool.started", "tool.completed", "approval.requested", "approval.resolved"}:
         projected["callId"] = identifier(data["callId"]) if data.get("callId") is not None else None
         name = data.get("tool")
@@ -163,7 +165,7 @@ def reduce_task(previous, event, boot):
         previous = {key: event[key] for key in ("taskId", "hostId", "provider", "sessionId",
                                                "sessionKey", "turnId", "taskKey")}
         previous.update(state="THINKING", startedOrder=order, startedAt=event["time"], endedAt=None, wait=None,
-                        waitingSince=None, waitingMs=None, tokens=None, usageMode=None,
+                        waitCallId=None, waitingSince=None, waitingMs=None, tokens=None, usageMode=None,
                         toolCalls=None, plan=None, activity=[], files=[], verification="UNKNOWN",
                         projectId=None, modelId=None, providerVersion=None, action=None)
     task = previous.copy()
@@ -180,14 +182,19 @@ def reduce_task(previous, event, boot):
         if field in data:
             task[field] = data[field]
     if kind in OUTCOME:
-        task.update(state=OUTCOME[kind], endedAt=timestamp, wait=None, action=None)
+        task.update(state=OUTCOME[kind], endedAt=timestamp, wait=None, waitCallId=None, action=None)
     elif kind == "task.updated":
         state = data["state"]
-        task.update(state=state, wait="INPUT" if state == "WAITING_USER" else None)
+        task.update(state=state, wait="INPUT" if state == "WAITING_USER" else None, waitCallId=data.get("callId"))
     elif kind == "approval.requested":
-        task.update(state="WAITING_USER", wait="PERMISSION")
+        task.update(state="WAITING_USER", wait="PERMISSION", waitCallId=data["callId"])
     elif newest and task["state"] not in TERMINAL and kind in ("tool.started", "tool.completed", "approval.resolved"):
-        task.update(state="WORKING", wait=None, action=data["tool"])
+        matching_call = task.get("waitCallId") is not None and task["waitCallId"] == data["callId"]
+        resumed = matching_call and (task["wait"] == "PERMISSION" or kind == "tool.completed")
+        if task["wait"] is None or resumed:
+            task.update(state="WORKING", wait=None, waitCallId=None, action=data["tool"])
+        elif task["wait"] == "PERMISSION" and kind == "approval.resolved" and task.get("waitCallId") is None:
+            task.update(state="WORKING", wait=None, waitCallId=None, action=data["tool"])
     if task["wait"] is not None and task["waitingSince"] is None:
         task["waitingSince"] = timestamp
     if task["wait"] is None and task["waitingSince"] is not None:

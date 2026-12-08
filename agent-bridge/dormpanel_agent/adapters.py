@@ -138,16 +138,17 @@ class Adapter:
         return degraded
 
     @staticmethod
-    def event(ctx, row, kind, data=None, identity=None, session_only=False):
+    def event(ctx, row, kind, data=None, identity=None, session_only=False, turn_id=None):
         when = event_time(row)
-        if when is None or not ctx.get("session") or (not session_only and not ctx.get("turn")):
+        turn = turn_id or ctx.get("turn")
+        if when is None or not ctx.get("session") or (not session_only and not turn):
             return []
         ctx["order"] = ctx.get("order", 0) + 1
         base = {"version": 1, "type": kind, "time": when,
                 "order": ctx["order"], "sessionId": ctx["session"],
                 "id": stable(ctx["session"], identity or stable(row), kind), "data": data or {}}
         if not session_only:
-            base["turnId"] = ctx["turn"]
+            base["turnId"] = turn
         return [base]
 
 
@@ -193,12 +194,13 @@ class Codex(Adapter):
                 ctx["turnBase"] = ctx.get("lastTotal", 0 if ctx["turnVersion"] == 1 else None)
                 return self.event(ctx, row, "task.started",
                                   {"projectId": ctx.get("project"), "modelId": ctx.get("model")}, turn)
+            if kind in ("task_complete", "turn_complete") and turn:
+                return self.event(ctx, row, "task.failed" if payload.get("error") else "task.completed",
+                                  identity=turn, turn_id=turn)
+            if kind in ("turn_aborted", "task_aborted") and turn:
+                return self.event(ctx, row, "task.cancelled", identity=turn, turn_id=turn)
             if not ctx.get("turn") or (turn and turn != ctx["turn"]):
                 return []
-            if kind in ("task_complete", "turn_complete"):
-                return self.event(ctx, row, "task.failed" if payload.get("error") else "task.completed", identity=turn)
-            if kind in ("turn_aborted", "task_aborted"):
-                return self.event(ctx, row, "task.cancelled", identity=turn)
             if kind == "user_message":
                 return self.event(ctx, row, "task.updated", {"state": "THINKING"})
             if kind == "token_count":
@@ -224,7 +226,7 @@ class Codex(Adapter):
                 args = obj(json.loads(payload.get("arguments", "{}")))
                 result += self.event(ctx, row, "plan.updated", {"steps": steps(args.get("plan"))}, call)
             if name == "request_user_input":
-                result += self.event(ctx, row, "task.updated", {"state": "WAITING_USER"}, call)
+                result += self.event(ctx, row, "task.updated", {"state": "WAITING_USER", "callId": call}, call)
             if name == "apply_patch" and isinstance(payload.get("input"), str):
                 for part in payload["input"].splitlines()[:200]:
                     if part.startswith(("*** Update File: ", "*** Add File: ", "*** Delete File: ")):
@@ -323,7 +325,7 @@ class Antigravity(Adapter):
             output += self.event(ctx, row, "tool.started", {"callId": call_id, "tool": name}, call_id)
             if name == "ask_question":
                 ctx["waiting"] = True
-                output += self.event(ctx, row, "task.updated", {"state": "WAITING_USER"}, call_id)
+                output += self.event(ctx, row, "task.updated", {"state": "WAITING_USER", "callId": call_id}, call_id)
             if name == "update_steps":
                 args = call.get("args")
                 args = obj(json.loads(args)) if isinstance(args, str) else obj(args)

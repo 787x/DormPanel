@@ -7,7 +7,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from dormpanel_agent.adapters import Codex, Claude, Antigravity
-from dormpanel_agent.protocol import clock, decode, normalize, stable
+from dormpanel_agent.protocol import clock, decode, normalize, reduce_task, stable
 from dormpanel_agent.server import create_app
 from dormpanel_agent.store import BudgetError, Store, statistics
 
@@ -42,6 +42,9 @@ class BridgeTest(unittest.TestCase):
         start = fixture["input"]
         event = normalize(start, fixture["snapshot"]["hostId"], "custom", "fixture")
         self.assertEqual(event, fixture["frames"][0]["event"])
+        reduced = reduce_task(None, event, "fixture-boot")
+        del reduced["boot"]
+        self.assertEqual(reduced, fixture["frames"][0]["task"])
         self.assertEqual(event["taskId"], fixture["expected"]["taskId"])
         self.assertIsNone(fixture["frames"][0]["task"]["tokens"])
         for case in fixture["invalidInputs"]:
@@ -67,9 +70,12 @@ class BridgeTest(unittest.TestCase):
         self.ingest(raw("usage.updated", 7, {"mode": "delta", "tokens": 9}))
         self.ingest(raw("approval.requested", 8, {"callId": "call"}))
         self.assertEqual(self.task()["wait"], "PERMISSION")
+        unrelated = raw("tool.completed", 9, {"callId": "unrelated"})
+        self.ingest(unrelated)
+        self.assertEqual(self.task()["wait"], "PERMISSION")
         self.assertIsNone(self.ingest(raw("task.updated", 2, {"state": "THINKING"})))
-        self.ingest(raw("task.completed", 9))
-        self.ingest(raw("task.updated", 10, {"state": "WORKING"}))
+        self.ingest(raw("task.completed", 10))
+        self.ingest(raw("task.updated", 11, {"state": "WORKING"}))
         self.assertEqual(self.task()["state"], "COMPLETED")
         self.assertEqual(self.task()["tokens"], 6)
         self.ingest(raw("task.started", 1, turn="second"))
@@ -135,6 +141,20 @@ class BridgeTest(unittest.TestCase):
         path.write_bytes(meta + b"\n" + row("event_msg", {"type": "task_started", "turn_id": "t3"}) + b"\n")
         Codex(self.root).scan(self.store, lambda: None)
         self.assertEqual({task["turnId"] for task in self.store.snapshot("")["tasks"]}, {"t2", "t3"})
+
+    def test_codex_late_terminal_uses_explicit_turn(self):
+        adapter, context = Codex(self.root), {}
+        def row(category, **payload):
+            return {"timestamp": STAMP, "type": category, "payload": payload}
+        adapter.project(row("session_meta", id="session"), context)
+        first = adapter.project(row("event_msg", type="task_started", turn_id="first"), context)
+        second = adapter.project(row("event_msg", type="task_started", turn_id="second"), context)
+        delayed = adapter.project(row("event_msg", type="task_complete", turn_id="first"), context)
+        with self.store.tx() as db:
+            for record in first + second + delayed:
+                self.store.ingest(db, record, "codex", "codex", "backfill")
+        outcomes = {item["turnId"]: item["state"] for item in self.store.page({"provider": "codex"}, 10, None)}
+        self.assertEqual(outcomes, {"first": "COMPLETED", "second": "THINKING"})
 
     def test_claude_and_antigravity(self):
         claude = Claude(self.root)
