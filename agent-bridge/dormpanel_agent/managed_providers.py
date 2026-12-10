@@ -63,7 +63,10 @@ def load_providers(config):
                 if detected != SUPPORTED_CLAUDE or options.get("acceptExecutionBoundary") is not True:
                     diagnostics[name] = {"available": False, "version": detected}
                     continue
-                providers[name] = Claude()
+                denied = options.get("denyTools", [])
+                if not isinstance(denied, list) or len(denied) > 32:
+                    raise ValueError()
+                providers[name] = Claude(tuple(checked_text(rule, 256) for rule in denied))
             else:
                 raise ValueError("unknown managed provider")
             diagnostics[name] = {"available": True, "version": detected}
@@ -339,6 +342,9 @@ class Claude:
     capabilities = {"version": SUPPORTED_CLAUDE, "create": True, "continue": True, "interrupt": True,
                     "steer": False, "approval": True, "structuredInput": True, "models": [], "mode": "default"}
 
+    def __init__(self, denied=()):
+        self.denied = denied
+
     async def run(self, execution):
         return await asyncio.wait_for(self.session(execution), RUN_SECONDS)
 
@@ -376,7 +382,9 @@ class Claude:
                                            "permissionDecisionReason": "Tool outside the authorized workspace policy"}}
 
         async def permission(name, inputs, context):
-            native = getattr(context, "tool_use_id", None) or str(uuid4())
+            native = getattr(context, "tool_use_id", None)
+            if not native:
+                return PermissionResultDeny(message="Native request identity unavailable")
             if name == "AskUserQuestion":
                 questions = [{"id": str(index), "text": q["question"], "details": q["options"],
                               "options": [o["label"] for o in q["options"]], "custom": True,
@@ -394,7 +402,8 @@ class Claude:
                 return PermissionResultDeny(message="Managed tool unavailable")
             can_approve = inside(job["path"], inputs.get("file_path"))
             value, receipt = await execution.ask(native, "permission", {"type": name, "parameters": inputs,
-                "reason": getattr(context, "decision_reason", None), "canApprove": can_approve})
+                "reason": getattr(context, "decision_reason", None), "title": getattr(context, "title", None),
+                "blockedPath": getattr(context, "blocked_path", None), "canApprove": can_approve})
             if receipt:
                 decisions.append(receipt)
             if value is True:
@@ -408,7 +417,7 @@ class Claude:
             permission_mode="default", can_use_tool=permission, setting_sources=[],
             hooks={"PreToolUse": [HookMatcher(hooks=[confine_tool])]},
             tools=["Read", "Grep", "Glob", "Write", "Edit", "AskUserQuestion"], mcp_servers={}, plugins=[],
-            disallowed_tools=["Bash", "WebFetch", "WebSearch", "Agent", "mcp__*"], max_turns=24)
+            disallowed_tools=["Bash", "WebFetch", "WebSearch", "Agent", "mcp__*", *self.denied], max_turns=24)
         async with ClaudeSDKClient(options) as client:
             execution.handle = client
             execution.authorize()

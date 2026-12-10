@@ -115,6 +115,8 @@ Git 工作区报告为受限扫描。普通仓库和关联工作区读取自身�
 
 Claude 由主机管理员显式安装可选依赖 `uv sync --locked --extra claude`，其中包含官方 CLI。先依照 Anthropic 的 SDK 部署文档配置受支持的认证及账单。SDK/API 使用可能需要有效的 API 账单、云供应商配置或组织明确授予的订阅能力。Bridge 使用主机已有设置，X08E 只持有自己的 Bridge 配对凭据。当前 Claude 适配器沿用 SDK 的模型配置，可在一轮结束后续接原会话。
 
+Claude 托管是独立运行配置，默认不加载用户或项目设置中的自动放行、Hooks 和插件。管理员可在 Claude 托管配置添加 `denyTools`，把适用于托管工作区的规则交给 SDK 拒绝；主机企业策略仍由官方 CLI 执行。
+
 ```text
 dormpanel-agent --home <目录> control-doctor
 dormpanel-agent --home <目录> clients

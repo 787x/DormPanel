@@ -255,6 +255,12 @@ private class AgentManagedDialog(
             if (task.state == "succeeded" && !task.verified) action(task, "确认业务验收", AgentControlCommand.TaskAction.VERIFY)
         }
         if (project != null && task.workspace in project.workspaces) button("读取当前工作区") { workspace(project, task.workspace) }
+        if (detail.historicalGit.isNotEmpty()) button("查看执行前后 Git 记录") {
+            val facts = listOf("before" to "执行前", "after" to "执行后").mapNotNull { (edge, title) ->
+                detail.historicalGit[edge]?.let { "$title\n$it" }
+            }
+            notice("工作区历史观察", facts.joinToString("\n\n"))
+        }
         detail.requests.forEach { request ->
             label("${if (request.kind == "permission") "权限审批" else "用户输入"} · ${agentDate(request.expires)} 截止")
             button(if (request.kind == "permission") "核对具体操作" else "打开问题") { request(task, request) }

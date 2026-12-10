@@ -73,10 +73,14 @@ data class AgentControlRequest(
 }
 
 data class AgentControlMessage(val role: String, val text: String)
-data class AgentControlDetail(val task: AgentManagedTask, val messages: List<AgentControlMessage>, val requests: List<AgentControlRequest>) {
+data class AgentControlDetail(val task: AgentManagedTask, val messages: List<AgentControlMessage>,
+    val requests: List<AgentControlRequest>, val historicalGit: Map<String, String>) {
     internal constructor(row: JSONObject) : this(AgentManagedTask(row),
         row.getJSONArray("messages").objects().map { AgentControlMessage(it.getString("role"), it.getString("text")) },
-        row.getJSONArray("requests").objects().map { AgentControlRequest(it) })
+        row.getJSONArray("requests").objects().map { AgentControlRequest(it) },
+        row.optJSONObject("historicalGit")?.let { rows ->
+            rows.keys().asSequence().associateWith { rows.getJSONObject(it).toString(2) }
+        }.orEmpty())
 }
 
 data class AgentControlReceipt(val operationId: String, val action: String, val target: String?, val state: String, val reason: String?) {

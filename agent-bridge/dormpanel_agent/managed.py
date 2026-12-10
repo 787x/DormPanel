@@ -49,6 +49,8 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS managed_shares (
        task TEXT REFERENCES managed_jobs(id), client TEXT REFERENCES clients(id) ON DELETE CASCADE,
        PRIMARY KEY(task,client))""",
+    """CREATE TABLE IF NOT EXISTS managed_git_observations (
+       job TEXT REFERENCES managed_jobs(id), boundary TEXT, body TEXT NOT NULL, PRIMARY KEY(job,boundary))""",
     "CREATE TABLE IF NOT EXISTS managed_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS managed_audit (
        seq INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT, action TEXT, project TEXT, target TEXT,
@@ -349,6 +351,8 @@ class Managed:
                 value["title"] = row["title"]
                 value["messages"] = [{"role": role, "text": text} for role, text in (
                     ("user", row["prompt"]), ("assistant", row["result"])) if text is not None]
+            value["historicalGit"] = {r["boundary"]: json.loads(r["body"]) for r in db.execute(
+                "SELECT boundary,body FROM managed_git_observations WHERE job=?", (task,))}
             value["requests"] = [{"id": r["id"], "kind": r["category"], "context": json.loads(r["context"]),
                 "fingerprint": r["binding"], "expires": r["expires"]} for r in db.execute(
                 """SELECT * FROM managed_requests WHERE task=? AND generation=? AND state='pending'
@@ -475,6 +479,8 @@ class Managed:
                         "dependencyMode": dep_mode, "dependencies": deps, "model": row["model"], "effort": row["effort"]}, now)
                     state = "received"
                 elif action in ("interrupt", "steer") and row["state"] in ("running", "waiting") and target in self.running:
+                    if self.running[target].handle is None:
+                        raise ControlError(409, "provider execution already ended")
                     if not getattr(self.providers.get(row["provider"]), "capabilities", {}).get(action):
                         raise ControlError(409, "provider operation unavailable")
                     if db.execute("""SELECT 1 FROM managed_receipts WHERE target=? AND action IN ('interrupt','steer')
@@ -793,6 +799,21 @@ class Execution:
                       {"callId": stable(native), "tool": tool})
         self.managed.wake()
 
+    async def observe_git(self, boundary):
+        from .git_projects import GitProjects, GitUnavailable
+        git = GitProjects({}, self.store.host)
+        if git.git is None:
+            return
+        try:
+            state = await asyncio.to_thread(git.scan, self.job["path"])
+        except (GitUnavailable, OSError, ValueError, RuntimeError):
+            return
+        visible = {k: state[k] for k in ("head", "dirty", "changed", "untracked", "insertions", "deletions")
+                   if k in state}
+        with self.store.tx() as db:
+            db.execute("INSERT OR REPLACE INTO managed_git_observations VALUES (?,?,?)",
+                       (self.job["id"], boundary, encode(visible | {"observedAt": clock()})))
+
     async def ask(self, native, category, context, ttl=REQUEST_TTL):
         job = self.job
         if ttl < 1 or self.order == 0:
@@ -846,8 +867,13 @@ class Execution:
         state, result, tokens, reason = "unknown", None, None, "provider_result_unverified"
         try:
             self.authorize()
+            await self.observe_git("before")
+            self.authorize()
             state, result, tokens = await self.managed.providers[job["provider"]].run(self)
+            self.handle = None
             reason = None
+            if state in ("succeeded", "failed", "cancelled"):
+                await self.observe_git("after")
         except ControlError as exc:
             state, reason = "cancelled", exc.reason
         except asyncio.CancelledError:
