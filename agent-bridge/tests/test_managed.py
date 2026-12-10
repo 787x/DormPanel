@@ -9,7 +9,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from dormpanel_agent.managed import ControlError, Execution, Managed, set_grants, share_task
-from dormpanel_agent.managed_git import reconcile
+from dormpanel_agent.managed_git import inspect, reconcile
 from dormpanel_agent.protocol import VERSION, clock
 from dormpanel_agent.server import create_app
 from dormpanel_agent.store import Store
@@ -69,6 +69,16 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.managed.claim())
         self.grant(self.alice)
         self.assertEqual(self.managed.snapshot(self.alice)['tasks'][0]['state'], 'cancelled')
+
+    async def test_authorized_project_identity_cannot_move_to_another_root(self):
+        self.grant(self.alice)
+        task = await self.create()
+        replacement = self.root / 'unrelated'
+        replacement.mkdir()
+        with self.assertRaisesRegex(ValueError, 'project root changed'):
+            Managed(self.store, {'projects': {'test': {'root': str(replacement), 'useExisting': True,
+                    'providers': ['codex']}}}, {'codex': object()})
+        self.assertEqual(self.managed.snapshot(self.alice)['tasks'][0]['id'], task['target'])
 
     async def test_priority_parallel_workspace_lock_and_verified_dependency(self):
         second_root = self.root / 'two'
@@ -167,10 +177,11 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
             return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True).stdout
         git('init', '-b', 'main')
         (repo / 'tracked.txt').write_text('base', encoding='ascii')
-        git('add', 'tracked.txt')
+        (repo / 'secret.txt').write_text('base', encoding='ascii')
+        git('add', 'tracked.txt', 'secret.txt')
         git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture')
         settings = {'projects': {'test': {'root': str(repo), 'worktrees': str(worktrees),
-                    'providers': ['codex'], 'base': 'main'}}}
+                    'providers': ['codex'], 'base': 'main', 'allowDiff': True, 'diffPaths': ['tracked.txt']}}}
         self.managed = Managed(self.store, settings, {'codex': object()})
         set_grants(self.store, self.alice, 'test', ['task_control', 'git_write'])
         create = {'operationId': str(uuid4()), 'action': 'worktreeCreate', 'project': 'test', 'confirm': True}
@@ -187,6 +198,16 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.managed.receipt(self.alice, create['operationId'])['state'], 'unknown')
         await asyncio.to_thread(reconcile, self.managed)
         self.assertEqual(self.managed.receipt(self.alice, create['operationId'])['state'], 'observed')
+        with self.assertRaises(ControlError):
+            inspect(self.managed, self.alice, path.name, diff=True)
+        set_grants(self.store, self.alice, 'test', ['task_control', 'git_write', 'session_content'])
+        (path / 'tracked.txt').write_text('visible', encoding='ascii')
+        (path / 'secret.txt').write_text('hidden fixture', encoding='ascii')
+        diff = inspect(self.managed, self.alice, path.name, diff=True)['diff']
+        self.assertIn('visible', diff)
+        self.assertNotIn('hidden fixture', diff)
+        (path / 'tracked.txt').write_text('base', encoding='ascii')
+        (path / 'secret.txt').write_text('base', encoding='ascii')
         (path / 'private.txt').write_text('do not remove', encoding='ascii')
         remove = {'operationId': str(uuid4()), 'action': 'worktreeRemove', 'workspace': path.name, 'confirm': True}
         blocked = await self.managed.command(self.alice, remove)

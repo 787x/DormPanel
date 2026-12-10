@@ -109,6 +109,10 @@ Git 工作区报告为受限扫描。普通仓库和关联工作区读取自身�
 
 上例是配置增量。现有 `lan`、`adapters`、TLS 和观察设置仍需保留。Windows 使用官方 Codex 可执行文件的绝对路径。当前适配器按 Codex CLI **0.152.0** 和 Claude Agent SDK Python **0.2.190** 检查版本。Codex 使用主机原有官方登录，模型目录随当前账户变化。可以在 X08E 明确选择列出的模型，也可在主机设置 `defaultModel`。无该项时保留主机的默认模型策略，模型不可用时报告失败。通过 `approvalPolicy` 可选 `on-request` 或 `untrusted`。开启受支持的命令审批须另设 `commandApproval`。Codex 结构化问题依赖版本中的实验接口，须显式开启 `structuredInput`。
 
+项目已有授权、任务或工作区记录后，原来的项目 ID 绑定到对应的仓库和 Worktree 根。更换根路径时为新目标创建新项目 ID 并重新授权。
+
+允许读取 Diff 时须同时设置 `"allowDiff": true` 和明确范围，例如 `"diffPaths": ["src", "tests"]`。路径相对于仓库根，设备通过独立内容授权访问。超过查询预算时停止读取。
+
 Claude 由主机管理员显式安装可选依赖 `uv sync --locked --extra claude`，其中包含官方 CLI。先依照 Anthropic 的 SDK 部署文档配置受支持的认证及账单。SDK/API 使用可能需要有效的 API 账单、云供应商配置或组织明确授予的订阅能力。Bridge 使用主机已有设置，X08E 只持有自己的 Bridge 配对凭据。当前 Claude 适配器沿用 SDK 的模型配置，可在一轮结束后续接原会话。
 
 ```text

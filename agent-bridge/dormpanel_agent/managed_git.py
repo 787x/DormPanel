@@ -241,7 +241,7 @@ def describe(service, client, workspace, diff):
         if diff:
             require(db, client, project, "session_content")
         cfg = service.projects[project]
-        if diff and not cfg.allow_diff:
+        if diff and not cfg.diff_paths:
             raise ControlError(403, "diff disabled")
         rows = db.execute("SELECT id,state FROM managed_workspaces WHERE project=? AND state!='removed' ORDER BY id",
                           (project,)).fetchall()
@@ -261,7 +261,7 @@ def describe(service, client, workspace, diff):
         result["recentOwnedJobs"] = [dict(row) for row in jobs]
         if diff:
             patch = git.run(path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-                            "--ignore-submodules=all", "HEAD", "--")
+                            "--ignore-submodules=all", "HEAD", "--", *cfg.diff_paths)
             result["diff"] = patch.decode("utf-8", errors="replace")
         return result
     except (OSError, ValueError, GitUnavailable, GitCommandFailed, subprocess.SubprocessError):

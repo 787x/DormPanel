@@ -170,7 +170,7 @@ class Project:
     use_existing: bool
     worktrees: Path | None
     base: str
-    allow_diff: bool
+    diff_paths: tuple
 
 
 @dataclass
@@ -197,8 +197,18 @@ class Managed:
             allowed = tuple(value["providers"])
             if not allowed or set(allowed) - {"codex", "claude"}:
                 raise ValueError("invalid managed project providers")
-            self.projects[identifier(key)] = Project(root, allowed, value.get("useExisting") is True,
-                worktrees, checked_text(value.get("base", "main"), 128), value.get("allowDiff") is True)
+            diff_paths = value.get("diffPaths", [])
+            if not isinstance(diff_paths, list) or len(diff_paths) > 16:
+                raise ValueError("invalid project diff path budget")
+            for path in diff_paths:
+                checked_text(path, 240)
+                if (":" in path or "\\" in path or any(part.casefold() in ("", ".", "..", ".git") for part in path.split("/"))
+                        or any(ord(character) < 32 for character in path)):
+                    raise ValueError("diff paths must be explicit project-relative paths")
+            if value.get("allowDiff") is True and not diff_paths:
+                raise ValueError("configure the paths authorized for diff reads")
+            self.projects[identifier(key)] = Project(root, allowed, value.get("useExisting") is True, worktrees,
+                checked_text(value.get("base", "main"), 128), tuple(diff_paths) if value.get("allowDiff") is True else ())
         paths = [p.root for p in self.projects.values()] + [p.worktrees for p in self.projects.values() if p.worktrees]
         if any(a == b or a in b.parents or b in a.parents for i, a in enumerate(paths) for b in paths[i+1:]):
             raise ValueError("overlapping managed project roots")
@@ -211,6 +221,17 @@ class Managed:
         self.rates = {}
         self.git_gate = threading.Lock()
         ensure_schema(store)
+        with store.tx() as db:
+            for key, project in self.projects.items():
+                policy = fingerprint([str(project.root), str(project.worktrees) if project.worktrees else None])
+                setting = "project-binding:" + key
+                old = db.execute("SELECT value FROM managed_settings WHERE key=?", (setting,)).fetchone()
+                reserved = db.execute("""SELECT 1 FROM managed_grants WHERE project=?
+                    UNION ALL SELECT 1 FROM managed_jobs WHERE project=?
+                    UNION ALL SELECT 1 FROM managed_workspaces WHERE project=? LIMIT 1""", (key, key, key)).fetchone()
+                if old and old[0] != policy and reserved:
+                    raise ValueError("managed project root changed; configure a new project identity")
+                db.execute("INSERT OR REPLACE INTO managed_settings VALUES (?,?)", (setting, policy))
 
     @staticmethod
     def canonical(value):
@@ -235,6 +256,12 @@ class Managed:
     def changed(self):
         self.signal.set()
         self.wake()
+
+    def count_at(self, client, epoch, cursor):
+        with self.store.tx(False) as db:
+            if self.store.head(db) == cursor and self.store.meta(db, "epoch") == epoch:
+                return queue_count(db, client)
+            return None
 
     def workspace(self, db, value):
         identifier(value)
@@ -271,6 +298,8 @@ class Managed:
             SELECT 1 FROM managed_shares s WHERE s.task=j.id AND s.client=?))""", (identifier(key), client, client)).fetchone()
         if row is None:
             raise ControlError(404, "task unavailable")
+        if row["project"] not in self.projects or row["provider"] not in self.projects[row["project"]].providers:
+            raise ControlError(403, "task project or provider no longer authorized")
         require(db, client, row["project"], "task_control")
         require(db, client, row["project"], scope)
         return row
@@ -294,13 +323,14 @@ class Managed:
                 projects.append({"id": project, "scopes": scopes, "workspaces": spaces,
                     "providers": [p for p in settings.providers if p in self.providers],
                     "worktree": settings.worktrees is not None, "base": settings.base,
-                    "diff": settings.allow_diff})
+                    "diff": bool(settings.diff_paths)})
             rows = db.execute("""SELECT j.* FROM managed_jobs j WHERE (owner=? OR EXISTS (
                 SELECT 1 FROM managed_shares s WHERE s.task=j.id AND s.client=?)) AND EXISTS (
                 SELECT 1 FROM managed_grants g WHERE g.client=? AND g.project=j.project AND g.scope='task_control')
                 ORDER BY (ended IS NULL) DESC, priority DESC, created DESC LIMIT 64""", (client, client, client))
             tasks = [self.public_job(row) | {"title": row["title"] if
-                scoped(db, client, row["project"], "session_content") else None} for row in rows]
+                scoped(db, client, row["project"], "session_content") else None} for row in rows
+                if row["project"] in self.projects and row["provider"] in self.projects[row["project"]].providers]
             return {"version": 1, "hostId": self.store.host, "projects": projects, "tasks": tasks,
                     "providers": {key: getattr(p, "capabilities", {}) for key, p in self.providers.items()},
                     "parallel": self.total, "providerParallel": self.limits, "paused": self.paused(db)}

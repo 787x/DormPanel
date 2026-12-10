@@ -313,7 +313,8 @@ internal object AgentProtocol {
         val tasks = if (initial) state.tasks.mapValues { (_, task) ->
             if (task.anchor == null) task.copy(anchor = clock) else task
         } else state.tasks
-        return NotificationPolicy.update(state.copy(tasks = tasks, bridgeTime = clock), ref)
+        return NotificationPolicy.update(state.copy(tasks = tasks, bridgeTime = clock,
+            managedQueued = value.queueCount() ?: state.managedQueued), ref)
     }
 }
 

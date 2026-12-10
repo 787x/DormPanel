@@ -407,8 +407,13 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
             heartbeat_at = 0
 
             async def send_ready(initial):
-                await asyncio.wait_for(ws.send_json({"type": "ready", "version": VERSION, "epoch": epoch,
-                                                     "hostId": store.host, "cursor": cursor, "initial": initial, "referenceTime": clock()}), 3)
+                frame = {"type": "ready", "version": VERSION, "epoch": epoch, "hostId": store.host,
+                         "cursor": cursor, "initial": initial, "referenceTime": clock()}
+                if managed and initial:
+                    queued = await asyncio.to_thread(managed.count_at, client[0], epoch, cursor)
+                    if queued is not None:
+                        frame["managedQueued"] = queued
+                await asyncio.wait_for(ws.send_json(frame), 3)
 
             while not receive.done():
                 previous_revision = revision

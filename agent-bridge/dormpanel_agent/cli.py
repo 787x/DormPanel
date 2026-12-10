@@ -265,6 +265,7 @@ def run(args):
         if args.command == "control-grant":
             if args.project not in managed_config["projects"]:
                 raise ValueError("project not configured")
+            Managed(store, managed_config, {})
             set_grants(store, args.client, args.project, args.scopes)
             return {"configured": True}
         if args.command == "control-share":
@@ -277,6 +278,10 @@ def run(args):
             return {"configured": True}
         providers, availability = load_providers(managed_config)
         managed = Managed(store, managed_config, providers)
+        for project in managed.projects.values():
+            for path in (project.root, project.worktrees):
+                if path is not None and (path == root or path in root.parents or root in path.parents):
+                    raise ValueError("managed workspaces and the private Bridge directory must be separate")
         if args.command == "control-doctor":
             with store.tx(False) as db:
                 return {"enabled": True, "providers": availability, "parallel": managed.total,
