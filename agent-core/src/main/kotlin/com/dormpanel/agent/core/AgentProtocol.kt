@@ -69,6 +69,7 @@ data class AgentTask(
     internal val anchor: AgentTimeAnchor? = null,
 ) {
     fun details(): JSONObject = JSONObject(raw)
+    val managed: Boolean get() = details().optBoolean("managed")
     fun observationAgeMillis(monotonicNow: Long = monotonicMillis()): Long? {
         val observation = observedAt ?: return null
         return anchor?.let { (it.estimate(monotonicNow) - observation).coerceAtLeast(0) }
@@ -105,6 +106,8 @@ data class AgentSnapshot(
     val alertCoverageGaps: Int = 0,
     internal val bridgeTime: AgentTimeAnchor? = null,
     val recentResults: Map<String, AgentTask> = emptyMap(),
+    val controlRevision: Long = 0,
+    val managedQueued: Int? = null,
 ) {
     val waitingTasks: List<AgentTask> get() = tasks.values.filter { it.requests.isNotEmpty() || it.wait != null }
 
@@ -218,8 +221,10 @@ internal object AgentProtocol {
             if (cached) optionalNumber("notificationDiscards") ?: 0 else 0,
             optBoolean("alertCapacityPressure"), optInt("alertCoverageGaps"), anchor,
             optJSONArray("recentResults")?.items(16) { task(it, host).also { row -> require(row.endedAt != null) } }
-                ?.unique(AgentTask::id).orEmpty())
+                ?.unique(AgentTask::id).orEmpty(), managedQueued = if (cached) null else queueCount())
     }
+
+    private fun JSONObject.queueCount(): Int? = optionalNumber("managedQueued")?.also { require(it <= 512) }?.toInt()
 
     fun checkFrame(value: JSONObject, state: AgentSnapshot) {
         version(value)
@@ -286,9 +291,13 @@ internal object AgentProtocol {
                 next = next.copy(alerts = next.alerts + (id to current.copy(acknowledged = true)))
             }
             "alert.removed" -> next = next.copy(alerts = next.alerts - id("alertId"))
-            "host.status" -> if (!isNull("provider")) {
-                val item = provider(getJSONObject("provider"))
-                next = next.copy(providers = next.providers + (item.id to item))
+            "host.status" -> {
+                if (!isNull("provider")) {
+                    val item = provider(getJSONObject("provider"))
+                    next = next.copy(providers = next.providers + (item.id to item))
+                }
+                if (opt("controlChanged") == true) next = next.copy(controlRevision = next.cursor)
+                if (has("managedQueued")) next = next.copy(managedQueued = queueCount())
             }
             "session.started", "session.updated", "session.ended", "cursor" -> Unit
             else -> if (opt("optional") != true) throw AgentIncompatible()

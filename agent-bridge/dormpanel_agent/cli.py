@@ -154,6 +154,19 @@ def parser():
     hook.add_argument("action", choices=("install", "check", "uninstall"))
     hook.add_argument("--settings", type=Path, default=Path.home() / ".claude" / "settings.json")
     commands.add_parser("claude-event")
+    grant = commands.add_parser("control-grant")
+    grant.add_argument("client")
+    grant.add_argument("project")
+    grant.add_argument("scopes", nargs="*")
+    share = commands.add_parser("control-share")
+    share.add_argument("task")
+    share.add_argument("client")
+    share.add_argument("--remove", action="store_true")
+    commands.add_parser("control-doctor")
+    queue = commands.add_parser("control-queue")
+    queue.add_argument("action", choices=("pause", "resume", "release"))
+    queue.add_argument("--task")
+    queue.add_argument("--verified-stopped", action="store_true")
     return cli
 
 
@@ -240,6 +253,41 @@ def run(args):
         report(root, config, raw)
         return None
     store = Store(root / "agent.sqlite", config["diskMiB"])
+    managed_config = config.get("managed", {})
+    enable_managed = managed_config.get("enabled") is True
+    if args.command.startswith("control-") or args.command == "serve" and enable_managed:
+        from .managed import Managed, manage_scheduler, set_grants, share_task
+        from .managed_providers import load_providers
+        if args.command == "control-doctor" and not enable_managed:
+            return {"enabled": False}
+        if not enable_managed or config["demo"]:
+            raise ValueError("managed execution is disabled")
+        if args.command == "control-grant":
+            if args.project not in managed_config["projects"]:
+                raise ValueError("project not configured")
+            set_grants(store, args.client, args.project, args.scopes)
+            return {"configured": True}
+        if args.command == "control-share":
+            share_task(store, args.task, args.client, not args.remove)
+            return {"configured": True}
+        if args.command == "control-queue":
+            if args.action == "release" and (not args.task or not args.verified_stopped):
+                raise ValueError("release requires administrator verification of stopped execution")
+            manage_scheduler(store, args.action, args.task)
+            return {"configured": True}
+        providers, availability = load_providers(managed_config)
+        managed = Managed(store, managed_config, providers)
+        if args.command == "control-doctor":
+            with store.tx(False) as db:
+                return {"enabled": True, "providers": availability, "parallel": managed.total,
+                        "paused": managed.paused(db),
+                        "jobs": dict(db.execute("SELECT state,COUNT(*) FROM managed_jobs GROUP BY state")),
+                        "requests": dict(db.execute("SELECT state,COUNT(*) FROM managed_requests GROUP BY state")),
+                        "receipts": dict(db.execute("SELECT state,COUNT(*) FROM managed_receipts GROUP BY state"))}
+        if security in ("broadAccess", "unverified"):
+            raise ValueError("managed storage requires a private Bridge workspace")
+    else:
+        managed = None
     if args.command == "info":
         return dict(conn, version=VERSION, hostId=store.host, platform=platform.system(), demo=config["demo"])
     if args.command == "maintain":
@@ -313,7 +361,7 @@ def run(args):
                     create_app(store, () if config["demo"] else adapters, config["days"], config["demo"],
                                config["scanSeconds"], host_label=config.get("hostLabel"),
                                public_labels=config.get("publicLabels") is True,
-                               git_projects=config.get("gitProjects")),
+                               git_projects=config.get("gitProjects"), managed=managed),
                     ssl_certfile=str(tls_directory(root, config) / "tls.pem"),
                     ssl_keyfile=str(tls_directory(root, config) / "tls.key"),
                     proxy_headers=False, access_log=False, ws="websockets", ws_max_size=1024,

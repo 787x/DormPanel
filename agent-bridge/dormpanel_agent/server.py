@@ -15,6 +15,7 @@ from .adapters import scan_all
 from .demo import CAPABILITIES, advance
 from .protocol import MAX_INPUT, STATES, VERSION, clock, decode, display_text, identifier, integer
 from .git_projects import GitProjects, GitUnavailable
+from .managed import ControlError
 from .store import BudgetError, digest, statistics, statistics_range
 
 LOG = logging.getLogger("dormpanel.agent")
@@ -27,7 +28,7 @@ def token(headers):
     return value[7:] if value.startswith("Bearer ") else ""
 
 
-async def body(request):
+async def body(request, *, control=False):
     if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
         raise HTTPException(415)
     parts = bytearray()
@@ -37,6 +38,19 @@ async def body(request):
                 if len(chunk) + len(parts) > MAX_INPUT:
                     raise HTTPException(413)
                 parts.extend(chunk)
+        if control:
+            import json
+
+            def unique(pairs):
+                value = dict(pairs)
+                if len(value) != len(pairs):
+                    raise ValueError("duplicate field")
+                return value
+
+            parsed = json.loads(parts.decode("utf-8"), object_pairs_hook=unique)
+            if not isinstance(parsed, dict):
+                raise ValueError("invalid command body")
+            return parsed
         return decode(parts)
     except TimeoutError as exc:
         raise HTTPException(408) from exc
@@ -44,8 +58,10 @@ async def body(request):
         raise HTTPException(400, "invalid JSON") from exc
 
 
-def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host_label=None, public_labels=False, git_projects=None):
+def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host_label=None, public_labels=False,
+               git_projects=None, managed=None):
     store.public_labels = public_labels or demo
+    store.managed_enabled = managed is not None
     host_label = (display_text(host_label, 64) or "DormPanel Agent") if store.public_labels else None
     projects = GitProjects(git_projects if git_projects is not None else {}, store.host, store.public_labels)
     loop = None
@@ -63,6 +79,9 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
         active_loop = loop
         if active_loop is not None and not active_loop.is_closed():
             active_loop.call_soon_threadsafe(lambda: asyncio.create_task(changed_now()))
+
+    if managed:
+        managed.wake = wake
 
     async def wait_after(previous):
         async with changed:
@@ -103,12 +122,31 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
         else:
             await asyncio.to_thread(store.status, "custom", "AVAILABLE",
                                     ["state", "tools", "plan", "tokens", "waitInput", "permissionObservation"])
+        if managed:
+            managed.recover()
+            for provider in managed.providers.values():
+                if hasattr(provider, "discover"):
+                    try:
+                        await provider.discover(store.path.parent)
+                    except Exception:
+                        LOG.warning("managed model discovery unavailable")
         worker = asyncio.create_task(collect())
+        scheduler = asyncio.create_task(managed.run()) if managed else None
+        recovery = None
+        if managed:
+            from .managed_git import reconcile
+            recovery = asyncio.create_task(asyncio.to_thread(reconcile, managed))
         try:
             yield
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+            if scheduler:
+                scheduler.cancel()
+                await asyncio.gather(scheduler, return_exceptions=True)
+            if recovery:
+                recovery.cancel()
+                await asyncio.gather(recovery, return_exceptions=True)
             for adapter in adapters:
                 adapter.close()
             loop = None
@@ -149,7 +187,46 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
         client = await observe(request)
         snapshot = await asyncio.to_thread(store.snapshot, client)
         return {"version": VERSION, "supportedVersions": [VERSION], "hostId": store.host, "hostLabel": host_label,
-                "providers": snapshot["providers"], "features": {"history": True, "alerts": True, "fixedInitialBoundary": True, "activityProjection": True, "projectGit": bool(projects.roots)}, "controls": CONTROLS}
+                "providers": snapshot["providers"], "features": {"history": True, "alerts": True, "fixedInitialBoundary": True, "activityProjection": True, "projectGit": bool(projects.roots), "managedControl": managed is not None}, "controls": CONTROLS}
+
+    @app.exception_handler(ControlError)
+    async def control_error(_, error):
+        return JSONResponse({"detail": error.reason}, status_code=error.status)
+
+    if managed is not None:
+        @app.get("/v1/control")
+        async def control(request: Request):
+            return managed.snapshot(await observe(request))
+
+        @app.get("/v1/control/tasks/{task_id}")
+        async def control_task(request: Request, task_id: str):
+            return managed.task(await observe(request), task_id)
+
+        @app.get("/v1/control/observations/{task_id}")
+        async def control_observation(request: Request, task_id: str):
+            return managed.task(await observe(request), task_id, observation=True)
+
+        @app.get("/v1/control/receipts/{operation}")
+        async def control_receipt(request: Request, operation: str):
+            return managed.receipt(await observe(request), operation)
+
+        @app.get("/v1/control/receipts")
+        async def control_receipts(request: Request):
+            return managed.receipts(await observe(request))
+
+        @app.post("/v1/control/commands")
+        async def control_command(request: Request):
+            client = await observe(request)
+            return await managed.command(client, await body(request, control=True))
+
+        @app.get("/v1/control/audit")
+        async def control_audit(request: Request):
+            return managed.audit_page(await observe(request))
+
+        @app.get("/v1/control/workspaces/{workspace}")
+        async def control_workspace(request: Request, workspace: str, diff: bool = False):
+            from .managed_git import inspect
+            return await asyncio.to_thread(inspect, managed, await observe(request), workspace, diff)
 
     @app.post("/v1/pair")
     async def pair(request: Request):

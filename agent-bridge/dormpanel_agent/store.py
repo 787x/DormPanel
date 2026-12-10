@@ -245,6 +245,8 @@ class Store:
     def ingest(self, db, raw, provider, source, origin="live", confidence="reported", *, log_record=False,
                trusted_order=False, display=False, hook=False, continuation=False, unproven_order=False):
         event = normalize(raw, self.host, provider, source, origin, confidence, display=display)
+        if source != "managed" and provider in ("codex", "claude") and self.managed_native(db, provider, event["sessionId"]):
+            return None
         if event["time"] <= int(self.meta(db, "replayFloor")):
             return None
         if not log_record and event["time"] > clock() + 300_000:
@@ -318,6 +320,11 @@ class Store:
         return seq
 
     @staticmethod
+    def managed_native(db, provider, session):
+        return db.execute("""SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_sessions'""").fetchone() and db.execute(
+            "SELECT 1 FROM managed_sessions WHERE provider=? AND native=?", (provider, session)).fetchone()
+
+    @staticmethod
     def claude_turn(db, session, ref):
         row = db.execute("SELECT turn FROM claude_refs WHERE session=? AND ref=?", (session, ref)).fetchone()
         return row[0] if row else None
@@ -331,6 +338,8 @@ class Store:
         if set(raw) != {"sessionId", "promptId", "callId", "type", "data"}:
             raise ValueError("invalid hook envelope")
         session = identifier(raw["sessionId"])
+        if self.managed_native(db, "claude", session):
+            return None
         prompt, call, kind = raw["promptId"], raw["callId"], raw["type"]
         if prompt is not None:
             identifier(prompt)
@@ -683,8 +692,12 @@ class Store:
 
     def snapshot(self, client):
         with self.tx(False) as db:
+            managed = {}
+            if getattr(self, "managed_enabled", False):
+                from .managed import queue_count
+                managed["managedQueued"] = queue_count(db, client)
             return {"version": VERSION, "hostId": self.host, "epoch": self.meta(db, "epoch"),
-                    "cursor": self.head(db), "tasks": [
+                    "cursor": self.head(db), **managed, "tasks": [
                         self.visible_task(json.loads(row[0]), (row[1], row[2]))
                         for row in db.execute("""SELECT tasks.body,active_tasks.observed,active_tasks.stale
                             FROM active_tasks JOIN tasks ON tasks.id=active_tasks.task ORDER BY tasks.id""")
@@ -826,6 +839,8 @@ def statistics_range(period, zone):
 
 def statistics(db, start, end):
     sql = """SELECT provider, project, COUNT(*) executions,
+        COUNT(CASE WHEN json_extract(body,'$.managed')=1 THEN 1 END) managedExecutions,
+        SUM(CASE WHEN json_extract(body,'$.managed')=1 THEN CAST(json_extract(body,'$.tokens') AS REAL) END) managedTokens,
         COUNT(ended) ended, COUNT(CASE WHEN state='FAILED' THEN 1 END) failed,
         COUNT(CASE WHEN state='CANCELLED' THEN 1 END) cancelled,
         COUNT(CASE WHEN tasks.id IN (SELECT task FROM active_tasks WHERE stale=0 AND observed>?) THEN 1 END) active,

@@ -26,6 +26,7 @@ internal class AgentIsland(
     private val layer: FrameLayout, private val controller: AgentController,
     private val open: (AgentTaskRef?) -> Unit, private val editing: () -> Boolean,
     private val timeReminderAt: (Float, Float) -> Boolean,
+    private val openRequest: (AgentTaskRef, String) -> Unit,
 ) {
     private val context = layer.context
     private val compact = context.agentButton("AI") { expanded = !expanded; render() }
@@ -178,7 +179,7 @@ internal class AgentIsland(
         val liveCount = candidates.count { it.priority <= 3 }
         val shownCount = if (liveCount > 0) liveCount else candidates.size
         val rest = if (shownCount > 1) "  ·  另有 ${shownCount - 1} 项" else ""
-        val heading = if (chosen == null) status else "${providerLabel(chosen.task.provider)}  ·  $status"
+        val heading = if (chosen == null) status else "${providerLabel(chosen.task.provider)}${if (chosen.task.managed) " 托管" else ""}  ·  $status"
         val action = chosen?.task?.actionLabel ?: chosen?.name ?: item?.hostName.orEmpty()
         styleCapsule(compact, heading + rest, action, tone)
         compact.contentDescription = "$heading$rest，$action，${if (expanded) "收起" else "展开"}"
@@ -222,7 +223,9 @@ internal class AgentIsland(
                 val ink = AgentTone.ATTENTION.color(palette)
                 panel.addView(context.agentText(if (chosen.waiting) "等待处理" else "最后已知请求", 16f, ink, true))
                 chosen.task.requests.forEach {
-                    panel.addView(context.agentText("${alertTitle(it.kind)} · ${it.id}", 14f, palette.text, false, 2))
+                    if (chosen.task.managed && chosen.waiting) {
+                        panelButton("${alertTitle(it.kind)} · ${it.id.take(8)}") { openRequest(chosen.ref, it.id) }
+                    } else panel.addView(context.agentText("${alertTitle(it.kind)} · ${it.id}", 14f, palette.text, false, 2))
                 }
                 if (chosen.task.requestsOverflow) panel.addView(context.agentText("等待请求覆盖不完整", 14f, ink))
             }
@@ -246,7 +249,11 @@ internal class AgentIsland(
     }
 
     private fun openDelivery(item: AgentDelivery) {
-        if (item.group.isEmpty()) open(item.task)
+        if (item.group.isEmpty()) {
+            val ref = item.task
+            val request = state.hosts[item.endpoint]?.snapshot?.alerts?.get(item.id)?.requestId
+            if (ref != null && request != null) openRequest(ref, request) else open(ref)
+        }
         else android.app.AlertDialog.Builder(context).setTitle("${item.members.size} 项任务已结束")
             .setItems(item.members.map { member ->
                 val name = state.results.find { it.ref == member.task }?.name ?: member.task?.task?.take(8).orEmpty()

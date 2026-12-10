@@ -59,7 +59,7 @@ internal data class AgentTaskUi(
     val elapsedSeconds = (task.endedAt?.minus(task.startedAt) ?: if (active)
         task.observedAt?.minus(task.startedAt)?.plus(task.observationAgeMillis() ?: 0) else null)
         ?.coerceAtLeast(0)?.div(1000)
-    val name = task.title ?: "任务（未公开名称）"
+    val name = if (task.managed) "托管执行" else task.title ?: "任务（未公开名称）"
     val project = task.projectLabel ?: if (task.projectId == null) "项目未知" else "项目（未公开名称）"
     val priority = when {
         waiting -> 0

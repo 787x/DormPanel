@@ -112,6 +112,8 @@ HA 集成 0.1.3 支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overvie
 
 ### 5. X08E 控制中心与系统共存
 
+AI 智能体中心支持观察 Agent，也可由主机管理员启用 Codex 和 Claude Code 托管。X08E 可提交任务、查看队列并处理经授权的请求。参见 [X08E 智能体中心](docs/agent-x08e-guide.md)和 [Agent Bridge 部署指南](docs/agent-bridge-guide.md)。
+
 控制中心集中提供媒体音量、AirPlay 音频接收、DormPanel 自身亮度、系统亮度、主题外观、常亮、黑屏、开机启动以及 HA/WebDAV/天气配置。
 
 - **顶部 32dp 系统手势区**：从屏幕顶部下滑进入小米系统待机表盘；从顶部右上角下滑进入小米系统控制中心；从首页中间区域下滑则打开 DormPanel 控制中心。MIUI Home已提供多种美观、易用的待机表盘，因此DormPanel暂不重复实现待机表盘功能。
@@ -281,7 +283,7 @@ X08E 的 HA、WebDAV 和和风天气可在同一个限时手机网页会话中�
 | `app/` | X08E Android 应用、卡片、天气、家居控制与界面 |
 | `phone-app/` | Android Phone 课表、Todo、备忘、桌面小部件和课程通知 |
 | `schedule-core/` | 双 Android 端共用的课表数据模型、投影与同步逻辑 |
-| `agent-bridge/` | 开发版 Agent Bridge、Provider 采集与 HTTPS/WSS 服务 |
+| `agent-bridge/` | Agent Bridge、Provider 观察、可选的托管会话和任务调度 |
 | `agent-core/` | 双 Android 端共用的 Agent 配对、状态、历史和统计客户端 |
 | `fnos-app/` | fnOS 网页、Workspace、CLI/MCP、FPK 构建与测试 |
 | `homeassistant/custom_components/dormpanel/` | 可选的 Home Assistant 自定义集成 |

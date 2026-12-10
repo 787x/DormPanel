@@ -16,7 +16,10 @@ import kotlinx.coroutines.flow.*
 import org.json.JSONObject
 
 internal const val AI_CARD = "ai_agent"
-internal interface AgentNavigation { fun openAgent(ref: AgentTaskRef? = null) }
+internal interface AgentNavigation {
+    fun openAgent(ref: AgentTaskRef? = null)
+    fun openTodoAgent(link: AgentTodoLink, text: String) = Unit
+}
 
 internal data class AgentCardConfig(
     val filter: AgentFilter = AgentFilter(), val single: Boolean = false, val elapsed: Boolean = false,
@@ -118,9 +121,15 @@ private class AgentCardView(
         }
         val active = shown.count { it.active }
         val waiting = shown.count { it.waiting }
+        val managed = shown.count { it.active && it.task.managed }
+        val approvals = shown.filter { it.waiting && it.task.managed }.sumOf { row -> row.task.requests.count { it.kind == "PERMISSION" } }
+        val queued = if (config?.filter?.project == null && config?.filter?.provider == null) {
+            state.hosts.values.filter { it.current && (binding == null || it.hostId == binding) }
+                .sumOf { it.snapshot?.managedQueued ?: 0 }
+        } else 0
         val rows = shown.take(if (size.columnSpan == 2 || config?.single == true) 1 else if (size.rowSpan == 3) 5 else 3)
         val statsLabel = if (!preview && state.settings.enabled && config?.statistics == true && size.rowSpan == 3) statsLabel(state, stats, config) else null
-        val key = listOf(size, active, waiting, placeholder, statsLabel, rows.map { row ->
+        val key = listOf(size, active, waiting, managed, approvals, queued, placeholder, statsLabel, rows.map { row ->
             listOf(row.ref, row.name, row.status, row.hostName, row.project, row.task.actionLabel, row.task.plan, row.task.phase,
                 row.elapsedSeconds?.div(5).takeIf { config?.elapsed == true })
         }).toString()
@@ -137,10 +146,18 @@ private class AgentCardView(
         val bar = context.agentRow().apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(context.agentText(heading, if (mini) 14f else 17f, palette.text, true, 1), LayoutParams(0, -2, 1f))
+            if (queued > 0) {
+                addView(context.agentText("排队 $queued", 13f, palette.secondary, true))
+                agentGap(5)
+            }
             if (!mini && placeholder == null) {
+                if (managed > 0 && size.columnSpan >= 4) {
+                    addView(context.agentText("托管 $managed", 13f, palette.text, true))
+                    agentGap(5)
+                }
                 addView(context.agentText("活动 $active", 13f, palette.text, true).apply { agentBadge(palette, AgentTone.ACTIVE) })
                 agentGap(5)
-                addView(context.agentText("等待 $waiting", 13f, palette.text, true).apply {
+                addView(context.agentText(if (approvals == 0) "等待 $waiting" else "审批 $approvals", 13f, palette.text, true).apply {
                     agentBadge(palette, if (waiting > 0) AgentTone.ATTENTION else AgentTone.NEUTRAL)
                 })
             }

@@ -118,6 +118,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     private var agentReturn = PanelPage.HOME
     private var agentTouch = false
     private var editingDashboard = false
+    private var todoAgentDialog: android.app.AlertDialog? = null
     private lateinit var agentIsland: AgentIsland
 
     private fun updateAgentVisibility() {
@@ -127,7 +128,13 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         val canDraw = visible && !dark && !editingDashboard && !transitionInProgress && !reminderCard.showing
         dashboardViewModel.agent.visibility(visible, dark, canDraw)
         agentIsland.active(canDraw, currentPage in setOf(PanelPage.HOME, PanelPage.CONTROL_CENTER))
-        (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.active(visible && !dark)
+        val center = pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView
+        center?.active(visible && !dark)
+        if (dark || !resumed) {
+            center?.closeManaged()
+            todoAgentDialog?.dismiss()
+            todoAgentDialog = null
+        }
     }
 
     override fun openAgent(ref: AgentTaskRef?) {
@@ -138,6 +145,27 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
             if (ref != null) dashboardViewModel.agentCenter.tab = 0
             showPage(PanelPage.AI_CENTER, direction = null, animate = false)
         } else (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.open(ref)
+    }
+
+    override fun openTodoAgent(link: AgentTodoLink, text: String) {
+        val agent = dashboardViewModel.agent
+        val ui = agent.currentUi()
+        val palette = com.dormpanel.app.appearance.PanelPalette.forMode(dashboardViewModel.appearance.state.themeMode)
+        val rows = agent.todoActions?.tasks(link).orEmpty()
+        val items = listOf("从 Todo 新建托管任务") + rows.map { (host, task) -> "关联任务 · ${host.take(8)} / ${task.take(8)}" }
+        android.app.AlertDialog.Builder(this).setTitle("Todo 与 AI").setItems(items.toTypedArray()) { _, index ->
+            val target = rows.getOrNull(index - 1)?.let { (host, task) ->
+                val endpoint = ui.hosts.values.firstOrNull { it.hostId == host }?.endpointId
+                if (endpoint == null) {
+                    android.widget.Toast.makeText(this, "关联任务主机当前不可用", android.widget.Toast.LENGTH_SHORT).show()
+                    return@setItems
+                }
+                ManagedTarget(endpoint, task)
+            }
+            todoAgentDialog?.dismiss()
+            todoAgentDialog = openManagedAgent(lifecycleScope, agent, palette, ManagedDraft(text.lineSequence().first().take(96), text),
+                target, link)
+        }.setNegativeButton("关闭", null).show()
     }
 
     private fun returnFromAgent() {
@@ -161,7 +189,9 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
             if (!valid || !dashboardViewModel.agent.notificationBinding(target.endpoint, target.host)) {
                 android.widget.Toast.makeText(this@MainActivity, "此提醒对应的主机绑定已不可用", android.widget.Toast.LENGTH_LONG).show()
             } else if (target.task != null) {
-                openAgent(target.task)
+                val snapshot = dashboardViewModel.agent.currentUi().hosts[target.endpoint]?.snapshot
+                val request = snapshot?.alerts?.get(target.id)?.requestId
+                if (request != null) openAgentRequest(target.task, request) else openAgent(target.task)
             } else {
                 if (currentPage != PanelPage.AI_CENTER) {
                     agentReturn = currentPage
@@ -173,6 +203,16 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
                     (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.openHost(target.endpoint, target.host)
                 }
             }
+        }
+    }
+
+    private fun openAgentRequest(ref: AgentTaskRef, request: String) {
+        openAgent(ref)
+        val host = dashboardViewModel.agent.currentUi().hosts.values.firstOrNull { it.hostId == ref.host && it.current }
+        val task = host?.snapshot?.tasks?.get(ref.task)
+        if (host != null && task?.managed == true && task.requests.any { it.id == request }) {
+            (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)
+                ?.managed(ManagedTarget(host.endpointId, ref.task, observation = true, request = request))
         }
     }
 
@@ -247,7 +287,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
             }, dismissEvents = { events -> dashboardViewModel.reminders.acknowledge(events.mapTo(hashSetOf()) { it.id }) },
             onVisibilityChanged = ::updateAgentVisibility)
         agentIsland = AgentIsland(findViewById(R.id.agent_layer), dashboardViewModel.agent, ::openAgent,
-            { editingDashboard }, reminderCard::contains)
+            { editingDashboard }, reminderCard::contains, ::openAgentRequest)
         agentIsland.wasExpanded = savedInstanceState?.getBoolean("agent_expanded") == true
         agentReturn = PanelPage.entries.firstOrNull { it != PanelPage.AI_CENTER && it.name == savedInstanceState?.getString("agent_return") }
             ?: PanelPage.HOME

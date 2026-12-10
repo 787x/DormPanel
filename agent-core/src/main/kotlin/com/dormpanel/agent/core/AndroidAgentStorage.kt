@@ -185,3 +185,45 @@ class AndroidAgentEndpoints(context: Context) {
         check(preferences.edit().putString("hosts", rows.toString()).putString("metadata", metadata).commit())
     }
 }
+
+/** Stores opaque operation identities in no-backup storage before the first network send. */
+class AndroidAgentOperations(context: Context) : AgentOperationJournal {
+    private val directory = File(context.applicationContext.noBackupFilesDir, "agent-operations-v1")
+
+    private fun prefix(value: String) = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    private fun name(binding: String) = prefix(binding.substringBefore('|')) + "-" + prefix(binding)
+
+    @Synchronized
+    override fun entries(binding: String): Set<String> {
+        val prefix = name(binding) + "-"
+        return directory.list().orEmpty().filter { it.startsWith(prefix) }.map { it.takeLast(36) }.toSet()
+    }
+
+    @Synchronized
+    override fun reserve(binding: String, operation: String, fingerprint: String): String {
+        require(java.util.UUID.fromString(operation).toString() == operation)
+        require(fingerprint.matches(Regex("[0-9a-f]{64}")))
+        check(directory.isDirectory || directory.mkdirs() || directory.isDirectory)
+        val prefix = name(binding) + "-" + fingerprint + "-"
+        directory.list().orEmpty().firstOrNull { it.startsWith(prefix) }?.let { return it.takeLast(36) }
+        check(entries(binding).size < 64)
+        FileOutputStream(File(directory, prefix + operation)).use { it.fd.sync() }
+        return operation
+    }
+
+    @Synchronized
+    override fun remove(binding: String, operation: String) {
+        require(java.util.UUID.fromString(operation).toString() == operation)
+        val prefix = name(binding) + "-"
+        directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) && it.name.endsWith(operation) }
+            .forEach { Files.deleteIfExists(it.toPath()) }
+    }
+
+    @Synchronized
+    fun removeEndpoint(endpoint: String) {
+        val prefix = prefix(endpoint) + "-"
+        directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) }.forEach { Files.deleteIfExists(it.toPath()) }
+    }
+}

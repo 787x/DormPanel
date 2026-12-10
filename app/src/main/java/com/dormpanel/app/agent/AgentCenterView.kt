@@ -22,6 +22,7 @@ internal class AgentCenterState {
     var execution: String? = null
     var days = 30
     var archived = false
+    val managedDraft = ManagedDraft()
     val scroll = IntArray(5)
 }
 
@@ -33,6 +34,7 @@ internal class AgentCenterView(
     private var collector: Job? = null
     private var request: Job? = null
     private var detailRequest: Job? = null
+    private var managedDialog: AlertDialog? = null
     private var ui = controller.currentUi()
     private var palette = PanelPalette.forMode(appearance.themeMode)
     private val title = context.agentLabel("AI 智能体中心", 28f)
@@ -96,6 +98,7 @@ internal class AgentCenterView(
             addView(context.agentButton("返回", back).also(headerButtons::add))
             agentGap(12)
             addView(title, LayoutParams(0, -2, 1f))
+            addView(context.agentButton("托管任务") { managed() }.also(headerButtons::add))
             addView(context.agentButton("AI 设置") { context.agentPreferences(scope, controller, palette) }.also(headerButtons::add))
         })
         agentGap(10)
@@ -158,6 +161,11 @@ internal class AgentCenterView(
         }
     }
 
+    fun closeManaged() {
+        managedDialog?.dismiss()
+        managedDialog = null
+    }
+
     private fun activeBindings(state: AgentUiState) =
         if (!state.settings.enabled) emptyMap() else state.settings.hosts.filter {
             it.enabled && "observe" in it.scopes &&
@@ -196,6 +204,7 @@ internal class AgentCenterView(
 
     override fun onDetachedFromWindow() {
         state.scroll[state.tab] = left.firstVisiblePosition
+        managedDialog?.dismiss()
         scope.cancel()
         super.onDetachedFromWindow()
     }
@@ -645,6 +654,11 @@ internal class AgentCenterView(
             agentGap(12)
             agentSection("汇总", palette) {
                 addView(context.agentText(statsText(total), 16f, palette.text))
+                if (total.has("managedExecutions")) {
+                    val managed = total.getLong("managedExecutions")
+                    val observed = (total.optLong("executions") - managed).coerceAtLeast(0)
+                    addView(context.agentText("托管 $managed 次 · 被动观察 $observed 次", 16f, palette.text))
+                }
             }
             val groups = data.optJSONArray("groups")
             if (data.optBoolean("partialGroups")) addView(context.agentText("分组覆盖不完整", 15f, AgentTone.ATTENTION.color(palette), true))
@@ -880,6 +894,9 @@ internal class AgentCenterView(
             val key = "$ref|${task.details()}|${row.status}|${row.elapsedSeconds?.div(5)}|$prior"
             replaceDetail(key) {
                 agentTaskDetails(row, palette)
+                if (task.managed && host?.current == true) action("会话、审批与控制") {
+                    managed(ManagedTarget(host.endpointId, ref.task, observation = true))
+                }
                 agentGap(14)
                 action(if (prior) "移出本机归档" else "归档到本机") {
                     scope.agentAction(context, "归档保存失败") {
@@ -902,6 +919,11 @@ internal class AgentCenterView(
                 }
             }
         }
+    }
+
+    fun managed(target: ManagedTarget? = null) {
+        managedDialog?.dismiss()
+        managedDialog = context.openManagedAgent(scope, controller, palette, state.managedDraft, target)
     }
 
     private fun note(title: String, body: String, key: String = "$title|$body"): Boolean = replaceDetail(key) {

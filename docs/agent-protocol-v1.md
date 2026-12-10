@@ -58,3 +58,22 @@ Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产�
 提醒对象可包含 provider，值为权威任务的 Provider ID。实时任务帧没有此字段时，客户端可从同帧已验证任务补全。旧快照或旧本机候选只有在可核实来源时才补全；无法辨别 Provider 且已设置 Provider 静音时，X08E 保守抑制该提醒。抑制会提交本机消费，解除静音后不会回放。
 
 快照可包含独立的 recentResults，最多 16 条，按结束时间与稳定任务 ID 排序，只含最近 24 小时的终态任务。客户端也可从已提交的终态增量更新这个展示缓存。它不计入活动任务容量，不参与通知候选生成。跨进程恢复时保存过滤后的有界结果，重新同步后根据 Bridge 时间继续判定范围。旧 Bridge 完整快照可以省略该字段，客户端从后续终态事件逐步补充。协议版本仍为 1。
+## 托管控制
+
+托管功能默认关闭。启用后，`/v1/capabilities` 的可选 `features.managedControl` 为 true。配对的 `scopes` 保留观察协议语义。客户端通过 TLS 和既有 Bearer 身份查询 `GET /v1/control` 读取当前项目、工作区、Provider 能力和队列。快照中的 `managed` 为可选任务投影字段。定向 `host.status` 帧可携带 `controlChanged: true`，无权限受众按既有 cursor 帧推进序列。控制内容保留在 REST 权威查询。
+
+| 接口 | 内容 |
+| --- | --- |
+| `GET /v1/control/tasks/{id}` | 作业状态、业务验收、授权消息和实时待处理请求 |
+| `GET /v1/control/observations/{id}` | 从既有观察任务定位授权托管作业 |
+| `GET /v1/control/workspaces/{id}?diff=true` | 当前 Git 信息，Diff 须额外授权 |
+| `GET /v1/control/audit` | 当前权限范围内最近操作 |
+| `POST /v1/control/commands` | 控制命令 |
+| `GET /v1/control/receipts/{operationId}` | 同一设备当前仍授权的命令回执 |
+| `GET /v1/control/receipts` | 同一设备最近的授权回执 |
+
+每条命令包含小写规范 UUID `operationId` 和 `action`。设备身份、权威主机、目标资源和完整规范化参数共同限定操作。相同身份及参数读取原回执，参数变更返回冲突。允许的操作包括 `create`、`cancel`、`verify`、`priority`、`interrupt`、`steer`、`decide`、`answer`、`retry`、`worktreeCreate` 和 `worktreeRemove`。新建可引用已有的托管会话。审批或回答须回传作业 ID、请求 ID、指纹以及相应决定或结构化答案。
+
+`received` 表示作业已入库，`dispatching` 表示已记录外部派送意图，`accepted` 表示 Provider 已接收或解析决定，`observed` 表示状态变更或外部效果已有确认。另有 `failed`、`expired`、`unknown`。接受中断后仍应查看执行终态。某个审批允许工具继续，工具结果通过执行链路单独观察。
+
+请求以 Bridge 请求 ID 关联作业、执行代次、原生 ID 和类别，包含上下文指纹及 Bridge 截止时间。回复前检查实时请求和当前授权。缺失、过期、被替换及已处理请求拒绝再次决定。冷启动时，原进程的审批失效，未证实派送和正在执行的工作进入未知状态。操作者可以查询原回执，Bridge 不重放相关外部操作。

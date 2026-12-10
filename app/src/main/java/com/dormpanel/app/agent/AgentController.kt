@@ -54,8 +54,10 @@ internal class AgentController(
     private val credentials = AndroidAgentCredentials(application)
     private val cache = AndroidAgentCache(application)
     private val endpoints = AndroidAgentEndpoints(application)
-    private val repository = if (fake == null) AgentRepository(credentials, cache) else null
+    private val operations = AndroidAgentOperations(application)
+    private val repository = if (fake == null) AgentRepository(credentials, cache, operations) else null
     val source: AgentDataSource = fake ?: checkNotNull(repository)
+    var todoActions: AgentTodoActions? = null
     private val preferences = application.getSharedPreferences("agent-x08e-local-v1", 0)
     private val mutableSettings = MutableStateFlow(AgentSettings())
     val settings = mutableSettings.asStateFlow()
@@ -356,6 +358,7 @@ internal class AgentController(
         val credential = runCatching { credentials.read(endpointId) }.getOrNull()
         credential?.let { cache.remove("$endpointId|${it.hostId}|${it.clientId}") }
         cache.removeEndpoint(endpointId)
+        operations.removeEndpoint(endpointId)
         credentials.write(endpointId, null)
     }
 

@@ -78,6 +78,17 @@ interface AgentDataSource {
     suspend fun git(endpointId: String, project: String): JSONObject = error("Git information unavailable")
     suspend fun alerts(endpointId: String): JSONObject
     suspend fun acknowledge(endpointId: String, id: String)
+    suspend fun control(endpointId: String): AgentControlSnapshot = error("Managed control unavailable")
+    suspend fun controlTask(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
+    suspend fun managedObservation(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
+    suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand): AgentControlReceipt =
+        error("Managed control unavailable")
+    suspend fun controlReceipt(endpointId: String, operation: String): AgentControlReceipt = error("Managed control unavailable")
+    suspend fun controlReceipts(endpointId: String): List<AgentControlReceipt> = emptyList()
+    suspend fun pendingControl(endpointId: String): Set<String> = emptySet()
+    suspend fun controlWorkspace(endpointId: String, workspace: String, diff: Boolean): JSONObject =
+        error("Managed control unavailable")
+    suspend fun controlAudit(endpointId: String): JSONObject = error("Managed control unavailable")
 }
 
 data class AgentTaskQuery(
@@ -104,6 +115,7 @@ data class AgentStatisticsQuery(
 class AgentRepository(
     private val credentials: AgentCredentials,
     private val cache: AgentCache,
+    private val operations: AgentOperationJournal? = null,
 ) : AgentDataSource, AutoCloseable {
     private class Host(val endpoint: AgentEndpoint, val generation: Long, val lifecycle: Job, val write: Mutex) {
         var job: Job? = null
@@ -361,15 +373,31 @@ class AgentRepository(
         }
 
     private suspend fun query(endpointId: String, path: String, values: Map<String, String> = emptyMap(),
-                              body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
+                              body: JSONObject? = null, operation: String? = null): JSONObject = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
             val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+            val privileged = path == "control" || path.startsWith("control/")
+            if (privileged && state.value[endpointId]?.current != true) throw java.io.IOException("Host not synchronized")
             try {
+                val binding = "$endpointId|${credential.hostId}|${credential.clientId}"
+                if (operation != null && body != null) {
+                    val intent = JSONObject(body.toString()).apply { remove("operationId") }
+                    val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(intent.toString().encodeToByteArray())
+                        .joinToString("") { "%02x".format(it.toInt() and 255) }
+                    body.put("operationId", checkNotNull(operations).reserve(binding, operation, fingerprint))
+                }
                 AgentTransport(host.endpoint).use {
                     val result = it.rest(path, credential, values, body)
                     if (configured[endpointId]?.generation != host.generation || host.rejected) {
                         throw CancellationException("Endpoint changed")
+                    }
+                    if (privileged && state.value[endpointId]?.current != true) throw java.io.IOException("Host not synchronized")
+                    if (path == "control/commands" || path.startsWith("control/receipts/")) {
+                        if (result.getString("state") in setOf("observed", "failed", "expired", "unknown", "received") ||
+                            result.getString("state") == "accepted" && result.getString("action") != "interrupt") {
+                            operations?.remove(binding, result.getString("operationId"))
+                        }
                     }
                     result
                 }
@@ -395,6 +423,28 @@ class AgentRepository(
         query(endpointId, "statistics", filters.parameters())
     override suspend fun git(endpointId: String, project: String) = query(endpointId, "projects/" + AgentProtocol.identity(project) + "/git")
     override suspend fun alerts(endpointId: String) = query(endpointId, "alerts")
+    override suspend fun control(endpointId: String) = AgentControlSnapshot(query(endpointId, "control")).also {
+        check(it.hostId == configured[endpointId]?.endpoint?.hostId)
+    }
+    override suspend fun controlTask(endpointId: String, id: String) =
+        AgentControlDetail(query(endpointId, "control/tasks/" + AgentProtocol.identity(id)))
+    override suspend fun managedObservation(endpointId: String, id: String) =
+        AgentControlDetail(query(endpointId, "control/observations/" + AgentProtocol.identity(id)))
+    override suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand) =
+        AgentControlReceipt(query(endpointId, "control/commands",
+            body = command.payload().put("operationId", AgentProtocol.identity(operation)), operation = operation))
+    override suspend fun controlReceipt(endpointId: String, operation: String) =
+        AgentControlReceipt(query(endpointId, "control/receipts/" + AgentProtocol.identity(operation)))
+    override suspend fun controlReceipts(endpointId: String): List<AgentControlReceipt> =
+        query(endpointId, "control/receipts").getJSONArray("items").objects().map(::AgentControlReceipt)
+    override suspend fun pendingControl(endpointId: String): Set<String> = withContext(Dispatchers.IO) {
+        val host = configured[endpointId] ?: throw AgentAuth()
+        val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+        operations?.entries("$endpointId|${credential.hostId}|${credential.clientId}").orEmpty()
+    }
+    override suspend fun controlWorkspace(endpointId: String, workspace: String, diff: Boolean) =
+        query(endpointId, "control/workspaces/" + AgentProtocol.identity(workspace), mapOf("diff" to diff.toString()))
+    override suspend fun controlAudit(endpointId: String) = query(endpointId, "control/audit")
     override suspend fun acknowledge(endpointId: String, id: String) {
         val result = query(endpointId, "alerts/" + AgentProtocol.identity(id) + "/ack", body = JSONObject())
         check(result.opt("acknowledged") == true)

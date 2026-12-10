@@ -237,6 +237,8 @@ def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=F
                         waitCallId=None, waitingSince=None, waitingMs=None, tokens=None, usageMode=None,
                         toolCalls=None, plan=None, activity=[], files=[], verification="UNKNOWN",
                         projectId=None, modelId=None, providerVersion=None, action=None)
+        if event["source"] == "managed" and event["provider"] in ("codex", "claude"):
+            previous["managed"] = True
     task = previous.copy()
     task["requests"] = [r.copy() for r in task.get("requests", [])]
     task["resolvedRequests"] = list(task.get("resolvedRequests", []))
