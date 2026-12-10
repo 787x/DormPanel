@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 
 import uvicorn
+from fastapi.responses import JSONResponse
 
 from dormpanel_agent.cli import connectivity, init, private_write
 from dormpanel_agent.managed import Managed, set_grants
@@ -36,7 +37,20 @@ async def run(args):
     pair = connectivity(root, {"lan": None, "port": args.port}) | {
         "hostId": store.host, "code": store.open_pairing(), "version": 1}
     private_write(root / "pair.json", json.dumps(pair).encode())
-    server = uvicorn.Server(uvicorn.Config(create_app(store, managed=managed), host="127.0.0.1", port=args.port,
+    app = create_app(store, managed=managed)
+    if args.drop_first_command:
+        dropped = False
+
+        @app.middleware("http")
+        async def drop_first_command(request, call_next):
+            nonlocal dropped
+            response = await call_next(request)
+            if request.method == "POST" and request.url.path == "/v1/control/commands" and response.status_code == 200 and not dropped:
+                dropped = True
+                return JSONResponse({"detail": "fixture concealed committed response"}, status_code=503)
+            return response
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port,
         ssl_certfile=str(root / "tls.pem"), ssl_keyfile=str(root / "tls.key"), access_log=False, proxy_headers=False))
 
     async def authorize_fixture_device():
@@ -62,4 +76,5 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--codex", type=Path, required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--drop-first-command", action="store_true")
     asyncio.run(run(parser.parse_args()))

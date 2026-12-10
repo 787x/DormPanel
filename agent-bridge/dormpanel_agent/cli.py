@@ -163,6 +163,10 @@ def parser():
     share.add_argument("client")
     share.add_argument("--remove", action="store_true")
     commands.add_parser("control-doctor")
+    archive = commands.add_parser("control-archive")
+    archive.add_argument("client")
+    archive.add_argument("operation")
+    archive.add_argument("--verified", action="store_true")
     queue = commands.add_parser("control-queue")
     queue.add_argument("action", choices=("pause", "resume", "release"))
     queue.add_argument("--task")
@@ -256,7 +260,7 @@ def run(args):
     managed_config = config.get("managed", {})
     enable_managed = managed_config.get("enabled") is True
     if args.command.startswith("control-") or args.command == "serve" and enable_managed:
-        from .managed import Managed, manage_scheduler, set_grants, share_task
+        from .managed import MAX_RECEIPTS, MAX_TASKS, Managed, archive_unknown, manage_scheduler, set_grants, share_task
         from .managed_providers import load_providers
         if args.command == "control-doctor" and not enable_managed:
             return {"enabled": False}
@@ -270,6 +274,11 @@ def run(args):
             return {"configured": True}
         if args.command == "control-share":
             share_task(store, args.task, args.client, not args.remove)
+            return {"configured": True}
+        if args.command == "control-archive":
+            if not args.verified:
+                raise ValueError("administrator verification required")
+            archive_unknown(store, args.client, args.operation)
             return {"configured": True}
         if args.command == "control-queue":
             if args.action == "release" and (not args.task or not args.verified_stopped):
@@ -286,6 +295,8 @@ def run(args):
             with store.tx(False) as db:
                 return {"enabled": True, "providers": availability, "parallel": managed.total,
                         "paused": managed.paused(db),
+                        "limits": {"jobs": MAX_TASKS, "receipts": MAX_RECEIPTS,
+                                   "routineReceipts": MAX_RECEIPTS - min(768, MAX_RECEIPTS // 2)},
                         "jobs": dict(db.execute("SELECT state,COUNT(*) FROM managed_jobs GROUP BY state")),
                         "requests": dict(db.execute("SELECT state,COUNT(*) FROM managed_requests GROUP BY state")),
                         "receipts": dict(db.execute("SELECT state,COUNT(*) FROM managed_receipts GROUP BY state"))}
@@ -302,6 +313,11 @@ def run(args):
         with server_lock(root):
             for _ in range(32):
                 store.prune(days)
+            with store.tx() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='managed_jobs'").fetchone():
+                    from .managed import Managed
+                    for _ in range(32):
+                        Managed.prune(db, int(datetime.now(timezone.utc).timestamp() * 1000))
             with store.connect() as db:
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 if args.compact:

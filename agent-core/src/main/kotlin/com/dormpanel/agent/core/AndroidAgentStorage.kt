@@ -194,36 +194,104 @@ class AndroidAgentOperations(context: Context) : AgentOperationJournal {
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
     private fun name(binding: String) = prefix(binding.substringBefore('|')) + "-" + prefix(binding)
+    private fun file(binding: String, operation: String) = directory.listFiles().orEmpty().firstOrNull {
+        it.name.removePrefix("arch-").startsWith(name(binding) + "-") && it.name.endsWith(operation)
+    }
+    private fun data(file: File?): JSONObject = if (file == null || file.length() == 0L) JSONObject()
+        else JSONObject(android.util.AtomicFile(file).readFully().decodeToString())
+    private fun write(file: File, data: JSONObject) {
+        val atomic = android.util.AtomicFile(file)
+        val stream = atomic.startWrite()
+        try {
+            stream.write(data.toString().encodeToByteArray())
+            atomic.finishWrite(stream)
+        } catch (error: Exception) {
+            atomic.failWrite(stream)
+            throw error
+        }
+    }
 
     @Synchronized
     override fun entries(binding: String): Set<String> {
         val prefix = name(binding) + "-"
-        return directory.list().orEmpty().filter { it.startsWith(prefix) }.map { it.takeLast(36) }.toSet()
+        return directory.list().orEmpty().filter { it.startsWith(prefix) && it.length == prefix.length + 101 }
+            .map { it.takeLast(36) }.toSet()
     }
 
     @Synchronized
-    override fun reserve(binding: String, operation: String, fingerprint: String): String {
+    override fun archived(binding: String): Set<String> {
+        val prefix = "arch-" + name(binding) + "-"
+        return directory.list().orEmpty().filter { it.startsWith(prefix) && it.length == prefix.length + 101 }
+            .map { it.takeLast(36) }.toSet()
+    }
+
+    @Synchronized
+    override fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?): String {
         require(java.util.UUID.fromString(operation).toString() == operation)
         require(fingerprint.matches(Regex("[0-9a-f]{64}")))
         check(directory.isDirectory || directory.mkdirs() || directory.isDirectory)
         val prefix = name(binding) + "-" + fingerprint + "-"
-        directory.list().orEmpty().firstOrNull { it.startsWith(prefix) }?.let { return it.takeLast(36) }
+        directory.listFiles().orEmpty().firstOrNull {
+            val name = it.name.removePrefix("arch-")
+            name.startsWith(prefix) && name.length == prefix.length + 36
+        }?.let { prior ->
+            val data = data(prior)
+            val previous = data.optJSONObject("todo")?.let(::AgentTodoIntent)
+            check(previous == null || todo == null || previous == todo)
+            if (previous == null && todo != null) write(prior, data.put("todo", todo.json()))
+            return prior.name.takeLast(36)
+        }
         check(entries(binding).size < 64)
-        FileOutputStream(File(directory, prefix + operation)).use { it.fd.sync() }
+        write(File(directory, prefix + operation), JSONObject().put("todo", todo?.json()))
         return operation
+    }
+
+    @Synchronized
+    override fun todo(binding: String, operation: String): AgentTodoIntent? =
+        data(file(binding, operation)).optJSONObject("todo")?.let(::AgentTodoIntent)
+
+    @Synchronized
+    override fun target(binding: String, operation: String): String? =
+        data(file(binding, operation)).optString("target").ifBlank { null }
+
+    @Synchronized
+    override fun rememberTarget(binding: String, operation: String, task: String) {
+        val entry = checkNotNull(file(binding, operation))
+        val value = data(entry)
+        check(!value.has("target") || value.getString("target") == task)
+        write(entry, value.put("target", task))
+    }
+
+    @Synchronized
+    override fun archive(binding: String, operation: String) {
+        val entry = file(binding, operation) ?: return
+        if (entry.name.startsWith("arch-")) return
+        if (directory.list().orEmpty().count { it.startsWith("arch-" + name(binding)) } >= 128) return
+        Files.move(entry.toPath(), File(directory, "arch-" + entry.name).toPath(), StandardCopyOption.ATOMIC_MOVE)
+    }
+
+    @Synchronized
+    override fun detachRetry(binding: String, operation: String) {
+        val entry = checkNotNull(file(binding, operation))
+        check(entry.name.startsWith("arch-"))
+        val prefix = "done-" + name(binding) + "-"
+        val closed = directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) }.sortedBy(File::lastModified)
+        closed.take((closed.size - 127).coerceAtLeast(0)).forEach { Files.deleteIfExists(it.toPath()) }
+        Files.move(entry.toPath(), File(directory, "done-" + entry.name.removePrefix("arch-")).toPath(), StandardCopyOption.ATOMIC_MOVE)
     }
 
     @Synchronized
     override fun remove(binding: String, operation: String) {
         require(java.util.UUID.fromString(operation).toString() == operation)
         val prefix = name(binding) + "-"
-        directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) && it.name.endsWith(operation) }
+        directory.listFiles().orEmpty().filter { it.name.removePrefix("arch-").startsWith(prefix) && it.name.endsWith(operation) }
             .forEach { Files.deleteIfExists(it.toPath()) }
     }
 
     @Synchronized
     fun removeEndpoint(endpoint: String) {
         val prefix = prefix(endpoint) + "-"
-        directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) }.forEach { Files.deleteIfExists(it.toPath()) }
+        directory.listFiles().orEmpty().filter { it.name.removePrefix("arch-").removePrefix("done-").startsWith(prefix) }
+            .forEach { Files.deleteIfExists(it.toPath()) }
     }
 }

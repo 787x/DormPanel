@@ -1,9 +1,14 @@
 package com.dormpanel.app.agent
 
 import android.os.SystemClock
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.*
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.ViewMatchers.*
@@ -12,10 +17,15 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.MainActivity
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.agent.core.AgentManagedTask
+import com.dormpanel.agent.core.AgentControlCommand
+import com.dormpanel.agent.core.AgentOperationPending
+import com.dormpanel.agent.core.AgentTodoIntent
+import com.dormpanel.agent.core.AndroidAgentOperations
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.hamcrest.Matchers.startsWith
 import org.hamcrest.Matchers.containsString
+import org.hamcrest.Matcher
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -25,6 +35,67 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class AgentManagedAndroidTest {
+    private val lostResponseTodo = AgentTodoIntent(null, "isolated-owner", "isolated-todo", 2)
+    private val lostResponseTitle = "Codex 响应丢失验收"
+    @Test
+    fun pendingTodoOperationRestoresActualIdentityFromDisk() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.packageName.endsWith(".agentpr3.testbed"))
+        val endpoint = UUID.randomUUID().toString()
+        val binding = "$endpoint|fixture-host|fixture-device"
+        val operation = UUID.randomUUID().toString()
+        val intent = AgentTodoIntent("fixture-dataset", "fixture-list", "fixture-task", 7)
+        val fingerprint = "a".repeat(64)
+        val first = AndroidAgentOperations(context)
+        try {
+            assertEquals(operation, first.reserve(binding, operation, fingerprint, intent))
+            first.rememberTarget(binding, operation, "fixture-remote-task")
+            val reopened = AndroidAgentOperations(context)
+            assertEquals(operation, reopened.reserve(binding, UUID.randomUUID().toString(), fingerprint, intent))
+            assertEquals(intent, reopened.todo(binding, operation))
+            assertEquals("fixture-remote-task", reopened.target(binding, operation))
+            assertTrue(reopened.entries("$endpoint|other-host|fixture-device").isEmpty())
+            reopened.remove(binding, operation)
+            assertTrue(reopened.entries(binding).isEmpty())
+        } finally {
+            first.removeEndpoint(endpoint)
+        }
+    }
+
+    @Test
+    fun persistsIntentBeforeFixtureConcealsAcceptedResponse() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("managedDropFirst") == "true")
+        withManagedHost { model, endpoint ->
+            val command = AgentControlCommand.Create("fixture", "codex", lostResponseTitle,
+                "Reply DORMPANEL_RECOVERY and use no tools.")
+            val failure = runBlocking { runCatching {
+                model.agent.source.sendControl(endpoint, "", command, lostResponseTodo)
+            }.exceptionOrNull() }
+            assertTrue(failure is AgentOperationPending)
+            val operation = (failure as AgentOperationPending).operationId
+            assertTrue(runBlocking { operation in model.agent.source.pendingControl(endpoint) })
+        }
+    }
+
+    @Test
+    fun restoresTaskAndTodoFromBatchAfterNewAppProcess() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("managedRecover") == "true")
+        withManagedHost { model, endpoint ->
+            val link = AgentTodoLink(null, lostResponseTodo.owner, lostResponseTodo.task, lostResponseTodo.occurrence)
+            runBlocking {
+                val source = model.agent.source
+                val pending = source.pendingControl(endpoint).single()
+                val received = source.controlReceipts(endpoint).single { it.operationId == pending }
+                assertEquals("received", received.state)
+                assertFalse(received.associationPending)
+                assertTrue(source.pendingControl(endpoint).isEmpty())
+                val remote = source.control(endpoint)
+                val expected = remote.tasks.single { it.title == lostResponseTitle }.id
+                assertEquals(expected, received.target)
+                assertEquals(listOf(remote.hostId to expected), model.agent.todoActions?.tasks(link))
+            }
+        }
+    }
     @Test
     fun createsOfficialCodexTurnFromMainActivity() = withManagedHost { model, endpoint ->
         val title = "Codex 真机验收 " + UUID.randomUUID().toString().take(8)
@@ -47,8 +118,18 @@ class AgentManagedAndroidTest {
     @Test
     fun deniesRealCodexPermissionFromTaskDetail() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("managedApproval") == "true")
+        permission(false)
+    }
+
+    @Test
+    fun approvesRealCodexPermissionFromTaskDetail() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("managedApprove") == "true")
+        permission(true)
+    }
+
+    private fun permission(approve: Boolean) {
         withManagedHost { model, endpoint ->
-            val marker = "approval-" + UUID.randomUUID().toString().take(8) + ".txt"
+            val marker = (if (approve) "approval-ok-" else "approval-denied-") + UUID.randomUUID().toString().take(8) + ".txt"
             val title = "Codex 审批 " + marker
             createTask(title, "Use the official shell tool exactly once with PowerShell: Set-Content -LiteralPath '$marker' " +
                 "-Value 'DORMPANEL_FIXTURE'. Wait if the host asks for confirmation. If denied, stop and report the denial. " +
@@ -62,7 +143,9 @@ class AgentManagedAndroidTest {
             SystemClock.sleep(500)
             onView(withText("核对具体操作")).perform(scrollTo(), click())
             onView(withText(containsString(marker))).check(matches(isDisplayed()))
-            onView(withText("拒绝本次")).perform(click())
+            val decision = if (approve) "批准本次" else "拒绝本次"
+            if (approve) screenshot(withText(decision), "approval")
+            onView(withText(decision)).perform(click())
             await(45_000) {
                 runBlocking { model.agent.source.controlReceipts(endpoint).any {
                     it.target == request.id && it.action == "decide" && it.state == "accepted"
@@ -101,10 +184,30 @@ class AgentManagedAndroidTest {
     private fun createTask(title: String, prompt: String) {
         onView(withText("托管任务")).perform(click())
         onView(withText("托管真机验证")).perform(scrollTo(), click())
+        screenshot(withText(startsWith("筛选列表")), "queue")
         onView(withText(startsWith("新建任务 · fixture"))).perform(scrollTo(), click())
         onView(withHint("任务标题")).perform(replaceText(title))
         onView(withHint("任务指令")).perform(replaceText(prompt), closeSoftKeyboard())
         onView(withText("确认提交")).perform(click())
+    }
+
+    private fun screenshot(anchor: Matcher<View>, name: String) {
+        if (InstrumentationRegistry.getArguments().getString("managedScreens") != "true") return
+        await(12_000) { runCatching { onView(anchor).check(matches(isDisplayed())) }.isSuccess }
+        onView(anchor).perform(object : ViewAction {
+            override fun getConstraints() = isDisplayed()
+            override fun getDescription() = "draw isolated fixture dialog"
+            override fun perform(uiController: UiController, view: View) {
+                val root = view.rootView
+                val bitmap = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+                root.draw(Canvas(bitmap))
+                val directory = checkNotNull(InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null))
+                directory.resolve("pr124-$name.png").outputStream().use {
+                    assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+                bitmap.recycle()
+            }
+        })
     }
 
     private fun await(limit: Long = 25_000, condition: () -> Boolean) {

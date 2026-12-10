@@ -34,14 +34,14 @@ data class AgentManagedTask(
     val id: String, val session: String, val project: String, val workspace: String, val provider: String,
     val state: String, val priority: Int, val observation: String?, val reason: String?, val verified: Boolean,
     val dependencies: List<String>, val title: String?, val tokens: Long?,
-    val dependencyMode: String,
+    val dependencyMode: String, val tokensPartial: Boolean = false,
 ) {
     internal constructor(row: JSONObject) : this(
         row.getString("id"), row.getString("session"), row.getString("project"), row.getString("workspace"),
         row.getString("provider"), row.getString("state"), row.getInt("priority"), row.optional("observation"),
         row.optional("reason"), row.getInt("verified") == 1, row.getJSONArray("dependencies").strings(),
         row.optional("title"), row.takeUnless { it.isNull("tokens") }?.getLong("tokens"),
-        row.optString("dependencyMode", "success"),
+        row.optString("dependencyMode", "success"), row.optBoolean("tokensPartial"),
     )
 }
 
@@ -57,7 +57,8 @@ data class AgentControlSnapshot(
     )
 }
 
-data class AgentControlQuestion(val id: String, val text: String, val options: List<String>, val multiple: Boolean, val custom: Boolean)
+data class AgentControlQuestion(val id: String, val text: String, val options: List<String>, val multiple: Boolean,
+    val custom: Boolean, val descriptions: Map<String, String> = emptyMap())
 data class AgentControlRequest(
     val id: String, val kind: String, val fingerprint: String, val expires: Long,
     val canApprove: Boolean, val description: String, val questions: List<AgentControlQuestion>,
@@ -67,7 +68,10 @@ data class AgentControlRequest(
         context.optBoolean("canApprove"), if (row.getString("kind") == "permission") context.toString(2) else "",
         context.optJSONArray("questions")?.objects()?.map {
             AgentControlQuestion(it.getString("id"), it.getString("text"), it.getJSONArray("options").strings(),
-                it.optBoolean("multiple"), it.optBoolean("custom"))
+                it.optBoolean("multiple"), it.optBoolean("custom"),
+                it.optJSONArray("details")?.objects()?.associate { option ->
+                    option.getString("label") to option.optString("description")
+                }.orEmpty())
         }.orEmpty(),
     )
 }
@@ -83,9 +87,29 @@ data class AgentControlDetail(val task: AgentManagedTask, val messages: List<Age
         }.orEmpty())
 }
 
-data class AgentControlReceipt(val operationId: String, val action: String, val target: String?, val state: String, val reason: String?) {
+data class AgentControlReceipt(val operationId: String, val action: String, val target: String?, val state: String,
+    val reason: String?, val associationPending: Boolean = false) {
     internal constructor(row: JSONObject) : this(row.getString("operationId"), row.getString("action"),
-        row.optional("target"), row.getString("state"), row.optional("reason"))
+        row.optional("target"), row.getString("state"), row.optional("reason"), row.optBoolean("associationPending"))
+}
+
+data class AgentControlPage(val items: List<AgentManagedTask>, val total: Int, val next: String?) {
+    internal constructor(row: JSONObject) : this(row.getJSONArray("items").objects().map(::AgentManagedTask),
+        row.getInt("total"), row.optional("next"))
+}
+
+data class AgentTodoIntent(val dataset: String?, val owner: String, val task: String, val occurrence: Int?) {
+    internal fun json() = JSONObject().put("dataset", dataset).put("owner", owner)
+        .put("task", task).put("occurrence", occurrence)
+    internal constructor(row: JSONObject) : this(row.optional("dataset"), row.getString("owner"), row.getString("task"),
+        row.takeUnless { it.isNull("occurrence") }?.getInt("occurrence"))
+}
+
+class AgentOperationPending(val operationId: String, cause: Exception) : java.io.IOException("Control receipt pending", cause)
+
+internal fun newOperationId(now: Long): String {
+    val random = java.util.UUID.randomUUID()
+    return java.util.UUID((now shl 16) or 0x7000 or (random.mostSignificantBits and 0xfff), random.leastSignificantBits).toString()
 }
 
 sealed interface AgentControlCommand {
@@ -144,7 +168,13 @@ private fun boundRequest(task: String, request: AgentControlRequest, action: Str
     JSONObject().put("action", action).put("task", task).put("request", request.id).put("fingerprint", request.fingerprint)
 
 interface AgentOperationJournal {
-    fun reserve(binding: String, operation: String, fingerprint: String): String
+    fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent? = null): String
     fun entries(binding: String): Set<String>
     fun remove(binding: String, operation: String)
+    fun todo(binding: String, operation: String): AgentTodoIntent? = null
+    fun target(binding: String, operation: String): String? = null
+    fun rememberTarget(binding: String, operation: String, task: String) = Unit
+    fun archive(binding: String, operation: String) = Unit
+    fun archived(binding: String): Set<String> = emptySet()
+    fun detachRetry(binding: String, operation: String) = Unit
 }

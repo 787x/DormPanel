@@ -245,7 +245,8 @@ class Store:
     def ingest(self, db, raw, provider, source, origin="live", confidence="reported", *, log_record=False,
                trusted_order=False, display=False, hook=False, continuation=False, unproven_order=False):
         event = normalize(raw, self.host, provider, source, origin, confidence, display=display)
-        if source != "managed" and provider in ("codex", "claude") and self.managed_native(db, provider, event["sessionId"]):
+        if source != "managed" and provider in ("codex", "claude") and self.managed_native(
+                db, provider, event["sessionId"], event["turnId"], event["time"]):
             return None
         if event["time"] <= int(self.meta(db, "replayFloor")):
             return None
@@ -320,9 +321,22 @@ class Store:
         return seq
 
     @staticmethod
-    def managed_native(db, provider, session):
-        return db.execute("""SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_sessions'""").fetchone() and db.execute(
-            "SELECT 1 FROM managed_sessions WHERE provider=? AND native=?", (provider, session)).fetchone()
+    def managed_native(db, provider, session, turn, timestamp):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_turns'").fetchone():
+            return False
+        if provider == "codex":
+            if turn and db.execute("SELECT 1 FROM managed_turns WHERE provider=? AND native=? AND turn=?",
+                                   (provider, session, turn)).fetchone():
+                return True
+            ambiguous = db.execute("""SELECT 1 FROM managed_jobs j JOIN managed_sessions s ON s.id=j.session
+                WHERE s.native=? AND j.provider='codex' AND j.state='starting' AND j.turn IS NULL AND j.started<=?""",
+                (session, timestamp)).fetchone()
+        else:
+            ambiguous = db.execute("""SELECT 1 FROM managed_turns WHERE provider=? AND native=? AND started<=?
+                AND (ended IS NULL OR ended>=?)""", (provider, session, timestamp, timestamp)).fetchone()
+        if ambiguous:
+            Store.diagnose(db, "managedNativeCoverageGap")
+        return bool(ambiguous)
 
     @staticmethod
     def claude_turn(db, session, ref):
@@ -338,7 +352,7 @@ class Store:
         if set(raw) != {"sessionId", "promptId", "callId", "type", "data"}:
             raise ValueError("invalid hook envelope")
         session = identifier(raw["sessionId"])
-        if self.managed_native(db, "claude", session):
+        if self.managed_native(db, "claude", session, None, clock()):
             return None
         prompt, call, kind = raw["promptId"], raw["callId"], raw["type"]
         if prompt is not None:
@@ -583,6 +597,13 @@ class Store:
             FROM active_tasks a JOIN tasks t ON t.id=a.task""").fetchall()
 
     def expire_activity(self, db, now):
+        if getattr(self, "managed_enabled", False):
+            live = db.execute("""SELECT DISTINCT j.observation FROM managed_requests r
+                JOIN managed_jobs j ON j.id=r.task AND j.generation=r.generation
+                JOIN active_tasks a ON a.task=j.observation WHERE j.ended IS NULL AND r.expires>?
+                AND r.state IN ('pending','dispatching') AND a.observed<=?""", (now, now - 45_000)).fetchall()
+            for row in live:
+                self.touch_observation(db, row[0], now)
         for task, observed, stale, waiting in self.recent_rows(db):
             age = max(0, now - observed)
             if age >= (WAIT_AGE if waiting else RECENT_AGE):
@@ -592,6 +613,34 @@ class Store:
                 row = db.execute("SELECT body FROM tasks WHERE id=?", (task,)).fetchone()
                 self.publish(db, {"type": "task.observation",
                                   "task": self.visible_task(json.loads(row[0]), (observed, 1))})
+
+    def touch_observation(self, db, task, now, running_evidence=False):
+        row = db.execute("SELECT body FROM tasks WHERE id=? AND ended IS NULL", (task,)).fetchone()
+        if row and db.execute("UPDATE active_tasks SET observed=?,stale=0 WHERE task=?", (now, task)).rowcount:
+            value = json.loads(row[0])
+            if running_evidence and value["state"] == "UNKNOWN":
+                value["state"] = "WORKING"
+                db.execute("UPDATE tasks SET state='WORKING',body=? WHERE id=?", (encode(value), task))
+            self.publish(db, {"type": "task.observation", "task": self.visible_task(value, (now, 0))})
+
+    def withdraw_managed_request(self, db, task, request):
+        row = db.execute("SELECT body FROM tasks WHERE id=? AND ended IS NULL", (task,)).fetchone()
+        if not row:
+            return
+        value = json.loads(row[0])
+        requests = [item for item in value.get("requests", ()) if item["requestId"] != request]
+        if len(requests) == len(value.get("requests", ())):
+            return
+        value["requests"] = requests
+        if value.get("waitCallId") == request:
+            next_request = requests[0] if requests else {}
+            value.update(wait=next_request.get("kind"), waitCallId=next_request.get("requestId"))
+        if not requests and value["state"] == "WAITING_USER":
+            value["state"] = "UNKNOWN"
+        db.execute("UPDATE tasks SET body=?,state=? WHERE id=?", (encode(value), value["state"], task))
+        recent = self.recent_at(db, task)
+        if recent:
+            self.publish(db, {"type": "task.observation", "task": self.visible_task(value, recent)})
 
     @staticmethod
     def recent_at(db, task):

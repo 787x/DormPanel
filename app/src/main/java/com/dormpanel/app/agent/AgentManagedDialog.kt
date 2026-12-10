@@ -11,7 +11,6 @@ import android.widget.ScrollView
 import androidx.core.widget.doAfterTextChanged
 import com.dormpanel.agent.core.*
 import com.dormpanel.app.appearance.PanelPalette
-import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -49,7 +48,14 @@ private class AgentManagedDialog(
     private var busy = false
     private val receipts = linkedMapOf<String, AgentControlReceipt>()
     private var unchecked = emptySet<String>()
-    private val compositions = mutableMapOf<String, String>()
+    private var page = AgentControlPage(emptyList(), 0, null)
+    private var group = "queue"
+    private var projectFilter: String? = null
+    private var providerFilter: String? = null
+    private var stateFilter: String? = null
+    private val pages = mutableListOf<String?>(null)
+    private var listUnavailable = false
+    private var loadGeneration = 0L
     private var binding: Triple<String, String?, Long?>? = null
 
     fun show(): AlertDialog {
@@ -121,6 +127,7 @@ private class AgentManagedDialog(
     }
 
     private suspend fun load() {
+        val generation = ++loadGeneration
         val id = endpoint ?: return chooseHost()
         val ui = controller.currentUi()
         val host = ui.hosts[id]
@@ -144,6 +151,7 @@ private class AgentManagedDialog(
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
+            if (endpoint != id || generation != loadGeneration || !dialog.isShowing) return
             child?.dismiss()
             editing = false
             snapshot = null
@@ -152,7 +160,7 @@ private class AgentManagedDialog(
             button("选择主机") { endpoint = null; chooseHost() }
             return
         }
-        if (endpoint != id || !dialog.isShowing) return
+        if (endpoint != id || !dialog.isShowing || generation != loadGeneration) return
         if (snapshot?.projects != current.projects && snapshot != null) {
             child?.dismiss()
             editing = false
@@ -161,6 +169,17 @@ private class AgentManagedDialog(
         if (editing) return
         val taskId = selected
         if (taskId == null) {
+            val filters = mutableMapOf("group" to group)
+            pages.last()?.let { filters["before"] = it }
+            projectFilter?.let { filters["project"] = it }
+            providerFilter?.let { filters["provider"] = it }
+            stateFilter?.let { filters["state"] = it }
+            val loaded = try { source.controlPage(id, filters) }
+            catch (error: CancellationException) { throw error }
+            catch (_: Exception) { null }
+            if (endpoint != id || selected != null || !dialog.isShowing || generation != loadGeneration) return
+            listUnavailable = loaded == null
+            page = loaded ?: AgentControlPage(emptyList(), 0, null)
             queue(current, ui.settings.hostName(host))
         } else {
             val detail = try {
@@ -168,13 +187,14 @@ private class AgentManagedDialog(
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
+                if (endpoint != id || selected != taskId || generation != loadGeneration || !dialog.isShowing) return
                 child?.dismiss()
                 reset("无法读取托管详情")
                 label("请核对任务归属与当前授权。")
                 button("返回队列") { selected = null; observation = false; launch { load() } }
                 return
             }
-            if (endpoint == id && selected == taskId) {
+            if (endpoint == id && selected == taskId && generation == loadGeneration && dialog.isShowing) {
                 selected = detail.task.id
                 observation = false
                 renderTask(detail, current, ui.settings.hostName(host))
@@ -190,6 +210,45 @@ private class AgentManagedDialog(
     private fun queue(state: AgentControlSnapshot, name: String) {
         reset(name)
         label("调度${if (state.paused) "暂停" else "启用"} · 主机并发上限 ${state.parallel}")
+        label("主机管理员可用 control-queue 暂停或恢复调度")
+        button("筛选列表 · ${when (group) { "queue" -> "队列"; "active" -> "执行中"; else -> "历史" }}") {
+            val fields = context.agentColumn()
+            val ranges = listOf("queue", "active", "history")
+            val range = choice(fields, "范围", listOf("队列", "执行中", "历史"))
+            val projects = state.projects.map { it.id }
+            val project = choice(fields, "项目", listOf("全部项目") + projects)
+            val providers = state.providers.keys.toList()
+            val provider = choice(fields, "Provider", listOf("全部 Provider") + providers)
+            val states = listOf(listOf("queued", "dependency", "resource"), listOf("starting", "running", "waiting", "interrupting"),
+                listOf("succeeded", "failed", "cancelled", "unknown"))
+            val statusChoice = choice(fields, "状态", listOf("全部状态"))
+            fun showStates(index: Int, selected: String?) {
+                statusChoice.adapter = android.widget.ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item,
+                    listOf("全部状态") + states[index].map(::status))
+                statusChoice.setSelection(states[index].indexOf(selected) + 1)
+            }
+            range.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, item: android.view.View?, position: Int, id: Long) {
+                    showStates(position, stateFilter)
+                }
+            }
+            range.setSelection(ranges.indexOf(group))
+            showStates(range.selectedItemPosition, stateFilter)
+            project.setSelection(projects.indexOf(projectFilter) + 1)
+            provider.setSelection(providers.indexOf(providerFilter) + 1)
+            val modal = showChild("筛选托管任务", fields, "应用")
+            modal.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                group = ranges[range.selectedItemPosition]
+                projectFilter = projects.getOrNull(project.selectedItemPosition - 1)
+                providerFilter = providers.getOrNull(provider.selectedItemPosition - 1)
+                stateFilter = states[range.selectedItemPosition].getOrNull(statusChoice.selectedItemPosition - 1)
+                pages.clear()
+                pages.add(null)
+                modal.dismiss()
+                launch { load() }
+            }
+        }
         button("选择主机") { endpoint = null; chooseHost() }
         button("核对命令回执") { launch { receiptList() } }
         if (state.projects.isEmpty()) label("此设备暂无托管项目权限，可在主机端授权。")
@@ -213,7 +272,10 @@ private class AgentManagedDialog(
         button("查看控制审计") {
             launch { notice("控制审计", source.controlAudit(requireNotNull(endpoint)).getJSONArray("items").toString(2)) }
         }
-        state.tasks.forEach { task ->
+        label(if (listUnavailable) "暂时无法核对任务列表" else "本页 ${page.items.size} 项 · 共 ${page.total} 项")
+        if (pages.size > 1) button("上一页") { pages.removeAt(pages.lastIndex); launch { load() } }
+        page.next?.let { next -> button("下一页") { pages.add(next); launch { load() } } }
+        page.items.forEach { task ->
             button("${task.title ?: providerLabel(task.provider)} · ${status(task.state)} · ${task.id.take(8)} · ${task.workspace}") {
                 selected = task.id
                 launch { load() }
@@ -227,7 +289,8 @@ private class AgentManagedDialog(
         val provider = state.providers[task.provider]
         reset(detail.task.title ?: "${providerLabel(task.provider)} · 托管任务")
         label("$host · ${task.project} / ${task.workspace} · ${task.id.take(8)}")
-        label("${status(task.state)} · 优先级 ${task.priority}${task.tokens?.let { " · $it tokens" }.orEmpty()}")
+        label("${status(task.state)} · 优先级 ${task.priority} · " +
+            (task.tokens?.let { "$it tokens${if (task.tokensPartial) "（部分）" else ""}" } ?: "用量未知"))
         task.reason?.let { label(it) }
         if (task.dependencies.isNotEmpty()) {
             label("前序${if (task.dependencyMode == "verified") "验收" else "执行成功"} · ${task.dependencies.joinToString("、") { it.take(8) }}")
@@ -337,11 +400,11 @@ private class AgentManagedDialog(
             submit(AgentControlCommand.Create(workspace, provider, title.text.toString(), prompt.text.toString(),
                 rank, session, depends, modelOption?.id, effortOption,
                 if (dependencyMode.selectedItemPosition == 0) "success" else "verified",
-                if (start.selectedItemPosition == 0) "queue" else "immediate"), modal) { result ->
+                if (start.selectedItemPosition == 0) "queue" else "immediate"), modal,
+                linkedTodo?.let { AgentTodoIntent(it.dataset, it.owner, it.task, it.occurrence) }) { result ->
                 draft.title = ""
                 draft.prompt = ""
                 selected = result.target
-                linkedTodo?.let { link -> result.target?.let { controller.todoActions?.link(state.hostId, it, link) } }
             }
         }
     }
@@ -364,7 +427,11 @@ private class AgentManagedDialog(
             val answers = item.questions.associateWith { question ->
                 fields.addView(context.agentText(question.text, 18f, palette.text))
                 val checks = question.options.associateWith { option ->
-                    CheckBox(context).apply { text = option; setTextColor(palette.text); fields.addView(this) }
+                    CheckBox(context).apply {
+                        text = question.descriptions[option]?.takeIf { it.isNotBlank() }?.let { "$option\n$it" } ?: option
+                        setTextColor(palette.text)
+                        fields.addView(this)
+                    }
                 }
                 val custom = if (question.custom) input("自定义回答", "", 1024).also(fields::addView) else null
                 checks to custom
@@ -402,30 +469,31 @@ private class AgentManagedDialog(
         }
     }
 
-    private fun submit(command: AgentControlCommand, modal: AlertDialog? = null, success: (AgentControlReceipt) -> Unit = {}) {
+    private fun submit(command: AgentControlCommand, modal: AlertDialog? = null, todo: AgentTodoIntent? = null,
+        success: (AgentControlReceipt) -> Unit = {}) {
         if (busy) return
         val host = endpoint ?: return
-        val key = command.payload().toString()
-        val operation = compositions.getOrPut(key) { UUID.randomUUID().toString() }
         busy = true
         modal?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
         modal?.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = false
         launch {
             try {
-                val receipt = source.sendControl(host, operation, command)
-                receipts[operation] = receipt
-                compositions.remove(key)
-                success(receipt)
+                val receipt = source.sendControl(host, "", command, todo)
+                if (endpoint != host || !dialog.isShowing) return@launch
+                receipts[receipt.operationId] = receipt
+                if (receipt.state == "received" || command !is AgentControlCommand.Create) success(receipt)
                 modal?.dismiss()
                 if (command is AgentControlCommand.Create) root.smoothScrollTo(0, 0)
                 load()
-                notice("命令回执", "${status(receipt.state)} · ${receipt.operationId}\n${receipt.reason.orEmpty()}")
+                notice("命令回执", "${status(receipt.state)} · ${receipt.operationId}\n${receipt.reason.orEmpty()}" +
+                    if (receipt.associationPending) "\nTodo 关联待恢复，请核对同一回执。" else "")
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
-                unchecked += operation
-                if (modal == null) notice("命令待核对", operation)
-                else modal.setTitle("命令待核对 · ${operation.take(8)}")
+            } catch (error: Exception) {
+                val operation = (error as? AgentOperationPending)?.operationId
+                if (operation != null) unchecked += operation
+                if (modal == null) notice("命令待核对", operation ?: "请检查主机和本地操作日志。")
+                else modal.setTitle(operation?.let { "命令待核对 · ${it.take(8)}" } ?: "无法提交，请检查本地状态")
             } finally {
                 busy = false
                 modal?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = true
@@ -438,13 +506,31 @@ private class AgentManagedDialog(
         val id = requireNotNull(endpoint)
         val recent = source.controlReceipts(id).associateBy { it.operationId }
         val operations = (source.pendingControl(id) + unchecked + receipts.keys + recent.keys).take(64)
+        val valid = mutableListOf<AgentControlReceipt>()
         val items = operations.map { operation ->
             val result = recent[operation] ?: try { source.controlReceipt(id, operation) }
             catch (error: CancellationException) { throw error }
             catch (_: Exception) { null }
-            if (result == null) "待核对 · $operation" else "${status(result.state)} · ${result.action} · $operation"
+            if (result == null) "待核对 · $operation" else {
+                if (result.state in setOf("unknown", "archived") && !result.associationPending) valid += result
+                "${status(result.state)} · ${result.action} · $operation" + when {
+                    result.associationPending && result.state == "archived" -> " · 主机创建目标需人工核对"
+                    result.associationPending -> " · Todo 关联待恢复"
+                    else -> ""
+                }
+            }
         }
-        notice("命令回执", items.joinToString("\n").ifEmpty { "暂无待核对的操作。" })
+        val content = context.agentColumn()
+        content.addView(context.agentText(items.joinToString("\n").ifEmpty { "暂无待核对的操作。" }, 17f, palette.text))
+        val local = source.pendingControl(id)
+        valid.filter { it.operationId in local }.forEach { receipt ->
+            content.addView(context.agentButton("停止重试关联 · ${receipt.operationId.take(8)}") {
+                confirm("解除旧命令的重试关联", "先核对旧操作可能产生的效果。确认后保留记录，后续提交可以成为新操作。") {
+                    launch { source.detachControlRetry(id, receipt.operationId); receiptList() }
+                }
+            }.apply { agentButtonStyle(palette) })
+        }
+        showChild("命令回执", ScrollView(context).apply { addView(content) }, null, "关闭")
     }
 
     private fun renderTodo(task: AgentManagedTask, messages: List<AgentControlMessage>) {
@@ -526,6 +612,7 @@ private class AgentManagedDialog(
         "observed" -> "已核实生效"
         "dispatching" -> "派送待核对"
         "expired" -> "已过期"
+        "archived" -> "命令接收窗口已关闭"
         else -> value
     }
 }

@@ -55,7 +55,11 @@ internal class AgentController(
     private val cache = AndroidAgentCache(application)
     private val endpoints = AndroidAgentEndpoints(application)
     private val operations = AndroidAgentOperations(application)
-    private val repository = if (fake == null) AgentRepository(credentials, cache, operations) else null
+    private val repository = if (fake == null) AgentRepository(credentials, cache, operations).apply {
+        completeTodo = { host, task, intent ->
+            checkNotNull(todoActions).restoreLink(host, task, AgentTodoLink(intent.dataset, intent.owner, intent.task, intent.occurrence))
+        }
+    } else null
     val source: AgentDataSource = fake ?: checkNotNull(repository)
     var todoActions: AgentTodoActions? = null
     private val preferences = application.getSharedPreferences("agent-x08e-local-v1", 0)

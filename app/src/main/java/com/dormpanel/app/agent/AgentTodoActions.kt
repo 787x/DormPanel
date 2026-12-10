@@ -16,16 +16,21 @@ data class AgentTodoLink(val dataset: String?, val owner: String, val task: Stri
 internal class AgentTodoActions(context: Context, private val local: ProductivitySource, private val shared: AndroidProductivity) {
     private val links = context.getSharedPreferences("agent-todo-links-v1", Context.MODE_PRIVATE)
     private fun key(host: String, task: String) = "$host/$task"
+    private fun encode(link: AgentTodoLink) = JSONObject().put("dataset", link.dataset).put("owner", link.owner)
+        .put("task", link.task).put("occurrence", link.occurrence).toString()
 
+    @Synchronized
     fun link(host: String, task: String, link: AgentTodoLink?) {
         val key = key(host, task)
-        val change = links.edit()
-        if (link == null) change.remove(key) else {
-            check(links.contains(key) || links.all.size < 1024)
-            change.putString(key, JSONObject().put("dataset", link.dataset).put("owner", link.owner)
-                .put("task", link.task).put("occurrence", link.occurrence).toString())
-        }
-        check(change.commit())
+        check(links.contains(key) || links.all.size < 1024)
+        check(links.edit().putString(key, link?.let(::encode) ?: "").commit())
+    }
+
+    @Synchronized
+    fun restoreLink(host: String, task: String, link: AgentTodoLink) {
+        val key = key(host, task)
+        if (links.contains(key)) return
+        link(host, task, link)
     }
 
     private fun decode(row: String?): AgentTodoLink? = row?.let { value ->
@@ -86,9 +91,9 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
             if (item == null || occurrence != link.occurrence || item.plan.ended) {
                 message(context, "关联 Todo", "此任务或关联期次已失效。")
             } else message(context, "关联 Todo", item.text, if (item.completed) null else "确认完成") {
-                local.changeTodo(link.owner, item, "toggle") {
+                if (!local.changeTodo(link.owner, item, "toggle") {
                     message(context, "Todo", if (it == LocalSaveResult.Saved) "已保存完成状态。" else "完成状态待核对。")
-                }
+                }) message(context, "Todo", "本机待办暂不可写，请重新核对当前期次。")
             }
         } else shared.load(link.dataset) { loaded ->
             val view = loaded.getOrNull()

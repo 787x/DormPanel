@@ -161,6 +161,8 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported",
         if data.get("mode") not in ("cumulative", "delta"):
             raise ValueError("invalid usage mode")
         projected.update(mode=data["mode"], tokens=integer(data["tokens"]))
+        if source == "managed" and data.get("partial") is True:
+            projected["partial"] = True
         if provider == "codex" and data.get("sessionCounter") is True:
             projected["sessionCounter"] = True
             if data.get("baselineInvalidated") is True:
@@ -313,6 +315,8 @@ def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=F
         task["plan"] = data["steps"]
         task["planOrder"] = order
     if kind == "usage.updated" and task["usageMode"] in (None, data["mode"]):
+        if source := data.get("partial"):
+            task["tokensPartial"] = bool(source)
         counter_base = task.get("tokenCounterBase") if data.get("sessionCounter") else 0
         if data.get("sessionCounter"):
             prior = task.get("sessionCounterLast")

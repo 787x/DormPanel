@@ -5,15 +5,21 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from uuid import uuid4
+from unittest.mock import patch
+from uuid import UUID, uuid4
 from fastapi.testclient import TestClient
 
-from dormpanel_agent.managed import ControlError, Execution, Managed, set_grants, share_task
+from dormpanel_agent.managed import COMMAND_TTL, HISTORY_TTL, ControlError, Execution, Managed, set_grants, share_task
 from dormpanel_agent.managed_git import inspect, reconcile
+from dormpanel_agent.managed_providers import Codex, claude_answers, claude_questions, provider_tokens
 from dormpanel_agent.protocol import VERSION, clock
 from dormpanel_agent.server import create_app
 from dormpanel_agent.store import Store
 
+
+def operation_id(now=None):
+    stamp = clock() if now is None else now
+    return str(UUID(int=(stamp << 80) | (7 << 76) | (uuid4().int & ((1 << 76) - 1))))
 
 class ManagedTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -33,14 +39,14 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         set_grants(self.store, client, 'test', ['task_control', 'approval', 'session_content'])
 
     async def create(self, operation=None, **extra):
-        return await self.managed.command(self.alice, {'operationId': operation or str(uuid4()), 'action': 'create',
+        return await self.managed.command(self.alice, {'operationId': operation or operation_id(), 'action': 'create',
                                           'workspace': 'test', 'provider': 'codex', 'title': 'Test', 'prompt': 'Hello', **extra})
 
     async def test_pairing_does_not_grant_control_and_creation_is_durable(self):
         with self.assertRaises(ControlError):
             await self.create()
         self.grant(self.alice)
-        operation = str(uuid4())
+        operation = operation_id()
         first = await self.create(operation)
         self.assertEqual(first, await self.create(operation))
         with self.assertRaises(ControlError):
@@ -80,6 +86,195 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
                     'providers': ['codex']}}}, {'codex': object()})
         self.assertEqual(self.managed.snapshot(self.alice)['tasks'][0]['id'], task['target'])
 
+    async def test_dependency_is_rechecked_at_dispatch_and_never_caches_private_result(self):
+        self.grant(self.alice)
+        self.grant(self.bob)
+        parent = (await self.create())['target']
+        share_task(self.store, parent, self.bob, True)
+        child = (await self.managed.command(self.bob, dict(operationId=operation_id(), action="create",
+            workspace="test", provider="codex", title="Follow up", prompt="Child prompt", dependencies=[parent])))['target']
+        share_task(self.store, parent, self.bob, False)
+        with self.store.tx() as db:
+            db.execute("UPDATE managed_jobs SET state='succeeded',ended=?,result='private late result' WHERE id=?",
+                       (clock(), parent))
+        self.assertIsNone(self.managed.claim())
+        self.assertEqual(self.managed.task(self.bob, child)['reason'], 'predecessor_access_revoked')
+        share_task(self.store, parent, self.bob, True)
+        claimed = self.managed.claim()
+        self.assertEqual(claimed["id"], child)
+        self.assertNotIn("private late result", repr(claimed))
+        execution = Execution(self.managed, claimed)
+        self.assertIn("private late result", execution.input_prompt())
+        set_grants(self.store, self.bob, "test", ["task_control"])
+        self.assertEqual(execution.input_prompt(), "Child prompt")
+        share_task(self.store, parent, self.bob, False)
+        with self.assertRaisesRegex(ControlError, 'predecessor_access_revoked'):
+            execution.input_prompt()
+
+    async def test_capacity_prune_keeps_dependencies_isolated_work_and_command_window(self):
+        self.grant(self.alice)
+        host = self.store.host
+        now = clock()
+        with patch("dormpanel_agent.managed.MAX_RECEIPTS", 4):
+            old = operation_id(now)
+            first = (await self.create(old))['target']
+            second = (await self.create(dependencies=[first]))['target']
+            with self.assertRaisesRegex(ControlError, "command budget"):
+                await self.create()
+            cancelled = await self.managed.command(self.alice, dict(operationId=operation_id(), action="cancel", task=second))
+            self.assertEqual(cancelled["state"], "observed")
+            with self.store.tx() as db:
+                db.execute("UPDATE managed_jobs SET state='succeeded',ended=? WHERE id=?", (now, first))
+                Managed.prune(db, now + HISTORY_TTL + 5_000)
+                self.assertIsNotNone(db.execute("SELECT 1 FROM managed_jobs WHERE id=?", (first,)).fetchone())
+                Managed.prune(db, now + HISTORY_TTL + 5_000)
+                self.assertIsNone(db.execute("SELECT 1 FROM managed_jobs WHERE id=?", (first,)).fetchone())
+            with self.assertRaisesRegex(ControlError, "operation_window_closed"):
+                await self.create(old)
+            later = now + HISTORY_TTL + 5_000
+            with patch("dormpanel_agent.managed.clock", return_value=later):
+                self.assertEqual((await self.create(operation_id(later)))["state"], "received")
+        self.assertEqual(self.store.host, host)
+
+    async def test_queued_page_includes_every_authorized_row_and_excludes_other_owners(self):
+        self.grant(self.alice)
+        self.grant(self.bob)
+        with patch.object(self.managed, "rate"):
+            jobs = {(await self.create())['target'] for _ in range(71)}
+        cursor = None
+        while True:
+            page = self.managed.page(self.alice, group="queue", before=cursor, limit=19)
+            self.assertEqual(page["total"], 71)
+            for item in page["items"]:
+                jobs.remove(item["id"])
+            cursor = page["next"]
+            if cursor is None:
+                break
+        self.assertFalse(jobs)
+        self.assertEqual(self.managed.page(self.bob, group="queue")["items"], [])
+
+    async def test_wait_and_provider_evidence_refresh_without_duplicate_alerts(self):
+        self.grant(self.alice)
+        self.store.managed_enabled = True
+        task = (await self.create())['target']
+        execution = Execution(self.managed, self.managed.claim())
+        execution.started('native-session', 'native-turn')
+        now = clock()
+        inquiry = asyncio.create_task(execution.ask('native-question', 'permission', {'type':'fixture','canApprove':True}))
+        await asyncio.sleep(0)
+        with patch("dormpanel_agent.store.clock", return_value=now+130_000):
+            self.store.sweep_activity()
+            snapshot = self.store.snapshot(self.alice)
+            self.assertTrue(snapshot['tasks'][0]['fresh'])
+            self.assertEqual(len(snapshot['alerts']), 1)
+        execution.end_request('native-question', False)
+        await asyncio.gather(inquiry, return_exceptions=True)
+        with patch("dormpanel_agent.store.clock", return_value=now+270_000):
+            self.store.sweep_activity()
+            self.assertFalse(self.store.snapshot(self.alice)['tasks'][0]['fresh'])
+        with patch("dormpanel_agent.managed.clock", return_value=now+271_000):
+            execution.activity("Visible response")
+        with patch("dormpanel_agent.store.clock", return_value=now+271_000):
+            self.assertTrue(self.store.snapshot(self.alice)['tasks'][0]['fresh'])
+        self.assertIn("Visible response", str(self.managed.task(self.alice, task)["messages"]))
+
+    async def test_provider_write_loss_and_revocation_reconcile_original_decision(self):
+        class Peer:
+            thread, turn = "native-session", "native-turn"
+            ready = asyncio.Event()
+            release = asyncio.Event()
+            sent = []
+            fail = True
+
+            async def send(self, message, before, serialize):
+                self.ready.set()
+                await self.release.wait()
+                with serialize() as db:
+                    before(db)
+                    self.sent.append(message)
+                if self.fail:
+                    raise OSError("fixture lost provider acknowledgement")
+
+        self.grant(self.alice)
+        task = (await self.create())["target"]
+        execution = Execution(self.managed, self.managed.claim())
+        execution.started('native-session', 'native-turn')
+        adapter = Codex(None, False, True)
+        for revoke in (False, True):
+            peer = Peer()
+            peer.ready, peer.release, peer.sent, peer.fail = asyncio.Event(), asyncio.Event(), [], not revoke
+            worker = asyncio.create_task(adapter.server_request(peer, execution, 42,
+                "item/commandExecution/requestApproval", {"threadId": peer.thread, "turnId": peer.turn,
+                    "command":"fixture only", "cwd": str(self.root)}, {}))
+            await asyncio.sleep(0)
+            request = self.managed.task(self.alice, task)["requests"][0]
+            receipt = await self.managed.command(self.alice, dict(operationId=operation_id(), action="decide",
+                task=task, request=request["id"], fingerprint=request["fingerprint"], approve=True))
+            await peer.ready.wait()
+            self.assertEqual(receipt["state"], "dispatching")
+            self.assertEqual(self.managed.task(self.alice, task)["state"], "waiting")
+            if revoke:
+                set_grants(self.store, self.alice, "test", ["task_control"])
+            peer.release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+            execution.end_request(42, revoke)
+            self.assertEqual(len(peer.sent), 1)
+            self.assertEqual(peer.sent[0]["result"]["decision"], "decline" if revoke else "accept")
+            self.grant(self.alice)
+            self.assertEqual(self.managed.receipt(self.alice, receipt["operationId"])["state"],
+                             "failed" if revoke else "unknown")
+            self.assertFalse(self.managed.task(self.alice, task)["requests"])
+
+    def test_claude_usage_keeps_unknown_and_partial_values(self):
+        fields = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        self.assertEqual(provider_tokens({}, fields), (None, False))
+        self.assertEqual(provider_tokens({"input_tokens": 70, "output_tokens": 8}, fields), (78, True))
+        self.assertEqual(provider_tokens(dict(zip(fields, (70, 8, 200, 30))), fields), (308, False))
+
+    def test_claude_official_question_fields_keep_unambiguous_options_and_custom_text(self):
+        raw = {"questions": [
+            {"question": "Pick one", "options": [{"label": "A", "description": "The A option"},
+                                                   {"label": "B", "description": "The B option"}], "multiSelect": False},
+            {"question": "Pick several", "options": [{"label": "One, two", "description": "A comma"},
+            {"label": "Three", "description": "An extra option"}], "multiSelect": True},
+        ]}
+        questions = claude_questions(raw)
+        self.assertEqual(questions[0]["details"][0]["description"], "The A option")
+        values = Managed.answers(questions, {"0": ["Free response"], "1": ["One, two", "Three"]})
+        self.assertEqual(claude_answers(raw, questions, values)["answers"],
+                         {"Pick one": "Free response", "Pick several": ["One, two", "Three"]})
+        self.assertIsNone(Managed.answers(questions, None))
+        raw["questions"].append(raw["questions"][0])
+        self.assertIsNone(claude_questions(raw))
+
+    async def test_codex_usage_uses_cumulative_samples_for_only_the_current_turn(self):
+        class Peer:
+            thread, turn = "thread", "turn"
+
+            def __init__(self, rows):
+                self.rows = iter(rows)
+
+            async def next_frame(self):
+                return next(self.rows)
+
+        class Activity:
+            def __init__(self, resumed):
+                self.job = {"native": "thread" if resumed else None}
+
+            def activity(self):
+                pass
+
+        def event(total, last, turn="turn"):
+            return {"method": "thread/tokenUsage/updated", "params": {"threadId": "thread", "turnId": turn,
+                "tokenUsage": {"total": {"totalTokens": total}, "last": {"totalTokens": last}}}}
+        stop = {"method": "turn/completed", "params": {"threadId": "thread",
+                "turn": {"id": "turn", "status": "completed"}}}
+        adapter = Codex(None, False, False)
+        rows = [event(900, 10, "prior"), event(10, 10), event(30, 20), event(30, 20), event(10, 10), stop]
+        self.assertEqual((await adapter.consume(Peer(rows), Activity(False)))[2], (30, False))
+        rows = [event(900, 10, "prior"), event(920, 20), event(960, 40), event(920, 20), stop]
+        self.assertEqual((await adapter.consume(Peer(rows), Activity(True)))[2], (60, True))
+
     async def test_priority_parallel_workspace_lock_and_verified_dependency(self):
         second_root = self.root / 'two'
         third_root = self.root / 'three'
@@ -106,7 +301,7 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
                        (clock(), first, other_claude))
         self.assertEqual(self.managed.claim()['id'], other_codex)
         self.assertEqual(self.managed.task(self.alice, next_task)['state'], 'dependency')
-        await self.managed.command(self.alice, {'operationId': str(uuid4()), 'action': 'verify', 'task': first})
+        await self.managed.command(self.alice, {'operationId': operation_id(), 'action': 'verify', 'task': first})
         self.assertEqual(self.managed.claim()['id'], next_task)
         self.assertNotEqual(self.managed.task(self.alice, slow)['state'], 'running')
 
@@ -128,7 +323,7 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         active = first['requests'][0]
 
         async def decide(client, approve, **overrides):
-            return await self.managed.command(client, dict(operationId=str(uuid4()), action='decide', task=task,
+            return await self.managed.command(client, dict(operationId=operation_id(), action='decide', task=task,
                  request=active['id'], fingerprint=active['fingerprint'], approve=approve) | overrides)
 
         with self.assertRaisesRegex(ControlError, 'unavailable or changed'):
@@ -138,7 +333,10 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(accepted), 1)
         answer, operation = await pending
         self.assertFalse(answer)
-        self.managed.finish_receipt(operation[0], operation[1], 'accepted')
+        self.assertEqual(self.managed.receipt(self.alice, operation[1])['state'], 'dispatching')
+        self.assertEqual(self.managed.task(self.alice, task)['state'], 'waiting')
+        self.assertFalse(execution.reply_value(7, answer, operation))
+        execution.end_request(7, True)
         self.assertEqual(self.managed.receipt(self.alice, operation[1])['state'], 'accepted')
         self.assertEqual(self.managed.task(self.alice, task)['requests'], [])
         with self.assertRaises(ControlError):
@@ -147,7 +345,7 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
             event = {'id': 'native-copy', 'version': VERSION, 'type': 'task.started', 'time': clock(),
                      'order': 1, 'sessionId': 'native-session', 'turnId': 'native-turn'}
             self.assertIsNone(self.store.ingest(db, event, 'codex', 'codex', log_record=True))
-            event.update(id='unmanaged-copy', sessionId='external-session')
+            event.update(id='unmanaged-copy', turnId='external-turn')
             self.assertIsNotNone(self.store.ingest(db, event, 'codex', 'codex', log_record=True))
 
     async def test_expired_or_restarted_request_and_category_are_not_reusable(self):
@@ -161,7 +359,7 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         active = self.managed.task(self.alice, task)['requests'][0]
         params = dict(task=task, request=active['id'], fingerprint=active['fingerprint'], approve=True)
         with self.assertRaisesRegex(ControlError, 'category'):
-            await self.managed.command(self.alice, dict(operationId=str(uuid4()), action='decide', **params))
+            await self.managed.command(self.alice, dict(operationId=operation_id(), action='decide', **params))
         self.managed.recover()
         self.assertEqual(self.managed.task(self.alice, task)['requests'], [])
         wait.cancel()
@@ -184,7 +382,7 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
                     'providers': ['codex'], 'base': 'main', 'allowDiff': True, 'diffPaths': ['tracked.txt']}}}
         self.managed = Managed(self.store, settings, {'codex': object()})
         set_grants(self.store, self.alice, 'test', ['task_control', 'git_write'])
-        create = {'operationId': str(uuid4()), 'action': 'worktreeCreate', 'project': 'test', 'confirm': True}
+        create = {'operationId': operation_id(), 'action': 'worktreeCreate', 'project': 'test', 'confirm': True}
         result = await self.managed.command(self.alice, create)
         self.assertEqual(result['state'], 'observed', result)
         self.assertEqual(result, await self.managed.command(self.alice, create))
@@ -209,23 +407,23 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         (path / 'tracked.txt').write_text('base', encoding='ascii')
         (path / 'secret.txt').write_text('base', encoding='ascii')
         (path / 'private.txt').write_text('do not remove', encoding='ascii')
-        remove = {'operationId': str(uuid4()), 'action': 'worktreeRemove', 'workspace': path.name, 'confirm': True}
+        remove = {'operationId': operation_id(), 'action': 'worktreeRemove', 'workspace': path.name, 'confirm': True}
         blocked = await self.managed.command(self.alice, remove)
         self.assertEqual(blocked['state'], 'failed', blocked)
         self.assertTrue((path / 'private.txt').exists())
         (path / 'private.txt').unlink()
-        removed = await self.managed.command(self.alice, remove | {'operationId': str(uuid4())})
+        removed = await self.managed.command(self.alice, remove | {'operationId': operation_id()})
         self.assertEqual(removed['state'], 'observed', removed)
         self.assertFalse(path.exists())
         git('config', 'include.path', 'unsafe-config')
-        rejected = await self.managed.command(self.alice, create | {'operationId': str(uuid4())})
+        rejected = await self.managed.command(self.alice, create | {'operationId': operation_id()})
         self.assertNotEqual(rejected['state'], 'observed')
         self.assertEqual(list(worktrees.iterdir()), [])
 
     async def test_https_route_checks_project_and_command_receipt(self):
         device = self.store.pair(self.store.open_pairing(ack=True), 'https-device')
         headers = {'Authorization': 'Bearer ' + device['token']}
-        operation = str(uuid4())
+        operation = operation_id()
         payload = dict(operationId=operation, action='create', workspace='test', provider='codex',
                        title='HTTPS intent', prompt='isolated private prompt')
         app = create_app(self.store, managed=self.managed)

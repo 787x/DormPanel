@@ -194,6 +194,12 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
         return JSONResponse({"detail": error.reason}, status_code=error.status)
 
     if managed is not None:
+        @app.get("/v1/control/tasks")
+        async def control_page(request: Request, group: str | None = None, project: str | None = None,
+                               provider: str | None = None, state: str | None = None, before: str | None = None,
+                               limit: int = Query(32, ge=1, le=64)):
+            return managed.page(await observe(request), group, project, provider, state, before, limit)
+
         @app.get("/v1/control")
         async def control(request: Request):
             return managed.snapshot(await observe(request))

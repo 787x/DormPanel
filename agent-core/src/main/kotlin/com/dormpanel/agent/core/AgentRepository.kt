@@ -81,11 +81,15 @@ interface AgentDataSource {
     suspend fun control(endpointId: String): AgentControlSnapshot = error("Managed control unavailable")
     suspend fun controlTask(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
     suspend fun managedObservation(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
-    suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand): AgentControlReceipt =
+    suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand,
+        todo: AgentTodoIntent? = null): AgentControlReceipt =
+        error("Managed control unavailable")
+    suspend fun controlPage(endpointId: String, filters: Map<String, String>): AgentControlPage =
         error("Managed control unavailable")
     suspend fun controlReceipt(endpointId: String, operation: String): AgentControlReceipt = error("Managed control unavailable")
     suspend fun controlReceipts(endpointId: String): List<AgentControlReceipt> = emptyList()
     suspend fun pendingControl(endpointId: String): Set<String> = emptySet()
+    suspend fun detachControlRetry(endpointId: String, operation: String) = Unit
     suspend fun controlWorkspace(endpointId: String, workspace: String, diff: Boolean): JSONObject =
         error("Managed control unavailable")
     suspend fun controlAudit(endpointId: String): JSONObject = error("Managed control unavailable")
@@ -117,6 +121,7 @@ class AgentRepository(
     private val cache: AgentCache,
     private val operations: AgentOperationJournal? = null,
 ) : AgentDataSource, AutoCloseable {
+    var completeTodo: (String, String, AgentTodoIntent) -> Unit = { _, _, _ -> error("Todo association unavailable") }
     private class Host(val endpoint: AgentEndpoint, val generation: Long, val lifecycle: Job, val write: Mutex) {
         var job: Job? = null
         @Volatile var cacheKey: String? = null
@@ -373,32 +378,37 @@ class AgentRepository(
         }
 
     private suspend fun query(endpointId: String, path: String, values: Map<String, String> = emptyMap(),
-                              body: JSONObject? = null, operation: String? = null): JSONObject = withContext(Dispatchers.IO) {
+                              body: JSONObject? = null, operation: String? = null,
+                              todo: AgentTodoIntent? = null): JSONObject = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
             val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
             val privileged = path == "control" || path.startsWith("control/")
             if (privileged && state.value[endpointId]?.current != true) throw java.io.IOException("Host not synchronized")
+            val binding = "$endpointId|${credential.hostId}|${credential.clientId}"
+            var actual: String? = null
             try {
-                val binding = "$endpointId|${credential.hostId}|${credential.clientId}"
                 if (operation != null && body != null) {
-                    val intent = JSONObject(body.toString()).apply { remove("operationId") }
-                    val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(intent.toString().encodeToByteArray())
+                    val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(body.toString().encodeToByteArray())
                         .joinToString("") { "%02x".format(it.toInt() and 255) }
-                    body.put("operationId", checkNotNull(operations).reserve(binding, operation, fingerprint))
+                    val time = host.committed?.bridgeTime?.estimate(monotonicMillis()) ?: System.currentTimeMillis()
+                    actual = checkNotNull(operations).reserve(binding, operation.ifBlank { newOperationId(time) }, fingerprint, todo)
+                    body.put("operationId", actual)
                 }
                 AgentTransport(host.endpoint).use {
-                    val result = it.rest(path, credential, values, body)
+                    val result = try { it.rest(path, credential, values, body) }
+                    catch (error: AgentHttpError) {
+                        if (error.status != 410 || actual == null && !path.startsWith("control/receipts/")) throw error
+                        JSONObject().put("operationId", actual ?: path.substringAfterLast('/'))
+                            .put("action", body?.optString("action").orEmpty()).put("state", "archived")
+                    }
                     if (configured[endpointId]?.generation != host.generation || host.rejected) {
                         throw CancellationException("Endpoint changed")
                     }
                     if (privileged && state.value[endpointId]?.current != true) throw java.io.IOException("Host not synchronized")
-                    if (path == "control/commands" || path.startsWith("control/receipts/")) {
-                        if (result.getString("state") in setOf("observed", "failed", "expired", "unknown", "received") ||
-                            result.getString("state") == "accepted" && result.getString("action") != "interrupt") {
-                            operations?.remove(binding, result.getString("operationId"))
-                        }
-                    }
+                    if (path == "control/commands" || path.startsWith("control/receipts/")) reconcileReceipt(binding, credential.hostId, result)
+                    if (path == "control/receipts") result.getJSONArray("items").objects()
+                        .forEach { row -> reconcileReceipt(binding, credential.hostId, row) }
                     result
                 }
             } catch (denied: AgentAuth) {
@@ -406,12 +416,46 @@ class AgentRepository(
                 host.job?.cancel()
                 publish(host, AgentConnection.AUTH_FAILED)
                 throw denied
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                throw actual?.let { AgentOperationPending(it, error) } ?: error
             }
         }
         try {
             request.await()
         } finally {
             request.cancel()
+        }
+    }
+
+    internal fun reconcileReceipt(binding: String, host: String, row: JSONObject) {
+        val journal = operations ?: return
+        val operation = row.getString("operationId")
+        val state = row.getString("state")
+        val action = row.getString("action")
+        try {
+            val todo = journal.todo(binding, operation)
+            if (todo != null && (state == "received" || state == "archived")) {
+                val target = (if (state == "received") row.optString("target").ifBlank { null } else null)
+                    ?: journal.target(binding, operation)
+                if (target != null) {
+                    journal.rememberTarget(binding, operation, target)
+                    completeTodo(host, target, todo)
+                    row.put("target", target)
+                    journal.remove(binding, operation)
+                    return
+                }
+                row.put("associationPending", true)
+            }
+            when {
+                state in setOf("unknown", "archived") -> journal.archive(binding, operation)
+                state in setOf("observed", "failed", "expired") ||
+                    state == "received" && !row.isNull("target") ||
+                    state == "accepted" && action != "interrupt" -> journal.remove(binding, operation)
+            }
+        } catch (_: Exception) {
+            row.put("associationPending", true)
         }
     }
 
@@ -430,9 +474,10 @@ class AgentRepository(
         AgentControlDetail(query(endpointId, "control/tasks/" + AgentProtocol.identity(id)))
     override suspend fun managedObservation(endpointId: String, id: String) =
         AgentControlDetail(query(endpointId, "control/observations/" + AgentProtocol.identity(id)))
-    override suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand) =
-        AgentControlReceipt(query(endpointId, "control/commands",
-            body = command.payload().put("operationId", AgentProtocol.identity(operation)), operation = operation))
+    override suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand, todo: AgentTodoIntent?) =
+        AgentControlReceipt(query(endpointId, "control/commands", body = command.payload(), operation = operation, todo = todo))
+    override suspend fun controlPage(endpointId: String, filters: Map<String, String>) =
+        AgentControlPage(query(endpointId, "control/tasks", filters))
     override suspend fun controlReceipt(endpointId: String, operation: String) =
         AgentControlReceipt(query(endpointId, "control/receipts/" + AgentProtocol.identity(operation)))
     override suspend fun controlReceipts(endpointId: String): List<AgentControlReceipt> =
@@ -440,7 +485,14 @@ class AgentRepository(
     override suspend fun pendingControl(endpointId: String): Set<String> = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
-        operations?.entries("$endpointId|${credential.hostId}|${credential.clientId}").orEmpty()
+        val binding = "$endpointId|${credential.hostId}|${credential.clientId}"
+        operations?.let { it.entries(binding) + it.archived(binding) }.orEmpty()
+    }
+    override suspend fun detachControlRetry(endpointId: String, operation: String) = withContext(Dispatchers.IO) {
+        val host = configured[endpointId] ?: throw AgentAuth()
+        val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+        operations?.detachRetry("$endpointId|${credential.hostId}|${credential.clientId}", AgentProtocol.identity(operation))
+        Unit
     }
     override suspend fun controlWorkspace(endpointId: String, workspace: String, diff: Boolean) =
         query(endpointId, "control/workspaces/" + AgentProtocol.identity(workspace), mapOf("diff" to diff.toString()))
