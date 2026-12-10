@@ -205,6 +205,18 @@ def resolved_kind(event, requests=()):
     return None
 
 
+def account_wait(task, timestamp, partial=False):
+    start = task.get("waitingSince")
+    if task.get("wait") is not None:
+        if start is None:
+            task["waitingSince"] = timestamp
+    elif start is not None:
+        task["waitingMs"] = (task.get("waitingMs") or 0) + max(0, timestamp - start)
+        task["waitingSince"] = None
+        if partial:
+            task["waitingPartial"] = True
+
+
 def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=False):
     kind, data = event["type"], event["data"]
     if previous is None and kind != "task.started":
@@ -306,11 +318,8 @@ def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=F
         task.update(state="UNKNOWN", wait=None, waitCallId=None)
     else:
         task.update(wait=None, waitCallId=None)
-    if task["wait"] is not None and task["waitingSince"] is None:
-        task["waitingSince"] = timestamp
-    if task["wait"] is None and task["waitingSince"] is not None:
-        task["waitingMs"] = (task["waitingMs"] or 0) + max(0, timestamp - task["waitingSince"])
-        task["waitingSince"] = None
+    account_wait(task, timestamp, task.get("managed") and
+                 (task.get("requestsOverflow") or previous.get("requestsOverflow")))
     if kind == "plan.updated":
         task["plan"] = data["steps"]
         task["planOrder"] = order

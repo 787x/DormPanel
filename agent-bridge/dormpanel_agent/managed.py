@@ -70,6 +70,7 @@ class ControlError(Exception):
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.not_admitted = None
 
 
 def ensure_schema(store):
@@ -78,6 +79,12 @@ def ensure_schema(store):
             db.execute(statement)
         if "tokens_partial" not in {r["name"] for r in db.execute("PRAGMA table_info(managed_jobs)")}:
             db.execute("ALTER TABLE managed_jobs ADD COLUMN tokens_partial INTEGER NOT NULL DEFAULT 0")
+        if "creation_operation" not in {r["name"] for r in db.execute("PRAGMA table_info(managed_jobs)")}:
+            db.execute("ALTER TABLE managed_jobs ADD COLUMN creation_operation TEXT")
+        db.execute("""UPDATE managed_jobs SET creation_operation=(SELECT id FROM managed_receipts r
+            WHERE r.owner=managed_jobs.owner AND r.target=managed_jobs.id AND r.action='create' LIMIT 1)
+            WHERE creation_operation IS NULL AND EXISTS(SELECT 1 FROM managed_receipts r
+            WHERE r.owner=managed_jobs.owner AND r.target=managed_jobs.id AND r.action='create')""")
         db.execute("""INSERT OR IGNORE INTO managed_turns
             SELECT j.provider,s.native,COALESCE(j.turn,j.attempt),j.started,j.ended
             FROM managed_jobs j JOIN managed_sessions s ON s.id=j.session
@@ -330,6 +337,7 @@ class Managed:
         raise ControlError(404, "workspace unavailable")
 
     def recover(self):
+        from .managed_git import recover_prepared
         with self.store.tx() as db:
             now = clock()
             for row in db.execute("""SELECT observation FROM managed_jobs WHERE observation IS NOT NULL
@@ -338,6 +346,7 @@ class Managed:
             db.execute("""UPDATE managed_jobs SET state='unknown',reason='provider_recovery_required',ended=?
                           WHERE state IN ('starting','running','waiting','interrupting')""", (now,))
             db.execute("UPDATE managed_turns SET ended=? WHERE ended IS NULL AND provider='codex'", (now,))
+            recover_prepared(self, db)
             db.execute("UPDATE managed_receipts SET state='unknown',reason='recovery_required',updated=? "
                        "WHERE state='dispatching' OR (state='accepted' AND action='interrupt')", (now,))
             db.execute("UPDATE managed_requests SET state='expired',context=NULL WHERE state IN ('pending','dispatching')")
@@ -352,11 +361,16 @@ class Managed:
         cutoff = command_clock(db, now, True) - COMMAND_TTL
         rows = db.execute("""SELECT owner,id FROM managed_receipts
             WHERE updated<? AND state NOT IN ('dispatching','unknown')
+              AND NOT (action IN ('worktreeCreate','worktreeRemove') AND EXISTS(
+                SELECT 1 FROM managed_workspaces w WHERE w.id=managed_receipts.target AND w.state NOT IN ('ready','removed')))
               AND NOT (state='accepted' AND action='interrupt') LIMIT 256""", (cutoff,)).fetchall()
         for receipt in rows:
             stamp = command_time(receipt["id"])
             if stamp is None or stamp <= cutoff:
                 db.execute("DELETE FROM managed_receipts WHERE owner=? AND id=?", tuple(receipt))
+        db.execute("""DELETE FROM managed_workspaces WHERE state='removed'
+            AND NOT EXISTS(SELECT 1 FROM managed_receipts WHERE target=managed_workspaces.id)
+            AND NOT EXISTS(SELECT 1 FROM managed_jobs WHERE workspace=managed_workspaces.id)""")
         rows = db.execute("""SELECT j.id FROM managed_jobs j WHERE j.ended<? AND (j.state!='unknown' OR j.released=1)
               AND NOT EXISTS (SELECT 1 FROM managed_jobs later, json_each(
                 CASE WHEN json_type(later.deps)='array' THEN later.deps ELSE json_extract(later.deps,'$.tasks') END
@@ -488,6 +502,12 @@ class Managed:
             row = db.execute("SELECT * FROM managed_receipts WHERE owner=? AND id=?", (client, operation)).fetchone()
             if row is None:
                 if stamp is None or stamp <= command_clock(db, clock()) - COMMAND_TTL:
+                    target = db.execute("SELECT id FROM managed_jobs WHERE owner=? AND creation_operation=?",
+                                        (client, operation)).fetchone()
+                    if target:
+                        self.job(db, client, target[0])
+                        return {"operationId": operation, "action": "create", "state": "received",
+                                "target": target[0], "reason": "retained_creation_identity"}
                     raise ControlError(410, "operation_window_closed")
                 raise ControlError(404, "receipt unavailable")
             self.authorize_receipt(db, client, row)
@@ -503,18 +523,29 @@ class Managed:
         elif not row["action"].startswith("worktree"):
             self.job(db, client, row["target"], scope)
 
-    def receipts(self, client):
+    def receipts(self, client, before=None, limit=64):
         with self.store.tx(False) as db:
             items = []
-            for row in db.execute("SELECT * FROM managed_receipts WHERE owner=? ORDER BY updated DESC LIMIT 128", (client,)):
+            try:
+                cursor = int(before) if before is not None else 9_007_199_254_740_991
+                if not 1 <= cursor <= 9_007_199_254_740_991:
+                    raise ValueError()
+            except ValueError:
+                raise ControlError(400, "invalid receipt cursor") from None
+            last = None
+            for row in db.execute("""SELECT rowid AS cursor,* FROM managed_receipts WHERE owner=? AND rowid<?
+                    ORDER BY rowid DESC LIMIT 256""", (client, cursor)):
+                last = row["cursor"]
                 try:
                     self.authorize_receipt(db, client, row)
                 except ControlError:
                     continue
                 items.append(response(row))
-                if len(items) == 64:
+                if len(items) == limit:
                     break
-            return {"items": items}
+            more = last and db.execute("SELECT 1 FROM managed_receipts WHERE owner=? AND rowid<? LIMIT 1",
+                                       (client, last)).fetchone()
+            return {"items": items, "next": str(last) if more else None}
 
     def audit_page(self, client):
         with self.store.tx(False) as db:
@@ -568,6 +599,24 @@ class Managed:
             audit(db, client, action, project, target, operation, binding, error.reason)
 
     def accept(self, client, operation, action, binding, data):
+        try:
+            return self.admit(client, operation, action, binding, data)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            error = ControlError(400, "invalid command")
+        except ControlError as exc:
+            error = exc
+        # Only acknowledge absence inside the live replay window, after the
+        # admission transaction has rolled back. A prior hidden receipt, an
+        # expired identity or an unrecognized client supplies no such proof.
+        with self.store.tx() as db:
+            stamp = command_time(operation)
+            if (stamp is not None and stamp > command_clock(db, clock()) - COMMAND_TTL
+                    and db.execute("SELECT 1 FROM clients WHERE id=?", (client,)).fetchone()
+                    and not db.execute("SELECT 1 FROM managed_receipts WHERE owner=? AND id=?", (client, operation)).fetchone()):
+                error.not_admitted = operation
+        raise error
+
+    def admit(self, client, operation, action, binding, data):
         fields = {
             "create": {"title", "prompt", "provider", "workspace", "session", "priority", "dependencies",
                        "dependencyMode", "startMode", "model", "effort"},
@@ -604,6 +653,7 @@ class Managed:
                 project, _ = self.workspace(db, data["workspace"])
                 require(db, client, project, scope)
                 target = self.create(db, client, project, data, now)
+                db.execute("UPDATE managed_jobs SET creation_operation=? WHERE id=?", (operation, target))
                 state = "received"
             elif action in ("worktreeCreate", "worktreeRemove"):
                 from .managed_git import prepare
@@ -636,7 +686,7 @@ class Managed:
                     prompt = checked_text(data["prompt"]) if action == "steer" else None
                     if action == "interrupt":
                         db.execute("UPDATE managed_jobs SET state='interrupting' WHERE id=?", (target,))
-                    state, dispatch = "dispatching", (action, (target, row["generation"], prompt))
+                    state, dispatch = "dispatching", (action, (target, row["generation"], row["attempt"], row["turn"], prompt))
                 elif action in ("decide", "answer") and row["state"] == "waiting":
                     request, value = self.prepare_reply(db, row, action, data)
                     target = request
@@ -829,8 +879,9 @@ class Managed:
     async def dispatch(self, client, operation, project, scope, action, args):
         state, reason = "unknown", "external_result_unverified"
         try:
-            with self.store.tx(False) as db:
-                require(db, client, project, scope)
+            if action != "git":
+                with self.store.tx(False) as db:
+                    require(db, client, project, scope)
             if action == "reply":
                 request, value = args
                 live = self.requests.get(request)
@@ -845,18 +896,43 @@ class Managed:
                 return
             if action == "git":
                 from .managed_git import execute
-                state, reason = await asyncio.to_thread(execute, self, client, project, *args)
+                await asyncio.to_thread(execute, self, client, project, operation, *args)
+                return
             else:
-                target, generation, text = args
+                target, generation, attempt, turn, text = args
                 with self.store.tx(False) as db:
                     self.job(db, client, target, scope)
                 execution = self.running.get(target)
                 if not execution or execution.job["generation"] != generation or execution.handle is None:
                     raise ControlError(409, "execution_ended")
-                if action == "interrupt":
-                    await execution.handle.interrupt()
+                handle = execution.handle
+                def before(db):
+                    from .git_projects import GitUnavailable
+                    current = self.job(db, client, target, scope)
+                    native = db.execute("SELECT native FROM managed_sessions WHERE id=?", (current["session"],)).fetchone()
+                    receipt = db.execute("""SELECT 1 FROM managed_receipts WHERE owner=? AND id=?
+                        AND target=? AND action=? AND state='dispatching'""", (client, operation, target, action)).fetchone()
+                    states = ("interrupting",) if action == "interrupt" else ("running", "waiting")
+                    if (not receipt or not native or current["project"] != project or self.running.get(target) is not execution
+                            or execution.handle is not handle or current["state"] not in states
+                            or (current["generation"], current["attempt"], current["turn"]) != (generation, attempt, turn)
+                            or current["session"] != execution.job["session"] or current["provider"] != execution.job["provider"]
+                            or not getattr(self.providers.get(current["provider"]), "capabilities", {}).get(action)
+                            or getattr(handle, "thread", native[0]) != native[0] or getattr(handle, "turn", turn) != turn):
+                        raise ControlError(409, "execution_changed_before_dispatch")
+                    try:
+                        execution.authorize(db)
+                    except (ValueError, OSError, GitUnavailable) as exc:
+                        raise ControlError(409, "workspace_binding_changed") from exc
+                if hasattr(handle, "dispatch_control"):
+                    await handle.dispatch_control(action, text, before, self.store.tx)
                 else:
-                    await execution.handle.steer(text)
+                    with self.store.tx(False) as db:
+                        before(db)
+                    if action == "interrupt":
+                        await handle.interrupt()
+                    else:
+                        await handle.steer(text)
                 state, reason = "accepted", None
         except ControlError as exc:
             state, reason = "failed", exc.reason
@@ -869,13 +945,13 @@ class Managed:
         except Exception:
             LOG.warning("managed control dispatch result unavailable")
         finally:
-            if action != "reply" or state == "failed":
+            if action not in ("reply", "git") or action == "reply" and state == "failed":
                 self.finish_receipt(client, operation, state, reason)
             if action == "interrupt" and state != "accepted":
                 with self.store.tx() as db:
                     waiting = any(r.job["id"] == args[0] for r in self.requests.values())
-                    if db.execute("UPDATE managed_jobs SET state=? WHERE id=? AND state='interrupting'",
-                                  ("waiting" if waiting else "running", args[0])).rowcount:
+                    if db.execute("UPDATE managed_jobs SET state=? WHERE id=? AND generation=? AND state='interrupting'",
+                                  ("waiting" if waiting else "running", args[0], args[1])).rowcount:
                         owner = db.execute("SELECT owner FROM managed_jobs WHERE id=?", (args[0],)).fetchone()[0]
                         self.change(db, owner, args[0])
                 self.changed()
@@ -916,10 +992,12 @@ class Execution:
                 db.execute("INSERT OR IGNORE INTO managed_turns VALUES (?,?,?,?,NULL)",
                            (self.job["provider"], session, turn or self.job["attempt"], clock()))
 
-    def authorize(self):
-        with self.store.tx(False) as db:
-            require(db, self.job["owner"], self.job["project"], "task_control")
-            project, path = self.managed.workspace(db, self.job["workspace"])
+    def authorize(self, db=None):
+        if db is None:
+            with self.store.tx(False) as read:
+                return self.authorize(read)
+        require(db, self.job["owner"], self.job["project"], "task_control")
+        project, path = self.managed.workspace(db, self.job["workspace"])
         if project != self.job["project"] or path != self.job["path"]:
             raise ControlError(409, "workspace_binding_changed")
         self.managed.canonical(self.job["path"])
@@ -996,12 +1074,13 @@ class Execution:
             context = {"type": context["type"], "canApprove": False, "reason": "request_context_exceeds_display_budget"}
         request = str(uuid4())
         future = asyncio.get_running_loop().create_future()
+        deadline = clock() + ttl
         with self.store.tx() as db:
             if db.execute("SELECT COUNT(*) FROM managed_requests WHERE task=?", (job["id"],)).fetchone()[0] >= 32:
                 return None, None
             db.execute("INSERT INTO managed_requests VALUES (?,?,?,?,?,?,?,?,?,NULL)",
                 (request, job["id"], job["generation"], str(native), category, encode(context),
-                 fingerprint(context), clock() + ttl, "pending"))
+                 fingerprint(context), deadline, "pending"))
             db.execute("UPDATE managed_jobs SET state='waiting' WHERE id=? AND state='running'", (job["id"],))
             self.emit(db, "approval.requested" if category == "permission" else "task.updated",
                       {"callId": request, "state": "WAITING_USER"})
@@ -1028,7 +1107,8 @@ class Execution:
         except TimeoutError:
             with self.store.tx() as db:
                 db.execute("UPDATE managed_requests SET state='expired',context=NULL WHERE id=? AND state='pending'", (request,))
-                self.store.withdraw_managed_request(db, job["observation"], request)
+                self.store.withdraw_managed_request(db, job["observation"], request,
+                                                    deadline)
                 self.managed.change(db, job["owner"], job["id"])
             self.managed.changed()
             return None, None

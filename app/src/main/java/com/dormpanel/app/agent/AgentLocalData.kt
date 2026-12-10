@@ -149,7 +149,9 @@ internal fun statsText(data: JSONObject): String = buildString {
         if (data.isNull(key)) append("未知")
         else {
             append("${data.optLong(key) / divisor}$unit")
-            if (data.optLong(samples) < executions || key == "tokens" && data.optLong("partialTokenSamples") > 0) append("（部分）")
+            if (data.optLong(samples) < executions ||
+                key == "tokens" && data.optLong("partialTokenSamples") > 0 ||
+                key == "waitingMs" && data.optLong("partialWaitingSamples") > 0) append("（部分）")
         }
         append("  ")
     }

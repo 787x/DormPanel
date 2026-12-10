@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .protocol import (
     MAX_ACTIVE, MAX_ALERTS, SESSION_EVENTS, TERMINAL, VERSION, WINDOW, clock, encode, identifier,
-    normalize, reduce_task, request_key, requested_kind, resolved_kind, stable,
+    account_wait, normalize, reduce_task, request_key, requested_kind, resolved_kind, stable,
 )
 
 DAY = 86_400_000
@@ -623,7 +623,7 @@ class Store:
                 db.execute("UPDATE tasks SET state='WORKING',body=? WHERE id=?", (encode(value), task))
             self.publish(db, {"type": "task.observation", "task": self.visible_task(value, (now, 0))})
 
-    def withdraw_managed_request(self, db, task, request):
+    def withdraw_managed_request(self, db, task, request, timestamp=None):
         row = db.execute("SELECT body FROM tasks WHERE id=? AND ended IS NULL", (task,)).fetchone()
         if not row:
             return
@@ -632,13 +632,19 @@ class Store:
         if len(requests) == len(value.get("requests", ())):
             return
         value["requests"] = requests
+        recent = self.recent_at(db, task)
         if value.get("waitCallId") == request:
             next_request = requests[0] if requests else {}
             value.update(wait=next_request.get("kind"), waitCallId=next_request.get("requestId"))
         if not requests and value["state"] == "WAITING_USER":
             value["state"] = "UNKNOWN"
+        if not requests:
+            value.update(wait=None, waitCallId=None)
+            # An unverified withdrawal contributes only the observed portion.
+            boundary = timestamp if timestamp is not None else (
+                recent[0] if recent is not None else value.get("observedAt") or value["updatedAt"])
+            account_wait(value, boundary, partial=timestamp is None or value.get("requestsOverflow", False))
         db.execute("UPDATE tasks SET body=?,state=? WHERE id=?", (encode(value), value["state"], task))
-        recent = self.recent_at(db, task)
         if recent:
             self.publish(db, {"type": "task.observation", "task": self.visible_task(value, recent)})
 
@@ -898,6 +904,7 @@ def statistics(db, start, end):
                   (SELECT task FROM active_tasks WHERE stale=0 AND observed>?) THEN 1 END) unknownOutcome,
         SUM(ended-started) executionMs, COUNT(ended) executionSamples,
         SUM(json_extract(body,'$.waitingMs')) waitingMs, COUNT(json_extract(body,'$.waitingMs')) waitingSamples,
+        COUNT(CASE WHEN json_extract(body,'$.waitingPartial')=1 THEN 1 END) partialWaitingSamples,
         SUM(CAST(json_extract(body,'$.tokens') AS REAL)) tokens, COUNT(json_extract(body,'$.tokens')) tokenSamples,
         COUNT(CASE WHEN json_extract(body,'$.tokensPartial')=1 THEN 1 END) partialTokenSamples,
         SUM(json_extract(body,'$.toolCalls')) toolCalls, COUNT(json_extract(body,'$.toolCalls')) toolSamples

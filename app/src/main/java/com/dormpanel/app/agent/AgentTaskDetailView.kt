@@ -61,6 +61,11 @@ internal fun LinearLayout.agentTaskDetails(row: AgentTaskUi, palette: PanelPalet
     agentFacts(palette, "最近动作" to action,
         "本轮耗时" to (row.elapsedSeconds?.let { "$it 秒" } ?: "未知"),
         "业务验证" to (if (task.verification == "UNKNOWN") "未知" else task.verification))
+    if (task.managed && !raw.isNull("waitingMs")) {
+        val duration = raw.getLong("waitingMs") / 1000
+        val coverage = if (raw.optBoolean("waitingPartial")) "（部分）" else ""
+        addView(context.agentText("已计等待 $duration 秒$coverage", 15f, palette.secondary))
+    }
     if (task.requests.isNotEmpty() || task.requestsOverflow || row.waiting) {
         agentGap(12)
         addView(context.agentColumn().apply {

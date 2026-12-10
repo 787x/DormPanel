@@ -191,7 +191,10 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
 
     @app.exception_handler(ControlError)
     async def control_error(_, error):
-        return JSONResponse({"detail": error.reason}, status_code=error.status)
+        result = {"detail": error.reason}
+        if error.not_admitted:
+            result.update(operationId=error.not_admitted, admission="notAccepted")
+        return JSONResponse(result, status_code=error.status)
 
     if managed is not None:
         @app.get("/v1/control/tasks")
@@ -217,8 +220,8 @@ def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host
             return managed.receipt(await observe(request), operation)
 
         @app.get("/v1/control/receipts")
-        async def control_receipts(request: Request):
-            return managed.receipts(await observe(request))
+        async def control_receipts(request: Request, before: str | None = None, limit: int = Query(64, ge=1, le=64)):
+            return managed.receipts(await observe(request), before, limit)
 
         @app.post("/v1/control/commands")
         async def control_command(request: Request):

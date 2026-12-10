@@ -194,56 +194,105 @@ class AndroidAgentOperations(context: Context) : AgentOperationJournal {
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
     private fun name(binding: String) = prefix(binding.substringBefore('|')) + "-" + prefix(binding)
-    private fun file(binding: String, operation: String) = directory.listFiles().orEmpty().firstOrNull {
+    private fun files(): Array<File> =
+        directory.listFiles() ?: if (!directory.exists()) emptyArray() else error("Cannot enumerate control journal")
+
+    private fun file(binding: String, operation: String) = files().firstOrNull {
         it.name.removePrefix("arch-").startsWith(name(binding) + "-") && it.name.endsWith(operation)
     }
-    private fun data(file: File?): JSONObject = if (file == null || file.length() == 0L) JSONObject()
+    private fun data(file: File?): JSONObject = if (file == null || Files.size(file.toPath()) == 0L) JSONObject()
         else JSONObject(android.util.AtomicFile(file).readFully().decodeToString())
     private fun write(file: File, data: JSONObject) {
         val atomic = android.util.AtomicFile(file)
+        val bytes = data.toString().encodeToByteArray()
         val stream = atomic.startWrite()
         try {
-            stream.write(data.toString().encodeToByteArray())
+            stream.write(bytes)
             atomic.finishWrite(stream)
         } catch (error: Exception) {
             atomic.failWrite(stream)
             throw error
         }
+        check(atomic.readFully().contentEquals(bytes)) { "Control journal write was not committed" }
     }
 
     @Synchronized
     override fun entries(binding: String): Set<String> {
         val prefix = name(binding) + "-"
-        return directory.list().orEmpty().filter { it.startsWith(prefix) && it.length == prefix.length + 101 }
+        return files().map(File::getName).filter { it.startsWith(prefix) && it.length == prefix.length + 101 }
             .map { it.takeLast(36) }.toSet()
     }
 
     @Synchronized
     override fun archived(binding: String): Set<String> {
         val prefix = "arch-" + name(binding) + "-"
-        return directory.list().orEmpty().filter { it.startsWith(prefix) && it.length == prefix.length + 101 }
+        return files().map(File::getName).filter { it.startsWith(prefix) && it.length == prefix.length + 101 }
             .map { it.takeLast(36) }.toSet()
     }
 
     @Synchronized
-    override fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?): String {
+    override fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?): String =
+        reserve(binding, operation, fingerprint, todo, false)
+
+    @Synchronized
+    override fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?, critical: Boolean): String {
         require(java.util.UUID.fromString(operation).toString() == operation)
         require(fingerprint.matches(Regex("[0-9a-f]{64}")))
         check(directory.isDirectory || directory.mkdirs() || directory.isDirectory)
         val prefix = name(binding) + "-" + fingerprint + "-"
-        directory.listFiles().orEmpty().firstOrNull {
+        files().firstOrNull {
             val name = it.name.removePrefix("arch-")
             name.startsWith(prefix) && name.length == prefix.length + 36
         }?.let { prior ->
             val data = data(prior)
             val previous = data.optJSONObject("todo")?.let(::AgentTodoIntent)
             check(previous == null || todo == null || previous == todo)
-            if (previous == null && todo != null) write(prior, data.put("todo", todo.json()))
+            if (previous == null && todo != null && !data.optBoolean("todoAbandoned")) {
+                write(prior, data.put("todo", todo.json()).put("host", binding.split('|')[1]))
+            }
             return prior.name.takeLast(36)
         }
-        check(entries(binding).size < 64)
-        write(File(directory, prefix + operation), JSONObject().put("todo", todo?.json()))
+        val active = files().filter {
+            it.name.startsWith(name(binding) + "-") && it.name.length == name(binding).length + 102
+        }
+        if (active.count { data(it).optBoolean("critical") == critical } >= if (critical) 16 else 48) {
+            throw AgentOperationCapacity(critical)
+        }
+        write(File(directory, prefix + operation), JSONObject().put("todo", todo?.json())
+            .put("host", binding.split('|')[1]).put("critical", critical).put("attempted", false))
         return operation
+    }
+
+    @Synchronized
+    override fun beginSend(binding: String, operation: String): Boolean {
+        val entry = checkNotNull(file(binding, operation))
+        val value = data(entry)
+        if (value.optBoolean("attempted", true)) return false
+        write(entry, value.put("attempted", true))
+        return true
+    }
+
+    @Synchronized
+    override fun abandonTodo(binding: String, operation: String) {
+        val entry = checkNotNull(file(binding, operation))
+        val value = data(entry)
+        value.remove("todo")
+        write(entry, value.put("todoAbandoned", true))
+    }
+
+    @Synchronized
+    fun todoProtection(host: String): AgentTodoProtection {
+        val targets = mutableSetOf<String>()
+        var unknown = false
+        for (entry in files()) {
+            val name = entry.name.removePrefix("arch-")
+            if (name.length != 231 || entry.name.startsWith("done-")) continue
+            val value = data(entry)
+            if (value.optJSONObject("todo") == null || value.has("host") && value.optString("host") != host) continue
+            val target = value.optString("target")
+            if (target.isBlank()) unknown = true else targets += target
+        }
+        return AgentTodoProtection(unknown, targets)
     }
 
     @Synchronized
@@ -266,7 +315,7 @@ class AndroidAgentOperations(context: Context) : AgentOperationJournal {
     override fun archive(binding: String, operation: String) {
         val entry = file(binding, operation) ?: return
         if (entry.name.startsWith("arch-")) return
-        if (directory.list().orEmpty().count { it.startsWith("arch-" + name(binding)) } >= 128) return
+        if (files().count { it.name.startsWith("arch-" + name(binding)) } >= 128) return
         Files.move(entry.toPath(), File(directory, "arch-" + entry.name).toPath(), StandardCopyOption.ATOMIC_MOVE)
     }
 
@@ -274,8 +323,9 @@ class AndroidAgentOperations(context: Context) : AgentOperationJournal {
     override fun detachRetry(binding: String, operation: String) {
         val entry = checkNotNull(file(binding, operation))
         check(entry.name.startsWith("arch-"))
+        check(data(entry).optJSONObject("todo") == null) { "Todo recovery is still pending" }
         val prefix = "done-" + name(binding) + "-"
-        val closed = directory.listFiles().orEmpty().filter { it.name.startsWith(prefix) }.sortedBy(File::lastModified)
+        val closed = files().filter { it.name.startsWith(prefix) }.sortedBy(File::lastModified)
         closed.take((closed.size - 127).coerceAtLeast(0)).forEach { Files.deleteIfExists(it.toPath()) }
         Files.move(entry.toPath(), File(directory, "done-" + entry.name.removePrefix("arch-")).toPath(), StandardCopyOption.ATOMIC_MOVE)
     }
@@ -284,14 +334,14 @@ class AndroidAgentOperations(context: Context) : AgentOperationJournal {
     override fun remove(binding: String, operation: String) {
         require(java.util.UUID.fromString(operation).toString() == operation)
         val prefix = name(binding) + "-"
-        directory.listFiles().orEmpty().filter { it.name.removePrefix("arch-").startsWith(prefix) && it.name.endsWith(operation) }
+        files().filter { it.name.removePrefix("arch-").startsWith(prefix) && it.name.endsWith(operation) }
             .forEach { Files.deleteIfExists(it.toPath()) }
     }
 
     @Synchronized
     fun removeEndpoint(endpoint: String) {
         val prefix = prefix(endpoint) + "-"
-        directory.listFiles().orEmpty().filter { it.name.removePrefix("arch-").removePrefix("done-").startsWith(prefix) }
+        files().filter { it.name.removePrefix("arch-").removePrefix("done-").startsWith(prefix) }
             .forEach { Files.deleteIfExists(it.toPath()) }
     }
 }

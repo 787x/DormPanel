@@ -5,6 +5,7 @@ import android.content.Context
 import android.view.WindowManager
 import android.widget.LinearLayout
 import com.dormpanel.agent.core.AgentControlMessage
+import com.dormpanel.agent.core.AndroidAgentOperations
 import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.productivity.*
 import com.dormpanel.app.schedule.*
@@ -13,24 +14,62 @@ import java.util.UUID
 
 data class AgentTodoLink(val dataset: String?, val owner: String, val task: String, val occurrence: Int?)
 
-internal class AgentTodoActions(context: Context, private val local: ProductivitySource, private val shared: AndroidProductivity) {
+internal class AgentTodoActions(context: Context, private val local: ProductivitySource, private val shared: AndroidProductivity,
+    private val operations: AndroidAgentOperations, private val capacity: Int = 1024) {
     private val links = context.getSharedPreferences("agent-todo-links-v1", Context.MODE_PRIVATE)
     private fun key(host: String, task: String) = "$host/$task"
     private fun encode(link: AgentTodoLink) = JSONObject().put("dataset", link.dataset).put("owner", link.owner)
         .put("task", link.task).put("occurrence", link.occurrence).toString()
 
-    @Synchronized
-    fun link(host: String, task: String, link: AgentTodoLink?) {
+    fun link(host: String, task: String, link: AgentTodoLink?) = synchronized(operations) {
         val key = key(host, task)
-        check(links.contains(key) || links.all.size < 1024)
+        val current = links.all
+        if (!current.containsKey(key) && current.size >= capacity) compact(current)
+        check(links.contains(key) || links.all.size < capacity) { "Todo 关联容量已满，请核对待恢复操作或解除无需保留的关联。" }
         check(links.edit().putString(key, link?.let(::encode) ?: "").commit())
+        if (link == null) compact(links.all)
+        Unit
     }
 
-    @Synchronized
-    fun restoreLink(host: String, task: String, link: AgentTodoLink) {
+    fun restoreLink(host: String, task: String, link: AgentTodoLink) = synchronized(operations) {
         val key = key(host, task)
-        if (links.contains(key)) return
+        if (links.contains(key)) return@synchronized
         link(host, task, link)
+    }
+
+    private fun compact(rows: Map<String, *>) {
+        val protected = mutableMapOf<String, com.dormpanel.agent.core.AgentTodoProtection>()
+        val removable = rows.filter { (key, value) ->
+            if (value != "" || '/' !in key) false else {
+                val retention = protected.getOrPut(key.substringBefore('/')) {
+                    operations.todoProtection(key.substringBefore('/'))
+                }
+                !retention.unresolvedTarget && key.substringAfter('/') !in retention.targets
+            }
+        }
+        if (removable.isNotEmpty()) {
+            val edit = links.edit()
+            removable.keys.forEach(edit::remove)
+            check(edit.commit())
+        }
+    }
+
+    fun validate(link: AgentTodoLink, callback: (String?) -> Unit) {
+        if (link.dataset == null) {
+            if (!local.ready) {
+                callback("请等待本机 Todo 数据就绪后再核对。")
+                return
+            }
+            val item = local.state(link.owner).todos.find { it.id == link.task }
+            val occurrence = item?.plan?.occurrence?.takeIf { item.plan.repeat != TodoRepeat.NONE }
+            callback(if (item != null && !item.plan.ended && occurrence == link.occurrence) null else "原本机 Todo 或期次已失效。")
+        } else shared.load(link.dataset) { loaded ->
+            val view = loaded.getOrNull()
+            val item = view?.content?.tasks?.find { it.id == link.task && it.listId == link.owner }
+            val plan = item?.let { view.content.plan(it.id) }
+            val occurrence = plan?.occurrence?.takeIf { plan.repeat != TodoRepeat.NONE }
+            callback(if (plan != null && !plan.ended && occurrence == link.occurrence) null else "无法核对原数据集、Todo 或期次。")
+        }
     }
 
     private fun decode(row: String?): AgentTodoLink? = row?.let { value ->
@@ -45,6 +84,39 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
         if (decode(value as? String) == link) key.substringBefore('/') to key.substringAfter('/') else null
     }
 
+    fun maintenance(context: Context, offset: Int = 0, done: (Boolean) -> Unit) {
+        val rows = links.all.entries.mapNotNull { (key, value) ->
+            decode(value as? String)?.let { key to it }
+        }.sortedBy { it.first }
+        val start = offset.coerceAtMost(((rows.size - 1).coerceAtLeast(0) / 12) * 12)
+        val page = rows.drop(start).take(12)
+        val labels = page.map { (key, link) ->
+            "${key.substringBefore('/').take(8)} / ${key.substringAfter('/').take(8)} · ${link.task}" +
+                (link.occurrence?.let { " · 期次 $it" } ?: "")
+        }
+        val choices = labels + listOfNotNull("上一页".takeIf { start > 0 }, "下一页".takeIf { start + 12 < rows.size })
+        if (choices.isEmpty()) {
+            message(context, "本机 Todo 关联", "暂无保留的任务关联。")
+            return
+        }
+        secure(AlertDialog.Builder(context).setTitle("解除历史或失效的关联")
+            .setNegativeButton("关闭", null).setItems(choices.toTypedArray()) { _, index ->
+                val row = page.getOrNull(index)
+                if (row == null) {
+                    maintenance(context, if (choices[index] == "上一页") start - 12 else start + 12, done)
+                } else message(context, "解除本机关联", "AI 任务和 Todo 本身会保留。", "解除") {
+                    val key = row.first
+                    val changed = runCatching {
+                        synchronized(operations) {
+                            check(decode(links.getString(key, null)) == row.second) { "关联已经变化" }
+                            link(key.substringBefore('/'), key.substringAfter('/'), null)
+                        }
+                    }.isSuccess
+                    done(changed)
+                }
+            }.show())
+    }
+
     fun render(context: Context, body: LinearLayout, palette: PanelPalette, host: String, task: String,
         messages: List<AgentControlMessage>) {
         val link = decode(links.getString(key(host, task), null))
@@ -57,7 +129,11 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
                 }
             }
         } else button("关联已有 Todo") {
-            choose(context) { selected -> link(host, task, selected); message(context, "Todo 关联", "已保存本机关联。") }
+            choose(context) { selected ->
+                val result = runCatching { link(host, task, selected) }
+                message(context, "Todo 关联", if (result.isSuccess) "已保存本机关联。"
+                    else "关联未保存，请核对本机存储及关联容量。")
+            }
         }
         val result = messages.lastOrNull { it.role == "assistant" }?.text?.takeIf { it.isNotBlank() }
         if (result != null) button("保存回复为 Todo 或备忘") { saveResult(context, host, task, result) }

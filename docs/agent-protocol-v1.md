@@ -70,10 +70,14 @@ Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产�
 | `GET /v1/control/audit` | 当前权限范围内最近操作 |
 | `POST /v1/control/commands` | 控制命令 |
 | `GET /v1/control/receipts/{operationId}` | 同一设备当前仍授权的命令回执 |
-| `GET /v1/control/receipts` | 同一设备最近的授权回执 |
+| `GET /v1/control/receipts?before=…&limit=…` | 同一设备的授权回执，按接收顺序分页 |
 | `GET /v1/control/tasks` | 按范围、状态、项目、Provider 和游标分页查询授权任务 |
 
 每条命令包含小写规范 `operationId` 和 `action`。新操作使用 UUIDv7，内嵌时间戳，Bridge 接收窗口为三天。完整回执存在时，同一身份、同一参数仍返回原回执，参数变更返回冲突。升级前已接收的 UUIDv4 可查询或重试原操作，未见过的 UUIDv4 和窗口关闭的 UUIDv7 返回 HTTP 410。历史回收时持久化接收时钟上界，以便回拨后继续拒绝窗口已关闭的旧身份。410 表示身份失去新执行及回执核对资格，单独使用它无法确定远端是否创建任务。观察协议及旧观察客户端兼容性保持不变。
+
+命令入口的错误响应可附带 `admission: "notAccepted"` 和匹配的 `operationId`。这表示在授权设备的有效窗口内核对到这次接收失败及该操作没有既有回执。设备仅在本地持久化为第一次可能发送的请求收到匹配证据时释放记录。重试、认证失败、普通状态码及无法核对的旧身份保留原证据。服务端不会为说明拒绝而披露无权读取的旧回执。
+
+完整创建回执清除后，托管任务自己的创建身份仍可供原设备在当前授权下逐条查询。该证据保留至任务历史清理，与创建命令的接收窗口分开。
 
 允许的操作包括 `create`、`cancel`、`verify`、`priority`、`interrupt`、`steer`、`decide`、`answer`、`retry`、`worktreeCreate` 和 `worktreeRemove`。设备身份、主机、目标资源和完整参数共同限定操作。审批或回答须回传作业 ID、请求 ID、指纹以及相应决定或结构化答案。
 
@@ -86,3 +90,5 @@ Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产�
 分页按创建时间和任务 ID 递减，服务器发出的 `next` 是排他边界。每次请求返回当时授权范围的 `total`，独立应用 `group`、`state`、`project` 和 `provider`。状态变化可能使记录移出筛选范围，设备按稳定 ID 打开详情。
 
 Codex 用会话累计值之差报告轮次用量。Bridge 无法确证续接基线时只保留可归属部分，标注 `tokensPartial`。Claude 从 SDK 结果分别读取非缓存输入、输出、缓存写入和缓存读取，字段缺失时保持未知或标注部分。
+
+最后一个等待请求失效或撤回时结算等待区间。有效期截止是已知边界，未确认的撤回只计入已观察区间并设置 `waitingPartial`。聚合统计通过 `partialWaitingSamples` 标注这些样本。撤回仍使用观察更新，原生解决通知独立处理。

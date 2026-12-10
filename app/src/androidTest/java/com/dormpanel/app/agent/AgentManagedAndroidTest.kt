@@ -19,8 +19,10 @@ import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.agent.core.AgentManagedTask
 import com.dormpanel.agent.core.AgentControlCommand
 import com.dormpanel.agent.core.AgentOperationPending
+import com.dormpanel.agent.core.AgentOperationCapacity
 import com.dormpanel.agent.core.AgentTodoIntent
 import com.dormpanel.agent.core.AndroidAgentOperations
+import com.dormpanel.agent.core.AndroidAgentCredentials
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.hamcrest.Matchers.startsWith
@@ -59,6 +61,145 @@ class AgentManagedAndroidTest {
             assertTrue(reopened.entries(binding).isEmpty())
         } finally {
             first.removeEndpoint(endpoint)
+        }
+    }
+
+    @Test
+    fun realJournalKeepsCriticalSlotsAndReopensAllArchivedIdentities() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.packageName.endsWith(".agentpr3.testbed"))
+        val endpoint = UUID.randomUUID().toString()
+        val binding = "$endpoint|fixture-host|fixture-device"
+        val journal = AndroidAgentOperations(context)
+        fun reserve(index: Int, critical: Boolean = false): String =
+            journal.reserve(binding, UUID.randomUUID().toString(), index.toString(16).padStart(64, '0'), null, critical)
+        try {
+            val ordinary = (1..48).map { reserve(it) }
+            assertTrue(runCatching { reserve(49) }.exceptionOrNull() is AgentOperationCapacity)
+            val critical = (50..65).map { reserve(it, true) }
+            assertTrue((runCatching { reserve(66, true) }.exceptionOrNull() as AgentOperationCapacity).critical)
+            assertTrue(journal.beginSend(binding, ordinary[0]))
+            assertFalse(AndroidAgentOperations(context).beginSend(binding, ordinary[0]))
+            (ordinary + critical).forEach { journal.archive(binding, it) }
+            repeat(8) { journal.archive(binding, reserve(100 + it)) }
+            val reopened = AndroidAgentOperations(context)
+            assertEquals(72, reopened.archived(binding).size)
+            assertEquals(ordinary[0], reserve(1))
+            reopened.detachRetry(binding, ordinary[0])
+            assertNotEquals(ordinary[0], reserve(1))
+            assertTrue(reopened.entries(binding).isNotEmpty())
+        } finally {
+            journal.removeEndpoint(endpoint)
+        }
+    }
+
+    @Test
+    fun todoTombstonesFollowPendingDiskIntentsAndLaterUserDecisions() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.packageName.endsWith(".agentpr3.testbed"))
+        val endpoint = UUID.randomUUID().toString()
+        val binding = "$endpoint|fixture-host|fixture-device"
+        val prefs = "fixture-todo-$endpoint"
+        val isolated = object : android.content.ContextWrapper(context) {
+            override fun getSharedPreferences(name: String?, mode: Int) = context.getSharedPreferences(prefs, mode)
+        }
+        val journal = AndroidAgentOperations(context)
+        val old = AgentTodoLink("dataset", "owner", "todo-original", 1)
+        val replacement = old.copy(task = "todo-replacement", occurrence = 2)
+        val operation = journal.reserve(binding, UUID.randomUUID().toString(), "f".repeat(64),
+            AgentTodoIntent(old.dataset, old.owner, old.task, old.occurrence))
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                    val original = AgentTodoActions(isolated, model.productivity, model.productivityData, journal, capacity = 2)
+                    original.link("fixture-host", "task-old", old)
+                    original.link("fixture-host", "task-old", null)
+                    journal.rememberTarget(binding, operation, "task-old")
+                    journal.archive(binding, operation)
+                    val reopened = AgentTodoActions(isolated, model.productivity, model.productivityData,
+                        AndroidAgentOperations(context), capacity = 2)
+                    reopened.restoreLink("fixture-host", "task-old", old)
+                    assertTrue(reopened.tasks(old).isEmpty())
+                    reopened.link("fixture-host", "task-old", replacement)
+                    reopened.restoreLink("fixture-host", "task-old", old)
+                    assertEquals(listOf("fixture-host" to "task-old"), reopened.tasks(replacement))
+                    reopened.link("fixture-host", "task-old", null)
+                    reopened.link("fixture-host", "task-other", replacement)
+                    assertTrue(runCatching { reopened.link("fixture-host", "task-new", replacement) }.isFailure)
+                    journal.abandonTodo(binding, operation)
+                    reopened.link("fixture-host", "task-new", replacement)
+                    assertEquals(setOf("task-other", "task-new"), reopened.tasks(replacement).map { it.second }.toSet())
+                }
+            }
+        } finally {
+            journal.removeEndpoint(endpoint)
+            context.deleteSharedPreferences(prefs)
+        }
+    }
+
+    @Test
+    fun firstRejectedCommandsDoNotFillTheRealJournal() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("reviewRejections") == "true")
+        withManagedHost { model, endpoint ->
+            runBlocking {
+                val source = model.agent.source
+                repeat(65) { index ->
+                    val command = AgentControlCommand.Create("fixture", "codex", "invalid $index", "fixture", 400)
+                    val result = source.sendControl(endpoint, "", command)
+                    assertEquals("rejected", result.state)
+                }
+                assertTrue(source.localControlOperations(endpoint).isEmpty())
+                assertTrue(source.control(endpoint).tasks.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun expiredTodoOperationCanLinkExistingTaskOrBeAbandoned() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("reviewArchivedTodo") == "true")
+        withManagedHost { model, endpoint ->
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val owner = "fixture-todo-" + UUID.randomUUID().toString()
+            await { model.productivity.ready }
+            val saved = kotlinx.coroutines.CompletableDeferred<com.dormpanel.app.productivity.TodoItem>()
+            runBlocking(Dispatchers.Main) {
+                val request = model.productivity.prepareTodo(owner, "隔离 Todo 验收")
+                assertTrue(model.productivity.saveTodo(request) { result ->
+                    if (result == com.dormpanel.app.productivity.LocalSaveResult.Saved) saved.complete(request.after)
+                    else saved.completeExceptionally(AssertionError("fixture Todo was not persisted"))
+                })
+                saved.await()
+            }
+            val item = runBlocking { saved.await() }
+            val intent = AgentTodoIntent(null, owner, item.id, null)
+            val link = AgentTodoLink(null, owner, item.id, null)
+            val credential = checkNotNull(AndroidAgentCredentials(context).read(endpoint))
+            val binding = "$endpoint|${credential.hostId}|${credential.clientId}"
+            val op = UUID.randomUUID().toString()
+            val abandoned = UUID.randomUUID().toString()
+            try {
+                runBlocking {
+                    val source = model.agent.source
+                    val before = source.control(endpoint).tasks.size
+                    val existing = source.sendControl(endpoint, "", AgentControlCommand.Create("fixture", "codex",
+                        "已有任务关联验收", "Reply DORMPANEL_EXISTING without tools."))
+                    val target = checkNotNull(existing.target)
+                    model.agent.operations.reserve(binding, op, "7".repeat(64), intent)
+                    model.agent.operations.reserve(binding, abandoned, "8".repeat(64), intent)
+                    assertEquals("archived", source.controlReceipt(endpoint, op).state)
+                    assertEquals("archived", source.controlReceipt(endpoint, abandoned).state)
+                    source.recoverControlTodo(endpoint, op, target)
+                    source.recoverControlTodo(endpoint, abandoned)
+                    assertEquals(listOf(credential.hostId to target), model.agent.todoActions?.tasks(link))
+                    assertTrue(source.localControlOperations(endpoint).filter { it.id in setOf(op, abandoned) }.all { it.todo == null })
+                    assertEquals(before + 1, source.control(endpoint).tasks.size)
+                }
+                runBlocking(Dispatchers.Main) { assertFalse(model.productivity.state(owner).todos.single().completed) }
+            } finally {
+                model.agent.operations.remove(binding, op)
+                model.agent.operations.remove(binding, abandoned)
+            }
         }
     }
 

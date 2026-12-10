@@ -10,11 +10,11 @@ from uuid import UUID, uuid4
 from fastapi.testclient import TestClient
 
 from dormpanel_agent.managed import COMMAND_TTL, HISTORY_TTL, ControlError, Execution, Managed, set_grants, share_task
-from dormpanel_agent.managed_git import inspect, reconcile
-from dormpanel_agent.managed_providers import Codex, claude_answers, claude_questions, provider_tokens
+from dormpanel_agent.managed_git import Git, GitCommandFailed, inspect, reconcile
+from dormpanel_agent.managed_providers import Codex, CodexPeer, claude_answers, claude_questions, provider_tokens
 from dormpanel_agent.protocol import VERSION, clock
 from dormpanel_agent.server import create_app
-from dormpanel_agent.store import Store
+from dormpanel_agent.store import Store, statistics
 
 
 def operation_id(now=None):
@@ -127,6 +127,159 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
             await self.managed.command(self.bob, command)
         with self.assertRaises(ControlError):
             self.managed.receipt(self.bob, command["operationId"])
+
+    async def test_codex_control_rechecks_authority_after_writer_lock(self):
+        class Pipe:
+            async def readline(self):
+                await asyncio.Future()
+            async def drain(self):
+                pass
+            def write(self, raw):
+                frame = json.loads(raw)
+                sent.append(frame)
+                peer.responses[frame["id"]].set_result(response)
+
+        self.grant(self.alice)
+        self.grant(self.bob)
+        provider = Codex(None, False, False)
+        self.managed.providers["codex"] = provider
+        task = (await self.create())["target"]
+        share_task(self.store, task, self.bob, True)
+        execution = Execution(self.managed, self.managed.claim())
+        execution.started("thread-fixed", "turn-fixed")
+        sent = []
+        from types import SimpleNamespace
+        peer = CodexPeer(SimpleNamespace(stdout=Pipe(), stdin=Pipe()))
+        peer.thread, peer.turn = "thread-fixed", "turn-fixed"
+        response = {"result": {}}
+        execution.handle = peer
+        self.managed.running[task] = execution
+        try:
+            for action, revoke in (("steer", "share"), ("interrupt", "grant"), ("steer", "generation"),
+                                   ("interrupt", "terminal"), ("steer", "device")):
+                original_generation = execution.job["generation"]
+                command = dict(operationId=operation_id(), action=action, task=task)
+                if action == "steer":
+                    command["prompt"] = "fixture"
+                async with peer.writer:
+                    dispatch = asyncio.create_task(self.managed.command(self.bob, command))
+                    for _ in range(20):
+                        if peer.responses:
+                            break
+                        await asyncio.sleep(0)
+                    self.assertTrue(peer.responses)
+                    if revoke == "share":
+                        share_task(self.store, task, self.bob, False)
+                    elif revoke == "grant":
+                        set_grants(self.store, self.bob, "test", [])
+                    elif revoke == "generation":
+                        with self.store.tx() as db:
+                            db.execute("UPDATE managed_jobs SET generation='replacement' WHERE id=?", (task,))
+                    elif revoke == "terminal":
+                        with self.store.tx() as db:
+                            db.execute("UPDATE managed_jobs SET state='succeeded',ended=? WHERE id=?", (clock(), task))
+                    else:
+                        with self.store.tx() as db:
+                            device = tuple(db.execute("SELECT * FROM clients WHERE id=?", (self.bob,)).fetchone())
+                            db.execute("DELETE FROM clients WHERE id=?", (self.bob,))
+                await asyncio.gather(dispatch, return_exceptions=True)
+                self.assertEqual(sent, [])
+                if revoke == "device":
+                    with self.store.tx() as db:
+                        db.execute("INSERT INTO clients VALUES (?,?,?,?)", device)
+                self.grant(self.bob)
+                share_task(self.store, task, self.bob, True)
+                with self.store.tx() as db:
+                    db.execute("UPDATE managed_jobs SET generation=? WHERE id=?", (original_generation, task))
+                self.assertEqual(self.managed.receipt(self.bob, command["operationId"])["state"], "failed")
+                self.assertEqual(self.managed.task(self.bob, task)["state"], "succeeded" if revoke == "terminal" else "running")
+                if revoke == "terminal":
+                    with self.store.tx() as db:
+                        db.execute("UPDATE managed_jobs SET state='running',ended=NULL WHERE id=?", (task,))
+            result = await self.managed.command(self.bob,
+                    dict(operationId=operation_id(), action="steer", task=task, prompt="allowed"))
+            self.assertEqual(result["state"], "accepted")
+            self.assertEqual([(f["method"], f["params"]["expectedTurnId"], f["params"]["input"][0]["text"])
+                              for f in sent], [("turn/steer", "turn-fixed", "allowed")])
+            response = {"error": {"code": -1}}
+            result = await self.managed.command(self.bob, dict(operationId=operation_id(), action="interrupt", task=task))
+            self.assertEqual(result["state"], "unknown")
+            self.assertEqual(self.managed.task(self.bob, task)["state"], "running")
+            self.assertEqual([f["method"] for f in sent], ["turn/steer", "turn/interrupt"])
+        finally:
+            peer.reader.cancel()
+            await asyncio.gather(peer.reader, return_exceptions=True)
+
+    async def test_first_rejection_proof_and_retained_creation_identity(self):
+        self.grant(self.alice)
+        operation = operation_id()
+        with self.assertRaises(ControlError) as rejected:
+            await self.create(operation, priority=100)
+        self.assertEqual(rejected.exception.not_admitted, operation)
+        accepted = await self.create(operation)
+        set_grants(self.store, self.alice, "test", [])
+        with self.assertRaises(ControlError) as unauthorized:
+            await self.create(operation)
+        self.assertIsNone(unauthorized.exception.not_admitted)
+        self.grant(self.alice)
+        with self.store.tx() as db:
+            self.managed.prune(db, clock() + COMMAND_TTL + 60_000)
+            self.assertIsNone(db.execute("SELECT 1 FROM managed_receipts WHERE id=?", (operation,)).fetchone())
+        self.assertEqual(self.managed.receipt(self.alice, operation)["target"], accepted["target"])
+        with self.assertRaisesRegex(ControlError, "operation_window_closed") as expired:
+            await self.create(operation)
+        self.assertIsNone(expired.exception.not_admitted)
+        self.assertEqual(len(self.managed.page(self.alice)["items"]), 1)
+        with self.store.tx() as db:
+            db.execute("UPDATE managed_jobs SET state='cancelled',ended=? WHERE id=?", (clock(), accepted["target"]))
+            self.managed.prune(db, clock() + HISTORY_TTL + 60_000)
+        with self.assertRaises(ControlError) as unavailable:
+            self.managed.receipt(self.alice, operation)
+        self.assertEqual(unavailable.exception.status, 410)
+
+    async def test_withdrawn_wait_is_closed_once_and_runtime_is_not_counted(self):
+        self.grant(self.alice)
+        (await self.create())["target"]
+        execution = Execution(self.managed, self.managed.claim())
+        now = clock()
+        with patch("dormpanel_agent.managed.clock", return_value=now):
+            execution.started("thread-fixture", "turn-fixture")
+        observation = execution.job["observation"]
+        with self.store.tx() as db:
+            with patch("dormpanel_agent.managed.clock", return_value=now):
+                execution.emit(db, "approval.requested", {"callId": "first"})
+                execution.emit(db, "approval.requested", {"callId": "second"})
+            self.store.withdraw_managed_request(db, observation, "first", now + 90_000)
+            self.store.withdraw_managed_request(db, observation, "second", now + 180_000)
+            self.store.withdraw_managed_request(db, observation, "second", now + 270_000)
+            with patch("dormpanel_agent.managed.clock", return_value=now + 300_000), patch(
+                    "dormpanel_agent.store.clock", return_value=now + 300_000):
+                execution.emit(db, "approval.resolved", {"callId": "second"})
+                execution.emit(db, "task.completed")
+            stored = json.loads(db.execute("SELECT body FROM tasks WHERE id=?", (observation,)).fetchone()[0])
+            total = statistics(db, now - 1, now + 300_001)["total"]
+        self.assertEqual(stored["waitingMs"], 180_000)
+        self.assertIsNone(stored["waitingSince"])
+        self.assertEqual(total["waitingMs"], 180_000)
+
+    async def test_uncertain_wait_withdrawal_marks_partial_and_restarts_the_wait_clock(self):
+        self.grant(self.alice)
+        (await self.create())["target"]
+        execution = Execution(self.managed, self.managed.claim())
+        start = clock()
+        with patch("dormpanel_agent.managed.clock", return_value=start):
+            execution.started("thread-fixture", "turn-fixture")
+        with self.store.tx() as db:
+            with patch("dormpanel_agent.managed.clock", return_value=start):
+                execution.emit(db, "approval.requested", {"callId": "unknown"})
+            self.store.touch_observation(db, execution.job["observation"], start + 30_000)
+            self.store.withdraw_managed_request(db, execution.job["observation"], "unknown")
+            with patch("dormpanel_agent.managed.clock", side_effect=[start + 80_000, start + 90_000]):
+                execution.emit(db, "approval.requested", {"callId": "later"})
+                execution.emit(db, "approval.resolved", {"callId": "later"})
+            stored = json.loads(db.execute("SELECT body FROM tasks WHERE id=?", (execution.job["observation"],)).fetchone()[0])
+        self.assertEqual(stored["waitingMs"], 40_000)
+        self.assertTrue(stored["waitingPartial"])
 
     async def test_capacity_prune_keeps_dependencies_isolated_work_and_command_window(self):
         self.grant(self.alice)
@@ -402,19 +555,72 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         self.managed = Managed(self.store, settings, {'codex': object()})
         set_grants(self.store, self.alice, 'test', ['task_control', 'git_write'])
         create = {'operationId': operation_id(), 'action': 'worktreeCreate', 'project': 'test', 'confirm': True}
+        denied_create = create | {'operationId': operation_id()}
+        with patch.object(Git, "run", side_effect=AssertionError("revoked create must not invoke Git")):
+            accepted, dispatched = self.managed.accept(
+                self.alice, denied_create['operationId'], "worktreeCreate", "fixture-create", denied_create)
+            set_grants(self.store, self.alice, 'test', ['task_control'])
+            await dispatched
+        set_grants(self.store, self.alice, 'test', ['task_control', 'git_write'])
+        self.assertEqual(self.managed.receipt(self.alice, denied_create['operationId'])['state'], 'failed')
+        with self.store.tx(False) as db:
+            self.assertEqual(db.execute("SELECT state FROM managed_workspaces WHERE id=?", (accepted['target'],)).fetchone()[0], "removed")
+        self.assertEqual(list(worktrees.iterdir()), [])
+
         result = await self.managed.command(self.alice, create)
         self.assertEqual(result['state'], 'observed', result)
         self.assertEqual(result, await self.managed.command(self.alice, create))
         self.assertEqual(len(list(worktrees.iterdir())), 1)
         path = worktrees / result['target']
         self.assertEqual((path / 'tracked.txt').read_text(), 'base')
-        with self.store.tx() as db:
-            db.execute("UPDATE managed_workspaces SET state='creating' WHERE id=?", (path.name,))
-            db.execute("UPDATE managed_receipts SET state='dispatching' WHERE id=?", (create['operationId'],))
+        prepare_remove = {'operationId': operation_id(), 'action': 'worktreeRemove', 'workspace': path.name, 'confirm': True}
+        with patch.object(Git, "run", side_effect=AssertionError("revoked remove must not invoke Git")):
+            _, dispatch = self.managed.accept(self.alice, prepare_remove['operationId'], "worktreeRemove",
+                                              "fixture-remove", prepare_remove)
+            set_grants(self.store, self.alice, 'test', ['task_control'])
+            await dispatch
+        set_grants(self.store, self.alice, 'test', ['task_control', 'git_write'])
+        self.assertEqual(self.managed.receipt(self.alice, prepare_remove['operationId'])['state'], 'failed')
+        self.assertEqual((path / 'tracked.txt').read_text(), 'base')
+        with self.store.tx(False) as db:
+            self.assertEqual(db.execute("SELECT state FROM managed_workspaces WHERE id=?", (path.name,)).fetchone()[0], "ready")
+
+        # Simulate a running Git mutation reporting failure after it changed
+        # the actual worktree, before a verified outcome was persisted.
+        real_run = Git.run
+        def fail_after_add(git, cwd, *args, **kwargs):
+            value = real_run(git, cwd, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                raise GitCommandFailed()
+            return value
+        with patch.object(Git, "run", fail_after_add):
+            ambiguous = await self.managed.command(self.alice, create | {'operationId': operation_id()})
+        self.assertEqual(ambiguous['state'], 'unknown')
+        self.assertTrue((worktrees / ambiguous['target'] / 'tracked.txt').is_file())
         self.managed.recover()
-        self.assertEqual(self.managed.receipt(self.alice, create['operationId'])['state'], 'unknown')
         await asyncio.to_thread(reconcile, self.managed)
-        self.assertEqual(self.managed.receipt(self.alice, create['operationId'])['state'], 'observed')
+        self.assertEqual(self.managed.receipt(self.alice, ambiguous['operationId'])['state'], 'observed')
+        await self.managed.command(self.alice, prepare_remove | {
+            'operationId': operation_id(), 'workspace': ambiguous['target']})
+
+        with patch("dormpanel_agent.managed_git.finish", side_effect=OSError("fixture lost final transaction")):
+            uncommitted = await self.managed.command(self.alice, create | {'operationId': operation_id()})
+        self.assertEqual(uncommitted['state'], 'dispatching')
+        self.assertTrue((worktrees / uncommitted['target'] / 'tracked.txt').is_file())
+        self.managed.recover()
+        self.assertEqual(self.managed.receipt(self.alice, uncommitted['operationId'])['state'], 'unknown')
+        await asyncio.to_thread(reconcile, self.managed)
+        self.assertEqual(self.managed.receipt(self.alice, uncommitted['operationId'])['state'], 'observed')
+        await self.managed.command(self.alice, prepare_remove | {
+            'operationId': operation_id(), 'workspace': uncommitted['target']})
+
+        with self.store.tx() as db:
+            db.execute("UPDATE managed_workspaces SET state='removing' WHERE id=?", (path.name,))
+        self.managed.recover()
+        self.assertEqual(self.managed.receipt(self.alice, prepare_remove['operationId'])['state'], 'failed')
+        await asyncio.to_thread(reconcile, self.managed)
+        with self.store.tx(False) as db:
+            self.assertEqual(db.execute("SELECT state FROM managed_workspaces WHERE id=?", (path.name,)).fetchone()[0], "ready")
         with self.assertRaises(ControlError):
             inspect(self.managed, self.alice, path.name, diff=True)
         set_grants(self.store, self.alice, 'test', ['task_control', 'git_write', 'session_content'])

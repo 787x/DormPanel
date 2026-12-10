@@ -380,11 +380,12 @@ class CodexPeer:
     def input(text):
         return [{"type": "text", "text": text, "text_elements": []}]
 
-    async def interrupt(self):
-        await self.rpc("turn/interrupt", {"threadId": self.thread, "turnId": self.turn})
-
-    async def steer(self, text):
-        await self.rpc("turn/steer", {"threadId": self.thread, "expectedTurnId": self.turn, "input": self.input(text)})
+    async def dispatch_control(self, action, text, before, serialize):
+        if action == "interrupt":
+            await self.rpc("turn/interrupt", {"threadId": self.thread, "turnId": self.turn}, before, serialize)
+        else:
+            await self.rpc("turn/steer", {"threadId": self.thread, "expectedTurnId": self.turn,
+                                         "input": self.input(text)}, before, serialize)
 
     async def close(self):
         self.reader.cancel()

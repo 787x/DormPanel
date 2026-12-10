@@ -134,6 +134,8 @@ dormpanel-agent --home <目录> control-queue resume
 
 `control-doctor` 可检查队列和回执各状态的数量。未知回执应先在主机核对；主机管理员可用 `control-archive <设备ID> <操作ID> --verified` 确认归档已脱离活动或隔离资源的未知回执。仍被隔离的工作区和执行受原有核查限制。
 
+Worktree 的持久化准备、可能已启动、已核实和隔离状态对应独立恢复路径。确定未启动时撤销创建预留或恢复移除前的工作区。启动后的不确定结果保留现场，停服后可用 `control-reconcile-git` 重新核对 Git 元数据及注册状态，并列出仍隔离的工作区。
+
 依赖的任务归属、共享状态、项目与内容权限在派送前重新检查。恢复共享后，仍符合条件的排队任务可以继续；单独撤掉内容权限时只传递当前任务的 Prompt。可信 Provider 活动和有效原生等待维持观察新鲜度。Codex 根据精确的原生轮次去重；身份注册窗口及 Claude 缺少精确轮次关联的重叠期间会记录采集覆盖缺口，其他独立轮次继续观测。已观察到未结束的外部轮次会阻止同一会话的托管续接。
 
 ### 专项验证
@@ -145,3 +147,5 @@ X08E 真机 API 28、1280×800 使用独立 `.agentpr3.testbed` APK。真实 Cod
 调度、权限、故障恢复及真实 Git Worktree 由 Bridge 专项测试覆盖；真实 Claude 账户执行和 Codex → Claude → Todo 全流程仍待带可用 Claude 认证的主机验证。Android 全量回归复现了已记录的 `WebDavClientTest.lastModifiedFallbackAndTimeout` 及 `SyncV3EngineTest.publishes1024AndRotatesWithoutGlobalCommitLimit` 失败。
 
 首轮审查修复后，Bridge 65 项测试通过，Agent Core JVM、X08E 投影专项测试及 X08E/Phone 构建通过。真机隔离夹具重新通过真实 Codex 批准、拒绝和任务创建。主机收到两种原生决定，分别保存回执。批准用例中 Codex 报告 Windows 拒绝目标文件写入，实际工作区检查确认文件未产生。独立响应故障夹具在 Bridge 持久化后隐藏成功响应，设备新进程通过批量回执恢复原 Todo 关联，主机只有一条创建回执和一个任务。Claude 固定版本输入字段、用量与许可路径进行了确定性检查，真实账户仍待验证。
+
+第二轮审查验证使用真实 CodexPeer 写入锁和可控管道，断言撤销后发送零条旧命令。Git 测试在真实临时仓库注入启动前撤权、变更后失败及结果事务丢失。X08E 隔离包覆盖连续拒绝、关键日志预算、72 条归档重读、解除标记保护和 HTTP 410 后的人工关联及放弃。真机经临时 USB 转发接入隔离 HTTPS Bridge。

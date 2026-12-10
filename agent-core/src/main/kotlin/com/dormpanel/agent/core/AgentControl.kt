@@ -106,6 +106,10 @@ data class AgentTodoIntent(val dataset: String?, val owner: String, val task: St
 }
 
 class AgentOperationPending(val operationId: String, cause: Exception) : java.io.IOException("Control receipt pending", cause)
+class AgentOperationCapacity(val critical: Boolean) : java.io.IOException("Local control journal is full")
+data class AgentReceiptPage(val items: List<AgentControlReceipt>, val next: String?)
+data class AgentLocalOperation(val id: String, val archived: Boolean, val todo: AgentTodoIntent?, val target: String?)
+data class AgentTodoProtection(val unresolvedTarget: Boolean, val targets: Set<String>)
 
 internal fun newOperationId(now: Long): String {
     val random = java.util.UUID.randomUUID()
@@ -177,4 +181,9 @@ interface AgentOperationJournal {
     fun archive(binding: String, operation: String) = Unit
     fun archived(binding: String): Set<String> = emptySet()
     fun detachRetry(binding: String, operation: String) = Unit
+    fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?, critical: Boolean): String =
+        reserve(binding, operation, fingerprint, todo)
+    /** Durably marks the first possible transmission; legacy entries are already attempted. */
+    fun beginSend(binding: String, operation: String): Boolean = false
+    fun abandonTodo(binding: String, operation: String) = Unit
 }

@@ -1,6 +1,6 @@
 """Restricted local Git operations for explicitly configured projects."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import re
@@ -56,7 +56,7 @@ class Git:
             if not CONFIG_KEY.fullmatch(key) or key == "core.repositoryformatversion" and value != "0":
                 raise GitUnavailable()
 
-    def run(self, cwd, *args):
+    def run(self, cwd, *args, launch_guard=None):
         directory(cwd)
         inherit = ("SYSTEMROOT", "WINDIR", "PATH", "TMP", "TEMP")
         env = {key: os.environ[key] for key in inherit if key in os.environ}
@@ -69,9 +69,11 @@ class Git:
             command = [self.executable, "--no-pager", "-c", f"core.hooksPath={hooks}",
                 "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "-c", "submodule.recurse=false",
                 "-c", "protocol.allow=never", *args]
-            with subprocess.Popen(command, cwd=cwd, env=env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as process:
+            with launch_guard() if launch_guard else nullcontext():
+                process = subprocess.Popen(command, cwd=cwd, env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            with process:
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     try:
                         data = pool.submit(process.stdout.read, OUTPUT + 1).result(12)
@@ -112,7 +114,7 @@ def prepare(service, db, client, action, data):
         if db.execute("SELECT COUNT(*) FROM managed_workspaces WHERE project=? AND state!='removed'", (project,)).fetchone()[0] >= 8:
             raise ControlError(503, "project workspace budget exhausted")
         workspace = "dp-" + uuid4().hex
-        db.execute("INSERT INTO managed_workspaces VALUES (?,?,?,'creating')", (workspace, project, base))
+        db.execute("INSERT INTO managed_workspaces VALUES (?,?,?,'create_prepared')", (workspace, project, base))
         return project, workspace, (action, workspace, base)
     workspace = identifier(data["workspace"])
     if workspace in service.projects:
@@ -122,28 +124,62 @@ def prepare(service, db, client, action, data):
     if db.execute("""SELECT 1 FROM managed_jobs WHERE workspace=? AND (ended IS NULL OR state='unknown' AND released=0)""",
                   (workspace,)).fetchone():
         raise ControlError(409, "workspace in use")
-    db.execute("UPDATE managed_workspaces SET state='removing' WHERE id=?", (workspace,))
+    db.execute("UPDATE managed_workspaces SET state='remove_prepared' WHERE id=?", (workspace,))
     return project, workspace, (action, workspace, None)
 
 
-def execute(service, client, project, action, workspace, base):
+def execute(service, client, project, operation, action, workspace, base):
     try:
         with git_slot(service):
-            return mutate(service, client, project, action, workspace, base)
-    except ControlError:
+            mutate(service, client, project, operation, action, workspace, base)
+    except ControlError as error:
         with service.store.tx() as db:
-            db.execute("UPDATE managed_workspaces SET state=? WHERE id=?",
-                       ("removed" if base is not None else "ready", workspace))
-        return "failed", "git_busy"
+            finish(service, db, client, operation, workspace, "removed" if base is not None else "ready",
+                   "failed", error.reason)
+    service.wake()
 
 
-def mutate(service, client, project, action, workspace, base):
+def finish(service, db, client, operation, workspace, state, outcome, reason):
+    db.execute("UPDATE managed_workspaces SET state=? WHERE id=?", (state, workspace))
+    service.finish_receipt(client, operation, outcome, reason, db)
+
+
+def recover_prepared(service, db):
+    rows = db.execute("""SELECT w.id,w.state,r.owner,r.id AS operation FROM managed_workspaces w
+        JOIN managed_receipts r ON r.target=w.id AND r.state='dispatching'
+        WHERE (w.state='create_prepared' AND r.action='worktreeCreate')
+           OR (w.state='remove_prepared' AND r.action='worktreeRemove')""").fetchall()
+    for row in rows:
+        state = "removed" if row["state"] == "create_prepared" else "ready"
+        finish(service, db, row["owner"], row["operation"], row["id"], state, "failed", "restart_before_git_dispatch")
+
+
+def mutate(service, client, project, operation, action, workspace, base):
     cfg = service.projects[project]
     path = cfg.worktrees / workspace
-    state, outcome, reason = "unknown", "unknown", "git_result_unverified"
+    original = "removed" if base is not None else "ready"
+    state, outcome, reason = original, "failed", "git_preflight_failed"
+    def begin(expected, started, sha=None):
+        with service.store.tx() as db:
+            require(db, client, project, "git_write")
+            receipt = db.execute("""SELECT 1 FROM managed_receipts WHERE owner=? AND id=? AND
+                target=? AND action=? AND state='dispatching'""", (client, operation, workspace, action)).fetchone()
+            if not receipt or not db.execute("""UPDATE managed_workspaces SET state=?,base=COALESCE(?,base)
+                WHERE id=? AND project=? AND state=?""", (started, sha, workspace, project, expected)).rowcount:
+                raise ControlError(409, "git_intent_changed")
     def authorize():
         with service.store.tx(False) as db:
             require(db, client, project, "git_write")
+    @contextmanager
+    def launch_guard():
+        with service.store.tx() as db:
+            require(db, client, project, "git_write")
+            expected = "creating" if base is not None else "removing"
+            if not db.execute("""SELECT 1 FROM managed_workspaces w JOIN managed_receipts r ON r.target=w.id
+                WHERE w.id=? AND w.project=? AND w.state=? AND r.owner=? AND r.id=? AND r.state='dispatching'""",
+                              (workspace, project, expected, client, operation)).fetchone():
+                raise ControlError(409, "git_intent_changed")
+            yield
     try:
         authorize()
         directory(cfg.worktrees)
@@ -152,52 +188,53 @@ def mutate(service, client, project, action, workspace, base):
             if path.exists() or path.is_symlink():
                 raise ValueError()
             sha = git.ref(base)
-            with service.store.tx() as db:
-                db.execute("UPDATE managed_workspaces SET base=? WHERE id=? AND state='creating'", (sha, workspace))
             # Ref creation and checkout have independent failure windows. Preserve
             # anything Git already created and quarantine it if verification fails.
-            state = "unknown"
-            authorize()
-            git.run(git.root, "worktree", "add", "--no-track", "-b", "dormpanel/" + workspace, "--", str(path), sha)
+            begin("create_prepared", "creating", sha)
+            state, outcome, reason = "unknown", "unknown", "git_result_unverified"
+            git.run(git.root, "worktree", "add", "--no-track", "-b", "dormpanel/" + workspace, "--", str(path), sha,
+                    launch_guard=launch_guard)
             head = git.run(path, "rev-parse", "HEAD").decode().strip()
             if path in git.registered() and head == sha:
                 state, outcome, reason = "ready", "observed", None
         else:
             worktree, common = linked_metadata(directory(path))
             if common != git.root / ".git" or worktree == common or path not in git.registered():
-                raise ValueError()
+                state, reason = "unknown", "git_workspace_identity_unverified"
+                return
             changes = git.run(path, "status", "--porcelain=v1", "--untracked-files=all", "--ignored", "-z")
             if changes:
                 state, outcome, reason = "ready", "failed", "worktree_has_local_files"
             else:
-                authorize()
-                git.run(git.root, "worktree", "remove", "--", str(path))
+                begin("remove_prepared", "removing")
+                state, outcome, reason = "unknown", "unknown", "git_result_unverified"
+                git.run(git.root, "worktree", "remove", "--", str(path), launch_guard=launch_guard)
                 if path not in git.registered() and not path.exists():
                     state, outcome, reason = "removed", "observed", None
-    except ControlError:
-        state, outcome, reason = ("removed" if base is not None else "ready"), "failed", "permission_revoked"
+    except ControlError as exc:
+        state, outcome, reason = original, "failed", exc.reason
     except (ValueError, OSError, GitUnavailable, GitCommandFailed, subprocess.SubprocessError):
         pass
     finally:
         with service.store.tx() as db:
-            db.execute("UPDATE managed_workspaces SET state=? WHERE id=?", (state, workspace))
-            service.change(db, client)
-    return outcome, reason
+            finish(service, db, client, operation, workspace, state, outcome, reason)
 
 
 def reconcile(service):
     """Verify interrupted Git intents against registered Worktrees and exact targets."""
     with service.store.tx(False) as db:
-        pending = db.execute("""SELECT w.*,r.owner,r.id AS operation,r.action,r.binding FROM managed_workspaces w
-             JOIN managed_receipts r ON r.target=w.id WHERE w.state='unknown' AND r.state='unknown'
-             ORDER BY r.updated DESC LIMIT 16""").fetchall()
+        pending = db.execute("""SELECT w.*,r.owner,r.id AS operation,r.action,r.binding,r.state AS receipt_state
+             FROM managed_workspaces w JOIN managed_receipts r ON r.target=w.id
+             WHERE w.state='unknown' AND r.state IN ('unknown','failed') AND r.action IN ('worktreeCreate','worktreeRemove')
+             AND r.rowid=(SELECT rr.rowid FROM managed_receipts rr WHERE rr.target=w.id ORDER BY rr.time DESC,rr.rowid DESC LIMIT 1)
+             ORDER BY r.updated DESC""").fetchall()
     for row in pending:
         cfg = service.projects.get(row["project"])
         if not cfg or not cfg.worktrees:
             continue
         workspace = row["id"]
         path = cfg.worktrees / workspace
-        state = None
+        state, outcome = None, "observed"
         try:
             with git_slot(service):
                 directory(cfg.worktrees)
@@ -206,6 +243,11 @@ def reconcile(service):
                 if row["action"] == "worktreeRemove":
                     if path not in registered and not path.exists() and not path.is_symlink():
                         state = "removed"
+                    elif path in registered and row["receipt_state"] == "failed":
+                        worktree, common = linked_metadata(directory(path))
+                        branch = git.run(path, "symbolic-ref", "HEAD").decode().strip()
+                        if worktree != common and common == cfg.root / ".git" and branch == "refs/heads/dormpanel/" + workspace:
+                            state, outcome = "ready", "failed"
                 elif COMMIT.fullmatch(row["base"]) and path in registered:
                     _, common = linked_metadata(directory(path))
                     if common != cfg.root / ".git":
@@ -214,6 +256,10 @@ def reconcile(service):
                     branch = git.run(path, "symbolic-ref", "HEAD").decode().strip()
                     if head == row["base"] and branch == "refs/heads/dormpanel/" + workspace:
                         state = "ready"
+                elif row["receipt_state"] == "failed" and path not in registered and not path.exists() and not path.is_symlink():
+                    refs = git.run(git.root, "for-each-ref", "--format=%(refname)", "refs/heads/dormpanel/" + workspace)
+                    if not refs:
+                        state, outcome = "removed", "failed"
         except (ControlError, OSError, ValueError, GitUnavailable, GitCommandFailed, subprocess.SubprocessError):
             continue
         if state:
@@ -221,10 +267,11 @@ def reconcile(service):
                 if not db.execute("UPDATE managed_workspaces SET state=? WHERE id=? AND state='unknown'",
                                   (state, workspace)).rowcount:
                     continue
-                db.execute("""UPDATE managed_receipts SET state='observed',reason=NULL,updated=?
-                           WHERE owner=? AND id=? AND state='unknown'""", (clock(), row["owner"], row["operation"]))
+                if outcome == "observed":
+                    db.execute("""UPDATE managed_receipts SET state='observed',reason=NULL,updated=?
+                               WHERE owner=? AND id=? AND state IN ('unknown','failed')""", (clock(), row["owner"], row["operation"]))
                 audit(db, row["owner"], row["action"], row["project"], workspace, row["operation"],
-                      row["binding"], "observed_after_restart")
+                      row["binding"], "observed_after_restart" if outcome == "observed" else "preflight_failure_reconciled")
                 service.change(db, row["owner"])
             service.wake()
 

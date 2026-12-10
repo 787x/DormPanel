@@ -48,7 +48,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             reminders.playAgentSound(ReminderPresentation(tone = ReminderTone.entries[rules.tone],
                 volume = ReminderVolume.entries[rules.volume], blackoutSound = rules.blackoutSound), allowed, started)
         }) { _, _, _ -> }.apply {
-        todoActions = com.dormpanel.app.agent.AgentTodoActions(application, productivity, productivityData)
+        todoActions = com.dormpanel.app.agent.AgentTodoActions(application, productivity, productivityData, operations)
     }
     internal val agentCenter = com.dormpanel.app.agent.AgentCenterState()
     private val reminderFeed = reminders.attach(schedule, todayAgenda)

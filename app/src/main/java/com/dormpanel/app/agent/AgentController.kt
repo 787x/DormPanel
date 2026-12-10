@@ -54,7 +54,7 @@ internal class AgentController(
     private val credentials = AndroidAgentCredentials(application)
     private val cache = AndroidAgentCache(application)
     private val endpoints = AndroidAgentEndpoints(application)
-    private val operations = AndroidAgentOperations(application)
+    internal val operations = AndroidAgentOperations(application)
     private val repository = if (fake == null) AgentRepository(credentials, cache, operations).apply {
         completeTodo = { host, task, intent ->
             checkNotNull(todoActions).restoreLink(host, task, AgentTodoLink(intent.dataset, intent.owner, intent.task, intent.occurrence))

@@ -50,7 +50,8 @@ data class AgentCredential(val clientId: String, val token: String, val scopes: 
     override fun toString(): String = "AgentCredential(clientId=$clientId, scopes=$scopes)"
 }
 
-internal class AgentHttpError(val status: Int) : IOException("Agent API request failed ($status)")
+internal class AgentHttpError(val status: Int, val notAccepted: String? = null, val detail: String? = null) :
+    IOException("Agent API request failed ($status)")
 
 private class PinnedTrust(sha256: String) : X509TrustManager {
     private val pin = sha256.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -113,7 +114,14 @@ internal class AgentTransport(private val endpoint: AgentEndpoint) : AutoCloseab
                 val result = runCatching {
                     response.use {
                         if (response.code == 401) throw AgentAuth()
-                        if (!response.isSuccessful) throw AgentHttpError(response.code)
+                        if (!response.isSuccessful) {
+                            val error = if (path == "control/commands") runCatching {
+                                val bytes = response.body?.source() ?: return@runCatching null
+                                if (bytes.request(4097)) null else JSONObject(bytes.readUtf8())
+                            }.getOrNull() else null
+                            throw AgentHttpError(response.code, error?.takeIf { it.optString("admission") == "notAccepted" }
+                                ?.optString("operationId"), error?.optString("detail"))
+                        }
                         val body = response.body ?: throw IOException("Missing response")
                         val source = body.source()
                         if (body.contentLength() > MAX_SNAPSHOT || source.request(MAX_SNAPSHOT.toLong() + 1)) {

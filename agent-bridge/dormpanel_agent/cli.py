@@ -163,6 +163,7 @@ def parser():
     share.add_argument("client")
     share.add_argument("--remove", action="store_true")
     commands.add_parser("control-doctor")
+    commands.add_parser("control-reconcile-git")
     archive = commands.add_parser("control-archive")
     archive.add_argument("client")
     archive.add_argument("operation")
@@ -291,6 +292,13 @@ def run(args):
             for path in (project.root, project.worktrees):
                 if path is not None and (path == root or path in root.parents or root in path.parents):
                     raise ValueError("managed workspaces and the private Bridge directory must be separate")
+        if args.command == "control-reconcile-git":
+            from .managed_git import reconcile
+            with server_lock(root):
+                reconcile(managed)
+            with store.tx(False) as db:
+                return {"isolated": [dict(row) for row in db.execute(
+                    "SELECT id,project,state FROM managed_workspaces WHERE state='unknown' ORDER BY project,id")]}
         if args.command == "control-doctor":
             with store.tx(False) as db:
                 return {"enabled": True, "providers": availability, "parallel": managed.total,
@@ -298,6 +306,7 @@ def run(args):
                         "limits": {"jobs": MAX_TASKS, "receipts": MAX_RECEIPTS,
                                    "routineReceipts": MAX_RECEIPTS - min(768, MAX_RECEIPTS // 2)},
                         "jobs": dict(db.execute("SELECT state,COUNT(*) FROM managed_jobs GROUP BY state")),
+                        "workspaces": dict(db.execute("SELECT state,COUNT(*) FROM managed_workspaces GROUP BY state")),
                         "requests": dict(db.execute("SELECT state,COUNT(*) FROM managed_requests GROUP BY state")),
                         "receipts": dict(db.execute("SELECT state,COUNT(*) FROM managed_receipts GROUP BY state"))}
         if security in ("broadAccess", "unverified"):
