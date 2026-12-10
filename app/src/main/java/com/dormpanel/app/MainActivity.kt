@@ -26,8 +26,11 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.appcompat.app.AppCompatActivity
 import com.dormpanel.app.dashboard.DashboardViewModel
+import com.dormpanel.app.agent.*
 import com.dormpanel.app.navigation.NavigationRouter
 import com.dormpanel.app.navigation.PanelPage
 import com.dormpanel.app.navigation.SwipeDirection
@@ -40,7 +43,7 @@ import com.dormpanel.app.appearance.AppearanceState
 import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.appearance.applyAppearanceTree
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigation {
     private var resumed = false
     private val reminderPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {
         dashboardViewModel.reminders.changed()
@@ -112,6 +115,67 @@ class MainActivity : AppCompatActivity() {
     private lateinit var reminderCard: ReminderCard
     private var reminderTouch = false
     private var currentPage = PanelPage.HOME
+    private var agentReturn = PanelPage.HOME
+    private var agentTouch = false
+    private var editingDashboard = false
+    private lateinit var agentIsland: AgentIsland
+
+    private fun updateAgentVisibility() {
+        if (!::agentIsland.isInitialized || !::blackoutView.isInitialized) return
+        val dark = blackoutView.visibility == View.VISIBLE
+        val visible = resumed && hasWindowFocus()
+        val canDraw = visible && !dark && !editingDashboard && !transitionInProgress && !reminderCard.showing
+        dashboardViewModel.agent.visibility(visible, dark, canDraw)
+        agentIsland.active(canDraw, currentPage in setOf(PanelPage.HOME, PanelPage.CONTROL_CENTER))
+        (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.active(visible && !dark)
+    }
+
+    override fun openAgent(ref: AgentTaskRef?) {
+        if (transitionInProgress) return
+        if (currentPage != PanelPage.AI_CENTER) {
+            agentReturn = currentPage
+            dashboardViewModel.agentCenter.selected = ref
+            if (ref != null) dashboardViewModel.agentCenter.tab = 0
+            showPage(PanelPage.AI_CENTER, direction = null, animate = false)
+        } else (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.open(ref)
+    }
+
+    private fun returnFromAgent() {
+        showPage(agentReturn, direction = null, animate = false)
+    }
+
+    private fun openAgentIntent(intent: Intent) {
+        val target = intent.data?.let(AgentNoticeTarget::parse) ?: return
+        dashboardViewModel.agentCenter.notificationTarget = target
+        resumeAgentNotification()
+    }
+
+    private fun resumeAgentNotification() {
+        val state = dashboardViewModel.agentCenter
+        val target = state.notificationTarget ?: return
+        lifecycleScope.launch {
+            val valid = dashboardViewModel.agent.notificationBinding(target.endpoint, target.host)
+            while (transitionInProgress) kotlinx.coroutines.delay(32)
+            if (state.notificationTarget != target) return@launch
+            state.notificationTarget = null
+            if (!valid || !dashboardViewModel.agent.notificationBinding(target.endpoint, target.host)) {
+                android.widget.Toast.makeText(this@MainActivity, "此提醒对应的主机绑定已不可用", android.widget.Toast.LENGTH_LONG).show()
+            } else if (target.task != null) {
+                openAgent(target.task)
+            } else {
+                if (currentPage != PanelPage.AI_CENTER) {
+                    agentReturn = currentPage
+                    state.selected = null
+                    state.tab = 4
+                    state.notificationHost = target.endpoint to target.host
+                    showPage(PanelPage.AI_CENTER, direction = null, animate = false)
+                } else {
+                    (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.openHost(target.endpoint, target.host)
+                }
+            }
+        }
+    }
+
     private var weatherReturnPage = PanelPage.HOME
     private var weatherReturnView: View? = null
     private var transitionInProgress = false
@@ -136,6 +200,7 @@ class MainActivity : AppCompatActivity() {
         dashboardViewModel.dataSource.weatherRepository.setForeground(!state.blackout && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
         blackoutView.visibility = if (state.blackout) View.VISIBLE else View.GONE
         dashboardViewModel.reminders.setBlackout(state.blackout)
+        updateAgentVisibility()
         if (state.blackout) {
             reminderCard.hide()
             closeReminderDialog()
@@ -146,6 +211,7 @@ class MainActivity : AppCompatActivity() {
     }
     private val appearanceListener: (AppearanceState) -> Unit = { state ->
         pageContainer.setBackgroundColor(PanelPalette.forMode(state.themeMode).background)
+        if (::agentIsland.isInitialized) agentIsland.appearance(state)
         for (index in 0 until pageContainer.childCount) applyPageAppearance(pageContainer.getChildAt(index), state)
     }
 
@@ -178,7 +244,14 @@ class MainActivity : AppCompatActivity() {
                     openReminderEvent(events.single())
                 } else openReminderRecords(events.mapTo(hashSetOf()) { it.id })
                 true
-            }, dismissEvents = { events -> dashboardViewModel.reminders.acknowledge(events.mapTo(hashSetOf()) { it.id }) })
+            }, dismissEvents = { events -> dashboardViewModel.reminders.acknowledge(events.mapTo(hashSetOf()) { it.id }) },
+            onVisibilityChanged = ::updateAgentVisibility)
+        agentIsland = AgentIsland(findViewById(R.id.agent_layer), dashboardViewModel.agent, ::openAgent,
+            { editingDashboard }, reminderCard::contains)
+        agentIsland.wasExpanded = savedInstanceState?.getBoolean("agent_expanded") == true
+        agentReturn = PanelPage.entries.firstOrNull { it != PanelPage.AI_CENTER && it.name == savedInstanceState?.getString("agent_return") }
+            ?: PanelPage.HOME
+        agentIsland.appearance(dashboardViewModel.appearance.state)
         blackoutView = findViewById<View>(R.id.blackout_surface).apply {
             setOnClickListener { dashboardViewModel.deviceControls.exitBlackout() }
             setOnTouchListener { view, event ->
@@ -211,6 +284,11 @@ class MainActivity : AppCompatActivity() {
         }
         pageViewFactory = PanelPageViewFactory(
             inflater = layoutInflater,
+            createAgentCenter = { AgentCenterView(this, dashboardViewModel.agent,
+                dashboardViewModel.agentCenter, ::returnFromAgent, dashboardViewModel.appearance.state) },
+            openAgentCenter = { openAgent() },
+            configureAgentCard = { json, save -> configureAgentCard(dashboardViewModel.agent, json, save) },
+            agentDashboardEditing = { editingDashboard = it; updateAgentVisibility() },
             dashboardStateHolder = dashboardViewModel.stateHolder,
             cardRegistry = dashboardViewModel.registry,
             appearance = dashboardViewModel.appearance,
@@ -239,12 +317,13 @@ class MainActivity : AppCompatActivity() {
             incomingFiles = { com.dormpanel.app.lan.IncomingManagementFiles(dashboardViewModel.schedule,
                 dashboardViewModel.termProfiles, dashboardViewModel.apkInstall) },
             management = com.dormpanel.app.lan.ManagementPortal(mapOf(
+                "agent" to com.dormpanel.app.lan.AgentManagement(dashboardViewModel.agent),
                 "device" to com.dormpanel.app.lan.DeviceManagement(this, dashboardViewModel.deviceControls,
                     dashboardViewModel.appearance, dashboardViewModel.startupPolicy, dashboardViewModel.airPlay),
                 "reminders" to com.dormpanel.app.lan.ReminderManagement(dashboardViewModel.reminders, ::previewPortalReminder),
                 "dashboard" to com.dormpanel.app.lan.DashboardManagement(this, dashboardViewModel.stateHolder,
                     dashboardViewModel.registry, dashboardViewModel.catalog, dashboardViewModel.today,
-                    dashboardViewModel.dataSource, dashboardViewModel.productivityData, dashboardViewModel.productivityBindings),
+                    dashboardViewModel.dataSource, dashboardViewModel.productivityData, dashboardViewModel.productivityBindings, dashboardViewModel.agent),
                 "courses" to com.dormpanel.app.lan.CourseManagement(dashboardViewModel.schedule,
                     dashboardViewModel.termProfiles, dashboardViewModel.webDav, dashboardViewModel.sharedSchedule),
             ) + listOf("todo", "memo", "academic").associateWith {
@@ -273,6 +352,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (activePageInteraction?.handleBack() == true) return
+                if (currentPage == PanelPage.AI_CENTER) { returnFromAgent(); return }
                 if (currentPage == router.initialPage) {
                     finish()
                     return
@@ -290,7 +370,15 @@ class MainActivity : AppCompatActivity() {
         pageViewFactory.weatherSelection = WeatherCenterSelection.restore(savedInstanceState?.getBundle("weather_selection"),
             dashboardViewModel.dataSource.weatherRepository.places)
         showPage(currentPage, direction = null, animate = false)
-        if (savedInstanceState == null) openReminderIntent(intent)
+        if (savedInstanceState == null) {
+            openReminderIntent(intent)
+            openAgentIntent(intent)
+        } else {
+            savedInstanceState.getString("pending_agent_notification")?.let(android.net.Uri::parse)?.let(AgentNoticeTarget::parse)?.let {
+                if (dashboardViewModel.agentCenter.notificationTarget == null) dashboardViewModel.agentCenter.notificationTarget = it
+            }
+            resumeAgentNotification()
+        }
         dashboardViewModel.appearance.addListener(appearanceListener)
         dashboardViewModel.deviceControls.addListener(deviceListener)
         enterImmersiveMode()
@@ -300,9 +388,10 @@ class MainActivity : AppCompatActivity() {
         if (dashboardViewModel.deviceControls.state.blackout) return super.dispatchTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             reminderTouch = reminderCard.contains(event.rawX, event.rawY)
-            if (reminderTouch) swipeGestureDetector.cancel()
+            agentTouch = agentIsland.contains(event.rawX, event.rawY)
+            if (reminderTouch || agentTouch) swipeGestureDetector.cancel()
         }
-        if (reminderTouch) return super.dispatchTouchEvent(event)
+        if (reminderTouch || agentTouch) return super.dispatchTouchEvent(event)
         if (!topEdgeSwipeGate.shouldObserve(event.actionMasked, event.rawY)) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) swipeGestureDetector.cancel()
             return super.dispatchTouchEvent(event)
@@ -318,6 +407,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        updateAgentVisibility()
         dashboardViewModel.reminders.setPopup { reminderCard.show(it) }
         dashboardViewModel.reminders.retryJournal()
         (activePageInteraction as? DashboardPageView)?.setTodayActive(blackoutView.visibility != View.VISIBLE)
@@ -337,6 +427,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         resumed = false
+        updateAgentVisibility()
         dashboardViewModel.reminders.setPopup(null)
         reminderCard.hide()
         (activePageInteraction as? DashboardPageView)?.setTodayActive(false)
@@ -348,9 +439,13 @@ class MainActivity : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) enterImmersiveMode()
+        updateAgentVisibility()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("agent_expanded", agentIsland.wasExpanded)
+        outState.putString("pending_agent_notification", dashboardViewModel.agentCenter.notificationTarget?.uri()?.toString())
+        outState.putString("agent_return", agentReturn.name)
         outState.putBoolean("calendar_replacing", calendarReplacing)
         outState.putString(STATE_CURRENT_PAGE, currentPage.name)
         if (currentPage == PanelPage.WEATHER) {
@@ -412,6 +507,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         openReminderIntent(intent)
+        openAgentIntent(intent)
     }
 
     private fun openReminderIntent(intent: Intent) {
@@ -602,6 +698,8 @@ class MainActivity : AppCompatActivity() {
         if (currentPage == PanelPage.WEATHER && page != PanelPage.WEATHER) weatherReturnView = null
         val previousView = pageContainer.getChildAt(pageContainer.childCount - 1)
         (previousView as? DashboardPageView)?.setTodayActive(false)
+        (previousView as? AgentCenterView)?.active(false)
+        if (page != PanelPage.HOME) editingDashboard = false
         val nextView = restored ?: pageViewFactory.create(page, pageContainer)
         applyPageAppearance(nextView, dashboardViewModel.appearance.state)
         (nextView as? WeatherCenterView)?.setActive(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
@@ -614,6 +712,7 @@ class MainActivity : AppCompatActivity() {
             pageContainer.removeAllViews()
             pageContainer.addView(nextView)
             transitionInProgress = false
+            updateAgentVisibility()
             return
         }
 
@@ -624,6 +723,7 @@ class MainActivity : AppCompatActivity() {
         nextView.translationX = startX
         nextView.translationY = startY
         pageContainer.addView(nextView)
+        updateAgentVisibility()
 
         previousView.animate()
             .alpha(0f)
@@ -639,6 +739,7 @@ class MainActivity : AppCompatActivity() {
             .withEndAction {
                 if (previousView.parent === pageContainer) pageContainer.removeView(previousView)
                 transitionInProgress = false
+                updateAgentVisibility()
             }
             .start()
     }

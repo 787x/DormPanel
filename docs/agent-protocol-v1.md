@@ -46,3 +46,15 @@ Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产�
 - `POST /v1/events` 只接受回环发布者凭据。常规上报含 `version,id,type,sessionId,turnId,time,order,data`，可含 `taskKey`。不允许自报来源或能力。较早到达的关联事件进入有界暂存，等待相同任务的开始事件；过期及淘汰产生审计计数和去重保护。`applied=false` 表示未形成新投影。
 
 共享 Python/Kotlin 向量位于 `test-vectors/agent-v1`。
+
+## X08E 可选项目 Git 接口
+
+`GET /v1/health` 可返回 `hostId`。客户端在更换地址或指纹并保留凭据时，先在经过证书指纹及 SAN 验证的连接上读取该身份，核对成功后再建立有凭据连接。常规配对仍使用原有 v1 流程。
+
+`GET /v1/projects/{projectId}/git` 需要 `observe`，只接受明确授权的项目 ID。能力字段为 `features.projectGit`。结果包含 `repositoryId`、`worktreeId`、`checkedAt`、短 `head`、可选 `branch`、`dirty`、`changed`、`staged`、`untracked`、`conflicted`、`diffAvailable`。当差异统计可用时返回 `insertions`、`deletions` 和 `binary`。修改数为查询时的跟踪变更条目，暂存数为其中已有暂存变更的条目，未跟踪和冲突单独计数。子模块内容及重命名推断未纳入。结果中的 `verification` 保持 `UNKNOWN`，Git 状态无法证明测试通过。未授权项目返回 404，当前工作区查询不可用返回 503。旧 Bridge 可继续配对、同步和读取历史，缺失的可选查询显示不可用。
+
+### 可选提醒来源与最近结果
+
+提醒对象可包含 provider，值为权威任务的 Provider ID。实时任务帧没有此字段时，客户端可从同帧已验证任务补全。旧快照或旧本机候选只有在可核实来源时才补全；无法辨别 Provider 且已设置 Provider 静音时，X08E 保守抑制该提醒。抑制会提交本机消费，解除静音后不会回放。
+
+快照可包含独立的 recentResults，最多 16 条，按结束时间与稳定任务 ID 排序，只含最近 24 小时的终态任务。客户端也可从已提交的终态增量更新这个展示缓存。它不计入活动任务容量，不参与通知候选生成。跨进程恢复时保存过滤后的有界结果，重新同步后根据 Bridge 时间继续判定范围。旧 Bridge 完整快照可以省略该字段，客户端从后续终态事件逐步补充。协议版本仍为 1。

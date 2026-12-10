@@ -263,12 +263,13 @@ class DashboardGridView @JvmOverloads constructor(
             },
         )
         val haCard = HaCardKind.forType(card.providerType) != null
-        val hasSettings = switchCard || haCard || card.providerType in setOf("calendar", TodayCardProvider.TYPE)
+        val hasSettings = switchCard || haCard || card.providerType in setOf("calendar", TodayCardProvider.TYPE, com.dormpanel.app.agent.AI_CARD)
         if (hasSettings) {
             val configure = editButton("⚙", TextView(context)).apply {
                 contentDescription = when {
                     switchCard -> context.getString(R.string.switch_configure)
                     haCard -> context.getString(R.string.ha_card_configure)
+                    card.providerType == com.dormpanel.app.agent.AI_CARD -> "配置 AI 卡片"
                     card.providerType == "calendar" -> "配置卡片显示的日历"
                     else -> "配置概览分区与来源"
                 }

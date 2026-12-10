@@ -43,4 +43,27 @@ class FakeAgentRepositoryTest {
         fake.connection("endpoint", AgentConnection.AUTH_FAILED)
         assertFalse(data.hosts.value.getValue("endpoint").current)
     }
+    @Test
+    fun terminalProviderAndResultSurviveJsonCacheWithoutReenteringActiveTasks() {
+        val root = File(checkNotNull(System.getProperty("agent.repo")))
+        val fixture = JSONObject(root.resolve("test-vectors/agent-v1/stream.json").readText())
+        val host = "fixture-host"
+        val now = 1796083200015L
+        val initial = AgentProtocol.snapshot(fixture.getJSONObject("snapshot").put("referenceTime", now), host, received = now)
+        val active = AgentProtocol.apply(fixture.getJSONArray("frames").getJSONObject(0), initial, true, now)
+        val terminal = fixture.getJSONObject("terminalNotification")
+        // A v1 Bridge without the optional alert field can still prove identity through its task frame.
+        terminal.getJSONObject("alert").remove("provider")
+        val projected = AgentProtocol.apply(terminal, active, true, now)
+        val task = projected.recentResults.values.single()
+        assertTrue(projected.tasks.isEmpty())
+        assertEquals("custom", projected.notificationCandidates(now).single().provider)
+        val cache = AgentProtocol.snapshot(JSONObject(projected.json()), host, cached = true)
+        assertEquals(task.id, cache.recentResults.values.single().id)
+        assertTrue(cache.tasks.isEmpty())
+        assertTrue(cache.notificationCandidates(now).isEmpty())
+        val synced = AgentProtocol.synchronize(JSONObject().put("referenceTime", now), cache, true, now)
+        assertEquals("custom", synced.notificationCandidates(now).single().provider)
+    }
+
 }

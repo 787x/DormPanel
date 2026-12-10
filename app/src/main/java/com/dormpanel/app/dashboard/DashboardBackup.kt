@@ -166,6 +166,7 @@ internal object DashboardBackup {
                 only("icloudCalendars")
                 requireNotNull(CardCalendars.decodeOrNull(json.toString()))
             }
+            type == com.dormpanel.app.agent.AI_CARD -> return com.dormpanel.app.agent.AgentCardConfig.decode(json).encode()
             type == "app" -> { only("component"); require(json.has("component")); text("component", component) }
             type == "light" -> { only("lightId"); text("lightId", entity) }
             type == "sensor" -> { only("sensorId"); text("sensorId", entity) }

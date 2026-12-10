@@ -104,8 +104,42 @@ internal class ReminderRuntime internal constructor(
 
     fun setBlackout(value: Boolean) {
         blackout = value
-        if (value && !presentation().blackoutSound) audio.stop()
+        if (value && (if (agentPlaying) !agentBlackoutSound else !presentation().blackoutSound)) audio.stop()
     }
+
+    private var agentPlaying = false
+    private var agentBlackoutSound = false
+
+    private var agentPlayback: Any? = null
+
+    suspend fun playAgentSound(options: ReminderPresentation, allowed: () -> Boolean, started: () -> Unit) =
+        kotlinx.coroutines.suspendCancellableCoroutine<ReminderAudioResult> { continuation ->
+            if (!allowed() || activeAudioBatch != null || !audio.canAlertSafely()) {
+                continuation.resumeWith(Result.success(ReminderAudioResult.OCCUPIED))
+                return@suspendCancellableCoroutine
+            }
+            val playback = Any()
+            agentPlayback = playback
+            agentPlaying = true
+            agentBlackoutSound = options.blackoutSound
+            continuation.invokeOnCancellation {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (agentPlayback === playback) stopAgentSound()
+                }
+            }
+            var began = false
+            audio.play(options, started = {
+                began = true
+                started()
+                if (continuation.isActive) continuation.resumeWith(Result.success(ReminderAudioResult.PLAYING))
+            }, done = { result ->
+                agentPlayback = null
+                agentPlaying = false
+                if (!began && continuation.isActive) continuation.resumeWith(Result.success(result))
+            }, allowStart = { continuation.isActive && allowed() })
+        }
+
+    fun stopAgentSound() { if (agentPlaying) audio.stop() }
 
     fun previewSound(options: ReminderPresentation, done: (ReminderAudioResult) -> Unit) = audio.play(options, done)
 
@@ -516,6 +550,7 @@ internal class ReminderRuntime internal constructor(
         }
         val events = runCatching { journal.append(incoming) }.onFailure(::logJournalFailure).getOrNull() ?: return false
         if (events.isEmpty()) return true
+        stopAgentSound()
         val options = presentation()
         val visible = options.visual && !blackout && runCatching { popup?.invoke(events) == true }.getOrDefault(false)
         val ids = events.mapTo(hashSetOf()) { it.id }

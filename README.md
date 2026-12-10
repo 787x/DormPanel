@@ -288,7 +288,7 @@ X08E 的 HA、WebDAV 和和风天气可在同一个限时手机网页会话中�
 | `tools/` | 构建、发布、签名和设备验证脚本 |
 | `docs/` | 功能说明、协议、设计与验收记录 |
 
-开发版 AI 智能体基础设施可单独部署。参阅 [Bridge 部署指南](docs/agent-bridge-guide.md)、[架构](docs/agent-architecture.md)、[Agent Protocol v1](docs/agent-protocol-v1.md) 和 [安全与隐私](docs/agent-security.md)。
+X08E 支持多主机 AI 监控、灵动岛、实时任务提醒、桌面卡片及智能体中心（实时、项目、历史、统计和主机管理）。参阅 [X08E 使用指南](docs/agent-x08e-guide.md) 及 [Bridge 部署指南](docs/agent-bridge-guide.md)、[架构](docs/agent-architecture.md)、[Agent Protocol v1](docs/agent-protocol-v1.md) 和 [安全与隐私](docs/agent-security.md)。
 
 开发环境示例（Windows）：
 

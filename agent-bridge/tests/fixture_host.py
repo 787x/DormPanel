@@ -83,5 +83,5 @@ elif action == "age":
 elif action == "revoke":
     with store.tx() as db:
         db.execute("DELETE FROM clients WHERE id=?", (params[0],))
-elif action == "pair":
-    print(json.dumps({"code": store.open_pairing(ack=True)}))
+elif action in ("pair", "pair-observe"):
+    print(json.dumps({"code": store.open_pairing(ack=action == "pair")}))

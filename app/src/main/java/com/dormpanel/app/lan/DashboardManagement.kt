@@ -26,6 +26,7 @@ import com.dormpanel.app.schedule.ProductivityBindings
 import com.dormpanel.app.schedule.ProductivityTarget
 import com.dormpanel.app.schedule.ProductivityView
 import com.dormpanel.app.today.*
+import com.dormpanel.app.agent.*
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -38,6 +39,7 @@ internal class DashboardManagement(
     private val backend: DashboardBackend,
     private val productivity: AndroidProductivity,
     private val bindings: ProductivityBindings,
+    private val agent: AgentController? = null,
 ) : SourcedManagementModule {
     private val grid = DashboardGridPolicy.definition
 
@@ -60,6 +62,14 @@ internal class DashboardManagement(
                     .put("weatherSources", options(weather.mapValues { it.value.first }))
                     .put("historyRanges", options(HistoryRange.entries.associate { it.name to it.name }))
                     .put("sections", options(TodaySection.entries.associate { it.name to it.label }))
+                    .put("agentHosts", options(agent?.settings?.value?.hosts.orEmpty()
+                        .associate { it.endpoint.hostId to it.name.ifBlank { "主机 ${it.endpoint.hostId.take(8)}" } }))
+                    .put("agentProviders", options(agent?.source?.hosts?.value.orEmpty().values
+                        .flatMap { it.snapshot?.providers?.keys.orEmpty() }.associateWith { it }))
+                    .put("agentProjects", options(agent?.source?.hosts?.value.orEmpty().values
+                        .flatMap { it.snapshot?.tasks?.values.orEmpty() }.mapNotNull {
+                            it.projectId?.let { id -> "${it.hostId}|$id" to "${it.projectLabel ?: "项目"} · ${it.hostId.take(8)} · ${id.take(8)}" }
+                        }.toMap()))
                     .put("cards", JSONArray(holder.state.cards.map { cardJson(it, catalog, available, weather.keys, shared) }))
             })
         }
@@ -175,6 +185,13 @@ internal class DashboardManagement(
                 impact = "$title · " + (rule?.let { "${if (it.all) "全部" else "任一"}条件成立时显示\n" +
                     it.conditions.joinToString("\n", transform = ::conditionLabel) } ?: "清除显示条件")
                 card.copy(visibilityRuleJson = rule?.encode()?.toString())
+            }
+            "agentCard" -> {
+                data.requireKeys("id", "config")
+                portalRequire(card.providerType == AI_CARD, "此卡片不支持 AI 设置")
+                val config = AgentCardConfig.decode(data.getJSONObject("config"))
+                impact = "$title · 主机 ${config.filter.host ?: "全部"} · Provider ${config.filter.provider ?: "全部"} · 项目 ${config.filter.project ?: "全部"}"
+                card.copy(configurationJson = config.encode().toString())
             }
             "today" -> {
                 data.requireKeys("id", "config")
@@ -306,6 +323,9 @@ internal class DashboardManagement(
         return JSONObject().put("id", card.id).put("label", label(card)).put("column", card.column)
             .put("row", card.row).put("width", card.size.columnSpan).put("height", card.size.rowSpan)
             .put("rule", rule?.encode() ?: JSONObject.NULL).put("today", config?.encode() ?: JSONObject.NULL)
+            .put("agent", if (card.providerType == AI_CARD) runCatching {
+                AgentCardConfig.decode(JSONObject(card.configurationJson)).encode()
+            }.getOrDefault(JSONObject()) else JSONObject.NULL)
             .put("weather", weather?.let {
                 val stored = it as? WeatherCardConfiguration.Bound
                 JSONObject().put("source", stored?.let(::weatherKey).orEmpty()).put("name", stored?.displayName.orEmpty())

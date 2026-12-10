@@ -64,7 +64,7 @@ internal class SettingsPortal(
         fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
         val scripts = asset("settings-console.js")
             .replace("{{MANAGEMENT_SCRIPT}}", listOf("settings-management.js", "settings-productivity.js",
-                "settings-dashboard.js", "settings-files.js", "settings-courses.js").joinToString("\n", transform = ::asset))
+                "settings-dashboard.js", "settings-agent.js", "settings-files.js", "settings-courses.js").joinToString("\n", transform = ::asset))
             .replace("{{CALENDAR_SCRIPT}}", asset("settings-calendar.js"))
             .replace("{{LAYOUT_SCRIPT}}", asset("settings-layout-files.js"))
         val template = asset("settings-portal.html").replace("{{PORTAL_SCRIPT}}", scripts)

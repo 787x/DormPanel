@@ -83,6 +83,29 @@ function renderDashboard(data) {
         portalButton("显示条件", show("visibility", "显示条件", form => ruleEditor(form, card, data))),
         portalButton("删除", () => dashboardSave("delete", {id:card.id}))
       );
+      if (card.agent) actions.append(portalButton("AI 卡片设置", show("agentCard", "AI 卡片设置", form => {
+        const selector = (label, items, selected) => {
+          const options = dashboardOptions(items, {"":"全部"});
+          if (selected && !Object.hasOwn(options, selected)) options[selected] = "原引用暂不可用 · " + selected;
+          return productivityField(form,label,"select",selected,options);
+        };
+        const host = selector("主机",data.agentHosts,card.agent.host || "");
+        const provider = selector("Provider",data.agentProviders,card.agent.provider || "");
+        const project = selector("项目（选定后使用其所属主机）",data.agentProjects,
+          card.agent.project ? card.agent.host + "|" + card.agent.project : "");
+        const checks = [["single","只显示主要任务"],["elapsed","显示耗时"],["ended","显示已结束任务"],["statistics","显示统计摘要"]]
+          .map(([key,label]) => [key,productivityField(form,label,"checkbox",card.agent[key] ?? (key === "statistics"))]);
+        return () => {
+          const [projectHost,projectId] = project.value.split("|");
+          const selectedHost = projectHost || host.value;
+          return {config:{
+            ...(selectedHost ? {host:selectedHost} : {}),
+            ...(provider.value ? {provider:provider.value} : {}),
+            ...(projectId ? {project:projectId} : {}),
+            ...Object.fromEntries(checks.map(([key,input]) => [key,input.checked]))
+          }};
+        };
+      })));
       if (card.today) actions.append(portalButton("今日概览设置", show("today", "今日概览设置", form => {
         const checks = data.sections.map(section => [
           section.id, productivityField(form,section.label,"checkbox",card.today.sections.includes(section.id))

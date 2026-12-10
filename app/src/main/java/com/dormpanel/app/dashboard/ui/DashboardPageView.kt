@@ -85,6 +85,8 @@ class DashboardPageView @JvmOverloads constructor(
     private lateinit var message: TextView
     private var navigationHints = emptyList<View>()
     private var onGestureClaimed: () -> Unit = {}
+    internal var onDashboardEditing: (Boolean) -> Unit = {}
+    internal var agentSettings: ((String, (String) -> Boolean) -> Unit)? = null
     private var editing = false
     private var bound = false
     private var gestureClaimed = false
@@ -253,6 +255,7 @@ class DashboardPageView @JvmOverloads constructor(
         if (editing) return
         weatherDetail?.dismiss(); weatherDetail = null
         editing = true
+        onDashboardEditing(true)
         editToolbar.visibility = VISIBLE
         editButton.visibility = GONE
         navigationHints.forEach { it.visibility = GONE }
@@ -263,6 +266,7 @@ class DashboardPageView @JvmOverloads constructor(
         if (!editing) return
         haCardPicker?.dismiss()
         editing = false
+        onDashboardEditing(false)
         editToolbar.visibility = GONE
         editButton.visibility = VISIBLE
         navigationHints.forEach { it.visibility = VISIBLE }
@@ -312,6 +316,13 @@ class DashboardPageView @JvmOverloads constructor(
     private fun configureCard(cardId: String) {
         if (!editing) return
         val card = stateHolder.state.cards.firstOrNull { it.id == cardId } ?: return
+        if (card.providerType == com.dormpanel.app.agent.AI_CARD) {
+            agentSettings?.invoke(card.configurationJson) { configuration ->
+                editing && stateHolder.state.cards.any { it.id == cardId && it.configurationJson == card.configurationJson } &&
+                    stateHolder.updateConfiguration(cardId, configuration) is LayoutMutationResult.Success
+            }
+            return
+        }
         if (card.providerType == TodayCardProvider.TYPE) { todaySettings?.overview(card); return }
         val kind = HaCardKind.forType(card.providerType)
         if (kind != null) {

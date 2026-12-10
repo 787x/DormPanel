@@ -312,7 +312,8 @@ def run(args):
                 server = uvicorn.Server(uvicorn.Config(
                     create_app(store, () if config["demo"] else adapters, config["days"], config["demo"],
                                config["scanSeconds"], host_label=config.get("hostLabel"),
-                               public_labels=config.get("publicLabels") is True),
+                               public_labels=config.get("publicLabels") is True,
+                               git_projects=config.get("gitProjects")),
                     ssl_certfile=str(tls_directory(root, config) / "tls.pem"),
                     ssl_keyfile=str(tls_directory(root, config) / "tls.key"),
                     proxy_headers=False, access_log=False, ws="websockets", ws_max_size=1024,

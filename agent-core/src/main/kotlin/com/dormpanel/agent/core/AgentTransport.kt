@@ -9,6 +9,8 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -195,17 +197,26 @@ internal class AgentStream(private val socket: WebSocket, val frames: Channel<St
 }
 
 object AgentPairing {
-    suspend fun pair(endpoint: AgentEndpoint, code: String, label: String): AgentCredential {
-        AgentProtocol.identity(label)
-        require(code.matches(Regex("[a-zA-Z0-9_-]{24}")))
-        return AgentTransport(endpoint).use { transport ->
-            val result = transport.rest("pair", payload = JSONObject().put("code", code).put("label", label))
+    suspend fun verifyHost(endpoint: AgentEndpoint): Unit = withContext(Dispatchers.IO) {
+        AgentTransport(endpoint).use { transport ->
+            val result = transport.rest("health")
             AgentProtocol.version(result)
-            require(result.getString("hostId") == endpoint.hostId)
-            val scopes = result.getJSONArray("scopes")
-            require(scopes.length() <= 8)
-            AgentCredential(result.getString("clientId"), result.getString("token"),
-                List(scopes.length()) { scopes.getString(it) }.toSet(), endpoint.hostId)
+            require(result.optString("hostId") == endpoint.hostId && result.optBoolean("healthy"))
         }
     }
+
+    suspend fun pair(endpoint: AgentEndpoint, code: String, label: String): AgentCredential =
+        withContext(Dispatchers.IO) {
+            AgentProtocol.identity(label)
+            require(code.matches(Regex("[a-zA-Z0-9_-]{24}")))
+            AgentTransport(endpoint).use { transport ->
+                val result = transport.rest("pair", payload = JSONObject().put("code", code).put("label", label))
+                AgentProtocol.version(result)
+                require(result.getString("hostId") == endpoint.hostId)
+                val scopes = result.getJSONArray("scopes")
+                require(scopes.length() <= 8)
+                AgentCredential(result.getString("clientId"), result.getString("token"),
+                    List(scopes.length()) { scopes.getString(it) }.toSet(), endpoint.hostId)
+            }
+        }
 }

@@ -30,6 +30,7 @@ internal class ReminderCard(
     private val appearance: AppearanceController,
     private val viewEvents: (List<ReminderEvent>) -> Boolean,
     private val dismissEvents: (List<ReminderEvent>) -> Boolean,
+    private val onVisibilityChanged: () -> Unit = {},
 ) {
     private val context = layer.context
     private var events = emptyList<ReminderEvent>()
@@ -37,6 +38,8 @@ internal class ReminderCard(
     private var edge: ValueAnimator? = null
     private val expire = Runnable { hide(animate = true) }
     private val bounds = Rect()
+
+    val showing get() = card != null
 
     fun contains(x: Float, y: Float) = card?.getGlobalVisibleRect(bounds) == true &&
         bounds.contains(x.toInt(), y.toInt())
@@ -119,6 +122,7 @@ internal class ReminderCard(
             edge?.cancel()
             border.setStroke(context.dp(2), (palette.accent and 0x00FFFFFF) or 0x42000000)
         }
+        onVisibilityChanged()
         return true
     }
 
@@ -142,10 +146,12 @@ internal class ReminderCard(
             root.animate().alpha(0f).setDuration(220).withEndAction {
                 layer.removeView(root)
                 if (card === root) card = null
+                onVisibilityChanged()
             }.start()
         } else {
             layer.removeView(root)
             card = null
+            onVisibilityChanged()
         }
     }
 }

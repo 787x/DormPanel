@@ -616,7 +616,7 @@ class Store:
                 return None
             self.remove_alert(db, victim[0])
         alert = {"id": identity, "taskId": task["taskId"], "kind": request["kind"] if request else task["state"],
-                 "requestId": request_id, "time": now, "acknowledged": False}
+                 "requestId": request_id, "time": now, "acknowledged": False, "provider": task["provider"]}
         inserted = db.execute("INSERT OR IGNORE INTO alerts VALUES (?,?,?,?)",
                               (identity, task["taskId"], now, encode(alert)))
         return alert if inserted.rowcount else None
@@ -689,7 +689,9 @@ class Store:
                         for row in db.execute("""SELECT tasks.body,active_tasks.observed,active_tasks.stale
                             FROM active_tasks JOIN tasks ON tasks.id=active_tasks.task ORDER BY tasks.id""")
                     ], "providers": [json.loads(row[0]) for row in db.execute("SELECT body FROM providers ORDER BY id")],
-                    "alerts": self.alerts(db, client), **self.alert_status(db), "referenceTime": clock()}
+                    "alerts": self.alerts(db, client), **self.alert_status(db), "referenceTime": clock(),
+                    "recentResults": [self.visible_task(json.loads(row[0])) for row in db.execute(
+                        "SELECT body FROM tasks WHERE ended>=? ORDER BY ended DESC,id LIMIT 16", (clock() - DAY,))]}
 
     def batch(self, epoch, cursor, client):
         with self.tx(False) as db:
@@ -709,9 +711,10 @@ class Store:
 
     @staticmethod
     def alerts(db, client):
-        return [dict(json.loads(row[0]), acknowledged=bool(row[1])) for row in db.execute("""
-            SELECT a.body, ack.time FROM alerts a LEFT JOIN acknowledgements ack
-            ON a.id=ack.alert AND ack.client=? ORDER BY a.created,a.id""", (client,))]
+        return [dict(json.loads(row[0]), acknowledged=bool(row[1]), provider=row[2]) for row in db.execute("""
+            SELECT a.body, ack.time, COALESCE(json_extract(a.body,'$.provider'), t.provider)
+            FROM alerts a LEFT JOIN acknowledgements ack ON a.id=ack.alert AND ack.client=?
+            LEFT JOIN tasks t ON a.task=t.id ORDER BY a.created,a.id""", (client,))]
 
     def acknowledge(self, client, alert):
         with self.tx() as db:

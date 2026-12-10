@@ -62,6 +62,7 @@ class CourseCardReviewAndroidTest {
                 PanelPage.CALENDAR -> "SchedulePageView"
                 PanelPage.HOME_CONTROL -> "HomeControlView"
                 PanelPage.WEATHER -> "WeatherCenterView"
+                PanelPage.AI_CENTER -> "AgentCenterView"
             }
             assertEquals(expected,visible.javaClass.simpleName)
             assertTrue(visible.isShown)

@@ -66,3 +66,11 @@ API 28 实机可单独构建 `:agent-core:assembleDebugAndroidTest`，安装测�
 压力下可先使用 doctor 检查诊断计数和主库剩余空间。停服务、备份一致的完整工作目录后，可用 maintain --days N 提前收紧有效保留范围，删除达到边界的历史和辅助索引，清理 WAL。此接收截止线单调前进，调大天数不会让旧数据重新被接收。`--compact` 可在磁盘有足够临时空间时缩小文件；物理文件已满时，优先为 SQLite 释放临时空间，再运行维护。操作保留授权和主机身份。
 
 Codex CLI 0.152.0 已用隔离本机模拟模型生成 rollout。Session 累计计数与本次用量的区分基于 [Codex Token Accounting](https://github.com/openai/symphony/blob/main/elixir/docs/token_accounting.md)。Claude Hook 的 prompt_id 是 Hook 与遥测的提示键，官方不保证等于 transcript UUID。本实现仅使用显式 transcript 提示键或原生工具引用交叉验证。没有这些证据的 PermissionRequest、Notification、Stop 或 StopFailure 会延后或缺失，SessionEnd 保留为会话事件。Antigravity Planner DONE 保留为活动证据，只有明确的任务终态事件结束任务。[Claude Hook 字段](https://code.claude.com/docs/en/hooks) · [Antigravity 日志入口](https://antigravity.google/docs/ide/hooks/?app=antigravity-ide-)
+
+## 在 X08E 使用与授权 Git
+
+正式 X08E 应用的设备端和扫码配置步骤见 [X08E AI 智能体中心](agent-x08e-guide.md)。健康检查可返回公开的 `hostId`，供 X08E 在保留原凭据的地址或指纹更新前做无凭据探测。
+
+在 Bridge 的 `config.json` 中添加 `"gitProjects": {"项目ID": "/absolute/path/to/checkout"}` 后重启。键为智能体中心中对应主机的项目 ID。目录必须是操作者明确授权的仓库根目录或 linked worktree；桥接进程需要可执行 Git 并读取该工作区。每次仅执行固定只读查询，有并发、超时和输出预算。支持普通 SHA-1 仓库与关联工作区；分离 HEAD、未创建提交、特殊索引或不支持的 Git 元数据可能限制部分字段。分支名称仅在启用 `publicLabels` 时显示，返回值不包含文件名、源码、Diff 正文或本机路径。工作区查询不提供任务级归因或测试证明。
+
+Git 工作区报告为受限扫描。普通仓库和关联工作区读取自身的 .gitignore 和安全可读的公共 Git 元数据目录 info/exclude。全局忽略配置、子模块和隔离的仓库扩展以覆盖字段提示；缺少应有索引或仓库格式不可解析时返回不可用。状态结果不能用来证明整个工作区完全无修改。

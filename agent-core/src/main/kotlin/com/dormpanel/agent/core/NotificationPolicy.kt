@@ -15,13 +15,16 @@ internal object NotificationPolicy {
             val request = candidate.requestKey
             val authority = state.alerts[candidate.id]
             authority != null && authority.taskId == candidate.taskId && authority.kind == candidate.kind &&
-                authority.requestKey == request && withinAge && (request == null ||
+                authority.requestKey == request &&
+                (candidate.provider == null || authority.provider == null || candidate.provider == authority.provider) && withinAge && (request == null ||
                     state.tasks[candidate.taskId]?.requests?.any { it.key(candidate.taskId) == request } == true)
         }
 
     fun reconcile(authority: AgentSnapshot, previous: AgentSnapshot?): AgentSnapshot {
         if (previous == null) return authority
-        return update(authority.copy(pendingNotifications = previous.pendingNotifications,
+        return update(authority.copy(pendingNotifications = previous.pendingNotifications.mapValues { (id, alert) ->
+                if (alert.provider == null) alert.copy(provider = authority.alerts[id]?.provider) else alert
+            },
             notificationDiscards = previous.notificationDiscards,
             notificationsOverflow = previous.notificationsOverflow), authority.bridgeTime?.referenceTime)
     }

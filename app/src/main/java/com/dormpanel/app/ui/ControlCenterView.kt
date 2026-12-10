@@ -74,6 +74,9 @@ class ControlCenterView internal constructor(
     private val openPortal: (() -> Unit)? = showPortal?.let { show -> { show(::updateWebDavStatus) } }
     private var openWeatherCenter: (() -> Unit)? = null
 
+    private var openAgentCenter: () -> Unit = {}
+    internal fun setAgentCenterAction(open: () -> Unit) { openAgentCenter = open }
+
     internal fun setWeatherCenterAction(open: () -> Unit) { openWeatherCenter = open }
 
     private val density = resources.displayMetrics.density
@@ -347,6 +350,7 @@ class ControlCenterView internal constructor(
                 minWidth = dp(96)
             }))
 
+        right.addView(action("AI 智能体中心") { openAgentCenter() })
         right.heading(context.getString(R.string.control_center_appearance))
         right.addView(row(label(context.getString(R.string.control_center_theme), 18f), modes))
         right.addView(opacityLabel)
@@ -471,7 +475,8 @@ class ControlCenterView internal constructor(
                 put(module, get(module).orEmpty() + (label to open))
             }
             if (backend != null) {
-                link(DiagnosticModule.HA, "Home Assistant 设置") {
+                link(DiagnosticModule.AGENT, "打开 AI 智能体中心", openAgentCenter)
+            link(DiagnosticModule.HA, "Home Assistant 设置") {
                     com.dormpanel.app.ha.HaSettingsDialog(context, backend, openPortal).show()
                 }
                 link(DiagnosticModule.WEATHER, "天气设置") {

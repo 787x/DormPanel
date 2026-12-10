@@ -2,6 +2,8 @@ package com.dormpanel.agent.core
 
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
+import java.security.cert.CertificateException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +75,7 @@ interface AgentDataSource {
     suspend fun tasks(endpointId: String, filters: AgentTaskQuery = AgentTaskQuery()): JSONObject
     suspend fun task(endpointId: String, id: String): JSONObject
     suspend fun statistics(endpointId: String, filters: AgentStatisticsQuery = AgentStatisticsQuery()): JSONObject
+    suspend fun git(endpointId: String, project: String): JSONObject = error("Git information unavailable")
     suspend fun alerts(endpointId: String): JSONObject
     suspend fun acknowledge(endpointId: String, id: String)
 }
@@ -107,6 +110,8 @@ class AgentRepository(
         @Volatile var cacheKey: String? = null
         var committed: AgentSnapshot? = null
         @Volatile var credential: AgentCredential? = null
+        @Volatile var rejected = false
+        @Volatile var synchronizedGrant = false
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -133,7 +138,7 @@ class AgentRepository(
         val write = (current ?: retiring[endpoint.endpointId])?.write ?: Mutex()
         val host = Host(endpoint, ++generation, SupervisorJob(scope.coroutineContext[Job]), write)
         val old = configured.put(endpoint.endpointId, host)
-        val preceding = old?.lifecycle ?: retiring[endpoint.endpointId]?.lifecycle
+        val preceding = old?.lifecycle ?: retiring.values.firstOrNull { it.endpoint.hostId == endpoint.hostId }?.lifecycle
         preceding?.cancel()
         publish(host, AgentConnection.CONNECTING)
         host.job = scope.launch(host.lifecycle) {
@@ -156,14 +161,25 @@ class AgentRepository(
         state.value = state.value - endpointId
     }
 
+    suspend fun disableAndJoin(endpointId: String) {
+        val job = synchronized(this) {
+            disable(endpointId)
+            retiring[endpointId]?.lifecycle
+        }
+        job?.join()
+    }
+
     @Synchronized
-    private fun publish(host: Host, connection: AgentConnection, snapshot: AgentSnapshot? = null) {
+    private fun publish(
+        host: Host, connection: AgentConnection, snapshot: AgentSnapshot? = null, fromStream: Boolean = true,
+    ) {
         val endpoint = host.endpoint
-        if (configured[endpoint.endpointId]?.generation != host.generation) return
+        if (configured[endpoint.endpointId]?.generation != host.generation || host.rejected && connection != AgentConnection.AUTH_FAILED) return
         val previous = state.value[endpoint.endpointId]
-        val now = if (connection == AgentConnection.ONLINE) System.currentTimeMillis() else previous?.lastSynchronizedAt
+        val now = if (connection == AgentConnection.ONLINE && fromStream) System.currentTimeMillis() else previous?.lastSynchronizedAt
         state.value = state.value + (endpoint.endpointId to AgentHostState(
-            endpoint.endpointId, endpoint.hostId, connection, snapshot, now,
+            endpoint.endpointId, endpoint.hostId, connection,
+            snapshot.takeIf { host.synchronizedGrant && !host.rejected && connection != AgentConnection.AUTH_FAILED }, now,
         ))
     }
 
@@ -248,7 +264,8 @@ class AgentRepository(
                                     next.notificationsOverflow != previous.notificationsOverflow
                                 ) persist(host, cacheKey, next)
                                 else host.committed = next
-                                publish(host, if (online) AgentConnection.ONLINE else AgentConnection.SYNCHRONIZING, host.committed)
+                                if (online && protocolError == null) host.synchronizedGrant = true
+                                publish(host, if (online && host.synchronizedGrant) AgentConnection.ONLINE else AgentConnection.SYNCHRONIZING, host.committed)
                                 publishNotices(host, applied)
                                 protocolError?.let { throw it }
                             }
@@ -258,11 +275,12 @@ class AgentRepository(
                     val terminal = when (exception) {
                         is AgentAuth -> AgentConnection.AUTH_FAILED
                         is AgentIncompatible -> AgentConnection.INCOMPATIBLE
-                        is SSLException -> AgentConnection.TLS_FAILED
+                        is SSLException -> if (certificateFailure(exception)) AgentConnection.TLS_FAILED else null
                         is AgentCacheException -> AgentConnection.CACHE_FAILED
                         else -> null
                     }
                     if (terminal != null) {
+                        if (terminal == AgentConnection.AUTH_FAILED) host.rejected = true
                         publish(host, terminal, host.committed)
                         return
                     }
@@ -270,7 +288,12 @@ class AgentRepository(
                     if (exception is AgentGap || exception is JSONException || exception is IllegalArgumentException) {
                         cursorValid = false
                     }
-                    publish(host, if (failures == 0) AgentConnection.RECONNECTING else AgentConnection.OFFLINE, host.committed)
+                    val retry = when {
+                        exception is SSLException && !interruptedHandshake(exception) -> AgentConnection.TLS_FAILED
+                        failures == 0 -> AgentConnection.RECONNECTING
+                        else -> AgentConnection.OFFLINE
+                    }
+                    publish(host, retry, host.committed)
                     val base = minOf(30_000L, 500L shl failures.coerceAtMost(6))
                     failures = (failures + 1).coerceAtMost(7)
                     delay(base + Random.nextLong(base / 2 + 1))
@@ -315,7 +338,7 @@ class AgentRepository(
                     throw error
                 }
                 val connection = state.value[endpointId]?.connection ?: AgentConnection.OFFLINE
-                publish(host, connection, consumed)
+                publish(host, connection, consumed, fromStream = false)
             }
         }
         try {
@@ -325,15 +348,36 @@ class AgentRepository(
         }
     }
 
+    // Android reports EOF during a TLS handshake as SSLHandshakeException (e.g. a Bridge restart
+    // behind a still-listening TCP relay). Only trust and identity failures require new configuration.
+    private fun certificateFailure(error: SSLException): Boolean =
+        generateSequence<Throwable>(error) { it.cause }.take(12).any {
+            it is CertificateException || it is SSLPeerUnverifiedException
+        }
+
+    private fun interruptedHandshake(error: SSLException): Boolean =
+        generateSequence<Throwable>(error) { it.cause }.take(12).any {
+            it is java.io.EOFException || it is java.net.SocketException
+        }
+
     private suspend fun query(endpointId: String, path: String, values: Map<String, String> = emptyMap(),
                               body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
-            val credential = host.credential ?: throw AgentAuth()
-            AgentTransport(host.endpoint).use {
-                val result = it.rest(path, credential, values, body)
-                if (configured[endpointId]?.generation != host.generation) throw CancellationException("Endpoint changed")
-                result
+            val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+            try {
+                AgentTransport(host.endpoint).use {
+                    val result = it.rest(path, credential, values, body)
+                    if (configured[endpointId]?.generation != host.generation || host.rejected) {
+                        throw CancellationException("Endpoint changed")
+                    }
+                    result
+                }
+            } catch (denied: AgentAuth) {
+                host.rejected = true
+                host.job?.cancel()
+                publish(host, AgentConnection.AUTH_FAILED)
+                throw denied
             }
         }
         try {
@@ -349,9 +393,11 @@ class AgentRepository(
         query(endpointId, "tasks/" + AgentProtocol.identity(id))
     override suspend fun statistics(endpointId: String, filters: AgentStatisticsQuery) =
         query(endpointId, "statistics", filters.parameters())
+    override suspend fun git(endpointId: String, project: String) = query(endpointId, "projects/" + AgentProtocol.identity(project) + "/git")
     override suspend fun alerts(endpointId: String) = query(endpointId, "alerts")
     override suspend fun acknowledge(endpointId: String, id: String) {
-        query(endpointId, "alerts/" + AgentProtocol.identity(id) + "/ack", body = JSONObject())
+        val result = query(endpointId, "alerts/" + AgentProtocol.identity(id) + "/ack", body = JSONObject())
+        check(result.opt("acknowledged") == true)
     }
 
     @Synchronized

@@ -9,6 +9,12 @@
         android:layout_height="match_parent" />
 
     <FrameLayout
+        android:id="@+id/agent_layer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
+    <FrameLayout
         android:id="@+id/reminder_layer"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />

@@ -26,6 +26,7 @@ import com.dormpanel.app.weather.WeatherSourceRef
 import com.dormpanel.app.weather.WeatherState
 import com.dormpanel.app.today.ReminderDiagnostics
 import com.dormpanel.app.today.ReminderRecordState
+import com.dormpanel.app.agent.diagnostics
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -37,7 +38,7 @@ internal enum class Health(val title: String) {
 internal enum class DiagnosticModule(val title: String) {
     DEVICE("应用与本机"), NETWORK("网络与扫码配置"), HA("Home Assistant"), WEATHER("天气"),
     SYNC("WebDAV 与共享课表"), CALENDAR("日历与课程"), AIRPLAY("AirPlay"), LAYOUT("桌面布局备份与恢复"),
-    REMINDERS("X08E 提醒"), FACTORY("小米原厂能力"),
+    AGENT("AI 智能体"), REMINDERS("X08E 提醒"), FACTORY("小米原厂能力"),
 }
 
 internal data class DiagnosticRow(val title: String, val health: Health, val detail: String, val updated: Long = 0,
@@ -78,7 +79,7 @@ internal class DeviceDiagnostics(context: Context, private val model: DashboardV
         val now = SystemClock.elapsedRealtime()
         val restore = model.stateHolder.latestRestore
         if (refresh || now - lastRead >= 5_000L || portalActive != lastPortal || restore != lastRestore) {
-            previous = DiagnosticSnapshot(System.currentTimeMillis(), read(portalActive) + restoreDiagnostic(restore))
+            previous = DiagnosticSnapshot(System.currentTimeMillis(), read(portalActive) + restoreDiagnostic(restore) + model.agent.diagnostics())
             lastRead = now
             lastPortal = portalActive
             lastRestore = restore
