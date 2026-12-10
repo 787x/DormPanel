@@ -259,16 +259,21 @@ class Codex:
         receipt = None
         if method == "item/commandExecution/requestApproval":
             command, cwd = params.get("command"), params.get("cwd")
+            offered = params.get("availableDecisions") or []
+            # A suggested policy amendment is a separate native decision.
+            # Require a distinct one-time option and never send the amendment.
+            once_available = "accept" in offered if offered or params.get("proposedExecpolicyAmendment") else True
             can_approve = (self.approve_commands and isinstance(command, str) and bool(command) and
                            isinstance(cwd, str) and inside(execution.job["path"], cwd) and
                            not any(params.get(key) for key in ("networkApprovalContext", "additionalPermissions",
-                               "proposedNetworkPolicyAmendments", "proposedExecpolicyAmendment")) and
-                           "accept" in (params.get("availableDecisions") or ["accept"]))
+                               "proposedNetworkPolicyAmendments")) and once_available)
             context = {"type": "command", "command": command, "directory": cwd,
                        "reason": params.get("reason"), "classification": params.get("kind"),
-                       "network": params.get("networkApprovalContext"), "canApprove": can_approve}
+                       "network": params.get("networkApprovalContext"), "canApprove": can_approve,
+                       "oneTimeOnly": True}
             value, receipt = await execution.ask(native_id, "permission", context)
-            result = {"decision": "accept" if value is True else "decline"}
+            decline = "cancel" if offered and "decline" not in offered and "cancel" in offered else "decline"
+            result = {"decision": "accept" if value is True else decline}
         elif method == "item/fileChange/requestApproval":
             item = items.pop(params["itemId"], {})
             changes = item.get("changes")
@@ -297,7 +302,8 @@ class Codex:
         def authorize(db):
             if receipt and execution.reply_value(native_id, True, receipt, db) is not True:
                 result.clear()
-                result.update({"answers": {}} if method == "item/tool/requestUserInput" else {"decision": "decline"})
+                result.update({"answers": {}} if method == "item/tool/requestUserInput" else
+                              {"decision": decline if method == "item/commandExecution/requestApproval" else "decline"})
         await peer.send({"id": native_id, "result": result}, before=authorize, serialize=execution.store.tx)
 
 

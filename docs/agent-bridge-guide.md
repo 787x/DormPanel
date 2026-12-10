@@ -143,3 +143,5 @@ dormpanel-agent --home <目录> control-queue resume
 X08E 真机 API 28、1280×800 使用独立 `.agentpr3.testbed` APK。真实 Codex 新任务和真实权限拒绝分别通过一项 instrumentation。配对、提交、回执通过本机 HTTPS，ADB reverse 只承载原 TLS 流量。验收检查 Bridge SQLite 的决定为拒绝，工作区没有被拒绝操作的副作用。复跑使用 `tests/managed_host.py`、已登录的 Codex 与隔离目录，再运行 `AgentManagedAndroidTest`。Wi-Fi 直连以及新的托管提醒在黑屏和勿扰下的完整实机组合仍待验证。
 
 调度、权限、故障恢复及真实 Git Worktree 由 Bridge 专项测试覆盖；真实 Claude 账户执行和 Codex → Claude → Todo 全流程仍待带可用 Claude 认证的主机验证。Android 全量回归复现了已记录的 `WebDavClientTest.lastModifiedFallbackAndTimeout` 及 `SyncV3EngineTest.publishes1024AndRotatesWithoutGlobalCommitLimit` 失败。
+
+首轮审查修复后，Bridge 65 项测试通过，Agent Core JVM、X08E 投影专项测试及 X08E/Phone 构建通过。真机隔离夹具重新通过真实 Codex 批准、拒绝和任务创建。主机收到两种原生决定，分别保存回执。批准用例中 Codex 报告 Windows 拒绝目标文件写入，实际工作区检查确认文件未产生。独立响应故障夹具在 Bridge 持久化后隐藏成功响应，设备新进程通过批量回执恢复原 Todo 关联，主机只有一条创建回执和一个任务。Claude 固定版本输入字段、用量与许可路径进行了确定性检查，真实账户仍待验证。

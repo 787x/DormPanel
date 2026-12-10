@@ -490,15 +490,31 @@ class Managed:
                 if stamp is None or stamp <= command_clock(db, clock()) - COMMAND_TTL:
                     raise ControlError(410, "operation_window_closed")
                 raise ControlError(404, "receipt unavailable")
-            require(db, client, row["project"], self.scope(row["action"]))
+            self.authorize_receipt(db, client, row)
             return response(row)
+
+    def authorize_receipt(self, db, client, row):
+        scope = self.scope(row["action"])
+        require(db, client, row["project"], scope)
+        if row["action"] in ("decide", "answer"):
+            target = db.execute("SELECT task FROM managed_requests WHERE id=?", (row["target"],)).fetchone()
+            if target:
+                self.job(db, client, target[0], scope)
+        elif not row["action"].startswith("worktree"):
+            self.job(db, client, row["target"], scope)
 
     def receipts(self, client):
         with self.store.tx(False) as db:
-            items = [response(row) for row in db.execute(
-                "SELECT * FROM managed_receipts WHERE owner=? ORDER BY updated DESC LIMIT 128", (client,))
-                if scoped(db, client, row["project"], self.scope(row["action"]))]
-            return {"items": items[:64]}
+            items = []
+            for row in db.execute("SELECT * FROM managed_receipts WHERE owner=? ORDER BY updated DESC LIMIT 128", (client,)):
+                try:
+                    self.authorize_receipt(db, client, row)
+                except ControlError:
+                    continue
+                items.append(response(row))
+                if len(items) == 64:
+                    break
+            return {"items": items}
 
     def audit_page(self, client):
         with self.store.tx(False) as db:
@@ -567,7 +583,7 @@ class Managed:
         with self.store.tx() as db:
             prior = db.execute("SELECT * FROM managed_receipts WHERE owner=? AND id=?", (client, operation)).fetchone()
             if prior:
-                require(db, client, prior["project"], self.scope(prior["action"]))
+                self.authorize_receipt(db, client, prior)
                 if prior["binding"] != binding:
                     raise ControlError(409, "operation identity already bound")
                 return response(prior), None

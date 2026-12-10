@@ -111,6 +111,23 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ControlError, 'predecessor_access_revoked'):
             execution.input_prompt()
 
+    async def test_existing_control_receipts_follow_current_task_share(self):
+        self.grant(self.alice)
+        self.grant(self.bob)
+        parent = (await self.create())["target"]
+        share_task(self.store, parent, self.bob, True)
+        with self.store.tx() as db:
+            db.execute("UPDATE managed_jobs SET state='succeeded',ended=? WHERE id=?", (clock(), parent))
+        command = dict(operationId=operation_id(), action="verify", task=parent)
+        original = await self.managed.command(self.bob, command)
+        self.assertEqual(self.managed.receipts(self.bob)["items"], [original])
+        share_task(self.store, parent, self.bob, False)
+        self.assertEqual(self.managed.receipts(self.bob)["items"], [])
+        with self.assertRaises(ControlError):
+            await self.managed.command(self.bob, command)
+        with self.assertRaises(ControlError):
+            self.managed.receipt(self.bob, command["operationId"])
+
     async def test_capacity_prune_keeps_dependencies_isolated_work_and_command_window(self):
         self.grant(self.alice)
         host = self.store.host
@@ -205,7 +222,9 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
             peer.ready, peer.release, peer.sent, peer.fail = asyncio.Event(), asyncio.Event(), [], not revoke
             worker = asyncio.create_task(adapter.server_request(peer, execution, 42,
                 "item/commandExecution/requestApproval", {"threadId": peer.thread, "turnId": peer.turn,
-                    "command":"fixture only", "cwd": str(self.root)}, {}))
+                    "command":"fixture only", "cwd": str(self.root),
+                    "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {}}, "cancel"],
+                    "proposedExecpolicyAmendment": ["fixture"]}, {}))
             await asyncio.sleep(0)
             request = self.managed.task(self.alice, task)["requests"][0]
             receipt = await self.managed.command(self.alice, dict(operationId=operation_id(), action="decide",
@@ -219,7 +238,7 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(worker, return_exceptions=True)
             execution.end_request(42, revoke)
             self.assertEqual(len(peer.sent), 1)
-            self.assertEqual(peer.sent[0]["result"]["decision"], "decline" if revoke else "accept")
+            self.assertEqual(peer.sent[0]["result"], {"decision": "cancel" if revoke else "accept"})
             self.grant(self.alice)
             self.assertEqual(self.managed.receipt(self.alice, receipt["operationId"])["state"],
                              "failed" if revoke else "unknown")
