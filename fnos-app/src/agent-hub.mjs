@@ -337,7 +337,7 @@ export class AgentHub {
     if (view === 'workspace' && diff === true) query.diff = 'true';
     if (view === 'statistics' && typeof zone === 'string' && zone.length <= 64) query.zone = zone;
     if (view === 'receipt') {
-      const row = own(this.state.operations, id);
+      const row = await this.operation(id);
       ensure(row && row.owner === owner && row.hostId === hostId && row.clientId === grant.clientId, '原始回执路由不可用');
     }
     const result = await upstream(host, path, { grant, query });

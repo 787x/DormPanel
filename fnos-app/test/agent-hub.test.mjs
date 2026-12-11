@@ -43,7 +43,7 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   const servers = [];
   t.after(async () => {
     await Promise.all(servers.map(async child => {
-      if (child.exitCode == null) {
+      if (child.exitCode == null && child.signalCode == null) {
         const closed = once(child, 'exit');
         child.kill();
         await closed;
@@ -289,7 +289,17 @@ test('Bridge target restrictions and Hub route with independent principals, dura
 
   const stamp = (Date.now() - 4 * 86_400_000).toString(16).padStart(12, '0');
   const expired = stamp.slice(0,8) + '-' + stamp.slice(8) + '-7' + randomUUID().slice(15);
-  await hub.admin('1', { mode:'compactJournal' });
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 4 * 86_400_000;
+    await hub.admin('1', { mode:'compactJournal' });
+  } finally {
+    Date.now = now;
+  }
+  assert.equal(hub.state.operations[command.operationId], undefined);
+  assert.equal((await hub.operation(command.operationId)).hostId, left.id);
+  const coldReplay = await hub.command('1', left.id, command);
+  assert.equal(coldReplay.body.target, receipt.body.target);
   const expiredResult = await hub.command('1', left.id, { ...command, operationId:expired });
   assert.equal(expiredResult.status, 410);
   assert.equal(expiredResult.body.admission, undefined);

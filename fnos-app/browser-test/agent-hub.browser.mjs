@@ -21,10 +21,26 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
   const [cert, key, pairing] = await Promise.all(['tls.pem','tls.key','browser-pair.json']
     .map(name => readFile(join(fixture, name))));
   // This proxy simulates the fnOS gateway for the isolated fixture.
+  let committed;
+  let dropWorkflowResponse = false;
   const proxy = https.createServer({ key, cert }, (req, res) => {
+    const chunks = [];
+    if (dropWorkflowResponse && req.url.endsWith('/api/agent-hub')) {
+      req.on('data', bytes => chunks.push(bytes));
+    }
     const request = http.request({ socketPath:socket, path:req.url, method:req.method,
       headers:{ ...req.headers, 'x-trim-userid':'1000', 'x-trim-isadmin':'true' },
     }, answer => {
+      if (chunks.length && JSON.parse(Buffer.concat(chunks)).mode === 'workflowCreate') {
+        const body = [];
+        answer.on('data', bytes => body.push(bytes));
+        answer.on('end', () => {
+          committed = JSON.parse(Buffer.concat(body));
+          dropWorkflowResponse = false;
+          res.destroy();
+        });
+        return;
+      }
       res.writeHead(answer.statusCode, answer.headers);
       answer.pipe(res);
     });
@@ -78,6 +94,35 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     await page.getByRole('button', { name:'关闭', exact:true }).click();
     emit('finish');
     await expect(page.locator('#hub-hosts')).toContainText('活动 0', { timeout:25_000 });
+    const bridgeCommand = (...args) => execFileSync(python, [join(bridge, 'tests/hub_host.py'),
+      fixture, address.hostname, address.port, ...args], { cwd:bridge, env:{ ...process.env, PYTHONPATH:bridge },
+      encoding:'utf8' }).trim();
+    await page.getByRole('button', { name:'绑定个人控制配对' }).click();
+    await page.getByLabel('Bridge 新签发的配对码').fill(bridgeCommand('--issue'));
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect(page.getByRole('button', { name:'托管队列' })).toBeVisible();
+    bridgeCommand('--grant', 'fnOS-admin-1000');
+    await page.getByRole('button', { name:'跨主机工作流', exact:true }).click();
+    await page.getByRole('button', { name:'新建工作流' }).click();
+    await page.getByLabel('工作流名称').fill('浏览器响应丢失验收');
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    for (const step of ['Browser first', 'Browser second']) {
+      await page.getByLabel('步骤标题').fill(step);
+      await page.getByLabel('步骤指令').fill('Deterministic fixture');
+      await page.getByRole('button', { name:'确认', exact:true }).click();
+    }
+    await page.getByRole('button', { name:'提交已有步骤', exact:false }).click();
+    dropWorkflowResponse = true;
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect.poll(() => committed?.id).toMatch(/^[a-f0-9]{64}$/);
+    await page.reload();
+    await page.getByRole('button', { name:'恢复原操作' }).click();
+    await page.getByRole('button', { name:/^工作流 · / }).click();
+    await expect(page.getByRole('dialog')).toContainText(committed.id);
+    await page.getByRole('button', { name:'关闭', exact:true }).click();
+    await page.getByRole('button', { name:'跨主机工作流', exact:true }).click();
+    await expect(page.getByRole('heading', { name:'浏览器响应丢失验收', exact:true })).toHaveCount(1);
+
   }
   assert.deepEqual(errors, []);
   if (process.env.DORMPANEL_HUB_SCREENSHOT) await page.screenshot({ path:process.env.DORMPANEL_HUB_SCREENSHOT });

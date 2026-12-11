@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import uvicorn
 from fastapi.responses import JSONResponse
@@ -62,7 +63,11 @@ if __name__ == "__main__":
     if args.issue:
         print(Store(args.root / "agent.sqlite").open_pairing())
     elif args.rotate_cert:
-        certificates(args.root, args.host)
+        with TemporaryDirectory(dir=args.root) as temp:
+            directory = Path(temp)
+            certificates(directory, args.host)
+            for name in ("tls.key", "tls.pem"):
+                (directory / name).replace(args.root / name)
     elif args.emit:
         store = Store(args.root / "agent.sqlite")
         order, kind, data = {
