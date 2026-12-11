@@ -84,7 +84,12 @@ class AndroidAgentBridgeTest {
                 restored.consumeNotification(endpoint.endpointId, notificationId)
                 assertTrue(notificationId !in restored.hosts.value.getValue(endpoint.endpointId)
                     .snapshot!!.pendingNotifications)
-                restored.enable(endpoint.copy(hostId = "different-host"))
+                val mismatched = if (endpoint.hub) {
+                    assertTrue(runCatching { endpoint.copy(hostId = "different-host") }.exceptionOrNull() is IllegalArgumentException)
+                    endpoint.copy(hostId = "different-host",
+                        url = endpoint.url.replace("/hub/v1/${endpoint.hostId}", "/hub/v1/different-host"))
+                } else endpoint.copy(hostId = "different-host")
+                restored.enable(mismatched)
                 withTimeout(5_000) {
                     restored.hosts.first { it[endpoint.endpointId]?.connection == AgentConnection.UNCONFIGURED }
                 }
