@@ -161,6 +161,8 @@ def normalize(raw, host, provider, source, origin="live", confidence="reported",
         if data.get("mode") not in ("cumulative", "delta"):
             raise ValueError("invalid usage mode")
         projected.update(mode=data["mode"], tokens=integer(data["tokens"]))
+        if source == "managed" and data.get("partial") is True:
+            projected["partial"] = True
         if provider == "codex" and data.get("sessionCounter") is True:
             projected["sessionCounter"] = True
             if data.get("baselineInvalidated") is True:
@@ -203,6 +205,18 @@ def resolved_kind(event, requests=()):
     return None
 
 
+def account_wait(task, timestamp, partial=False):
+    start = task.get("waitingSince")
+    if task.get("wait") is not None:
+        if start is None:
+            task["waitingSince"] = timestamp
+    elif start is not None:
+        task["waitingMs"] = (task.get("waitingMs") or 0) + max(0, timestamp - start)
+        task["waitingSince"] = None
+        if partial:
+            task["waitingPartial"] = True
+
+
 def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=False):
     kind, data = event["type"], event["data"]
     if previous is None and kind != "task.started":
@@ -237,6 +251,8 @@ def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=F
                         waitCallId=None, waitingSince=None, waitingMs=None, tokens=None, usageMode=None,
                         toolCalls=None, plan=None, activity=[], files=[], verification="UNKNOWN",
                         projectId=None, modelId=None, providerVersion=None, action=None)
+        if event["source"] == "managed" and event["provider"] in ("codex", "claude"):
+            previous["managed"] = True
     task = previous.copy()
     task["requests"] = [r.copy() for r in task.get("requests", [])]
     task["resolvedRequests"] = list(task.get("resolvedRequests", []))
@@ -302,15 +318,14 @@ def reduce_task(previous, event, boot, *, duplicate_tool=False, completed_tool=F
         task.update(state="UNKNOWN", wait=None, waitCallId=None)
     else:
         task.update(wait=None, waitCallId=None)
-    if task["wait"] is not None and task["waitingSince"] is None:
-        task["waitingSince"] = timestamp
-    if task["wait"] is None and task["waitingSince"] is not None:
-        task["waitingMs"] = (task["waitingMs"] or 0) + max(0, timestamp - task["waitingSince"])
-        task["waitingSince"] = None
+    account_wait(task, timestamp, task.get("managed") and
+                 (task.get("requestsOverflow") or previous.get("requestsOverflow")))
     if kind == "plan.updated":
         task["plan"] = data["steps"]
         task["planOrder"] = order
     if kind == "usage.updated" and task["usageMode"] in (None, data["mode"]):
+        if source := data.get("partial"):
+            task["tokensPartial"] = bool(source)
         counter_base = task.get("tokenCounterBase") if data.get("sessionCounter") else 0
         if data.get("sessionCounter"):
             prior = task.get("sessionCounterLast")

@@ -67,6 +67,7 @@ internal fun AgentController.diagnostics(): List<DiagnosticRow> = buildList {
             appendLine(if (entry.enabled) status.title() else "已停用")
             appendLine("近期观测缺失 ${if (stale) "有" else "无"} · Provider ${providers.entries.joinToString().ifBlank { "未知" }}")
             if (capabilityCounts.isNotEmpty()) appendLine("采集能力 ${capabilityCounts.entries.joinToString()}")
+            if (host?.current == true) snapshot?.managedQueued?.let { appendLine("托管队列 $it · 本设备授权范围") }
             appendLine("请求覆盖缺口 $gaps · 当前提醒容量压力 ${if (pressure) "有" else "无"} · 候选溢出 ${if (overflow) "有" else "无"}")
             append("累计本地候选丢弃 ${snapshot?.notificationDiscards ?: 0}")
             if (recovery.isNotEmpty()) append("\n$recovery")

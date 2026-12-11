@@ -185,3 +185,238 @@ class AndroidAgentEndpoints(context: Context) {
         check(preferences.edit().putString("hosts", rows.toString()).putString("metadata", metadata).commit())
     }
 }
+
+/** Stores opaque operation identities in no-backup storage before the first network send. */
+class AndroidAgentOperations(context: Context) : AgentOperationJournal {
+    private val directory = File(context.applicationContext.noBackupFilesDir, "agent-operations-v1")
+
+    private fun prefix(value: String) = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    private fun name(binding: String) = prefix(binding.substringBefore('|')) + "-" + prefix(binding)
+    private fun files(): Array<File> =
+        directory.listFiles() ?: if (!directory.exists()) emptyArray() else error("Cannot enumerate control journal")
+
+    private data class Record(val base: File, val phase: String, val binding: String, val fingerprint: String, val id: String)
+    private val recordName = Regex("(arch-|done-)?([0-9a-f]{64}-[0-9a-f]{64})-([0-9a-f]{64})-([0-9a-f-]{36})")
+
+    private fun records(): List<Record> = files().mapNotNull { physical ->
+        val base = when {
+            physical.name.endsWith(".bak") -> physical.name.removeSuffix(".bak")
+            physical.name.endsWith(".new") -> physical.name.removeSuffix(".new")
+            else -> physical.name
+        }
+        val match = recordName.matchEntire(base) ?: return@mapNotNull null
+        val (phase, binding, fingerprint, id) = match.destructured
+        if (runCatching { java.util.UUID.fromString(id).toString() }.getOrNull() != id) return@mapNotNull null
+        Record(File(directory, base), phase, binding, fingerprint, id)
+    }.distinctBy { it.base.name }
+
+    private fun activeRecords(binding: String) = records().filter { it.binding == name(binding) && it.phase != "done-" }
+    private fun file(binding: String, operation: String): File? {
+        val found = activeRecords(binding).filter { it.id == operation }
+        check(found.size <= 1) { "Control journal has conflicting operation files" }
+        return found.singleOrNull()?.base
+    }
+    private fun companion(file: File, suffix: String) = File(directory, file.name + suffix)
+    private fun data(file: File?): JSONObject {
+        if (file == null) return JSONObject()
+        try {
+            // API 28 restores .bak inside openRead(), including when the base
+            // is missing or was truncated. A lone .new is never committed.
+            val bytes = android.util.AtomicFile(file).readFully()
+            check(!companion(file, ".bak").exists())
+            if (bytes.isEmpty()) return JSONObject()
+            val parser = org.json.JSONTokener(bytes.decodeToString())
+            val value = parser.nextValue() as? JSONObject ?: error("Invalid control journal object")
+            check(parser.nextClean() == '\u0000')
+            for (key in listOf("attempted", "critical", "todoAbandoned", "retryNotAccepted", "stopped", "windowClosed")) {
+                check(!value.has(key) || value.get(key) is Boolean)
+            }
+            for (key in listOf("host", "target")) {
+                if (value.has(key)) AgentProtocol.identity(value.get(key) as String)
+            }
+            if (value.has("todo")) AgentTodoIntent(value.getJSONObject("todo"))
+            return value
+        } catch (error: Exception) {
+            throw java.io.IOException("Cannot recover control journal record ${file.name.takeLast(36)}", error)
+        }
+    }
+
+    private fun delete(file: File) {
+        Files.deleteIfExists(companion(file, ".new").toPath())
+        Files.deleteIfExists(file.toPath())
+        Files.deleteIfExists(companion(file, ".bak").toPath())
+    }
+
+    private fun move(file: File, destination: File) {
+        data(file)
+        Files.deleteIfExists(companion(file, ".new").toPath())
+        check(listOf("", ".bak", ".new").none { companion(destination, it).exists() })
+        Files.move(file.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+    }
+    private fun write(file: File, data: JSONObject) {
+        val atomic = android.util.AtomicFile(file)
+        val bytes = data.toString().encodeToByteArray()
+        val stream = atomic.startWrite()
+        try {
+            stream.write(bytes)
+            atomic.finishWrite(stream)
+        } catch (error: Exception) {
+            atomic.failWrite(stream)
+            throw error
+        }
+        check(atomic.readFully().contentEquals(bytes)) { "Control journal write was not committed" }
+    }
+
+    @Synchronized
+    override fun entries(binding: String): Set<String> {
+        return activeRecords(binding).filter { it.phase.isEmpty() }.map { it.id }.toSet()
+    }
+
+    @Synchronized
+    override fun archived(binding: String): Set<String> {
+        return activeRecords(binding).filter { it.phase == "arch-" }.map { it.id }.toSet()
+    }
+
+    @Synchronized
+    override fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?): String =
+        reserve(binding, operation, fingerprint, todo, false)
+
+    @Synchronized
+    override fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?, critical: Boolean): String {
+        require(java.util.UUID.fromString(operation).toString() == operation)
+        require(fingerprint.matches(Regex("[0-9a-f]{64}")))
+        check(directory.isDirectory || directory.mkdirs() || directory.isDirectory)
+        val prefix = name(binding) + "-" + fingerprint + "-"
+        val existing = activeRecords(binding)
+        val matching = existing.filter { it.fingerprint == fingerprint }
+        check(matching.size <= 1) { "Control journal has conflicting fingerprints" }
+        matching.singleOrNull()?.base?.let { prior ->
+            val data = data(prior)
+            val previous = data.optJSONObject("todo")?.let(::AgentTodoIntent)
+            check(previous == null || todo == null || previous == todo)
+            if (previous == null && todo != null && !data.optBoolean("todoAbandoned")) {
+                write(prior, data.put("todo", todo.json()).put("host", binding.split('|')[1]))
+            }
+            return prior.name.takeLast(36)
+        }
+        check(records().none { it.binding == name(binding) && it.id == operation }) {
+            "Control operation identity already belongs to another intent"
+        }
+        val active = existing.filter { it.phase.isEmpty() }
+        if (active.count { data(it.base).optBoolean("critical") == critical } >= if (critical) 16 else 48) {
+            throw AgentOperationCapacity(critical)
+        }
+        write(File(directory, prefix + operation), JSONObject().put("todo", todo?.json())
+            .put("host", binding.split('|')[1]).put("critical", critical).put("attempted", false))
+        return operation
+    }
+
+    @Synchronized
+    override fun beginSend(binding: String, operation: String): Boolean {
+        val entry = checkNotNull(file(binding, operation))
+        val value = data(entry)
+        check(!entry.name.startsWith("arch-") && !value.optBoolean("stopped")) { "Control operation is lookup-only" }
+        if (value.optBoolean("attempted", true)) return false
+        write(entry, value.put("attempted", true))
+        return true
+    }
+
+    @Synchronized
+    override fun abandonTodo(binding: String, operation: String) {
+        val entry = checkNotNull(file(binding, operation))
+        val value = data(entry)
+        value.remove("todo")
+        write(entry, value.put("todoAbandoned", true))
+    }
+
+    @Synchronized
+    override fun disposition(binding: String, operation: String): AgentOperationDisposition {
+        val value = data(file(binding, operation))
+        return AgentOperationDisposition(value.optBoolean("retryNotAccepted"), value.optBoolean("stopped"),
+            value.optBoolean("windowClosed"))
+    }
+
+    @Synchronized
+    override fun noteRetryNotAccepted(binding: String, operation: String) {
+        val entry = checkNotNull(file(binding, operation))
+        write(entry, data(entry).put("retryNotAccepted", true))
+    }
+
+    @Synchronized
+    override fun stopRetry(binding: String, operation: String) {
+        val entry = checkNotNull(file(binding, operation))
+        write(entry, data(entry).put("stopped", true))
+        archive(binding, operation)
+    }
+
+    @Synchronized
+    override fun confirmWindowClosed(binding: String, operation: String) {
+        val entry = file(binding, operation) ?: return
+        val value = data(entry)
+        if (!value.optBoolean("windowClosed")) write(entry, value.put("windowClosed", true).put("stopped", true))
+    }
+
+    @Synchronized
+    fun todoProtection(host: String): AgentTodoProtection {
+        val targets = mutableSetOf<String>()
+        var unknown = false
+        for (entry in records().filter { it.phase != "done-" }) {
+            val value = data(entry.base)
+            if (value.length() == 0) unknown = true
+            if (value.optJSONObject("todo") == null || value.has("host") && value.optString("host") != host) continue
+            val target = value.optString("target")
+            if (target.isBlank()) unknown = true else targets += target
+        }
+        return AgentTodoProtection(unknown, targets)
+    }
+
+    @Synchronized
+    override fun todo(binding: String, operation: String): AgentTodoIntent? =
+        data(file(binding, operation)).optJSONObject("todo")?.let(::AgentTodoIntent)
+
+    @Synchronized
+    override fun target(binding: String, operation: String): String? =
+        data(file(binding, operation)).optString("target").ifBlank { null }
+
+    @Synchronized
+    override fun rememberTarget(binding: String, operation: String, task: String) {
+        val entry = checkNotNull(file(binding, operation))
+        val value = data(entry)
+        check(!value.has("target") || value.getString("target") == task)
+        write(entry, value.put("target", task))
+    }
+
+    @Synchronized
+    override fun archive(binding: String, operation: String) {
+        val entry = file(binding, operation) ?: return
+        if (entry.name.startsWith("arch-")) return
+        if (archived(binding).size >= 128) return
+        move(entry, File(directory, "arch-" + entry.name))
+    }
+
+    @Synchronized
+    override fun detachRetry(binding: String, operation: String) {
+        val entry = checkNotNull(file(binding, operation))
+        check(entry.name.startsWith("arch-"))
+        val value = data(entry)
+        check(value.optBoolean("windowClosed")) { "Control command window is not confirmed closed" }
+        check(value.optJSONObject("todo") == null) { "Todo recovery is still pending" }
+        val closed = records().filter { it.phase == "done-" && it.binding == name(binding) }.sortedBy { it.base.lastModified() }
+        closed.take((closed.size - 127).coerceAtLeast(0)).forEach { delete(it.base) }
+        move(entry, File(directory, "done-" + entry.name.removePrefix("arch-")))
+    }
+
+    @Synchronized
+    override fun remove(binding: String, operation: String) {
+        require(java.util.UUID.fromString(operation).toString() == operation)
+        activeRecords(binding).filter { it.id == operation }.forEach { delete(it.base) }
+    }
+
+    @Synchronized
+    fun removeEndpoint(endpoint: String) {
+        val prefix = prefix(endpoint) + "-"
+        records().filter { it.binding.startsWith(prefix) }.forEach { delete(it.base) }
+    }
+}

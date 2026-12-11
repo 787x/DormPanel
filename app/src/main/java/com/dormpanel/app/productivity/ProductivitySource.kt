@@ -76,6 +76,8 @@ class ProductivitySource(private val store: ProductivityStore, private val clock
         return state.copy(timer = timerAt(owner, state.timer, clock.elapsedMillis(), clock.wallMillis()))
     }
 
+    internal fun todoOwnerIds(): List<String> = states.filterValues { it.todos.isNotEmpty() }.keys.sorted()
+
     private fun timerAt(owner: String, timer: TimerState, elapsed: Long, wall: Long): TimerState {
         if (timer.status != TimerStatus.RUNNING) return timer
         val deadline = synchronized(deadlines) { deadlines[owner]?.get(timer) }

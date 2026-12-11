@@ -74,3 +74,82 @@ Codex CLI 0.152.0 已用隔离本机模拟模型生成 rollout。Session 累计�
 在 Bridge 的 `config.json` 中添加 `"gitProjects": {"项目ID": "/absolute/path/to/checkout"}` 后重启。键为智能体中心中对应主机的项目 ID。目录必须是操作者明确授权的仓库根目录或 linked worktree；桥接进程需要可执行 Git 并读取该工作区。每次仅执行固定只读查询，有并发、超时和输出预算。支持普通 SHA-1 仓库与关联工作区；分离 HEAD、未创建提交、特殊索引或不支持的 Git 元数据可能限制部分字段。分支名称仅在启用 `publicLabels` 时显示，返回值不包含文件名、源码、Diff 正文或本机路径。工作区查询不提供任务级归因或测试证明。
 
 Git 工作区报告为受限扫描。普通仓库和关联工作区读取自身的 .gitignore 和安全可读的公共 Git 元数据目录 info/exclude。全局忽略配置、子模块和隔离的仓库扩展以覆盖字段提示；缺少应有索引或仓库格式不可解析时返回不可用。状态结果不能用来证明整个工作区完全无修改。
+## 托管执行
+
+观察版无需托管依赖。停服后在私有 Bridge 工作目录的 `config.json` 添加 `managed`，按示例替换绝对路径。已有仓库和 Worktree 根是独立、已存在的目录。建议先用测试仓库和专用低权限账号验证平台限制。
+
+```json
+{
+  "managed": {
+    "enabled": true,
+    "parallel": 1,
+    "providerParallel": {"codex": 1, "claude": 1},
+    "providers": {
+      "codex": {
+        "executable": "/absolute/path/to/codex",
+        "acceptExecutionBoundary": true,
+        "commandApproval": false,
+        "structuredInput": false
+      },
+      "claude": {"acceptExecutionBoundary": true}
+    },
+    "projects": {
+      "sandbox-project": {
+        "root": "/absolute/path/to/repository",
+        "worktrees": "/absolute/path/to/managed-worktrees",
+        "base": "main",
+        "providers": ["codex", "claude"],
+        "useExisting": false,
+        "allowDiff": false
+      }
+    }
+  }
+}
+```
+
+上例是配置增量。现有 `lan`、`adapters`、TLS 和观察设置仍需保留。Windows 使用官方 Codex 可执行文件的绝对路径。当前适配器按 Codex CLI **0.152.0** 和 Claude Agent SDK Python **0.2.190** 检查版本。Codex 使用主机原有官方登录，模型目录随当前账户变化。可以在 X08E 明确选择列出的模型，也可在主机设置 `defaultModel`。无该项时保留主机的默认模型策略，模型不可用时报告失败。通过 `approvalPolicy` 可选 `on-request` 或 `untrusted`。开启受支持的命令审批须另设 `commandApproval`。Codex 结构化问题依赖版本中的实验接口，须显式开启 `structuredInput`。
+
+项目已有授权、任务或工作区记录后，原来的项目 ID 绑定到对应的仓库和 Worktree 根。更换根路径时为新目标创建新项目 ID 并重新授权。
+
+允许读取 Diff 时须同时设置 `"allowDiff": true` 和明确范围，例如 `"diffPaths": ["src", "tests"]`。路径相对于仓库根，设备通过独立内容授权访问。超过查询预算时停止读取。
+
+Claude 由主机管理员显式安装可选依赖 `uv sync --locked --extra claude`，其中包含官方 CLI。先依照 Anthropic 的 SDK 部署文档配置受支持的认证及账单。SDK/API 使用可能需要有效的 API 账单、云供应商配置或组织明确授予的订阅能力。Bridge 使用主机已有设置，X08E 只持有自己的 Bridge 配对凭据。当前 Claude 适配器沿用 SDK 的模型配置，可在一轮结束后续接原会话。
+
+Claude 托管是独立运行配置，默认不加载用户或项目设置中的自动放行、Hooks 和插件。管理员可在 Claude 托管配置添加 `denyTools`，把适用于托管工作区的规则交给 SDK 拒绝；主机企业策略仍由官方 CLI 执行。
+
+```text
+dormpanel-agent --home <目录> control-doctor
+dormpanel-agent --home <目录> clients
+dormpanel-agent --home <目录> control-grant <设备ID> sandbox-project task_control approval session_content git_write
+dormpanel-agent --home <目录> control-share <任务ID> <另一设备ID>
+dormpanel-agent --home <目录> control-queue pause
+dormpanel-agent --home <目录> control-queue resume
+```
+
+`control-grant` 替换当前设备对项目的全部托管权限，省略权限参数可撤销。另一设备必须已有项目操作授权，管理员可用 `control-share … --remove` 撤销任务共享。正常配对码仍只授予观察和可选已读。设置、真实安装和计费差异见 [Codex App Server](https://developers.openai.com/codex/app-server/)、[Claude SDK 配置](https://code.claude.com/docs/en/agent-sdk/overview)及 [Bridge 安全边界](agent-security.md#托管执行的授权和隐私)。
+
+启动或控制请求若结果未知，可用 `control-doctor` 和 X08E 回执定位隔离任务。主机重启时按已持久化的队列恢复，原运行或派送没有可核实终态时占用相应工作区。管理员在 Provider 端和操作系统中核实进程及子进程停止后，通过 `control-queue release --task <任务ID> --verified-stopped` 释放占用。批准、回答和 Git 命令保留原回执。操作失败后的重复提交应使用同一操作 ID。未确认的 Worktree 保留分支、目录及 SQLite 记录供人工核查。
+
+单主机支持最多 16 个项目、512 条作业、8192 条回执、16384 条最近审计，最多 4 个执行槽及每项目 8 个受管 Worktree。每个执行最多 32 个审批或输入请求，单次请求最长 3 分钟，Prompt 和回复各 12000 UTF-8 字节，Git 查询上限 64 KiB。普通命令预留容量给拒绝、回答、中断和取消。调度器和停服后的 `maintain` 会分批清理超过三天且窗口已关闭的已核实回执，以及超过十四天且没有依赖、未决回执或隔离占用的终态作业。仍有作业引用的可继续会话身份保留。维护沿用原主机身份、配对、权限与观察游标。
+
+`control-doctor` 可检查队列和回执各状态的数量。未知回执应先在主机核对；主机管理员可用 `control-archive <设备ID> <操作ID> --verified` 确认归档已脱离活动或隔离资源的未知回执。仍被隔离的工作区和执行受原有核查限制。
+
+Worktree 的持久化准备、可能已启动、已核实和隔离状态对应独立恢复路径。确定未启动时撤销创建预留或恢复移除前的工作区。启动后的不确定结果保留现场，停服后可用 `control-reconcile-git` 重新核对 Git 元数据及注册状态，并列出仍隔离的工作区。
+
+依赖的任务归属、共享状态、项目与内容权限在派送前重新检查。恢复共享后，仍符合条件的排队任务可以继续；单独撤掉内容权限时只传递当前任务的 Prompt。可信 Provider 活动和有效原生等待维持观察新鲜度。Codex 根据精确的原生轮次去重；身份注册窗口及 Claude 缺少精确轮次关联的重叠期间会记录采集覆盖缺口，其他独立轮次继续观测。已观察到未结束的外部轮次会阻止同一会话的托管续接。
+
+### 专项验证
+
+在 Windows 主机使用 Codex CLI 0.152.0 与模型目录返回的 `gpt-5.6-luna`。Bridge 实际创建会话并执行两轮，第二轮回读第一轮上下文。在独立审批测试中，官方权限请求收到拒绝回执，另一次中断由官方终态确认。两个场景均检查目标文件未产生。
+
+X08E 真机 API 28、1280×800 使用独立 `.agentpr3.testbed` APK。真实 Codex 新任务和真实权限拒绝分别通过一项 instrumentation。配对、提交、回执通过本机 HTTPS，ADB reverse 只承载原 TLS 流量。验收检查 Bridge SQLite 的决定为拒绝，工作区没有被拒绝操作的副作用。复跑使用 `tests/managed_host.py`、已登录的 Codex 与隔离目录，再运行 `AgentManagedAndroidTest`。Wi-Fi 直连以及新的托管提醒在黑屏和勿扰下的完整实机组合仍待验证。
+
+调度、权限、故障恢复及真实 Git Worktree 由 Bridge 专项测试覆盖；真实 Claude 账户执行和 Codex → Claude → Todo 全流程仍待带可用 Claude 认证的主机验证。Android 全量回归复现了已记录的 `WebDavClientTest.lastModifiedFallbackAndTimeout` 及 `SyncV3EngineTest.publishes1024AndRotatesWithoutGlobalCommitLimit` 失败。
+
+首轮审查修复后，Bridge 65 项测试通过，Agent Core JVM、X08E 投影专项测试及 X08E/Phone 构建通过。真机隔离夹具重新通过真实 Codex 批准、拒绝和任务创建。主机收到两种原生决定，分别保存回执。批准用例中 Codex 报告 Windows 拒绝目标文件写入，实际工作区检查确认文件未产生。独立响应故障夹具在 Bridge 持久化后隐藏成功响应，设备新进程通过批量回执恢复原 Todo 关联，主机只有一条创建回执和一个任务。Claude 固定版本输入字段、用量与许可路径进行了确定性检查，真实账户仍待验证。
+
+第二轮审查验证使用真实 CodexPeer 写入锁和可控管道，断言撤销后发送零条旧命令。Git 测试在真实临时仓库注入启动前撤权、变更后失败及结果事务丢失。X08E 隔离包覆盖连续拒绝、关键日志预算、72 条归档重读、解除标记保护和 HTTP 410 后的人工关联及放弃。真机经临时 USB 转发接入隔离 HTTPS Bridge。
+
+第三轮 Android 源码基线为 `d30810aaafa12557b171bd475c8b9d1677cfcccd`。API 28 真机七项专项通过，覆盖 AtomicFile 崩溃文件状态、解除标记、容量、隐藏已接收响应、重启后复用原 operationId、停止重试及人工 Todo 恢复。仅剩备份的集成夹具实际保留了一个对应任务和一条创建回执。Agent Core 的人工冲突及写入失败专项通过。双主机 TLS 重启用例在组合运行出现超时，基线与该分支分别单跑通过。
+
+收尾修复通过隔离 SQLite 和可控时钟验证 GET/POST 关闭证据、截止相等、时钟回拨、重开数据库、提交失败、并发接收和维护回滚。收尾只改 Bridge，复用上述 Android 构建及真机证据。真实 Claude 账户、完整跨 Provider 工作流、Wi-Fi 直连及黑屏和勿扰组合仍属未复验范围。

@@ -154,6 +154,24 @@ def parser():
     hook.add_argument("action", choices=("install", "check", "uninstall"))
     hook.add_argument("--settings", type=Path, default=Path.home() / ".claude" / "settings.json")
     commands.add_parser("claude-event")
+    grant = commands.add_parser("control-grant")
+    grant.add_argument("client")
+    grant.add_argument("project")
+    grant.add_argument("scopes", nargs="*")
+    share = commands.add_parser("control-share")
+    share.add_argument("task")
+    share.add_argument("client")
+    share.add_argument("--remove", action="store_true")
+    commands.add_parser("control-doctor")
+    commands.add_parser("control-reconcile-git")
+    archive = commands.add_parser("control-archive")
+    archive.add_argument("client")
+    archive.add_argument("operation")
+    archive.add_argument("--verified", action="store_true")
+    queue = commands.add_parser("control-queue")
+    queue.add_argument("action", choices=("pause", "resume", "release"))
+    queue.add_argument("--task")
+    queue.add_argument("--verified-stopped", action="store_true")
     return cli
 
 
@@ -240,6 +258,61 @@ def run(args):
         report(root, config, raw)
         return None
     store = Store(root / "agent.sqlite", config["diskMiB"])
+    managed_config = config.get("managed", {})
+    enable_managed = managed_config.get("enabled") is True
+    if args.command.startswith("control-") or args.command == "serve" and enable_managed:
+        from .managed import MAX_RECEIPTS, MAX_TASKS, Managed, archive_unknown, manage_scheduler, set_grants, share_task
+        from .managed_providers import load_providers
+        if args.command == "control-doctor" and not enable_managed:
+            return {"enabled": False}
+        if not enable_managed or config["demo"]:
+            raise ValueError("managed execution is disabled")
+        if args.command == "control-grant":
+            if args.project not in managed_config["projects"]:
+                raise ValueError("project not configured")
+            Managed(store, managed_config, {})
+            set_grants(store, args.client, args.project, args.scopes)
+            return {"configured": True}
+        if args.command == "control-share":
+            share_task(store, args.task, args.client, not args.remove)
+            return {"configured": True}
+        if args.command == "control-archive":
+            if not args.verified:
+                raise ValueError("administrator verification required")
+            archive_unknown(store, args.client, args.operation)
+            return {"configured": True}
+        if args.command == "control-queue":
+            if args.action == "release" and (not args.task or not args.verified_stopped):
+                raise ValueError("release requires administrator verification of stopped execution")
+            manage_scheduler(store, args.action, args.task)
+            return {"configured": True}
+        providers, availability = load_providers(managed_config)
+        managed = Managed(store, managed_config, providers)
+        for project in managed.projects.values():
+            for path in (project.root, project.worktrees):
+                if path is not None and (path == root or path in root.parents or root in path.parents):
+                    raise ValueError("managed workspaces and the private Bridge directory must be separate")
+        if args.command == "control-reconcile-git":
+            from .managed_git import reconcile
+            with server_lock(root):
+                reconcile(managed)
+            with store.tx(False) as db:
+                return {"isolated": [dict(row) for row in db.execute(
+                    "SELECT id,project,state FROM managed_workspaces WHERE state='unknown' ORDER BY project,id")]}
+        if args.command == "control-doctor":
+            with store.tx(False) as db:
+                return {"enabled": True, "providers": availability, "parallel": managed.total,
+                        "paused": managed.paused(db),
+                        "limits": {"jobs": MAX_TASKS, "receipts": MAX_RECEIPTS,
+                                   "routineReceipts": MAX_RECEIPTS - min(768, MAX_RECEIPTS // 2)},
+                        "jobs": dict(db.execute("SELECT state,COUNT(*) FROM managed_jobs GROUP BY state")),
+                        "workspaces": dict(db.execute("SELECT state,COUNT(*) FROM managed_workspaces GROUP BY state")),
+                        "requests": dict(db.execute("SELECT state,COUNT(*) FROM managed_requests GROUP BY state")),
+                        "receipts": dict(db.execute("SELECT state,COUNT(*) FROM managed_receipts GROUP BY state"))}
+        if security in ("broadAccess", "unverified"):
+            raise ValueError("managed storage requires a private Bridge workspace")
+    else:
+        managed = None
     if args.command == "info":
         return dict(conn, version=VERSION, hostId=store.host, platform=platform.system(), demo=config["demo"])
     if args.command == "maintain":
@@ -249,6 +322,11 @@ def run(args):
         with server_lock(root):
             for _ in range(32):
                 store.prune(days)
+            with store.tx() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='managed_jobs'").fetchone():
+                    from .managed import Managed
+                    for _ in range(32):
+                        Managed.prune(db, int(datetime.now(timezone.utc).timestamp() * 1000))
             with store.connect() as db:
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 if args.compact:
@@ -313,7 +391,7 @@ def run(args):
                     create_app(store, () if config["demo"] else adapters, config["days"], config["demo"],
                                config["scanSeconds"], host_label=config.get("hostLabel"),
                                public_labels=config.get("publicLabels") is True,
-                               git_projects=config.get("gitProjects")),
+                               git_projects=config.get("gitProjects"), managed=managed),
                     ssl_certfile=str(tls_directory(root, config) / "tls.pem"),
                     ssl_keyfile=str(tls_directory(root, config) / "tls.key"),
                     proxy_headers=False, access_log=False, ws="websockets", ws_max_size=1024,

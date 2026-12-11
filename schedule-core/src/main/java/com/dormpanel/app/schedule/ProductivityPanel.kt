@@ -53,7 +53,8 @@ class ProductivityPanel(
     private val academicsOnly: Boolean = false,
     private val dateEditor: ProductivityDateEditorFactory = ::ProductivityDateFields,
     private val dateLabel: (ProductivityDate) -> String = ProductivityDate::toString,
-    private val todoText: ((String, TodoPlan, Boolean) -> CharSequence)? = null
+    private val todoText: ((String, TodoPlan, Boolean) -> CharSequence)? = null,
+    private val todoAction: ((ProductivityVersion, ProductivityRecord.Task, TodoPlan) -> Unit)? = null,
 ) : AutoCloseable {
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
     private val column = column()
@@ -305,6 +306,9 @@ class ProductivityPanel(
             }
             val actions = actions()
             val occurrence = plan.occurrence.takeUnless { plan.repeat == TodoRepeat.NONE }
+            if (todoAction != null && expected != null) actions.action("AI 任务", true) {
+                todoAction.invoke(expected, task, plan)
+            }
             if (!plan.ended) actions.action(if (occurrence != null) "完成本期" else if (task.completed) "取消完成" else "标为完成", writable) {
                 save(requireNotNull(expected), listOf(ProductivityEdit.SetTaskCompleted(task.id, !task.completed, occurrence)))
             }

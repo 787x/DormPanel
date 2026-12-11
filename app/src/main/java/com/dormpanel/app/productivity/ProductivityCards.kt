@@ -398,6 +398,11 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
                 todoText = { title, plan, completed ->
                     styledTodo(title, plan, completed, appearance.state.themeMode, Instant.now(), ZoneId.systemDefault(), stacked = true)
                 }, sourceAction = ::secondaryAction, decorate = ::decorateShared,
+                todoAction = { version, task, plan ->
+                    (context as? com.dormpanel.app.agent.AgentNavigation)?.openTodoAgent(
+                        com.dormpanel.app.agent.AgentTodoLink(version.datasetId, task.listId, task.id,
+                            plan.occurrence.takeIf { plan.repeat != TodoRepeat.NONE }), task.text)
+                },
                 decorateContent = { applyAppearanceTree(it, appearance.state) },
                 validate = { check(reference.read(bindings) == target.encode()) { "卡片数据来源已变化" } })
             val dialog = android.app.AlertDialog.Builder(context).setTitle(productivityKind.label)
@@ -507,6 +512,15 @@ class ProductivityCardView(context: Context, appearance: AppearanceController, p
                 }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                 line.addView(button(R.string.productivity_edit) {
                     todoEditor(task)
+                })
+                line.addView(Button(context).apply {
+                    text = "AI 任务"
+                    minHeight = 48.dp
+                    setOnClickListener {
+                        if (interactions.enabled) (context as? com.dormpanel.app.agent.AgentNavigation)?.openTodoAgent(
+                            com.dormpanel.app.agent.AgentTodoLink(null, card.id, task.id,
+                                task.plan.occurrence.takeIf { task.plan.repeat != TodoRepeat.NONE }), task.text)
+                    }
                 })
                 line.addView(button(R.string.productivity_delete) { source.deleteTodo(card.id, task.id) })
                 tasks.addView(line)

@@ -78,6 +78,27 @@ interface AgentDataSource {
     suspend fun git(endpointId: String, project: String): JSONObject = error("Git information unavailable")
     suspend fun alerts(endpointId: String): JSONObject
     suspend fun acknowledge(endpointId: String, id: String)
+    suspend fun control(endpointId: String): AgentControlSnapshot = error("Managed control unavailable")
+    suspend fun controlTask(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
+    suspend fun managedObservation(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
+    suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand,
+        todo: AgentTodoIntent? = null): AgentControlReceipt =
+        error("Managed control unavailable")
+    suspend fun controlPage(endpointId: String, filters: Map<String, String>): AgentControlPage =
+        error("Managed control unavailable")
+    suspend fun controlReceipt(endpointId: String, operation: String): AgentControlReceipt = error("Managed control unavailable")
+    suspend fun controlReceipts(endpointId: String): List<AgentControlReceipt> = emptyList()
+    suspend fun pendingControl(endpointId: String): Set<String> = emptySet()
+    suspend fun localControlOperations(endpointId: String): List<AgentLocalOperation> = emptyList()
+    suspend fun controlReceiptPage(endpointId: String, before: String?): AgentReceiptPage =
+        error("Managed control unavailable")
+    suspend fun recoverControlTodo(endpointId: String, operation: String, task: String? = null): AgentTodoRecovery =
+        error("Managed control unavailable")
+    suspend fun stopControlRetry(endpointId: String, operation: String): Unit = error("Managed control unavailable")
+    suspend fun detachControlRetry(endpointId: String, operation: String) = Unit
+    suspend fun controlWorkspace(endpointId: String, workspace: String, diff: Boolean): JSONObject =
+        error("Managed control unavailable")
+    suspend fun controlAudit(endpointId: String): JSONObject = error("Managed control unavailable")
 }
 
 data class AgentTaskQuery(
@@ -104,7 +125,11 @@ data class AgentStatisticsQuery(
 class AgentRepository(
     private val credentials: AgentCredentials,
     private val cache: AgentCache,
+    private val operations: AgentOperationJournal? = null,
 ) : AgentDataSource, AutoCloseable {
+    var completeTodo: (String, String, AgentTodoIntent) -> AgentTodoRecovery = { _, _, _ -> AgentTodoRecovery.STORAGE_FAILED }
+    var validateRecoveryTodo: suspend (AgentTodoIntent) -> Boolean = { true }
+    private val commandsInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private class Host(val endpoint: AgentEndpoint, val generation: Long, val lifecycle: Job, val write: Mutex) {
         var job: Job? = null
         @Volatile var cacheKey: String? = null
@@ -361,29 +386,120 @@ class AgentRepository(
         }
 
     private suspend fun query(endpointId: String, path: String, values: Map<String, String> = emptyMap(),
-                              body: JSONObject? = null): JSONObject = withContext(Dispatchers.IO) {
+                              body: JSONObject? = null, operation: String? = null,
+                              todo: AgentTodoIntent? = null): JSONObject = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
             val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+            val privileged = path == "control" || path.startsWith("control/")
+            if (privileged && state.value[endpointId]?.current != true) throw java.io.IOException("Host not synchronized")
+            val binding = "$endpointId|${credential.hostId}|${credential.clientId}"
+            var actual: String? = null
+            var flight: String? = null
+            var firstSend = false
             try {
+                if (operation != null && body != null) {
+                    val fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(body.toString().encodeToByteArray())
+                        .joinToString("") { "%02x".format(it.toInt() and 255) }
+                    val time = host.committed?.bridgeTime?.estimate(monotonicMillis()) ?: System.currentTimeMillis()
+                    val journal = checkNotNull(operations)
+                    val critical = body.getString("action") in setOf("decide", "answer", "interrupt", "cancel")
+                    val reserved = journal.reserve(binding, operation.ifBlank { newOperationId(time) }, fingerprint, todo, critical)
+                    actual = reserved
+                    val key = "$binding|$reserved"
+                    check(commandsInFlight.add(key)) { "Control operation already in flight" }
+                    flight = key
+                    if (reserved in journal.archived(binding) || journal.disposition(binding, reserved).stopped) {
+                        return@async query(endpointId, "control/receipts/" + reserved)
+                    }
+                    firstSend = journal.beginSend(binding, reserved)
+                    body.put("operationId", actual)
+                }
                 AgentTransport(host.endpoint).use {
-                    val result = it.rest(path, credential, values, body)
+                    val result = try { it.rest(path, credential, values, body) }
+                    catch (error: AgentHttpError) {
+                        when {
+                            actual != null && error.notAccepted == actual ->
+                                JSONObject().put("operationId", actual).put("action", body?.optString("action"))
+                                    .put("state", if (firstSend) "rejected" else "retryNotAccepted").put("reason", error.detail)
+                            error.status == 410 && error.detail == "operation_window_closed" &&
+                                (actual != null || path.startsWith("control/receipts/")) ->
+                                JSONObject().put("operationId", actual ?: path.substringAfterLast('/'))
+                                    .put("action", body?.optString("action").orEmpty()).put("state", "archived")
+                            path.startsWith("control/receipts/") && error.status in setOf(403, 404) ->
+                                JSONObject().put("operationId", path.substringAfterLast('/')).put("action", "")
+                                    .put("state", if (error.status == 403) "forbidden" else "notFound")
+                            else -> throw error
+                        }
+                    }
                     if (configured[endpointId]?.generation != host.generation || host.rejected) {
                         throw CancellationException("Endpoint changed")
                     }
+                    if (privileged && state.value[endpointId]?.current != true) throw java.io.IOException("Host not synchronized")
+                    if (path == "control/commands" || path.startsWith("control/receipts/")) reconcileReceipt(binding, credential.hostId, result)
+                    if (path == "control/receipts") result.getJSONArray("items").objects()
+                        .forEach { row -> reconcileReceipt(binding, credential.hostId, row) }
                     result
                 }
             } catch (denied: AgentAuth) {
                 host.rejected = true
                 host.job?.cancel()
                 publish(host, AgentConnection.AUTH_FAILED)
-                throw denied
+                throw actual?.let { AgentOperationPending(it, denied) } ?: denied
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                throw actual?.let { AgentOperationPending(it, error) } ?: error
+            } finally {
+                flight?.let(commandsInFlight::remove)
             }
         }
         try {
             request.await()
         } finally {
             request.cancel()
+        }
+    }
+
+    internal fun reconcileReceipt(binding: String, host: String, row: JSONObject) {
+        val journal = operations ?: return
+        synchronized(journal) { reconcileReceipt(journal, binding, host, row) }
+    }
+
+    private fun reconcileReceipt(journal: AgentOperationJournal, binding: String, host: String, row: JSONObject) {
+        val operation = row.getString("operationId")
+        val state = row.getString("state")
+        val action = row.getString("action")
+        try {
+            if (state == "retryNotAccepted") {
+                journal.noteRetryNotAccepted(binding, operation)
+                return
+            }
+            if (state == "archived") journal.confirmWindowClosed(binding, operation)
+            val todo = journal.todo(binding, operation)
+            if (todo != null && (state == "received" || state == "archived")) {
+                val target = (if (state == "received") row.optString("target").ifBlank { null } else null)
+                    ?: journal.target(binding, operation)
+                if (target != null) {
+                    journal.rememberTarget(binding, operation, target)
+                    row.put("target", target)
+                    val outcome = completeTodo(host, target, todo)
+                    row.put("associationOutcome", outcome.name)
+                    if (outcome in setOf(AgentTodoRecovery.STORAGE_FAILED, AgentTodoRecovery.INVALID)) {
+                        row.put("associationPending", true)
+                    } else journal.remove(binding, operation)
+                    return
+                }
+                row.put("associationPending", true)
+            }
+            when {
+                state in setOf("unknown", "archived") -> journal.archive(binding, operation)
+                state in setOf("observed", "failed", "expired", "rejected") ||
+                    state == "received" && !row.isNull("target") ||
+                    state == "accepted" && action != "interrupt" -> journal.remove(binding, operation)
+            }
+        } catch (_: Exception) {
+            row.put("associationPending", true)
         }
     }
 
@@ -395,6 +511,112 @@ class AgentRepository(
         query(endpointId, "statistics", filters.parameters())
     override suspend fun git(endpointId: String, project: String) = query(endpointId, "projects/" + AgentProtocol.identity(project) + "/git")
     override suspend fun alerts(endpointId: String) = query(endpointId, "alerts")
+    override suspend fun control(endpointId: String) = AgentControlSnapshot(query(endpointId, "control")).also {
+        check(it.hostId == configured[endpointId]?.endpoint?.hostId)
+    }
+    override suspend fun controlTask(endpointId: String, id: String) =
+        AgentControlDetail(query(endpointId, "control/tasks/" + AgentProtocol.identity(id)))
+    override suspend fun managedObservation(endpointId: String, id: String) =
+        AgentControlDetail(query(endpointId, "control/observations/" + AgentProtocol.identity(id)))
+    override suspend fun sendControl(endpointId: String, operation: String, command: AgentControlCommand, todo: AgentTodoIntent?) =
+        AgentControlReceipt(query(endpointId, "control/commands", body = command.payload(), operation = operation, todo = todo))
+    override suspend fun controlPage(endpointId: String, filters: Map<String, String>) =
+        AgentControlPage(query(endpointId, "control/tasks", filters))
+    override suspend fun controlReceipt(endpointId: String, operation: String) =
+        AgentControlReceipt(query(endpointId, "control/receipts/" + AgentProtocol.identity(operation)))
+    override suspend fun controlReceipts(endpointId: String): List<AgentControlReceipt> =
+        query(endpointId, "control/receipts").getJSONArray("items").objects().map(::AgentControlReceipt)
+    override suspend fun controlReceiptPage(endpointId: String, before: String?): AgentReceiptPage {
+        val params = mutableMapOf("limit" to "16")
+        before?.let { params["before"] = it }
+        val row = query(endpointId, "control/receipts", params)
+        return AgentReceiptPage(row.getJSONArray("items").objects().map(::AgentControlReceipt),
+            row.optString("next").takeUnless { row.isNull("next") || it.isBlank() })
+    }
+
+    private fun controlBinding(endpointId: String): Pair<Host, String> {
+        val host = configured[endpointId] ?: throw AgentAuth()
+        val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+        check(state.value[endpointId]?.current == true)
+        return host to "$endpointId|${credential.hostId}|${credential.clientId}"
+    }
+
+    private fun localControlBinding(endpointId: String): String {
+        val host = configured[endpointId] ?: throw AgentAuth()
+        val credential = host.credential ?: throw AgentAuth()
+        return "$endpointId|${credential.hostId}|${credential.clientId}"
+    }
+
+    override suspend fun localControlOperations(endpointId: String): List<AgentLocalOperation> = withContext(Dispatchers.IO) {
+        val binding = localControlBinding(endpointId)
+        val now = state.value[endpointId]?.takeIf { it.current }?.snapshot?.bridgeTime?.estimate(monotonicMillis())
+        val journal = operations ?: return@withContext emptyList()
+        synchronized(journal) {
+            val archived = journal.archived(binding)
+            (journal.entries(binding).sorted() + archived.sorted()).distinct().map {
+                try {
+                    AgentLocalOperation(it, it in archived, journal.todo(binding, it), journal.target(binding, it),
+                        journal.disposition(binding, it), windowRemainingMillis = now?.let { time -> commandWindowRemaining(it, time) })
+                } catch (_: Exception) {
+                    AgentLocalOperation(it, it in archived, null, null, recoveryError = true)
+                }
+            }
+        }
+    }
+
+    override suspend fun stopControlRetry(endpointId: String, operation: String): Unit = withContext(Dispatchers.IO) {
+        val binding = localControlBinding(endpointId)
+        val journal = checkNotNull(operations)
+        synchronized(journal) {
+            check("$binding|$operation" !in commandsInFlight) { "Control operation is still in flight" }
+            journal.stopRetry(binding, AgentProtocol.identity(operation))
+        }
+    }
+
+    override suspend fun recoverControlTodo(endpointId: String, operation: String, task: String?): AgentTodoRecovery = withContext(Dispatchers.IO) {
+        val (host, binding) = controlBinding(endpointId)
+        val journal = checkNotNull(operations)
+        val intent = journal.todo(binding, operation) ?: return@withContext AgentTodoRecovery.INVALID
+        if (task != null) {
+            controlTask(endpointId, task)
+            if (!validateRecoveryTodo(intent)) return@withContext AgentTodoRecovery.INVALID
+        }
+        synchronized(journal) {
+            check(controlBinding(endpointId).first === host)
+            recoverTodo(journal, binding, host.endpoint.hostId, operation, task, intent)
+        }
+    }
+
+    internal fun recoverTodo(journal: AgentOperationJournal, binding: String, host: String, operation: String,
+                             task: String?, intent: AgentTodoIntent): AgentTodoRecovery {
+        return try {
+            if (journal.todo(binding, operation) != intent) return AgentTodoRecovery.INVALID
+            val target = journal.target(binding, operation)
+            if (task != null && target != null && target != task) return AgentTodoRecovery.CONFLICT
+            val outcome = if (task == null) AgentTodoRecovery.ABANDONED else completeTodo(host, task, intent)
+            if (outcome in setOf(AgentTodoRecovery.SAVED, AgentTodoRecovery.ALREADY_LINKED, AgentTodoRecovery.ABANDONED)) {
+                journal.abandonTodo(binding, operation)
+            }
+            outcome
+        } catch (_: Exception) {
+            AgentTodoRecovery.STORAGE_FAILED
+        }
+    }
+    override suspend fun pendingControl(endpointId: String): Set<String> = withContext(Dispatchers.IO) {
+        val host = configured[endpointId] ?: throw AgentAuth()
+        val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+        val binding = "$endpointId|${credential.hostId}|${credential.clientId}"
+        operations?.let { it.entries(binding) + it.archived(binding) }.orEmpty()
+    }
+    override suspend fun detachControlRetry(endpointId: String, operation: String) = withContext(Dispatchers.IO) {
+        val host = configured[endpointId] ?: throw AgentAuth()
+        val credential = host.credential?.takeIf { host.synchronizedGrant && !host.rejected } ?: throw AgentAuth()
+        operations?.detachRetry("$endpointId|${credential.hostId}|${credential.clientId}", AgentProtocol.identity(operation))
+        Unit
+    }
+    override suspend fun controlWorkspace(endpointId: String, workspace: String, diff: Boolean) =
+        query(endpointId, "control/workspaces/" + AgentProtocol.identity(workspace), mapOf("diff" to diff.toString()))
+    override suspend fun controlAudit(endpointId: String) = query(endpointId, "control/audit")
     override suspend fun acknowledge(endpointId: String, id: String) {
         val result = query(endpointId, "alerts/" + AgentProtocol.identity(id) + "/ack", body = JSONObject())
         check(result.opt("acknowledged") == true)
