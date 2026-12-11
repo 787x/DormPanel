@@ -22,7 +22,7 @@
 - **Hub 与 Web**：两个逻辑独立的真实 HTTPS/WSS Bridge 使用确定性 Provider。验证响应丢失后重开 Hub 仍核对同一 UUIDv7、不同主体不能查看未共享任务、跨主机步骤经过人工验收才派送、移动客户端撤销立即断流，以及旧 Todo 修订无法复活已解除关联。浏览器通过隔离 HTTPS 网关打开正式 Web 导航和执行观察配对。Phone API 37 正式入口通过 Hub 配对并读到原 Bridge 状态。
 - **fnOS 升级**：通过指定测试机应用中心将 0.8.1 原位更新至 0.8.3，再更新至测试清单版本 0.8.4。应用保持运行。升级前后，安装身份文件、课程目录和业务 CLI/MCP 账本哈希一致。两个 Unix Socket 保留 `0600` 包用户权限。
 - **CLI / MCP**：既有 AgentService 专项与新增双 Bridge 集成合计 30 项通过，另有 2 项外部业务夹具跳过。已升级 FPK 的 CLI 与独立 MCP stdio 各发现 16 个 AI 工具，默认权限为只读。独立管理员批准、原操作号解析、禁用 Hub 时的隔离行为均有实际请求证据。
-- **Home Assistant**：27 项 Python 测试通过。Home Assistant Core 2026.9.3 在隔离环境中通过配置选项配对真 TLS Bridge，注册稳定来源实体。实时事件触发实际 HA 自动化并将测试用 `input_boolean` 打开，随后卸载集成。语音组件缺少 WSL 构建依赖，其启动错误不影响本次 AI 用例。
+- **Home Assistant**：27 项 Python 测试通过。Home Assistant Core 2026.9.3 在隔离环境中通过配置选项配对真 TLS Bridge，注册稳定来源实体。实时事件触发实际 HA 自动化并将测试用 `input_boolean` 打开，随后卸载集成。既有设备链路的独立 Core 回归也通过，覆盖 24 个原有实体、真实服务调用、设备隔离及 HA 重启。语音组件缺少 WSL 构建依赖，其启动错误不影响上述用例。
 - **Windows 与 Linux**：从 ZIP 解压运行 Bridge 并通过 HTTPS 访问。更换程序后，Windows 保留原主机身份、证书和客户端配对，撤销后快照返回 401。管理窗口实际启停隔离进程。Linux wheel 原位更换通过，systemd 用户实例启动、重启及停止均已实测。
 
 ## 验收边界
