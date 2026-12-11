@@ -1,0 +1,359 @@
+import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { request } from 'node:https';
+import { checkServerIdentity } from 'node:tls';
+import { join } from 'node:path';
+import { unlink } from 'node:fs/promises';
+import { Store } from './store.mjs';
+import { ensure } from './protocol.mjs';
+import WebSocket from 'ws';
+
+const identity = /^[a-zA-Z0-9_.:-]{1,128}$/;
+const operationId = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const actions = new Set(['create', 'cancel', 'interrupt', 'verify', 'retry', 'priority', 'steer',
+  'decide', 'answer', 'worktreeCreate', 'worktreeRemove']);
+const routes = new Map([
+  ['snapshot', 'snapshot'], ['history', 'tasks'], ['statistics', 'statistics'], ['control', 'control'],
+  ['queue', 'control/tasks'], ['receipts', 'control/receipts'], ['audit', 'control/audit'],
+]);
+const resourceRoutes = new Map([
+  ['task', 'control/tasks'], ['receipt', 'control/receipts'], ['workspace', 'control/workspaces'],
+]);
+const observation = new Set(['snapshot', 'history', 'statistics']);
+const frameSize = 2 * 1024 * 1024;
+const own = (obj, key) => Object.hasOwn(obj, key) ? obj[key] : undefined;
+export const IPC_PRINCIPAL = 'agent-package-os';
+
+export function bridgeAddress(value) {
+  const url = new URL(value);
+  const [a, b] = url.hostname.split('.').map(Number);
+  ensure(/^https:\/\/\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\/?$/.test(value) && url.port &&
+    (a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168), 'Bridge 需要明确的私网 IPv4 HTTPS 地址与端口');
+  return url.origin;
+}
+
+function certIdentity(cert, pin) {
+  const certificate = new X509Certificate(cert);
+  ensure(certificate.fingerprint256.replaceAll(':', '').toLowerCase() === pin, '证书指纹不匹配');
+  return certificate.toString();
+}
+
+const digest = value => createHash('sha256').update(value).digest('hex');
+function tls(host) {
+  return {
+    ca: host.cert,
+    checkServerIdentity(name, cert) {
+      return checkServerIdentity(name, cert) ||
+        (cert.fingerprint256?.replaceAll(':', '').toLowerCase() !== host.pin ? new Error('Bridge TLS pin changed') : undefined);
+    },
+  };
+}
+
+export function bridgeStream(host, grant, query) {
+  const url = new URL('/v1/events', host.url);
+  url.protocol = 'wss:';
+  url.search = new URLSearchParams(query);
+  return new WebSocket(url, {
+    ...tls(host), followRedirects: false, handshakeTimeout: 8_000, maxPayload: 65_536,
+    perMessageDeflate: false, headers: { Authorization: 'Bearer ' + grant.token },
+  });
+}
+
+export function upstream(host, path, { grant, payload, query } = {}) {
+  const url = new URL('/v1/' + path, host.url);
+  if (query) url.search = new URLSearchParams(query);
+  const data = payload === undefined ? undefined : JSON.stringify(payload);
+  ensure(data === undefined || Buffer.byteLength(data) <= 64 * 1024, '命令超出大小限制');
+  return new Promise((resolve, reject) => {
+    const abort = AbortSignal.timeout(8_000);
+    const req = request(url, {
+      method: data === undefined ? 'GET' : 'POST', agent: false, ...tls(host), signal: abort,
+      headers: {
+        ...(grant && { Authorization: 'Bearer ' + grant.token }),
+        ...(data !== undefined && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }),
+      },
+    }, res => {
+      let size = 0;
+      const chunks = [];
+      res.on('error', reject);
+      res.on('data', bytes => {
+        size += bytes.length;
+        if (size > frameSize) req.destroy(new Error('Bridge response too large'));
+        else chunks.push(bytes);
+      });
+      res.on('end', () => {
+        try {
+          const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {};
+          resolve({ status: res.statusCode, body });
+        } catch (error) { reject(error); }
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value != null && typeof value === 'object')
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+  return value;
+}
+
+async function pair(host, code, label) {
+  ensure(/^[a-zA-Z0-9_-]{24}$/.test(code), '配对码格式错误');
+  const health = await upstream(host, 'health');
+  ensure(health.status === 200 && health.body.version === 1 && health.body.healthy &&
+    health.body.hostId === host.id, 'Bridge 身份或协议不匹配');
+  const { status, body } = await upstream(host, 'pair', { payload: { code, label } });
+  ensure(status === 200 && body.version === 1 && body.hostId === host.id &&
+    identity.test(body.clientId ?? '') && /^[a-zA-Z0-9_-]{43,128}$/.test(body.token ?? '') &&
+    body.scopes?.includes('observe'), 'Bridge 配对失败');
+  return { clientId: body.clientId, token: body.token, scopes: body.scopes };
+}
+
+export class AgentHub {
+  static async open(dataDir) {
+    const store = new Store(join(dataDir, 'agent-hub'));
+    const state = await store.read('hub.json') ?? { version: 1, enabled: false, hosts: {}, operations: {} };
+    ensure(state.version === 1, '未知的 Agent Hub 配置版本');
+    return new AgentHub(store, state);
+  }
+
+  constructor(store, state) {
+    this.store = store;
+    this.state = state;
+    this.queue = Promise.resolve();
+    this.waiting = 0;
+    this.observed = new Map();
+    this.changed = new Set();
+    this.mobileListener = null;
+  }
+
+  change(fn) {
+    ensure(this.waiting < 8, 'Agent Hub 忙，请稍后重试');
+    this.waiting++;
+    const next = this.queue.then(fn).finally(() => { this.waiting--; });
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  async persist(state) {
+    await this.store.save('hub.json', state);
+    this.state = state;
+    for (const callback of this.changed) callback();
+  }
+
+  status(owner) {
+    return { version: 1, enabled: this.state.enabled, lan: Boolean(this.mobileListener), hosts: Object.values(this.state.hosts).map(host => ({
+      id: host.id, label: host.label, url: host.url, enabled: host.enabled, pin: host.pin,
+      controlPaired: !!own(host.grants, owner), ipcObserve: host.ipcObserve === true,
+      ipcControlPaired: !!own(host.grants, IPC_PRINCIPAL), lastSynchronizedAt: this.observed.get(host.id)?.time ?? null,
+      mobileClients: Object.values(this.state.mobile ?? {}).filter(row => row.hostId === host.id)
+        .map(({ id, label, owner, tokenHash }) => ({ id, label, owner, paired: Boolean(tokenHash) })),
+    })) };
+  }
+
+  async admin(owner, input) {
+    if (input.mode === 'status') return this.status(owner);
+    return this.change(async () => {
+      const state = structuredClone(this.state);
+      if (input.mode === 'configure') {
+        ensure(typeof input.enabled === 'boolean', '启用状态无效');
+        state.enabled = input.enabled;
+        await this.persist(state);
+        if (!state.enabled) this.observed.clear();
+        return this.status(owner);
+      }
+      ensure(state.enabled && typeof input.host === 'string' && identity.test(input.host), 'Agent Hub 已关闭或主机无效');
+      const host = own(state.hosts, input.host);
+      state.mobile ??= {};
+      switch (input.mode) {
+        case 'add': {
+          ensure(!host && Object.keys(state.hosts).length < 8 && typeof input.label === 'string' &&
+            input.label.trim().length > 0 && input.label.length <= 64 && typeof input.cert === 'string' &&
+            input.cert.length <= 8192 && /^[0-9a-f]{64}$/.test(input.pin), '主机资料不完整、重复或超过容量');
+          const added = { id: input.host, url: bridgeAddress(input.url), label: input.label.trim(),
+            pin: input.pin, cert: certIdentity(input.cert, input.pin), enabled: true, grants: {} };
+          added.observe = await pair(added, input.code, 'fnOS-observer');
+          ensure(added.observe.scopes.length === 1 && added.observe.scopes[0] === 'observe',
+            '聚合配对需要仅观察配对码');
+          state.hosts = { ...state.hosts, [added.id]: added };
+          break;
+        }
+        case 'bind':
+          ensure(host?.enabled, '主机不可用');
+          ensure(Object.keys(host.grants).length < 16 || own(host.grants, owner), '控制配对数已达上限');
+          host.grants[owner] = await pair(host, input.code, 'fnOS-admin-' + owner);
+          break;
+        case 'unbind':
+          ensure(host, '主机不存在');
+          delete host.grants[owner];
+          break;
+        case 'enableIpcObservation':
+          ensure(host && typeof input.enabled === 'boolean', '主机设置无效');
+          host.ipcObserve = input.enabled;
+          break;
+        case 'bindIpc':
+          ensure(host?.enabled && host.ipcObserve, '请先授权本机 CLI/MCP 观察');
+          host.grants[IPC_PRINCIPAL] = await pair(host, input.code, 'fnOS-CLI-MCP');
+          break;
+        case 'unbindIpc':
+          ensure(host, '主机不存在');
+          delete host.grants[IPC_PRINCIPAL];
+          break;
+        case 'mobileInvite': {
+          ensure(this.mobileListener && host?.enabled && typeof input.label === 'string' &&
+            input.label.trim().length > 0 && input.label.length <= 64, '移动监听、主机或设备名称不可用');
+          const now = Date.now();
+          state.mobile = Object.fromEntries(Object.entries(state.mobile).filter(([, row]) =>
+            row.tokenHash || row.expires > now));
+          ensure(Object.keys(state.mobile).length < 24, '移动客户端数量已达上限');
+          const id = randomUUID();
+          const code = randomBytes(18).toString('base64url');
+          const grant = await pair(host, input.code, 'fnOS-mobile-' + id);
+          const expires = now + 300_000;
+          state.mobile[id] = { id, owner, hostId:host.id, label:input.label.trim(), codeHash:digest(code), expires, grant,
+            collaborate:input.collaborate === true };
+          await this.persist(state);
+          return this.mobileListener.material(host.id, code);
+        }
+        case 'mobileRevoke': {
+          const row = own(state.mobile, input.client);
+          ensure(row?.hostId === host.id && row.owner === owner, '仅配对签发者可解除设备');
+          delete state.mobile[row.id];
+          break;
+        }
+        case 'enable':
+          ensure(host && typeof input.enabled === 'boolean', '主机设置无效');
+          host.enabled = input.enabled;
+          break;
+        case 'remove':
+          ensure(host, '主机不存在');
+          delete state.hosts[input.host];
+          state.mobile = Object.fromEntries(Object.entries(state.mobile).filter(([, row]) => row.hostId !== input.host));
+          break;
+        default: throw new Error('不支持的管理操作');
+      }
+      await this.persist(state);
+      if (input.mode === 'remove') {
+        const file = 'state-' + Buffer.from(input.host).toString('base64url') + '.json';
+        await unlink(join(this.store.dir, file)).catch(() => {});
+      }
+      if (input.mode === 'remove' || input.mode === 'enable' && !input.enabled) this.observed.delete(input.host);
+      return this.status(owner);
+    });
+  }
+
+  mobileAuth(hostId, token) {
+    if (!this.state.enabled || !/^[a-zA-Z0-9_-]{43}$/.test(token ?? '')) return null;
+    const host = own(this.state.hosts, hostId);
+    if (!host?.enabled) return null;
+    const hash = digest(token);
+    const client = Object.values(this.state.mobile ?? {}).find(row => row.hostId === hostId && row.tokenHash === hash);
+    return client ? { host, client } : null;
+  }
+
+  mobilePair(hostId, code) {
+    return this.change(async () => {
+      ensure(this.state.enabled && own(this.state.hosts, hostId)?.enabled &&
+        typeof code === 'string' && /^[a-zA-Z0-9_-]{24}$/.test(code), '配对不可用');
+      const hash = digest(code);
+      const client = Object.values(this.state.mobile ?? {}).find(row =>
+        row.hostId === hostId && row.codeHash === hash && row.expires > Date.now());
+      ensure(client, '配对不可用');
+      const token = randomBytes(32).toString('base64url');
+      const row = { id:client.id, owner:client.owner, hostId, label:client.label, grant:client.grant, tokenHash:digest(token),
+        collaborate:client.collaborate };
+      await this.persist({ ...this.state, mobile: { ...this.state.mobile, [row.id]: row } });
+      return { version: 1, hubVersion: 1, hostId, clientId:row.id, token,
+        scopes:[...row.grant.scopes, ...(row.collaborate ? ['collaboration'] : [])] };
+    });
+  }
+
+  grant(host, owner) {
+    if (!host) return null;
+    if (!owner.startsWith('mobile:')) return own(host.grants, owner);
+    const row = own(this.state.mobile ?? {}, owner.slice(7));
+    return row?.hostId === host.id && row.tokenHash ? row.grant : null;
+  }
+
+  async call(owner, { host: hostId, view, id, before, diff, zone }) {
+    ensure(this.state.enabled && typeof hostId === 'string' && identity.test(hostId), 'Agent Hub 已关闭或主机无效');
+    const host = own(this.state.hosts, hostId);
+    ensure(host?.enabled, '主机不可用');
+    ensure(owner !== IPC_PRINCIPAL || host.ipcObserve, '此主机未授权本机 CLI/MCP');
+    const readOnly = observation.has(view);
+    const grant = readOnly ? host.observe : this.grant(host, owner);
+    ensure(grant, '当前管理员需要独立配对');
+    if (view === 'journal') {
+      return { status:200, body:{ items:Object.entries(this.state.operations)
+        .filter(([, row]) => row.owner === owner && row.hostId === hostId && row.clientId === grant.clientId)
+        .slice(-64).reverse().map(([operationId, row]) => ({ operationId, action:row.action ?? null, time:row.time ?? null })) } };
+    }
+    const path = routes.get(view) ?? (resourceRoutes.has(view) && typeof id === 'string' && identity.test(id)
+      ? resourceRoutes.get(view) + '/' + encodeURIComponent(id) : null);
+    ensure(path, '查询类型无效');
+    const query = {};
+    if (before !== undefined && ['history', 'queue', 'receipts'].includes(view)) {
+      ensure(typeof before === 'string' && before.length <= 256, '分页游标无效');
+      query.before = before;
+    }
+    if (view === 'workspace' && diff === true) query.diff = 'true';
+    if (view === 'statistics' && typeof zone === 'string' && zone.length <= 64) query.zone = zone;
+    if (view === 'receipt') {
+      const row = own(this.state.operations, id);
+      ensure(row && row.owner === owner && row.hostId === hostId && row.clientId === grant.clientId, '原始回执路由不可用');
+    }
+    const result = await upstream(host, path, { grant, query });
+    const current = own(this.state.hosts, hostId);
+    ensure(this.state.enabled && current?.enabled && current.url === host.url && current.pin === host.pin &&
+      (owner !== IPC_PRINCIPAL || current.ipcObserve) &&
+      (readOnly ? current.observe.clientId : this.grant(current, owner)?.clientId) === grant.clientId,
+    '连接或授权已变更');
+    if (view === 'snapshot' && result.status === 200) {
+      ensure(result.body.hostId === hostId && result.body.version === 1, '源主机响应错误');
+    }
+    return result;
+  }
+
+  command(owner, hostId, payload, step) {
+    return this.change(async () => {
+      ensure(this.state.enabled && typeof hostId === 'string' && identity.test(hostId) &&
+        payload && typeof payload === 'object' && !Array.isArray(payload) && actions.has(payload.action) &&
+        typeof payload.operationId === 'string' && operationId.test(payload.operationId), '命令身份或类型无效');
+      const host = own(this.state.hosts, hostId);
+      ensure(host?.enabled, '主机不可用');
+      ensure(owner !== IPC_PRINCIPAL || host.ipcObserve && ['create', 'cancel', 'interrupt', 'priority'].includes(payload.action),
+        '此命令未授权给本机 CLI/MCP');
+      const grant = this.grant(host, owner);
+      ensure(grant, '当前管理员需要独立配对');
+      if (step) {
+        const flow = this.state.workflows?.[step.flowId];
+        const item = flow?.steps[step.index];
+        ensure(flow?.owner === owner && flow.state === 'running' && item.host === hostId &&
+          item.state === 'sending' && item.operationId === payload.operationId && step.clientId === grant.clientId,
+        '工作流已暂停、取消或授权变化');
+      }
+      const parameters = JSON.stringify(canonical(payload));
+      ensure(Buffer.byteLength(parameters) <= 64 * 1024, '命令超出大小限制');
+      const fingerprint = createHash('sha256').update(parameters).digest('hex');
+      const id = payload.operationId;
+      const recorded = own(this.state.operations, id);
+      if (recorded) {
+        ensure(recorded.owner === owner && recorded.hostId === hostId && recorded.clientId === grant.clientId &&
+          recorded.fingerprint === fingerprint, '操作已绑定到不同的授权、资源或参数');
+        // A retry uses the original UUID and original Bridge identity. Bridge alone
+        // interprets admission, the persisted clock and the closed-window boundary.
+      } else {
+        ensure(Object.keys(this.state.operations).length < 16_384, '操作日志已达到容量');
+        await this.persist({ ...this.state, operations: { ...this.state.operations,
+          [id]: { owner, hostId, clientId: grant.clientId, fingerprint, action:payload.action, time:Date.now() } } });
+      }
+      try {
+        return await upstream(host, 'control/commands', { grant, payload });
+      } catch {
+        return { status: 502, body: { operationId: id, detail: 'bridge_outcome_unknown' } };
+      }
+    });
+  }
+}

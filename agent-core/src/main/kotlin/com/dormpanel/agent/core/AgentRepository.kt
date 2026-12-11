@@ -78,6 +78,10 @@ interface AgentDataSource {
     suspend fun git(endpointId: String, project: String): JSONObject = error("Git information unavailable")
     suspend fun alerts(endpointId: String): JSONObject
     suspend fun acknowledge(endpointId: String, id: String)
+    suspend fun shareAlert(endpointId: String, id: String): Unit = error("Collaboration unavailable")
+    suspend fun sharedTodo(endpointId: String, task: String): AgentSharedTodo = error("Collaboration unavailable")
+    suspend fun saveSharedTodo(endpointId: String, task: String, revision: Long, link: AgentTodoIntent?): AgentSharedTodo =
+        error("Collaboration unavailable")
     suspend fun control(endpointId: String): AgentControlSnapshot = error("Managed control unavailable")
     suspend fun controlTask(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
     suspend fun managedObservation(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
@@ -266,6 +270,10 @@ class AgentRepository(
                                         if (frame.getString("type") == "ready") {
                                             AgentProtocol.ready(frame, next, online)
                                             next = AgentProtocol.synchronize(frame, next, !online)
+                                            if (endpoint.hub) {
+                                                val handled = with(AgentProtocol) { frame.sharedHandled() }
+                                                next = next.copy(sharedHandled = handled)
+                                            }
                                             online = true
                                             failures = 0
                                         } else {
@@ -511,6 +519,22 @@ class AgentRepository(
         query(endpointId, "statistics", filters.parameters())
     override suspend fun git(endpointId: String, project: String) = query(endpointId, "projects/" + AgentProtocol.identity(project) + "/git")
     override suspend fun alerts(endpointId: String) = query(endpointId, "alerts")
+    private suspend fun collaboration(endpointId: String, action: String, id: String, configure: JSONObject.() -> Unit = {}) =
+        query(endpointId, "collaboration", body = JSONObject().put("action", action).put("id", AgentProtocol.identity(id)).apply(configure))
+
+    override suspend fun shareAlert(endpointId: String, id: String) {
+        check(collaboration(endpointId, "handleAlert", id).optBoolean("sharedHandled"))
+    }
+
+    override suspend fun sharedTodo(endpointId: String, task: String) =
+        AgentSharedTodo(collaboration(endpointId, "readTodo", task))
+
+    override suspend fun saveSharedTodo(endpointId: String, task: String, revision: Long, link: AgentTodoIntent?) =
+        AgentSharedTodo(collaboration(endpointId, "saveTodo", task) {
+            put("revision", revision)
+            val row = link?.json()?.apply { if (link.occurrence == null) put("occurrence", JSONObject.NULL) }
+            put("link", row ?: JSONObject.NULL)
+        })
     override suspend fun control(endpointId: String) = AgentControlSnapshot(query(endpointId, "control")).also {
         check(it.hostId == configured[endpointId]?.endpoint?.hostId)
     }

@@ -10,11 +10,15 @@ from homeassistant.const import Platform
 from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN
+from .agent_source import AgentSource
 from .http import UploadView, DownloadView
 from .relay import Relay
 from .ws import COMMANDS
 
 PLATFORMS = (Platform.NUMBER, Platform.SWITCH, Platform.SELECT, Platform.SENSOR, Platform.BINARY_SENSOR)
+
+async def _reload(hass, entry):
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_setup(hass, config):
@@ -39,6 +43,10 @@ async def async_setup_entry(hass, entry):
         relay.active = True
         await relay.cleanup()
     entry.runtime_data = relay
+    relay.agent_sources = {
+        row["hostId"]: AgentSource(hass, row) for row in entry.options.get("agent_sources", ())
+    }
+    entry.async_on_unload(entry.add_update_listener(_reload))
     registry = dr.async_get(hass)
 
     def update_device(installation_id):
@@ -60,6 +68,8 @@ async def async_setup_entry(hass, entry):
     for installation_id in relay.screens:
         update_device(installation_id)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    for source in relay.agent_sources.values():
+        source.start(entry)
     if not async_panel_exists(hass, DOMAIN):
         panel_source = await hass.async_add_executor_job((frontend_dir / "panel.js").read_bytes)
         panel_version = sha256(panel_source).hexdigest()[:12]
@@ -80,6 +90,9 @@ async def async_unload_entry(hass, entry):
         relay.active = True
         await relay.cleanup()
         return False
+    for source in relay.agent_sources.values():
+        await source.stop()
+    relay.agent_sources.clear()
     async_remove_panel(hass, DOMAIN)
     return True
 

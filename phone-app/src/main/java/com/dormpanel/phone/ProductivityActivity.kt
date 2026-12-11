@@ -83,6 +83,13 @@ class ProductivityActivity : AppCompatActivity() {
         val editor = ProductivityPanel(this, data, kind, PhoneProductivity.dataset(mode), target?.recordId, task,
             editMemo = intent.getBooleanExtra("editMemo", false),
             local = mode == PhoneProductivity.LOCAL, sourceAction = ::sources, academicsOnly = academics,
+            todoAction = { version, record, plan ->
+                startActivity(Intent(this, PhoneAgentActivity::class.java)
+                    .putExtra("todoDataset", version.datasetId.takeUnless { mode == PhoneProductivity.LOCAL })
+                    .putExtra("todoOwner", record.listId)
+                    .putExtra("todoTask", record.id)
+                    .putExtra("todoOccurrence", plan.occurrence.takeUnless { plan.repeat == TodoRepeat.NONE } ?: -1))
+            },
             validate = when {
                 binding != null -> ({
                     check(ProductivityWidgets.isTodoBindingCurrent(applicationContext, widgetId, binding)) { "小组件绑定已变化" }

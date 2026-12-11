@@ -665,7 +665,35 @@ private class AgentManagedDialog(
 
     private fun renderTodo(task: AgentManagedTask, messages: List<AgentControlMessage>) {
         val host = snapshot?.hostId ?: return
-        controller.todoActions?.render(context, body, palette, host, task.id, messages)
+        val actions = controller.todoActions ?: return
+        actions.render(context, body, palette, host, task.id, messages)
+        val route = endpoint ?: return
+        if (controller.settings.value.hosts.none { it.endpoint.endpointId == route && "collaboration" in it.scopes }) return
+        button("协作 Todo 关联") {
+            launch {
+                val row = source.sharedTodo(route, task.id)
+                val view = context.agentColumn()
+                view.addView(context.agentText(row.link?.let { "共享待办 ${it.task} · 修订 ${row.revision}" }
+                    ?: "当前没有共享关联 · 修订 ${row.revision}", 17f, palette.text))
+                val local = actions.linked(host, task.id)?.takeIf { it.dataset != null }
+                if (local != null) view.receiptButton("共享本机已关联的待办") {
+                    actions.validate(local) { issue ->
+                        if (issue != null) notice("待办已变化", issue)
+                        else launch {
+                            val result = source.saveSharedTodo(route, task.id, row.revision, local)
+                            notice("共享待办", if (result.conflict) "修订已变化，请重新读取。" else "已保存共享关联。")
+                        }
+                    }
+                }
+                if (row.link != null) view.receiptButton("解除共享关联") {
+                    launch {
+                        val result = source.saveSharedTodo(route, task.id, row.revision, null)
+                        notice("共享待办", if (result.conflict) "修订已变化，请重新读取。" else "已保存解除标记。")
+                    }
+                }
+                showChild("协作 Todo", view, null, "关闭")
+            }
+        }
     }
 
     private fun input(hint: String, value: String, max: Int, multi: Boolean = false) = EditText(context).apply {

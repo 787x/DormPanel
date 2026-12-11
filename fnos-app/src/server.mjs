@@ -6,6 +6,10 @@ import { V3EndpointMove } from './v3-endpoint.mjs';
 import http from "node:http";
 import { Readable } from "node:stream";
 import { AgentService } from "./agent-service.mjs";
+import { AgentHub } from "./agent-hub.mjs";
+import { startHubListener } from "./agent-hub-listener.mjs";
+import { HubObservation } from "./agent-hub-observation.mjs";
+import { AgentWorkflows } from "./agent-workflows.mjs";
 import { HistoryManager, cachedGraph, historySummary, commitAt, versionDifferences, differences } from './history.mjs';
 import { DatasetMigration } from './migration.mjs';
 import { V3DatasetMigration } from './v3-migration.mjs';
@@ -119,6 +123,9 @@ export async function createApp({
 }) {
   await recoverRestore(dataDir, configPath);
   const store = await new Store(dataDir).init();
+  const hub = await AgentHub.open(store.dir).catch(() => null);
+  const hubObservation = hub && new HubObservation(hub);
+  const workflows = hub && new AgentWorkflows(hub);
   let catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots });
   const backups = new BackupManager({ catalog, configPath, reopen: async () => {
     catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots }); backups.catalog = catalog;
@@ -175,7 +182,7 @@ export async function createApp({
       if (req.method === "POST") {
         const routes = [
           '/api/endpoint',
-          '/api/agent', '/api/import/cancel',
+          '/api/agent', '/api/agent-hub', '/api/import/cancel',
           '/api/migration', '/api/migration/verify',
           '/api/history/archive-restore', '/api/history/cleanup-preview', '/api/history/cleanup', '/api/history/check', '/api/history/preview', '/api/history/rollback', '/api/history/archive', '/api/history/compact',
           "/api/backups/create", "/api/backups/list", "/api/backups/verify", "/api/backups/restore", "/api/backups/cancel",
@@ -206,6 +213,39 @@ export async function createApp({
         }
         if (path === productivityEditRoute) { writing = true; writes++; }
         const rawInput = await body(req);
+        if (path === '/api/agent-hub') {
+          ensure(!internal && hub, 'Agent Hub 配置无法读取');
+          const origin = req.headers.origin;
+          ensure(origin && new URL(origin).protocol === 'https:' &&
+            req.headers['sec-fetch-site'] === 'same-origin', '请使用 HTTPS 打开 fnOS 管理界面');
+          validatePageOrigin(req, origin);
+          try {
+            if (rawInput.mode === 'operations') { send(200, agents.observationEvents()); return; }
+            if (rawInput.mode === 'ipcApprovals') { send(200, agents.adminSummary(true)); return; }
+            if (rawInput.mode === 'ipcManage') { send(200, await agents.admin(rawInput, user, true)); return; }
+            if (rawInput.mode === 'workflowList') { send(200, workflows.list(user)); return; }
+            if (rawInput.mode === 'workflowCreate') { send(200, await workflows.create(user, rawInput)); return; }
+            if (rawInput.mode === 'workflowModify') { send(200, await workflows.modify(user, rawInput)); return; }
+            if (rawInput.mode === 'aggregate') {
+              send(200, { version:1, enabled:hub.state.enabled, hosts:hub.state.enabled ?
+                hub.status(user).hosts.map(host => {
+                  const cached = hub.observed.get(host.id);
+                  return { id:host.id, enabled:host.enabled, current:cached?.current === true,
+                    time:cached?.time ?? null, snapshot:cached?.snapshot ?? null };
+                }) : [] });
+              return;
+            }
+            if (rawInput.mode === 'read' || rawInput.mode === 'command') {
+              const result = rawInput.mode === 'read' ? await hub.call(user, rawInput) :
+                await hub.command(user, rawInput.host, rawInput.command);
+              send(result.status, result.body);
+            } else send(200, await hub.admin(user, rawInput));
+          } catch (error) {
+            if (error.code) send(503, { error: 'Agent Hub 存储或 Bridge 连接不可用' });
+            else throw error;
+          }
+          return;
+        }
         if (path === productivityCheckRoute) {
           // Read-only POST keeps the original text and check data out of URLs.
           if (!Object.hasOwn(rawInput, 'expectation')) {
@@ -669,6 +709,8 @@ export async function createApp({
         "/course-management.js": ["course-management.js", "text/javascript; charset=utf-8"],
         "/productivity.js": ["productivity.js", "text/javascript; charset=utf-8"],
         "/app.js": ["app.js", "text/javascript; charset=utf-8"],
+        "/agent-hub.html": ["agent-hub.html", "text/html; charset=utf-8"],
+        "/agent-hub.js": ["agent-hub.js", "text/javascript; charset=utf-8"],
         "/feedback.js": ["feedback.js", "text/javascript; charset=utf-8"],
         "/sync-status.js": ["sync-status.js", "text/javascript; charset=utf-8"],
         "/style.css": ["style.css", "text/css; charset=utf-8"],
@@ -698,7 +740,7 @@ export async function createApp({
     await handle(req, { writeHead:s => { status = s; }, end:b => { data = JSON.parse(b); } }, true);
     return { status, data };
   };
-  agents = await AgentService.open({ store, catalog:() => catalog, dispatch, approvalSummary:async (operation, input) => {
+  agents = await AgentService.open({ store, hub, workflows, catalog:() => catalog, dispatch, approvalSummary:async (operation, input) => {
     if (operation === 'todo.deleteList') {
       const db = await catalog.load(input.workspaceId);
       validateProductivityContext(catalog, db, input);
@@ -750,12 +792,22 @@ export async function createApp({
     }
     return { scope:operation.startsWith('migration.') ? '按现有迁移保护验证执行；设备声明仅为管理员登记，非自动发现证明' : '输出至已授权目录，不删除旧库' };
   } });
+  if (workflows) workflows.ipcAllowed = () => agents.state.permissions.includes('ai-control');
   const agentServer = agents.createServer();
   const server = http.createServer((req, res) => handle(req, res));
-  server.once('close', () => { void backups.close().then(() => catalog.close()).catch(() => {}); });
+  server.once('listening', () => {
+    hubObservation?.start();
+    workflows?.start();
+  });
+  server.once('close', () => {
+    hub?.mobileListener?.close();
+    hubObservation?.stop();
+    workflows?.stop();
+    void backups.close().then(() => catalog.close()).catch(() => {});
+  });
   server.requestTimeout = 65000;
   server.headersTimeout = 10000;
-  return { server, agentServer, agents, refresh, store, backups, get catalog() { return catalog; }, get db() { return catalog.db(catalog.manifest.activeId); } };
+  return { server, agentServer, agents, hub, refresh, store, backups, get catalog() { return catalog; }, get db() { return catalog.db(catalog.manifest.activeId); } };
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   process.umask(0o077);
@@ -783,6 +835,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   await new Promise((resolve, reject) => { app.agentServer.once('error', reject); app.agentServer.listen(agentSocket, resolve); });
   await chmod(agentSocket, 0o600);
   const ready = join(process.env.TRIM_PKGVAR, "socket.ready");
+  if (app.hub) {
+    try { app.hub.mobileListener = await startHubListener(app.hub); }
+    catch { process.stderr.write('Agent Hub LAN listener unavailable\n'); }
+  }
   await writeFile(ready, String(process.pid), { mode: 0o600 });
   process.on("SIGTERM", () => {
     app.agentServer.close();

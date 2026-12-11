@@ -30,11 +30,13 @@ import kotlin.coroutines.resumeWithException
 
 data class AgentEndpoint(val endpointId: String, val url: String, val sha256: String, val hostId: String) {
     internal val address = url.toHttpUrl()
+    val hub: Boolean get() = address.encodedPath != "/"
     init {
         AgentProtocol.identity(endpointId)
         AgentProtocol.identity(hostId)
         require(address.isHttps && address.username.isEmpty() && address.password.isEmpty())
-        require(address.encodedPath == "/" && address.query == null && address.fragment == null)
+        require((address.pathSegments == listOf("") || address.pathSegments == listOf("hub", "v1", hostId)) &&
+            address.query == null && address.fragment == null)
         require(sha256.matches(Regex("[a-fA-F0-9]{64}")))
     }
 }
@@ -210,6 +212,7 @@ object AgentPairing {
             val result = transport.rest("health")
             AgentProtocol.version(result)
             require(result.optString("hostId") == endpoint.hostId && result.optBoolean("healthy"))
+            require((result.optInt("hubVersion") == 1) == endpoint.hub)
         }
     }
 
@@ -221,6 +224,7 @@ object AgentPairing {
                 val result = transport.rest("pair", payload = JSONObject().put("code", code).put("label", label))
                 AgentProtocol.version(result)
                 require(result.getString("hostId") == endpoint.hostId)
+                require((result.optInt("hubVersion") == 1) == endpoint.hub)
                 val scopes = result.getJSONArray("scopes")
                 require(scopes.length() <= 8)
                 AgentCredential(result.getString("clientId"), result.getString("token"),

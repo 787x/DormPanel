@@ -322,6 +322,7 @@ internal class AgentController(
             val newSlot = old == null || code.isNotBlank()
             val endpoint = AgentEndpoint(if (newSlot) UUID.randomUUID().toString() else checkNotNull(old).endpoint.endpointId,
                 address, fingerprint.lowercase(), sourceId)
+            require(old == null || newSlot || endpoint.hub == old.endpoint.hub) { "切换直连与 Hub 需要重新配对" }
             val grant = if (code.isNotBlank()) AgentPairing.pair(endpoint, code, "DormPanel-X08E") else null
             if (grant == null && old != null && old.endpoint != endpoint && "observe" in old.scopes) {
                 AgentPairing.verifyHost(endpoint)

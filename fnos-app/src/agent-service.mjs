@@ -2,38 +2,108 @@ import http from 'node:http';
 import { randomBytes, createHmac, randomUUID } from 'node:crypto';
 import { operations, describeOperations, findOperation, VERSION, BUDGET, errorValue, redact } from './operations.mjs';
 import { productivityEditRoute } from './productivity-api.mjs';
+import { IPC_PRINCIPAL } from './agent-hub.mjs';
 const DAY = 86400000;
 const canonical = value => JSON.stringify(value && typeof value === 'object' ? Array.isArray(value) ? value.map(v => JSON.parse(canonical(v))) : Object.fromEntries(Object.keys(value).sort().map(k => [k, JSON.parse(canonical(value[k]))])) : value);
 const fail = code => { throw Object.assign(new Error(code), { agentCode:code }); };
 export class AgentService {
-  static async open({ store, catalog, dispatch, approvalSummary = () => ({}) }) {
+  static async open({ store, catalog, dispatch, approvalSummary = () => ({}), hub = null, workflows = null }) {
     const self = new AgentService();
-    Object.assign(self, { store, catalog, dispatch, approvalSummary, active:0, queue:Promise.resolve() });
+    Object.assign(self, { store, catalog, dispatch, approvalSummary, hub, workflows, active:0, queue:Promise.resolve() });
     self.state = await store.read('agent-control.json') ?? { schema:1, key:randomBytes(32).toString('hex'), permissions:['read'], receipts:[], approvals:[], audit:[] };
     await self.save(); return self;
   }
   save() { return this.store.save('agent-control.json', this.state); }
   digest(value) { return createHmac('sha256', this.state.key).update(canonical(value)).digest('hex'); }
-  async admin(input, user) {
+  async admin(input, user, secureAI = false) {
     // 只由原管理 Socket + 网关管理员认证 + CSRF 路由调用，Agent IPC 没有此操作。
     const run = this.queue.then(async () => {
       if (input.action === 'permissions') {
-        if (!Array.isArray(input.permissions) || input.permissions.some(p => !['read','edit','admin','maintenance'].includes(p))) fail('VALIDATION');
+        if (!Array.isArray(input.permissions) || input.permissions.some(p => !['read','edit','admin','maintenance','ai-control'].includes(p))) fail('VALIDATION');
         this.state.permissions = [...new Set(['read', ...input.permissions])];
       } else if (input.action === 'approve') {
         const p = this.state.approvals.find(p => p.id === input.id && p.expires > Date.now() && !p.consumed);
         if (!p) fail('STALE');
+        if (p.operation.startsWith('ai.') && !secureAI) fail('PERMISSION');
         p.approvedBy = user; p.approvedAt = Date.now();
       } else fail('VALIDATION');
       this.audit('web', null, 'agent.' + input.action, 'ok', user);
-      await this.save(); return this.adminSummary();
+      await this.save(); return this.adminSummary(secureAI);
     });
     this.queue = run.catch(() => {}); return run;
   }
-  adminSummary() { return { permissions:this.state.permissions, approvals:this.state.approvals.filter(p => p.expires > Date.now()).map(({ digest, ...p }) => p), audit:this.state.audit }; }
+  adminSummary(secureAI = false) {
+    return { permissions:this.state.permissions, approvals:this.state.approvals
+      .filter(p => p.expires > Date.now() && (secureAI || !p.operation.startsWith('ai.')))
+      .map(({ digest, ...p }) => p), audit:this.state.audit };
+  }
   audit(interfaceType, workspaceId, operation, result, identity = 'package-os', operationId = undefined) {
     this.state.audit.push({ at:new Date().toISOString(), interfaceType, workspaceId, operation, result, identity, operationId });
     this.state.audit = this.state.audit.slice(-256);
+  }
+  observationEvents() {
+    const receipts = this.state.receipts.filter(row => row.operation).slice(-64).map(row => ({
+      id: row.operationId, operation: row.operation, time: row.time,
+      state: row.result?.error?.code === 'UNKNOWN' || !row.result ? 'unknown' : row.result.ok ? 'finished' : 'failed',
+    }));
+    const approvals = this.state.approvals.filter(row => !row.consumed && row.expires > Date.now()).map(row => ({
+      id: row.operationId, operation: row.operation, time: row.expires - 600_000,
+      state: row.approvedBy ? 'approved' : 'awaiting_admin',
+    }));
+    const byId = new Map([...approvals, ...receipts].map(row => [row.id, row]));
+    return { source: 'fnos-agent-service', items: [...byId.values()] };
+  }
+  bridgeId(operationId) {
+    const time = Number(operationId.slice(0, 13)).toString(16).padStart(12, '0');
+    const random = this.digest({ bridgeOperation: operationId });
+    const variant = (8 | (parseInt(random[3], 16) & 3)).toString(16);
+    return `${time.slice(0,8)}-${time.slice(8)}-7${random.slice(0,3)}-${variant}${random.slice(4,7)}-${random.slice(7,19)}`;
+  }
+  async bridge(op, input, originalOperationId) {
+    if (!this.hub?.state.enabled) fail('UNAVAILABLE');
+    const { host, ...parameters } = input;
+    if (op.name === 'ai.workflows.get') {
+      const result = this.workflows?.list(IPC_PRINCIPAL);
+      if (!result) fail('UNAVAILABLE');
+      if (!input.workflow) return { ok:true, data:result };
+      const flow = result.items.find(row => row.id === input.workflow);
+      if (!flow) fail('NOT_FOUND');
+      return { ok:true, data:flow };
+    }
+    if (op.name === 'ai.workflows.create') {
+      if (!this.workflows) fail('UNAVAILABLE');
+      return { ok:true, data:await this.workflows.create(IPC_PRINCIPAL, input, this.bridgeId(originalOperationId)) };
+    }
+    if (op.name === 'ai.hosts.list') {
+      const status = this.hub.status(IPC_PRINCIPAL);
+      return { ok:true, data:{ items: status.hosts.filter(row => row.enabled && row.ipcObserve)
+        .map(({ id, label, controlPaired, lastSynchronizedAt }) => ({ id, label, controlPaired, lastSynchronizedAt })) } };
+    }
+    if (!this.hub.status(IPC_PRINCIPAL).hosts.some(row => row.id === host && row.enabled && row.ipcObserve)) fail('PERMISSION');
+    if (op.permission !== 'read') {
+      const operationId = this.bridgeId(originalOperationId);
+      const { status, body } = await this.hub.command(IPC_PRINCIPAL, host, {
+        ...parameters, operationId, action:op.name.split('.').at(-1),
+      });
+      if (status !== 200) return { ok:false, data:{ bridgeStatus:status, bridgeReceipt:body }, error:errorValue(null,
+        status === 403 ? 'PERMISSION' : status === 502 || status === 410 ? 'UNKNOWN' : 'VALIDATION') };
+      return { ok:true, data:{ bridgeReceipt:body } };
+    }
+    const view = { 'ai.tasks.list':'history', 'ai.statistics.get':'statistics', 'ai.approvals.list':'snapshot',
+      'ai.projects.list':'control', 'ai.workspace.list':'control', 'ai.queue.list':'queue',
+      'ai.tasks.get':'task', 'ai.receipts.get':'receipt' }[op.name];
+    const { status, body } = await this.hub.call(IPC_PRINCIPAL, { host, view, before:input.before, zone:input.zone,
+      id:input.task ?? (input.originalOperationId && this.bridgeId(input.originalOperationId)) });
+    if (status !== 200) fail(status === 401 || status === 403 ? 'PERMISSION' : 'UNAVAILABLE');
+    if (op.name === 'ai.approvals.list') return { ok:true, data:{ items:body.tasks.flatMap(task =>
+      (task.requests ?? []).map(request => ({ taskId:task.taskId, provider:task.provider, kind:request.kind }))) } };
+    if (op.name === 'ai.projects.list') return { ok:true, data:{ items:body.projects } };
+    if (op.name === 'ai.workspace.list') return { ok:true, data:{ items:body.projects.flatMap(project =>
+      project.workspaces.map(workspace => ({ project:project.id, workspace, providers:project.providers }))) } };
+    if (op.name === 'ai.tasks.get') return { ok:true, data:Object.fromEntries(
+      ['id','project','workspace','provider','state','priority','reason','dependencies','verified','tokens']
+        .filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]])) };
+    return { ok:true, data:redact(body) };
   }
   async execute(request, interfaceType) {
     if (++this.active > 8) { this.active--; return { ok:false, error:errorValue(null, 'LIMIT') }; }
@@ -59,9 +129,10 @@ export class AgentService {
           if (old.digest !== digest) fail('STALE');
           return old.result ?? { ok:false, operationId, error:errorValue(null, 'UNKNOWN') };
         }
-        if (op.name === 'approvals.request') {
+        if (op.name === 'approvals.request' || op.name === 'ai.approvals.request') {
           const target = findOperation(input.operation);
           if (!target?.approval || !this.state.permissions.includes(target.permission)) fail('PERMISSION');
+          if ((op.name === 'ai.approvals.request') !== (target.permission === 'ai-control')) fail('PERMISSION');
           const targetInput = target.schema.parse(input.input);
           if (this.state.approvals.length >= 32) fail('LIMIT');
           if (!/^\d{13}-[0-9a-f-]{36}$/.test(input.targetOperationId)) fail('VALIDATION');
@@ -72,24 +143,28 @@ export class AgentService {
           this.state.approvals.push(approval); await this.save();
           return { ok:true, data:{ approvalId:approval.id, expires:approval.expires, next:'请管理员在 fnOS 管理网页核对操作摘要并批准；重试执行时带 approvalId' } };
         }
-        const c = this.catalog();
-        if (c.maintenance || c.invalidated) fail('BUSY');
-        const db = await c.load(input.workspaceId);
-        if (db.frame.datasetId !== input.datasetId || db.frame.revision !== input.version || c.manifest.revision !== input.catalogVersion) fail('STALE');
+        const aiControl = op.permission === 'ai-control';
+        if (!aiControl) {
+          const c = this.catalog();
+          if (c.maintenance || c.invalidated) fail('BUSY');
+          const db = await c.load(input.workspaceId);
+          if (db.frame.datasetId !== input.datasetId || db.frame.revision !== input.version || c.manifest.revision !== input.catalogVersion) fail('STALE');
+        } else if (this.state.receipts.filter(row => row.operation?.startsWith('ai.') && row.time > now - 3_600_000).length >= 8) fail('LIMIT');
         if (op.approval) {
           const p = this.state.approvals.find(p => p.id === request.approvalId && p.digest === digest && p.approvedBy && !p.consumed && p.expires > now);
           if (!p) fail('APPROVAL');
           p.consumed = true;
         }
         if (this.state.receipts.length >= 512) fail('LIMIT');
-        const receipt = { operationId, digest, time:now, ...(op.name==='endpoint.confirm'?{operation:op.name,workspaceId:input.workspaceId,endpointToken:input.token}:{}) };
+        const receipt = { operationId, digest, time:now, operation:op.name,
+          ...(op.name==='endpoint.confirm'?{workspaceId:input.workspaceId,endpointToken:input.token}:{}) };
         this.state.receipts.push(receipt);
         // 先保存意图：崩溃后为 unknown，不重新执行可能已提交的业务操作。
         await this.save(); intentSaved = true;
         let result;
-        try { result = await this.perform(op, input); }
+        try { result = aiControl ? await this.bridge(op, input, operationId) : await this.perform(op, input); }
         catch (e) { result = { ok:false, error:op.route === productivityEditRoute || op.name === 'conflicts.resolve'
-          ? errorValue(null, 'UNKNOWN') : errorValue(e, e.agentCode) }; }
+          || aiControl ? errorValue(null, 'UNKNOWN') : errorValue(e, e.agentCode) }; }
         result.operationId = operationId;
         receipt.result = result;
         // 回执持久化上限；大预览通过读取工具重新取得。
@@ -113,6 +188,7 @@ export class AgentService {
     finally { this.active--; }
   }
   async perform(op, input) {
+    if (op.name.startsWith('ai.')) return await this.bridge(op, input);
     const c = this.catalog();
     if (op.name === 'version') return { ok:true, data:{ version:VERSION, node:process.versions.node } };
     if (op.name === 'capabilities' || op.name === 'schema') return { ok:true, data:{ version:VERSION, permissions:this.state.permissions, operations:describeOperations(), limits:{ requestBytes:BUDGET, responseBytes:BUDGET, page:100, concurrent:8, writesPerDay:512 }, highImpactApproval:'web-admin-csrf', transport:'owner-only-unix-socket', otherDevicesReceived:'unknown' } };

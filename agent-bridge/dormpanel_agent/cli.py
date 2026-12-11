@@ -139,8 +139,10 @@ def parser():
     addresses = renew.add_mutually_exclusive_group()
     addresses.add_argument("--lan")
     addresses.add_argument("--local-only", action="store_true")
-    for command in ("serve", "info", "doctor", "clients"):
+    for command in ("serve", "info", "doctor", "clients", "tls-public"):
         commands.add_parser(command)
+    desktop = commands.add_parser("desktop")
+    desktop.add_argument("--start-hidden", action="store_true")
     pair = commands.add_parser("pair")
     pair.add_argument("--ack", action="store_true")
     maintenance = commands.add_parser("maintain")
@@ -213,14 +215,21 @@ def workspace_security(root, config=None):
     return "ownerOnly"
 
 
-def run(args):
+def run(args, *, server_created=None):
     root = args.home.resolve()
+    if args.command == "desktop":
+        from .desktop import open_window
+        open_window(root, args.start_hidden)
+        return None
     if args.command == "init":
         if args.demo and root == DEFAULT.resolve():
             raise ValueError("demo requires a separate --home")
         init(root, args.lan, args.port, args.demo)
         return connectivity(root, {"lan": args.lan, "port": args.port})
     config = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    if args.command == "tls-public":
+        return {"certificate": (tls_directory(root, config) / "tls.pem").read_text(encoding="ascii"),
+                **connectivity(root, config)}
     security = None
     if args.command in ("serve", "doctor", "renew-tls", "maintain"):
         security = workspace_security(root, config)
@@ -398,6 +407,8 @@ def run(args):
                     ws_max_queue=1, ws_ping_interval=15, ws_ping_timeout=10, limit_concurrency=64,
                     timeout_keep_alive=5, timeout_graceful_shutdown=5,
                     ssl_ciphers="ECDHE+AESGCM:ECDHE+CHACHA20"))
+                if server_created is not None:
+                    server_created(server)
                 server.run(sockets=sockets)
             finally:
                 for listener in sockets:
@@ -418,6 +429,11 @@ def main():
             return 0
         print("Agent Bridge operation failed. Check configuration, authorization, storage and port availability.",
               file=sys.stderr)
+        return 1
+    except ImportError:
+        if args.command != "desktop":
+            raise
+        print("Install the optional desktop dependency group to use this command.", file=sys.stderr)
         return 1
     return 0
 

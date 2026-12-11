@@ -1,0 +1,176 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { randomUUID, X509Certificate } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import WebSocket from 'ws';
+import { AgentHub, IPC_PRINCIPAL, upstream } from '../src/agent-hub.mjs';
+import { startHubListener } from '../src/agent-hub-listener.mjs';
+import { AgentWorkflows } from '../src/agent-workflows.mjs';
+import { HubObservation } from '../src/agent-hub-observation.mjs';
+import { AgentService } from '../src/agent-service.mjs';
+import { Store } from '../src/store.mjs';
+
+const lan = process.env.BRIDGE_TEST_LAN;
+const python = process.env.BRIDGE_TEST_PYTHON;
+const bridge = fileURLToPath(new URL('../../agent-bridge/', import.meta.url));
+const fixture = join(bridge, 'tests', 'hub_host.py');
+const makeUuid7 = () => {
+  const stamp = Date.now().toString(16).padStart(12, '0');
+  return stamp.slice(0,8) + '-' + stamp.slice(8) + '-7' + randomUUID().slice(15);
+};
+
+async function until(check, timeout = 12_000) {
+  const end = Date.now() + timeout;
+  let problem;
+  while (Date.now() < end) {
+    try { const result = await check(); if (result) return result; }
+    catch (error) { problem = error; }
+    await sleep(150);
+  }
+  throw new Error('Condition not observed', { cause:problem });
+}
+
+test('Bridge target restrictions and Hub route with independent principals, durable receipts and a real two-host DAG', {
+  skip: !(lan && python), timeout:60_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dormpanel-hub-'));
+  const servers = [];
+  t.after(async () => {
+    await Promise.all(servers.map(async child => {
+      if (child.exitCode == null) {
+        const closed = once(child, 'exit');
+        child.kill();
+        await closed;
+      }
+    }));
+    await rm(root, { recursive:true, force:true });
+  });
+  async function host(label, port) {
+    const dir = join(root, label);
+    const args = [fixture, dir, lan, String(port)];
+    const env = { ...process.env, PYTHONPATH:bridge };
+    const serve = spawn(python, args, { cwd:bridge, env, stdio:['ignore','ignore','pipe'], windowsHide:true });
+    servers.push(serve);
+    let logs = '';
+    serve.stderr.on('data', chunk => { logs += chunk; });
+    const url = 'https://' + lan + ':' + port;
+    const host = await until(async () => {
+      if (serve.exitCode != null) throw new Error(logs);
+      const cert = await readFile(join(dir, 'tls.pem'), 'utf8');
+      const pin = new X509Certificate(cert).fingerprint256.replaceAll(':', '').toLowerCase();
+      const health = await upstream({ url, cert, pin }, 'health');
+      return health.status === 200 && { id:health.body.hostId, url, cert, pin };
+    });
+    const execute = (...fields) => execFileSync(python, [...args, ...fields], { env, cwd:bridge, encoding:'utf8' }).trim();
+    return { ...host, dir, label, issue:() => execute('--issue'), grant:client => execute('--grant', client) };
+  }
+  const port = Number(process.env.BRIDGE_TEST_PORT ?? 27715);
+  const [left, right] = await Promise.all([host('left', port), host('right', port + 1)]);
+  assert.notEqual(left.id, right.id);
+  const data = join(root, 'nas');
+  let hub = await AgentHub.open(data);
+  const config = { mode:'configure', enabled:true };
+  assert.equal(hub.status('1').enabled, false);
+  await hub.admin('1', config);
+  for (const host of [left, right]) {
+    await hub.admin('1', { ...host, mode:'add', host:host.id, code:host.issue() });
+    await hub.admin('1', { mode:'bind', host:host.id, code:host.issue() });
+    host.grant('fnOS-admin-1');
+  }
+  assert.equal(hub.status('1').hosts.length, 2);
+  await assert.rejects(hub.admin('1', { ...left, mode:'add', host:'synthetic', url:'https://127.0.0.1:9999', code:'a'.repeat(24) }));
+  await assert.rejects(hub.call('2', { host:left.id, view:'control' }));
+  const snapshots = new HubObservation(hub);
+  snapshots.start();
+  t.after(() => snapshots.stop());
+  await until(() => hub.observed.get(left.id)?.current && hub.observed.get(right.id)?.current);
+
+  const command = { operationId:makeUuid7(), action:'create', title:'TLS and receipt', prompt:'Fixture', workspace:'fixture', provider:'codex' };
+  const created = await hub.command('1', left.id, command);
+  assert.equal(created.status, 200, JSON.stringify(created));
+  assert.ok(created.body.target);
+  snapshots.stop();
+  hub = await AgentHub.open(data);
+  const receipt = await hub.call('1', { host:left.id, view:'receipt', id:command.operationId });
+  assert.equal(receipt.body.target, created.body.target);
+  await assert.rejects(hub.command('1', right.id, command), /已绑定/);
+  await assert.rejects(hub.command('1', left.id, { ...command, title:'changed' }), /已绑定/);
+  const repeated = await hub.command('1', left.id, command);
+  assert.equal(repeated.body.target, created.body.target);
+  await hub.admin('2', { mode:'bind', host:left.id, code:left.issue() });
+  left.grant('fnOS-admin-2');
+  const hidden = await hub.call('2', { host:left.id, view:'task', id:created.body.target });
+  assert.notEqual(hidden.status, 200);
+
+  const workflows = new AgentWorkflows(hub);
+  const row = { workspace:'fixture', provider:'codex', title:'Fixture workflow', prompt:'Test' };
+  const flow = await workflows.create('1', { title:'Two hosts', steps:[
+    { ...row, host:left.id, after:[], acceptance:true },
+    { ...row, host:right.id, after:[0] },
+  ] });
+  await until(async () => {
+    await workflows.tick();
+    return workflows.list('1').items[0].steps[0].state === 'review';
+  });
+  assert.equal(workflows.list('1').items[0].steps[1].state, 'pending');
+  await workflows.modify('1', { workflow:flow.id, action:'accept', index:0, summary:'Reviewed fixture result' });
+  await until(async () => {
+    await workflows.tick();
+    return workflows.list('1').items[0].state === 'complete';
+  });
+  assert.deepEqual(workflows.list('2').items, []);
+
+  const listener = { ...left, url:'https://' + lan + ':' + (port + 2) };
+  await hub.store.save('listener.json', { enabled:true, url:listener.url });
+  await writeFile(join(hub.store.dir, 'listener.pem'), left.cert);
+  await writeFile(join(hub.store.dir, 'listener.key'), await readFile(join(left.dir, 'tls.key')));
+  hub.mobileListener = await startHubListener(hub);
+  t.after(() => hub.mobileListener?.close());
+  const material = await hub.admin('1', { mode:'mobileInvite', host:left.id, label:'Phone', code:left.issue() });
+  const client = await hub.mobilePair(left.id, material.code);
+  await assert.rejects(hub.mobilePair(left.id, material.code));
+  assert.equal(hub.mobileAuth(right.id, client.token), null);
+  const bound = hub.mobileAuth(left.id, client.token);
+  const { body } = await upstream(left, 'snapshot', { grant:bound.client.grant });
+  const url = new URL(material.url + '/v1/events');
+  url.protocol = 'wss:';
+  url.search = new URLSearchParams({ epoch:body.epoch, cursor:body.cursor });
+  const socket = new WebSocket(url, { ca:left.cert, headers:{ Authorization:'Bearer ' + client.token } });
+  const [frame] = await once(socket, 'message');
+  assert.equal(JSON.parse(frame).hostId, left.id);
+  const closed = once(socket, 'close');
+  await hub.admin('1', { mode:'mobileRevoke', host:left.id, client:client.clientId });
+  assert.equal((await closed)[0], 4401);
+
+  await hub.admin('1', { mode:'enableIpcObservation', host:left.id, enabled:true });
+  await hub.admin('1', { mode:'bindIpc', host:left.id, code:left.issue() });
+  left.grant('fnOS-CLI-MCP');
+  const store = await new Store(join(root, 'service')).init();
+  const agents = await AgentService.open({ store, hub, catalog:() => { throw new Error('AI touched Writer'); } });
+  const input = { ...row, host:left.id };
+  const originalOperationId = Date.now() + '-' + randomUUID();
+  const req = { operation:'ai.tasks.create', input, operationId:originalOperationId };
+  assert.equal((await agents.execute(req, 'mcp')).error.code, 'PERMISSION');
+  await agents.admin({ action:'permissions', permissions:['ai-control'] }, '1', true);
+  assert.equal((await agents.execute(req, 'mcp')).error.code, 'APPROVAL');
+  const request = await agents.execute({ operation:'ai.approvals.request', input:{
+    operation:req.operation, input, targetOperationId:originalOperationId,
+  }, operationId:Date.now() + '-' + randomUUID() }, 'mcp');
+  assert.ok(request.ok, JSON.stringify(request));
+  await assert.rejects(agents.admin({ action:'approve', id:request.data.approvalId }, '1'));
+  await agents.admin({ action:'approve', id:request.data.approvalId }, '1', true);
+  const sent = await agents.execute({ ...req, approvalId:request.data.approvalId }, 'mcp');
+  assert.ok(sent.ok, JSON.stringify(sent));
+  const replay = await agents.execute(req, 'cli');
+  assert.deepEqual(replay, sent);
+  const remote = await agents.execute({ operation:'ai.receipts.get', input:{ host:left.id, originalOperationId } }, 'cli');
+  assert.equal(remote.data.target, sent.data.bridgeReceipt.target);
+  await assert.rejects(hub.command(IPC_PRINCIPAL, left.id,
+    { action:'decide', operationId:makeUuid7(), task:created.body.target, approve:true }), /未授权/);
+});

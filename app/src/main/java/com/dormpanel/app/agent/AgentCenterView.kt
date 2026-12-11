@@ -600,6 +600,15 @@ internal class AgentCenterView(
                 }
             }
         }
+        if (ui.settings.hosts.any { it.endpoint.endpointId == host.endpointId && "collaboration" in it.scopes }) {
+            if (alert.id in host.snapshot?.sharedHandled.orEmpty()) note("协作范围已处理", "Provider 请求状态由 Bridge 单独维护。")
+            else action("在协作范围标记已处理") {
+                scope.agentAction(context, "协作标记待核对") {
+                    controller.source.shareAlert(host.endpointId, alert.id)
+                    note("已保存协作标记", "Provider 请求状态由 Bridge 单独维护。")
+                }
+            }
+        }
     }
 
     private fun loadStats(query: AgentStatisticsQuery) {

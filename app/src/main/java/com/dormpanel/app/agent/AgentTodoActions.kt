@@ -6,73 +6,26 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import com.dormpanel.agent.core.AgentControlMessage
 import com.dormpanel.agent.core.AndroidAgentOperations
+import com.dormpanel.agent.core.AndroidAgentTodoLinks
+import com.dormpanel.agent.core.AgentTodoIntent
 import com.dormpanel.agent.core.AgentTodoRecovery
 import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.productivity.*
 import com.dormpanel.app.schedule.*
-import org.json.JSONObject
 import java.util.UUID
 
-data class AgentTodoLink(val dataset: String?, val owner: String, val task: String, val occurrence: Int?)
+typealias AgentTodoLink = AgentTodoIntent
 
 internal class AgentTodoActions(context: Context, private val local: ProductivitySource, private val shared: AndroidProductivity,
     private val operations: AndroidAgentOperations, private val capacity: Int = 1024) {
-    private val links = context.getSharedPreferences("agent-todo-links-v1", Context.MODE_PRIVATE)
-    private val failedWrites = mutableSetOf<String>()
-    private fun key(host: String, task: String) = "$host/$task"
-    private fun encode(link: AgentTodoLink) = JSONObject().put("dataset", link.dataset).put("owner", link.owner)
-        .put("task", link.task).put("occurrence", link.occurrence).toString()
+    private val links = AndroidAgentTodoLinks(context, operations, capacity)
 
-    fun link(host: String, task: String, link: AgentTodoLink?) = synchronized(operations) {
-        val key = key(host, task)
-        val current = links.all
-        if (!current.containsKey(key) && current.size >= capacity) compact(current)
-        check(links.contains(key) || links.all.size < capacity) { "Todo 关联容量已满，请核对待恢复操作或解除无需保留的关联。" }
-        if (!links.edit().putString(key, link?.let(::encode) ?: "").commit()) {
-            failedWrites += key
-            error("Todo 关联写入未确认")
-        }
-        failedWrites -= key
-        if (link == null) compact(links.all)
-        Unit
-    }
+    fun link(host: String, task: String, link: AgentTodoLink?) = links.replace(host, task, link)
 
-    fun restoreLink(host: String, task: String, link: AgentTodoLink) = synchronized(operations) {
-        val key = key(host, task)
-        if (key in failedWrites) {
-            if (decode(links.getString(key, null)) != link) return@synchronized AgentTodoRecovery.STORAGE_FAILED
-            return@synchronized if (runCatching { link(host, task, link) }.isSuccess) AgentTodoRecovery.SAVED
-            else AgentTodoRecovery.STORAGE_FAILED
-        }
-        when (val old = links.getString(key, null)) {
-            null -> if (runCatching { link(host, task, link) }.isSuccess)
-                AgentTodoRecovery.SAVED else AgentTodoRecovery.STORAGE_FAILED
-            "" -> AgentTodoRecovery.UNLINKED
-            else -> when (decode(old)) {
-                null -> AgentTodoRecovery.STORAGE_FAILED
-                link -> AgentTodoRecovery.ALREADY_LINKED
-                else -> AgentTodoRecovery.CONFLICT
-            }
-        }
-    }
+    fun restoreLink(host: String, task: String, link: AgentTodoLink): AgentTodoRecovery =
+        links.restore(host, task, link)
 
-    private fun compact(rows: Map<String, *>) {
-        val protected = mutableMapOf<String, com.dormpanel.agent.core.AgentTodoProtection>()
-        val removable = rows.filter { (key, value) ->
-            if (value != "" || '/' !in key || key in failedWrites) false else {
-                val retention = protected.getOrPut(key.substringBefore('/')) {
-                    runCatching { operations.todoProtection(key.substringBefore('/')) }
-                        .getOrElse { com.dormpanel.agent.core.AgentTodoProtection(true, emptySet()) }
-                }
-                !retention.unresolvedTarget && key.substringAfter('/') !in retention.targets
-            }
-        }
-        if (removable.isNotEmpty()) {
-            val edit = links.edit()
-            removable.keys.forEach(edit::remove)
-            check(edit.commit())
-        }
-    }
+    fun linked(host: String, task: String): AgentTodoLink? = links.linked(host, task)
 
     fun validate(link: AgentTodoLink, callback: (String?) -> Unit) {
         if (link.dataset == null) {
@@ -92,22 +45,10 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
         }
     }
 
-    private fun decode(row: String?): AgentTodoLink? = row?.let { value ->
-        runCatching {
-            val item = JSONObject(value)
-            AgentTodoLink(item.optString("dataset").ifEmpty { null }, item.getString("owner"), item.getString("task"),
-                item.optInt("occurrence", -1).takeIf { it >= 0 })
-        }.getOrNull()
-    }
-
-    fun tasks(link: AgentTodoLink): List<Pair<String, String>> = links.all.entries.mapNotNull { (key, value) ->
-        if (decode(value as? String) == link) key.substringBefore('/') to key.substringAfter('/') else null
-    }
+    fun tasks(link: AgentTodoLink): List<Pair<String, String>> = links.all().filterValues { it == link }.keys.toList()
 
     fun maintenance(context: Context, offset: Int = 0, done: (Boolean) -> Unit) {
-        val rows = links.all.entries.mapNotNull { (key, value) ->
-            decode(value as? String)?.let { key to it }
-        }.sortedBy { it.first }
+        val rows = links.all().entries.map { (key, link) -> "${key.first}/${key.second}" to link }.sortedBy { it.first }
         val start = offset.coerceAtMost(((rows.size - 1).coerceAtLeast(0) / 12) * 12)
         val page = rows.drop(start).take(12)
         val labels = page.map { (key, link) ->
@@ -128,7 +69,7 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
                     val key = row.first
                     val changed = runCatching {
                         synchronized(operations) {
-                            check(decode(links.getString(key, null)) == row.second) { "关联已经变化" }
+                            check(links.linked(key.substringBefore('/'), key.substringAfter('/')) == row.second) { "关联已经变化" }
                             link(key.substringBefore('/'), key.substringAfter('/'), null)
                         }
                     }.isSuccess
@@ -139,7 +80,7 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
 
     fun render(context: Context, body: LinearLayout, palette: PanelPalette, host: String, task: String,
         messages: List<AgentControlMessage>) {
-        val link = decode(links.getString(key(host, task), null))
+        val link = links.linked(host, task)
         fun button(text: String, action: () -> Unit) = body.addView(context.agentButton(text, action).apply { agentButtonStyle(palette) })
         if (link != null) {
             button("查看关联 Todo${link.occurrence?.let { " · 期次 $it" }.orEmpty()}") { review(context, link) }

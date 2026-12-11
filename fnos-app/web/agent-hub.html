@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 智能体 · DormPanel</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./agent-hub.js"></script>
+</head>
+<body>
+  <header><div><small>DORMPANEL / fnOS</small><h1>AI 智能体</h1></div><a href="./">返回课程表</a></header>
+  <p id="hub-feedback" role="status">正在读取 Agent Hub…</p>
+  <nav aria-label="Agent Hub">
+    <button id="hub-reload">刷新主机状态</button>
+    <button id="hub-enabled">启用 Agent Hub</button>
+    <button id="hub-pair">添加主机</button>
+    <button id="hub-workflows">跨主机工作流</button>
+    <button id="hub-ipc">CLI / MCP 与业务操作</button>
+  </nav>
+  <main class="hub-main">
+    <aside aria-label="Bridge 主机"><h2>主机</h2><div id="hub-hosts"></div></aside>
+    <section id="hub-content" aria-label="主机详情"></section>
+  </main>
+  <dialog id="hub-dialog"><form id="hub-form">
+    <h2 id="hub-dialog-title"></h2>
+    <div id="hub-fields"></div>
+    <nav><button id="hub-close" type="button">关闭</button><button id="hub-submit" class="primary">确认</button></nav>
+  </form></dialog>
+</body>
+</html>

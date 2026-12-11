@@ -108,6 +108,7 @@ data class AgentSnapshot(
     val recentResults: Map<String, AgentTask> = emptyMap(),
     val controlRevision: Long = 0,
     val managedQueued: Int? = null,
+    val sharedHandled: Set<String> = emptySet(),
 ) {
     val waitingTasks: List<AgentTask> get() = tasks.values.filter { it.requests.isNotEmpty() || it.wait != null }
 
@@ -221,8 +222,14 @@ internal object AgentProtocol {
             if (cached) optionalNumber("notificationDiscards") ?: 0 else 0,
             optBoolean("alertCapacityPressure"), optInt("alertCoverageGaps"), anchor,
             optJSONArray("recentResults")?.items(16) { task(it, host).also { row -> require(row.endedAt != null) } }
-                ?.unique(AgentTask::id).orEmpty(), managedQueued = if (cached) null else queueCount())
+                ?.unique(AgentTask::id).orEmpty(), managedQueued = if (cached) null else queueCount(),
+            sharedHandled = if (cached) emptySet() else sharedHandled())
     }
+
+    internal fun JSONObject.sharedHandled(): Set<String> = optJSONArray("sharedHandled")?.let {
+        require(it.length() <= 512)
+        List(it.length()) { index -> identity(it.getString(index)) }.toSet()
+    }.orEmpty()
 
     private fun JSONObject.queueCount(): Int? = optionalNumber("managedQueued")?.also { require(it <= 512) }?.toInt()
 

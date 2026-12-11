@@ -1,0 +1,64 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID, X509Certificate } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium } from 'playwright';
+import { expect } from 'playwright/test';
+import { createApp, PREFIX } from '../src/server.mjs';
+
+const fixture = process.env.DORMPANEL_BRIDGE_UI_FIXTURE;
+test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:45_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dormpanel-hub-web-'));
+  const app = await createApp({ dataDir:root, configPath:join(root, 'config.json') });
+  const socket = process.platform === 'win32' ? '\\\\.\\pipe\\dp-agent-ui-' + randomUUID() : join(root, 'app.sock');
+  await new Promise(resolve => app.server.listen(socket, resolve));
+  const [cert, key, pairing] = await Promise.all(['tls.pem','tls.key','browser-pair.json']
+    .map(name => readFile(join(fixture, name))));
+  // This proxy simulates the fnOS gateway for the isolated fixture.
+  const proxy = https.createServer({ key, cert }, (req, res) => {
+    const request = http.request({ socketPath:socket, path:req.url, method:req.method,
+      headers:{ ...req.headers, 'x-trim-userid':'1000', 'x-trim-isadmin':'true' },
+    }, answer => {
+      res.writeHead(answer.statusCode, answer.headers);
+      answer.pipe(res);
+    });
+    request.on('error', () => { res.writeHead(502); res.end(); });
+    req.pipe(request);
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  const pin = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type:'spki', format:'der' })).digest('base64');
+  const browser = await chromium.launch({
+    channel:process.env.BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : 'chromium'),
+    args:['--ignore-certificate-errors-spki-list=' + pin],
+  });
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => proxy.close(resolve));
+    await new Promise(resolve => app.server.close(resolve));
+    await app.backups.close();
+    await app.catalog.close();
+    await rm(root, { recursive:true, force:true });
+  });
+  const page = await browser.newPage({ viewport:{ width:1280, height:800 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto('https://127.0.0.1:' + proxy.address().port + PREFIX + '/');
+  await page.getByRole('link', { name:'AI 智能体' }).click();
+  await expect(page.getByRole('heading', { name:'Agent Hub 已关闭' })).toBeVisible();
+  await page.getByRole('button', { name:'启用 Agent Hub' }).click();
+  await page.getByRole('button', { name:'添加主机' }).click();
+  await page.getByLabel('显示名称').fill('Windows · 开发主机');
+  await page.getByLabel('Bridge 短期配对 JSON').fill(pairing.toString());
+  await page.getByLabel('Bridge TLS 公共证书（PEM）').fill(cert.toString());
+  await page.getByRole('button', { name:'确认', exact:true }).click();
+  await page.getByRole('button', { name:'Windows · 开发主机' }).click();
+  await expect(page.getByRole('heading', { name:'Windows · 开发主机' })).toBeVisible();
+  await expect(page.getByRole('button', { name:'绑定个人控制配对' })).toBeVisible();
+  await expect(page.getByRole('button', { name:'托管队列' })).toHaveCount(0);
+  assert.deepEqual(errors, []);
+  if (process.env.DORMPANEL_HUB_SCREENSHOT) await page.screenshot({ path:process.env.DORMPANEL_HUB_SCREENSHOT });
+});
