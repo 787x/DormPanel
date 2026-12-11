@@ -10,7 +10,7 @@ import { AgentHub } from "./agent-hub.mjs";
 import { startHubListener } from "./agent-hub-listener.mjs";
 import { HubObservation } from "./agent-hub-observation.mjs";
 import { AgentWorkflows } from "./agent-workflows.mjs";
-import { webTodo } from "./agent-collaboration.mjs";
+import { todoTasks, webTodo } from "./agent-collaboration.mjs";
 import { HistoryManager, cachedGraph, historySummary, commitAt, versionDifferences, differences } from './history.mjs';
 import { DatasetMigration } from './migration.mjs';
 import { V3DatasetMigration } from './v3-migration.mjs';
@@ -128,6 +128,20 @@ export async function createApp({
   const hubObservation = hub && new HubObservation(hub);
   const workflows = hub && new AgentWorkflows(hub);
   let catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots });
+  async function verifyTodo(link, context) {
+    const currentCatalog = catalog;
+    const workspaceId = context?.workspaceId ?? currentCatalog.manifest.activeId;
+    const db = await currentCatalog.load(workspaceId);
+    const status = productivityStatus(currentCatalog, db, workspaceId);
+    ensure(catalog === currentCatalog && status.datasetId === link.dataset && status.availability === 'ready' &&
+      !status.contextBlock && (!context || context.version === status.version &&
+        context.catalogVersion === status.catalogVersion), '共享数据集或工作区版本已变化');
+    const item = db.productivity().tasks.find(task => task.id === link.task && task.listId === link.owner);
+    ensure(item && !item.plan?.ended && (item.plan?.repeat === 'NONE' || !item.plan ? null : item.plan.occurrence) === link.occurrence,
+      'Todo 清单、任务或期次已变化');
+    return item;
+  }
+  if (hub) hub.validateTodo = verifyTodo;
   const backups = new BackupManager({ catalog, configPath, reopen: async () => {
     catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots }); backups.catalog = catalog;
     previews.clear(); tokens.clear(); history.tokens.clear();
@@ -224,10 +238,17 @@ export async function createApp({
             if (rawInput.mode === 'operations') { send(200, agents.observationEvents()); return; }
             if (rawInput.mode === 'ipcApprovals') { send(200, agents.adminSummary(true)); return; }
             if (rawInput.mode === 'ipcManage') { send(200, await agents.admin(rawInput, user, true)); return; }
-            if (rawInput.mode === 'workflowList') { send(200, workflows.list(user)); return; }
+            if (rawInput.mode === 'workflowList') { send(200, rawInput.archived === true ? await workflows.history(user, rawInput.before) : workflows.list(user)); return; }
+            if (rawInput.mode === 'workflowCreation') { send(200, await workflows.getCreation(user, rawInput.operationId)); return; }
             if (rawInput.mode === 'workflowCreate') { send(200, await workflows.create(user, rawInput)); return; }
             if (rawInput.mode === 'workflowModify') { send(200, await workflows.modify(user, rawInput)); return; }
-            if (rawInput.mode === 'sharedTodo') { send(200, await webTodo(hub, user, rawInput)); return; }
+            if (['sharedTodo','saveSharedTodo'].includes(rawInput.mode)) {
+              send(200, await webTodo(hub, user, rawInput, link => verifyTodo(link, rawInput.context))); return;
+            }
+            if (rawInput.mode === 'todoTasks') {
+              const todo = await verifyTodo(rawInput.link, rawInput.context);
+              send(200, { text:todo.text, items:await todoTasks(hub, user, rawInput.link) }); return;
+            }
             if (rawInput.mode === 'aggregate') {
               send(200, { version:1, enabled:hub.state.enabled, hosts:hub.state.enabled ?
                 hub.status(user).hosts.map(host => {
@@ -239,7 +260,7 @@ export async function createApp({
             }
             if (rawInput.mode === 'read' || rawInput.mode === 'command') {
               const result = rawInput.mode === 'read' ? await hub.call(user, rawInput) :
-                await hub.command(user, rawInput.host, rawInput.command);
+                await hub.command(user, rawInput.host, rawInput.command, undefined, rawInput.binding ?? null);
               send(result.status, result.body);
             } else send(200, await hub.admin(user, rawInput));
           } catch (error) {

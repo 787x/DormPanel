@@ -22,6 +22,7 @@ export class HubObservation {
 
   release(source) {
     clearTimeout(source.timer);
+    clearTimeout(source.refreshTimer);
     source.dead = true;
     source.socket?.terminate();
     this.hub.observed.delete(source.host.id);
@@ -71,6 +72,7 @@ export class HubObservation {
       const previous = this.hub.observed.get(source.host.id);
       if (previous) this.hub.observed.set(source.host.id, { ...previous, current:false });
       clearTimeout(source.timer);
+      clearTimeout(source.refreshTimer);
       source.timer = setTimeout(() => void this.connect(source), source.delay);
       source.timer.unref();
       source.delay = Math.min(source.delay * 2, 90_000);
@@ -99,6 +101,42 @@ export class HubObservation {
       socket.on('close', schedule);
       socket.on('error', () => { if (socket.readyState < WebSocket.CLOSING) socket.terminate(); });
       socket.on('unexpected-response', (_, response) => { response.resume(); socket.terminate(); });
+      const queueRefresh = () => {
+        if (!synchronized || refreshing || source.refreshTimer) return;
+        source.refreshTimer = setTimeout(async () => {
+          source.refreshTimer = null;
+          refreshing = true;
+          let retry = false;
+          try {
+            const body = await this.snapshot(source);
+            if (source.dead || socket.readyState !== WebSocket.OPEN || body.epoch !== epoch) return;
+            if (body.cursor !== cursor) {
+              retry = true;
+              return;
+            }
+            const record = { time:Date.now(), hostId:source.host.id, clientId:source.host.observe.clientId,
+              snapshot:this.projection(body) };
+            this.hub.observed.set(source.host.id, { ...record, current:true });
+            if (source.persistedEpoch !== epoch || record.time - (source.persistedAt ?? 0) >=
+                (source.persistedCursor === cursor ? 120_000 : 10_000)) {
+              const savedCursor = cursor;
+              await this.hub.change(async () => {
+                if (!source.dead) await this.hub.store.save(this.file(source), record);
+              });
+              source.persistedCursor = savedCursor;
+              source.persistedEpoch = epoch;
+              source.persistedAt = record.time;
+            }
+            retry = cursor !== body.cursor;
+          } catch {
+            socket.terminate();
+          } finally {
+            refreshing = false;
+            if (retry && !source.dead && socket.readyState === WebSocket.OPEN) queueRefresh();
+          }
+        }, 250);
+        source.refreshTimer.unref();
+      };
       socket.on('message', (frame, binary) => {
         try {
           if (binary) throw new Error();
@@ -108,27 +146,12 @@ export class HubObservation {
           if (value.type !== 'ready') {
             if (value.seq !== cursor + 1) throw new Error();
             cursor++;
-            return;
+          } else {
+            if (value.cursor !== cursor || !synchronized && value.initial !== true) throw new Error();
+            synchronized = true;
+            source.delay = 1_000;
           }
-          if (value.cursor !== cursor || !synchronized && value.initial !== true) throw new Error();
-          synchronized = true;
-          source.delay = 1_000;
-          if (refreshing) return;
-          refreshing = true;
-          void this.snapshot(source).then(async body => {
-            if (source.dead || socket.readyState !== WebSocket.OPEN || body.epoch !== epoch || body.cursor < cursor) return;
-            const record = { time:Date.now(), hostId:source.host.id, clientId:source.host.observe.clientId,
-              snapshot:this.projection(body) };
-            this.hub.observed.set(source.host.id, { ...record, current:true });
-            if (source.persistedCursor !== cursor || source.persistedEpoch !== epoch || record.time - (source.persistedAt ?? 0) >= 120_000) {
-              source.persistedCursor = cursor;
-              source.persistedEpoch = epoch;
-              source.persistedAt = record.time;
-              await this.hub.change(async () => {
-                if (!source.dead) await this.hub.store.save(this.file(source), record);
-              });
-            }
-          }).catch(() => socket.terminate()).finally(() => { refreshing = false; });
+          queueRefresh();
         } catch { socket.terminate(); }
       });
     } catch { schedule(); }

@@ -42,6 +42,7 @@ data class AgentHostState(
     val connection: AgentConnection,
     val snapshot: AgentSnapshot? = null,
     val lastSynchronizedAt: Long? = null,
+    val notificationPrincipal: String? = null,
 ) {
     val current: Boolean get() = connection == AgentConnection.ONLINE
     fun notificationCandidates(monotonicNow: Long = monotonicMillis()): List<AgentAlert> =
@@ -72,8 +73,13 @@ interface AgentDataSource {
     val updates: SharedFlow<AgentNotice>
     /** Remove an already-dispatched local candidate. This does not acknowledge it on the Bridge. */
     suspend fun consumeNotification(endpointId: String, id: String)
+    suspend fun consumeNotification(endpointId: String, id: String, principal: String?) = consumeNotification(endpointId, id)
     suspend fun tasks(endpointId: String, filters: AgentTaskQuery = AgentTaskQuery()): JSONObject
     suspend fun task(endpointId: String, id: String): JSONObject
+    suspend fun observedTask(endpointId: String, id: String): AgentTask {
+        val host = hosts.value[endpointId] ?: throw AgentAuth()
+        return AgentProtocol.task(task(endpointId, id), host.hostId, host.snapshot?.bridgeTime)
+    }
     suspend fun statistics(endpointId: String, filters: AgentStatisticsQuery = AgentStatisticsQuery()): JSONObject
     suspend fun git(endpointId: String, project: String): JSONObject = error("Git information unavailable")
     suspend fun alerts(endpointId: String): JSONObject
@@ -210,6 +216,7 @@ class AgentRepository(
         state.value = state.value + (endpoint.endpointId to AgentHostState(
             endpoint.endpointId, endpoint.hostId, connection,
             snapshot.takeIf { host.synchronizedGrant && !host.rejected && connection != AgentConnection.AUTH_FAILED }, now,
+            host.credential?.clientId.takeIf { host.synchronizedGrant && !host.rejected },
         ))
     }
 
@@ -357,10 +364,14 @@ class AgentRepository(
         host.committed = snapshot
     }
 
-    override suspend fun consumeNotification(endpointId: String, id: String) = withContext(Dispatchers.IO) {
+    override suspend fun consumeNotification(endpointId: String, id: String) =
+        consumeNotification(endpointId, id, state.value[endpointId]?.notificationPrincipal)
+
+    override suspend fun consumeNotification(endpointId: String, id: String, principal: String?) = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
             host.write.withLock {
+                if (host.rejected || host.credential?.clientId != principal) return@withLock
                 val snapshot = host.committed ?: return@withLock
                 if (id !in snapshot.pendingNotifications) return@withLock
                 val consumed = NotificationPolicy.consume(snapshot, id,
@@ -368,7 +379,6 @@ class AgentRepository(
                 try {
                     persist(host, checkNotNull(host.cacheKey), consumed)
                 } catch (error: AgentCacheException) {
-                    publish(host, AgentConnection.CACHE_FAILED, snapshot)
                     throw error
                 }
                 val connection = state.value[endpointId]?.connection ?: AgentConnection.OFFLINE

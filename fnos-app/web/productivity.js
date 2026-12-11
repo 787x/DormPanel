@@ -516,6 +516,11 @@ export function installProductivity({ host, get, post, el, button, confirmAction
         }
         row.append(writable(button(task.plan?.ended ? '重复已结束' : occurrence !== undefined ? '完成本期' : task.completed ? '✓ 已完成 · 设为未完成' : '未完成 · 标为完成', () =>
           apply(list, { action:'todo.setCompleted', id:task.id, completed:!task.completed, occurrence })), allowed && !state.draft && !task.plan?.ended),
+          ...location.protocol === 'https:' && !task.plan?.ended ? [button('关联 AI 任务', () => {
+            const fields = { workspace:detail.workspaceId, dataset:detail.datasetId, owner:id, task:task.id,
+              occurrence:occurrence ?? '' };
+            location.assign('./agent-hub.html#' + new URLSearchParams(fields));
+          })] : [],
           edit('编辑任务', 'todo.editTask', { id:task.id, text:task.text, plan:editablePlan(task.plan) }, [taskText]),
           remove('删除任务', '删除这项任务？', { action:'todo.deleteTask', id:task.id }));
         content.append(row);

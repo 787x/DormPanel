@@ -103,3 +103,9 @@ Codex 用会话累计值之差报告轮次用量。Bridge 无法确证续接基�
 - `POST /v1/collaboration` 的 `saveTodo` 比较先前读取的修订值。关联用已共享 datasetId、清单 owner、Todo task 和 occurrence 表达。传入 `link: null` 写解除标记。冲突返回当前修订以及权威关联，客户端需再次确认才可提交。
 - `GET /v1/business-events` 只对明确获授权的独立 Hub 客户端开放，返回 fnOS 安装来源和脱敏操作进度。该来源具有独立身份，不能据此推断 Provider 会话。
 - Bridge 可由本机配置选择公开 `hostQueued` 聚合计数；原有 `managedQueued` 仍代表当前 Bridge 设备可见的排队任务。统计新增 `total.endedInRange` 和 `total.failedInRange`，按实际结束时间计数。历史用量仍沿用原统计时间口径。
+
+### Hub 的工作流与回执索引
+
+Web 工作流创建单独接受 UUIDv7。Hub 以管理员主体和创建 UUIDv7 查询持久化身份，并绑定规范化标题和步骤参数。重新提交相同参数会读取原工作流；修改参数会被拒绝。CLI/MCP 继续使用 fnOS 操作号映射。工作流创建窗口由 Hub 持久化，已登记的创建身份保留查询能力。
+
+派送经过步骤预留、Hub 转发记录预留、可能已派送以及 Bridge 回执核对。只有 Bridge 可证明操作已接收。缺少回执时允许受授权用户核对原 UUIDv7；仍留在可派送状态时可以用原参数及原 Bridge 主体恢复该次派送。Bridge 确认的接收窗口关闭保留远端结果未知状态。Hub 本机容量回收边界返回独立的 \`hub_window_closed\`，无 \`admission: notAccepted\`，不能作为 Bridge 已拒绝原操作的证据。

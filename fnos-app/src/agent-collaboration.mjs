@@ -17,12 +17,55 @@ export function sharedHandled(hub, client) {
     .filter(([, time]) => time > Date.now() - 7 * 86_400_000).map(([id]) => id);
 }
 
-export async function webTodo(hub, owner, input) {
+async function changeTodo(hub, group, input, validate) {
+  const scopes = hub.state.collaboration ?? {};
+  ensure(Object.hasOwn(scopes, group) || Object.keys(scopes).length < 64, '协作范围数量超出预算');
+  const scope = scopes[group] ?? { alerts:{}, todos:{} };
+  const current = todoRow(hub, group, input.id);
+  if (input.revision !== current.revision) return { conflict:true, ...current };
+  const link = input.link;
+  ensure(link === null || link && typeof link.dataset === 'string' && uuid.test(link.dataset) &&
+    validId(link.owner) && validId(link.task) && (link.occurrence === null ||
+      Number.isSafeInteger(link.occurrence) && link.occurrence >= 0), '需要已验证的共享 Todo 和期次');
+  if (link ?? current.link) await validate(link ?? current.link);
+  ensure(current.revision > 0 || Object.keys(scope.todos).length < 1024, 'Todo 协作已达容量，解除标记继续保护离线设备');
+  const result = { revision:current.revision + 1, link:link && {
+    dataset:link.dataset, owner:link.owner, task:link.task, occurrence:link.occurrence,
+  } };
+  await hub.persist({ ...hub.state, collaboration:{ ...scopes,
+    [group]:{ ...scope, todos:{ ...scope.todos, [input.id]:result } } } });
+  return result;
+}
+
+export async function webTodo(hub, owner, input, validate) {
   ensure(validId(input.id), '任务身份无效');
-  const { status } = await hub.call(owner, { host:input.host, view:'task', id:input.id });
-  ensure(status === 200, '源 Bridge 未确认任务授权');
+  const authorize = async () => {
+    const { status } = await hub.call(owner, { host:input.host, view:'task', id:input.id });
+    ensure(status === 200, '源 Bridge 未确认任务授权');
+  };
   const group = key(owner, input.host);
-  return todoRow(hub, group, input.id);
+  if (input.mode === 'sharedTodo') {
+    await authorize();
+    return todoRow(hub, group, input.id);
+  }
+  return hub.change(async () => {
+    await authorize();
+    return await changeTodo(hub, group, input, validate);
+  });
+}
+
+export async function todoTasks(hub, owner, link) {
+  const rows = [];
+  for (const host of hub.status(owner).hosts.filter(row => row.enabled && row.controlPaired)) {
+    const todos = hub.state.collaboration?.[key(owner, host.id)]?.todos ?? {};
+    for (const [id, row] of Object.entries(todos)) {
+      if (!row.link || !['dataset','owner','task','occurrence'].every(field => row.link[field] === link[field])) continue;
+      ensure(rows.length < 32, '此 Todo 有过多 Agent 关联');
+      const evidence = await hub.call(owner, { host:host.id, view:'task', id }).catch(() => null);
+      if (evidence?.status === 200) rows.push({ host:host.id, id, revision:row.revision, state:evidence.body.state });
+    }
+  }
+  return rows;
 }
 const alive = (hub, hostId, token) => {
   const auth = hub.mobileAuth(hostId, token);
@@ -45,35 +88,30 @@ export async function collaborate(hub, hostId, token, input) {
     { grant:client.grant });
   ensure(authorized.status === 200 && (!alertWrite || authorized.body.items?.some(row => row.id === input.id)),
     '源 Bridge 无法确认关联对象');
+  const checkBinding = () => {
+    const current = alive(hub, hostId, token);
+    ensure(current.host.url === host.url && current.host.pin === host.pin &&
+      current.client.grant.clientId === client.grant.clientId, '协作连接或授权已变化');
+  };
   if (todoRead) {
-    alive(hub, hostId, token);
+    checkBinding();
     return todoRow(hub, group, input.id);
   }
   return hub.change(async () => {
-    alive(hub, hostId, token);
+    checkBinding();
+    if (todoWrite) {
+      return changeTodo(hub, group, input, async link => {
+        ensure(hub.validateTodo, 'Hub 无法确认共享数据集及 Todo');
+        await hub.validateTodo(link);
+      });
+    }
     const rows = structuredClone(readRows());
     ensure(Object.hasOwn(hub.state.collaboration ?? {}, group) || Object.keys(hub.state.collaboration ?? {}).length < 64,
       '协作范围数量超出预算');
-    let result;
-    if (alertWrite) {
-      rows.alerts = Object.fromEntries(Object.entries(rows.alerts).filter(([, time]) => time > Date.now() - 7 * 86_400_000));
-      ensure(Object.keys(rows.alerts).length < 512 || Object.hasOwn(rows.alerts, input.id), '提醒记录容量已达上限');
-      rows.alerts = { ...rows.alerts, [input.id]:Date.now() };
-      result = { sharedHandled:true };
-    } else {
-      const current = Object.hasOwn(rows.todos, input.id) ? rows.todos[input.id] : null;
-      if (input.revision !== (current?.revision ?? 0)) return { conflict:true, ...current };
-      const link = input.link;
-      ensure(link === null || link && typeof link.dataset === 'string' && uuid.test(link.dataset) &&
-        validId(link.owner) && validId(link.task) && (link.occurrence === null || Number.isSafeInteger(link.occurrence) && link.occurrence >= 0),
-      '仅可关联已共享的数据集和稳定 Todo 身份');
-      ensure(current || Object.keys(rows.todos).length < 1024, 'Todo 关联达到容量');
-      result = { revision:input.revision + 1, link:link && {
-        dataset:link.dataset, owner:link.owner, task:link.task, occurrence:link.occurrence,
-      } };
-      rows.todos = { ...rows.todos, [input.id]:result };
-    }
+    rows.alerts = Object.fromEntries(Object.entries(rows.alerts).filter(([, time]) => time > Date.now() - 7 * 86_400_000));
+    ensure(Object.keys(rows.alerts).length < 512 || Object.hasOwn(rows.alerts, input.id), '提醒记录容量已达上限');
+    rows.alerts = { ...rows.alerts, [input.id]:Date.now() };
     await hub.persist({ ...hub.state, collaboration:{ ...hub.state.collaboration, [group]:rows } });
-    return result;
+    return { sharedHandled:true };
   });
 }

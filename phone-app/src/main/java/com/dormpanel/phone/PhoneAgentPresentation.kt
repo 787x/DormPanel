@@ -19,6 +19,9 @@ import androidx.core.app.NotificationCompat
 import com.dormpanel.agent.core.AgentHostState
 import com.dormpanel.agent.core.AgentObservation
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 
@@ -44,63 +47,136 @@ internal class PhoneAgentPresentation(private val context: Context, private val 
     fun muteHost(id: String, muted: Boolean) { prefs.edit().putBoolean("mute_host:$id", muted).apply() }
     fun muteProvider(id: String, muted: Boolean) { prefs.edit().putBoolean("mute_provider:$id", muted).apply() }
 
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private data class Decision(val key: String, val submitted: Boolean, val time: Long)
+    private var decisions = runCatching {
+        val rows = JSONArray(prefs.getString("dispatch_v2", "[]"))
+        List(rows.length()) { index ->
+            val row = rows.getJSONObject(index)
+            Decision(row.getString("key"), row.getBoolean("submitted"), row.optLong("time"))
+        }
+    }.getOrDefault(emptyList())
+
     fun start() {
         if (collect?.isActive == true) return
+        val previous = collect
         collect = scope.launch {
+            previous?.join()
             launch {
                 agents.repository.hosts.collect { hosts ->
-                    val rejected = hosts.values.filter { it.connection == com.dormpanel.agent.core.AgentConnection.AUTH_FAILED }
-                    rejected.forEach { remove(it.endpointId) }
+                    widgets.values.forEach { old ->
+                        val current = hosts[old.endpointId]
+                        if (current == null || old.notificationPrincipal != null &&
+                            current.notificationPrincipal != old.notificationPrincipal ||
+                            current.connection == com.dormpanel.agent.core.AgentConnection.AUTH_FAILED) {
+                            cancelNotifications(old.endpointId)
+                        }
+                    }
+                    hosts.values.filter { it.connection == com.dormpanel.agent.core.AgentConnection.AUTH_FAILED }
+                        .forEach { cancelNotifications(it.endpointId) }
+                    removeInvalidRequests(hosts)
                     updateWidgets(hosts, false)
+                    wake.trySend(Unit)
                 }
             }
-            agents.repository.updates.collect { notice ->
-                if (!enabled || quiet || !notice.newLiveAlert || !manager.areNotificationsEnabled()) return@collect
-                val state = agents.repository.hosts.value[notice.endpointId] ?: return@collect
-                val alert = state.notificationCandidates().singleOrNull { it.id == notice.alertId } ?: return@collect
-                if (mutedHost(state.hostId) || alert.provider?.let(::mutedProvider) == true) return@collect
-                val title = when (alert.kind) {
-                    "PERMISSION" -> "AI 等待权限确认"
-                    "INPUT" -> "AI 等待用户输入"
-                    "COMPLETED" -> "AI 执行已结束"
-                    "FAILED" -> "AI 执行异常"
-                    "CANCELLED" -> if (cancelled) "AI 任务已取消" else return@collect
-                    else -> return@collect
+            launch { agents.repository.updates.collect { wake.trySend(Unit) } }
+            do {
+                var retry = false
+                val candidates = agents.repository.hosts.value.values.flatMap { host ->
+                    host.notificationCandidates().map { host to it }
                 }
-                val channel = if (alert.requestId == null) "agent_results" else "agent_requests"
-                manager.createNotificationChannel(NotificationChannel(channel,
-                    if (alert.requestId == null) "AI 执行结果" else "AI 待处理请求", NotificationManager.IMPORTANCE_DEFAULT))
-                val key = "${state.hostId}:${alert.id}"
-                val previous = prefs.getStringSet("consumed", emptySet()).orEmpty().toList()
-                if (key !in previous) {
-                    val saved = withContext(Dispatchers.IO) {
-                        prefs.edit().putStringSet("consumed", (previous.takeLast(511) + key).toSet()).commit()
-                    }
-                    if (!saved) return@collect
-                    val current = agents.repository.hosts.value[state.endpointId]?.notificationCandidates()
-                    if (enabled && !quiet && !mutedHost(state.hostId) &&
-                        alert.provider?.let(::mutedProvider) != true && current?.any { it == alert } == true) {
-                        manager.notify(state.endpointId, alert.id.hashCode(),
-                            NotificationCompat.Builder(context, channel)
-                                .setSmallIcon(R.drawable.ic_timetable)
-                                .setContentTitle(title)
-                                .setVisibility(Notification.VISIBILITY_PRIVATE)
-                                .setContentIntent(open(context, state.endpointId, alert.taskId))
-                                .setAutoCancel(true).build())
+                val liveKeys = candidates.mapTo(hashSetOf()) { (host, alert) -> key(host, alert.id) }
+                for ((host, alert) in candidates) {
+                    try {
+                        val current = agents.repository.hosts.value[host.endpointId] ?: continue
+                        if (current.hostId != host.hostId || current.notificationPrincipal == null ||
+                            current.notificationPrincipal != host.notificationPrincipal ||
+                            alert !in current.notificationCandidates()) continue
+                        val key = key(current, alert.id)
+                        if (decisions.none { it.key == key }) {
+                            val submitted = submit(current, alert)
+                            val now = System.currentTimeMillis()
+                            val inactive = decisions.filter { it.key !in liveKeys && now - it.time <= 32 * 60_000 }
+                            decisions = (inactive.takeLast(2048) + decisions.filter { it.key in liveKeys } +
+                                Decision(key, submitted, now))
+                        }
+                        saveDecisions()
+                        agents.repository.consumeNotification(current.endpointId, alert.id, current.notificationPrincipal)
+                    } catch (error: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        android.util.Log.w("PhoneAgent", "AI notification disposition failed", error)
+                        retry = true
                     }
                 }
-                agents.repository.consumeNotification(state.endpointId, alert.id)
+                withTimeoutOrNull(if (retry) 2_000 else 30_000) { wake.receive() }
+            } while (isActive)
+        }
+    }
+
+    private fun key(state: AgentHostState, id: String): String =
+        "${state.hostId}|${state.notificationPrincipal}|$id"
+
+    private fun submit(state: AgentHostState, alert: com.dormpanel.agent.core.AgentAlert): Boolean {
+        val title = when (alert.kind) {
+            "PERMISSION" -> "AI 等待权限确认"
+            "INPUT" -> "AI 等待用户输入"
+            "COMPLETED" -> "AI 执行已结束"
+            "FAILED" -> "AI 执行异常"
+            "CANCELLED" -> "AI 任务已取消".takeIf { cancelled }
+            else -> null
+        } ?: return false
+        if (!enabled || quiet || !manager.areNotificationsEnabled() || mutedHost(state.hostId) ||
+            alert.provider?.let(::mutedProvider) == true || manager.currentInterruptionFilter !in
+            setOf(NotificationManager.INTERRUPTION_FILTER_ALL, NotificationManager.INTERRUPTION_FILTER_UNKNOWN)) return false
+        val channel = if (alert.requestId == null) "agent_results" else "agent_requests"
+        manager.createNotificationChannel(NotificationChannel(channel,
+            if (alert.requestId == null) "AI 执行结果" else "AI 待处理请求", NotificationManager.IMPORTANCE_DEFAULT))
+        if (manager.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+        manager.notify(state.endpointId + "|" + alert.id, 0,
+            NotificationCompat.Builder(context, channel)
+                .setSmallIcon(R.drawable.ic_timetable)
+                .setContentTitle(title)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setContentIntent(open(context, state.endpointId, alert.taskId))
+                .setOnlyAlertOnce(true).setAutoCancel(true).build())
+        return true
+    }
+
+    private suspend fun saveDecisions() {
+        val rows = JSONArray(decisions.map { JSONObject().put("key", it.key).put("submitted", it.submitted).put("time", it.time) })
+        withContext(Dispatchers.IO) {
+            check(prefs.edit().putString("dispatch_v2", rows.toString()).commit()) {
+                "AI notification decision was not persisted"
             }
         }
     }
 
     fun stop() {
         collect?.cancel()
-        collect = null
+    }
+
+    private fun removeInvalidRequests(hosts: Map<String, AgentHostState>) {
+        manager.activeNotifications.forEach { posted ->
+            val tag = posted.tag ?: return@forEach
+            val endpoint = tag.substringBefore('|')
+            val id = tag.substringAfter('|', "")
+            val snapshot = hosts[endpoint]?.takeIf { it.current }?.snapshot ?: return@forEach
+            val alert = snapshot.alerts[id]
+            val request = alert?.requestKey
+            if (posted.notification.channelId == "agent_requests" && (request == null ||
+                id in snapshot.sharedHandled ||
+                snapshot.tasks[request.taskId]?.requests?.none { it.id == request.requestId && it.kind == request.kind } != false)) {
+                manager.cancel(tag, posted.id)
+            }
+        }
+    }
+
+    private fun cancelNotifications(endpoint: String) {
+        manager.activeNotifications.filter { it.tag == endpoint || it.tag?.startsWith("$endpoint|") == true }.forEach { manager.cancel(it.tag, it.id) }
     }
 
     fun remove(endpoint: String) {
-        manager.activeNotifications.filter { it.tag == endpoint }.forEach { manager.cancel(it.tag, it.id) }
+        cancelNotifications(endpoint)
         updateWidgets(widgets - endpoint, cached)
     }
 

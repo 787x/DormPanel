@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -11,7 +13,7 @@ import { expect } from 'playwright/test';
 import { createApp, PREFIX } from '../src/server.mjs';
 
 const fixture = process.env.DORMPANEL_BRIDGE_UI_FIXTURE;
-test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:45_000 }, async t => {
+test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:80_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'dormpanel-hub-web-'));
   const app = await createApp({ dataDir:root, configPath:join(root, 'config.json') });
   const socket = process.platform === 'win32' ? '\\\\.\\pipe\\dp-agent-ui-' + randomUUID() : join(root, 'app.sock');
@@ -59,6 +61,24 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
   await expect(page.getByRole('heading', { name:'Windows · 开发主机' })).toBeVisible();
   await expect(page.getByRole('button', { name:'绑定个人控制配对' })).toBeVisible();
   await expect(page.getByRole('button', { name:'托管队列' })).toHaveCount(0);
+  const python = process.env.BRIDGE_TEST_PYTHON;
+  if (python) {
+    const bridge = fileURLToPath(new URL('../../agent-bridge/', import.meta.url));
+    const { url } = JSON.parse(pairing);
+    const address = new URL(url);
+    const emit = kind => execFileSync(python, [join(bridge, 'tests/hub_host.py'), fixture,
+      address.hostname, address.port, '--emit', kind], { cwd:bridge, env:{ ...process.env, PYTHONPATH:bridge } });
+    await expect(page.getByText('同步于', { exact:false })).toBeVisible({ timeout:25_000 });
+    await page.getByRole('button', { name:'更新地址或证书' }).click();
+    await page.getByLabel('显示名称').fill('尚未提交的草稿');
+    emit('start');
+    emit('wait');
+    await expect(page.locator('#hub-content')).toContainText('WAITING_USER', { timeout:25_000 });
+    await expect(page.getByLabel('显示名称')).toHaveValue('尚未提交的草稿');
+    await page.getByRole('button', { name:'关闭', exact:true }).click();
+    emit('finish');
+    await expect(page.locator('#hub-hosts')).toContainText('活动 0', { timeout:25_000 });
+  }
   assert.deepEqual(errors, []);
   if (process.env.DORMPANEL_HUB_SCREENSHOT) await page.screenshot({ path:process.env.DORMPANEL_HUB_SCREENSHOT });
 });

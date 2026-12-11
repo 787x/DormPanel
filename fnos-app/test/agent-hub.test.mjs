@@ -68,7 +68,7 @@ test('Bridge target restrictions and Hub route with independent principals, dura
       return health.status === 200 && { id:health.body.hostId, url, cert, pin };
     });
     const execute = (...fields) => execFileSync(python, [...args, ...fields], { env, cwd:bridge, encoding:'utf8' }).trim();
-    return { ...host, dir, label, issue:() => execute('--issue'), grant:client => execute('--grant', client) };
+    return { ...host, dir, label, serve, rotate:() => execute('--rotate-cert'), issue:() => execute('--issue'), grant:client => execute('--grant', client) };
   }
   const port = Number(process.env.BRIDGE_TEST_PORT ?? 27715);
   const [left, right] = await Promise.all([host('left', port), host('right', port + 1)]);
@@ -110,12 +110,19 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   const hidden = await hub.call('2', { host:left.id, view:'task', id:receipt.body.target });
   assert.notEqual(hidden.status, 200);
 
-  const workflows = new AgentWorkflows(hub);
+  let workflows = new AgentWorkflows(hub);
   const row = { workspace:'fixture', provider:'codex', title:'Fixture workflow', prompt:'Test' };
-  const flow = await workflows.create('1', { title:'Two hosts', steps:[
+  const creation = { operationId:makeUuid7(), title:'Two hosts', steps:[
     { ...row, host:left.id, after:[], acceptance:true },
     { ...row, host:right.id, after:[0] },
-  ] });
+  ] };
+  const flow = await workflows.create('1', creation);
+  const recovered = new AgentWorkflows(await AgentHub.open(data));
+  assert.deepEqual(await recovered.getCreation('1', creation.operationId), { found:true, workflow:flow });
+  assert.deepEqual(await recovered.create('1', creation), flow);
+  await assert.rejects(recovered.create('1', { ...creation, title:'Mismatch' }), /不同/);
+  assert.equal((await recovered.getCreation('2', creation.operationId)).found, false);
+  assert.equal(recovered.list('1').items.length, 1);
   await until(async () => {
     await workflows.tick();
     return workflows.list('1').items[0].steps[0].state === 'review';
@@ -127,6 +134,71 @@ test('Bridge target restrictions and Hub route with independent principals, dura
     return workflows.list('1').items[0].state === 'complete';
   });
   assert.deepEqual(workflows.list('2').items, []);
+  const finished = workflows.list('1').items[0];
+  await workflows.modify('1', { workflow:flow.id, action:'archive' });
+  assert.equal(workflows.list('1').capacity.active, 0);
+  const archived = await workflows.create('1', creation);
+  assert.equal(archived.id, flow.id);
+  assert.deepEqual(archived.steps.map(step => step.taskId), finished.steps.map(step => step.taskId));
+  for (const [index, host] of [left, right].entries()) {
+    const tasks = await hub.call('1', { host:host.id, view:'queue' });
+    assert.equal(tasks.body.items.filter(task => task.id === finished.steps[index].taskId).length, 1);
+  }
+
+  // Faults at three distinct durable images: step only, step plus relay record,
+  // and a remote receipt whose target hasn't yet been written to the workflow.
+  for (const checkpoint of ['step', 'relay', 'before request', 'response', 'receipt']) {
+    const title = 'Recovery at ' + checkpoint;
+    const intent = { operationId:makeUuid7(), title, steps:[
+      { ...row, title, host:left.id, after:[], acceptance:true },
+      { ...row, host:right.id, after:[0] },
+    ] };
+    const pending = await workflows.create('1', intent);
+    const save = hub.persist.bind(hub);
+    if (checkpoint === 'receipt') {
+      workflows.applyReceipt = () => { throw new Error('checkpoint'); };
+    } else if (checkpoint !== 'response') {
+      hub.persist = async state => {
+        await save(state);
+        const operation = state.workflows[pending.id]?.steps[0].operationId;
+        if (operation && (checkpoint === 'step' || state.operations[operation]?.phase ===
+          (checkpoint === 'relay' ? 'reserved' : 'dispatching'))) {
+          throw new Error('checkpoint');
+        }
+      };
+    }
+    if (checkpoint === 'response') await workflows.tick();
+    else await assert.rejects(workflows.tick(), /checkpoint/);
+    hub = await AgentHub.open(data);
+    workflows = new AgentWorkflows(hub);
+    const stopped = (await workflows.getCreation('1', intent.operationId)).workflow;
+    const operation = stopped.steps[0].operationId;
+    assert.equal(Boolean(hub.state.operations[operation]), checkpoint !== 'step');
+    assert.equal(stopped.steps[1].state, 'pending');
+    if (checkpoint === 'response') assert.equal(stopped.steps[0].state, 'unknown');
+    await workflows.modify('1', { workflow:pending.id, action:'pause' });
+    await workflows.tick();
+    assert.equal((await workflows.getCreation('1', intent.operationId)).workflow.steps[1].state, 'pending');
+    await workflows.modify('1', { workflow:pending.id, action:'resume' });
+    const recovered = await until(async () => {
+      await workflows.tick();
+      const workflow = (await workflows.getCreation('1', intent.operationId)).workflow;
+      return workflow.steps[0].state === 'review' && workflow;
+    });
+    assert.equal(recovered.steps[0].operationId, operation);
+    assert.equal(recovered.steps[1].state, 'pending');
+    const real = await hub.call('1', { host:left.id, view:'queue' });
+    assert.deepEqual(real.body.items.filter(task => task.title === title).map(task => task.id), [recovered.steps[0].taskId]);
+    await workflows.modify('1', { workflow:pending.id, action:'cancel' });
+    await workflows.modify('1', { workflow:pending.id, action:'archive' });
+  }
+
+  // A trusted connection refresh retains the original receipt binding and cannot inherit onto a different Bridge.
+  await hub.admin('1', { ...left, mode:'updateHost', host:left.id, label:'Left renamed' });
+  assert.equal(hub.status('1').hosts.find(row => row.id === left.id).label, 'Left renamed');
+  assert.equal((await hub.call('1', { host:left.id, view:'receipt', id:command.operationId })).body.target, receipt.body.target);
+  await assert.rejects(hub.admin('1', { ...right, mode:'updateHost', host:left.id, label:'Wrong source' }), /不匹配/);
+  assert.equal(hub.status('1').hosts.find(row => row.id === left.id).url, left.url);
 
   const listener = { ...left, url:'https://' + lan + ':' + (port + 2) };
   await hub.store.save('listener.json', { enabled:true, url:listener.url });
@@ -148,6 +220,9 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   const requestCollab = payload => upstream(listener, collabPath, { grant:client, payload });
   const task = mobileCreate.body.target;
   const link = { dataset:randomUUID(), owner:randomUUID(), task:randomUUID(), occurrence:null };
+  const forged = await requestCollab({ action:'saveTodo', id:task, revision:0, link });
+  assert.notEqual(forged.status, 200);
+  hub.validateTodo = async input => assert.deepEqual(input, link);
   const linked = await requestCollab({ action:'saveTodo', id:task, revision:0, link });
   assert.deepEqual(linked.body, { revision:1, link });
   const unlinked = await requestCollab({ action:'saveTodo', id:task, revision:1, link:null });
@@ -190,4 +265,34 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   assert.equal(remote.data.target, sent.data.bridgeReceipt.target);
   await assert.rejects(hub.command(IPC_PRINCIPAL, left.id,
     { action:'decide', operationId:makeUuid7(), task:receipt.body.target, approve:true }), /未授权/);
+
+  for (let i = 0; i < 34; i++) {
+    const input = { ...creation, operationId:makeUuid7(), title:'Archive capacity ' + i };
+    const created = await workflows.create('1', input);
+    await workflows.modify('1', { workflow:created.id, action:'cancel' });
+    await workflows.modify('1', { workflow:created.id, action:'archive' });
+    assert.equal((await workflows.create('1', input)).id, created.id);
+  }
+  assert.equal(workflows.list('1').capacity.active, 0);
+  assert.ok((await workflows.history('1')).next);
+
+  const closeRight = once(right.serve, 'exit');
+  right.serve.kill();
+  await closeRight;
+  right.rotate();
+  const moved = await host('right', port + 3);
+  assert.equal(moved.id, right.id);
+  assert.notEqual(moved.pin, right.pin);
+  await hub.admin('1', { ...moved, mode:'updateHost', host:right.id, label:'Rotated right' });
+  const rightReceipt = await hub.call('1', { host:right.id, view:'receipt', id:finished.steps[1].operationId });
+  assert.equal(rightReceipt.body.target, finished.steps[1].taskId);
+
+  const stamp = (Date.now() - 4 * 86_400_000).toString(16).padStart(12, '0');
+  const expired = stamp.slice(0,8) + '-' + stamp.slice(8) + '-7' + randomUUID().slice(15);
+  await hub.admin('1', { mode:'compactJournal' });
+  const expiredResult = await hub.command('1', left.id, { ...command, operationId:expired });
+  assert.equal(expiredResult.status, 410);
+  assert.equal(expiredResult.body.admission, undefined);
+  assert.equal(hub.state.operations[expired], undefined);
+  await assert.rejects(workflows.create('1', { ...creation, operationId:expired }), /接收窗口/);
 });

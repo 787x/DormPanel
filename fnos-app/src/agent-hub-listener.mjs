@@ -113,7 +113,9 @@ export async function startHubListener(hub) {
           return;
         }
         const current = hub.mobileAuth(hostId, token);
-        if (!current || current.client.id !== auth.client.id) { send(401, {}); return; }
+        if (!current || current.client.id !== auth.client.id ||
+          current.client.grant.clientId !== auth.client.grant.clientId) { send(401, {}); return; }
+        if (current.host.url !== auth.host.url || current.host.pin !== auth.host.pin) { send(503, {}); return; }
         if (path === 'snapshot' && result.status === 200 && current.client.collaborate)
           result.body.sharedHandled = sharedHandled(hub, current.client);
         send(result.status, result.body);
@@ -150,7 +152,7 @@ export async function startHubListener(hub) {
           if (client.readyState === WebSocket.OPEN) client.close(code);
           if (bridge.readyState < WebSocket.CLOSING) bridge.terminate();
         }
-        sessions.set(client, { hostId, token, clientId:auth.client.id, close });
+        sessions.set(client, { hostId, token, host:auth.host, clientId:auth.client.id, close });
         bridge.on('message', (frame, binary) => {
           last = Date.now();
           if (binary || client.bufferedAmount > 128 * 1024) { close(4409); return; }
@@ -181,7 +183,9 @@ export async function startHubListener(hub) {
   });
   const checkGrants = () => {
     for (const session of sessions.values()) {
-      if (!hub.mobileAuth(session.hostId, session.token)) session.close(4401);
+      const binding = hub.mobileAuth(session.hostId, session.token);
+      if (!binding) session.close(4401);
+      else if (binding.host.url !== session.host.url || binding.host.pin !== session.host.pin) session.close(1013);
     }
   };
   await new Promise((resolve, reject) => {

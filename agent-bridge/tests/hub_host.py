@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from dormpanel_agent.cli import certificates
 from dormpanel_agent.managed import Managed, set_grants
+from dormpanel_agent.protocol import clock
 from dormpanel_agent.server import create_app
 from dormpanel_agent.store import Store
 
@@ -29,16 +30,16 @@ async def serve(root, host, port):
     managed = Managed(store, {"projects": {"fixture": {"root": str(repo), "useExisting": True,
                       "providers": ["codex"]}}}, {"codex": FixtureProvider()})
     app = create_app(store, managed=managed)
-    hidden = False
+    hidden = set()
 
     @app.middleware("http")
     async def lose_test_response(request, call_next):
-        nonlocal hidden
         if request.method == "POST" and request.url.path == "/v1/control/commands":
             command = await request.json()
             result = await call_next(request)
-            if not hidden and command.get("title") == "Lost response fixture" and result.status_code == 200:
-                hidden = True
+            title = command.get("title")
+            if title in ("Lost response fixture", "Recovery at response") and title not in hidden and result.status_code == 200:
+                hidden.add(title)
                 return JSONResponse({"detail": "fixture_hid_committed_response"}, status_code=503)
             return result
         return await call_next(request)
@@ -55,9 +56,23 @@ if __name__ == "__main__":
     parser.add_argument("port", type=int)
     parser.add_argument("--issue", action="store_true")
     parser.add_argument("--grant")
+    parser.add_argument("--rotate-cert", action="store_true")
+    parser.add_argument("--emit", choices=["start", "wait", "finish"])
     args = parser.parse_args()
     if args.issue:
         print(Store(args.root / "agent.sqlite").open_pairing())
+    elif args.rotate_cert:
+        certificates(args.root, args.host)
+    elif args.emit:
+        store = Store(args.root / "agent.sqlite")
+        order, kind, data = {
+            "start": (1, "task.started", {"taskTitle": "Browser live fixture"}),
+            "wait": (2, "approval.requested", {"callId": "live-call"}),
+            "finish": (3, "task.completed", {}),
+        }[args.emit]
+        with store.tx() as db:
+            store.ingest(db, {"version": 1, "id": "browser-live-" + str(order), "sessionId": "browser",
+                "turnId": "live", "type": kind, "time": clock(), "order": order, "data": data}, "custom", "browser")
     elif args.grant:
         store = Store(args.root / "agent.sqlite")
         with store.tx(False) as db:

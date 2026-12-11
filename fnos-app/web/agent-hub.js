@@ -4,6 +4,104 @@ const dialog = byId('hub-dialog');
 const feedback = byId('hub-feedback');
 let csrf, state, selected, page = 0;
 const snapshots = new Map();
+let refreshView, privileged, approval, timer, refreshing = false, lifetime = 0;
+const pendingForm = new Map();
+const indexKey = 'dormpanel.agent.operations.v1';
+const operationIndex = () => JSON.parse(localStorage.getItem(indexKey) ?? '[]');
+
+async function remember(kind, host, payload, workflowBindings = null) {
+  const principal = state.principal;
+  const binding = host ? state.hosts.find(row => row.id === host)?.controlBinding : JSON.stringify(workflowBindings);
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+    n => n.toString(16).padStart(2, '0')).join('');
+  const rows = operationIndex();
+  const previousForm = pendingForm.get(dialog.formTicket);
+  if (dialog.open && previousForm && (previousForm.hash !== hash || previousForm.kind !== kind ||
+    previousForm.binding !== binding || previousForm.host !== host))
+    throw new Error('当前表单已有待核对操作。请恢复原参数，或先核对回执。');
+  const existing = rows.find(row => !row.confirmed && row.kind === kind && row.host === host && row.hash === hash && row.principal === principal);
+  if (existing) {
+    if (existing.binding !== binding) throw new Error('原操作授权已变化，只能按原操作身份核对');
+    if (dialog.open) pendingForm.set(dialog.formTicket, existing);
+    return existing;
+  }
+  const id = uuid7();
+  const outstanding = rows.filter(row => !row.confirmed);
+  if (outstanding.length >= 128) throw new Error('请先核对浏览器中的原操作');
+  const entry = { id, kind, host, hash, principal, binding };
+  localStorage.setItem(indexKey, JSON.stringify([...rows.filter(row => row.confirmed).slice(-32),
+    ...outstanding, entry]));
+  if (dialog.open) pendingForm.set(dialog.formTicket, entry);
+  return entry;
+}
+
+function confirmOperation(id) {
+  localStorage.setItem(indexKey, JSON.stringify(operationIndex().map(row =>
+    row.id === id ? { ...row, confirmed:true } : row)));
+}
+
+function invalidate() {
+  lifetime++;
+  privileged?.clear();
+  privileged = null;
+  if (approval && dialog.open) dialog.close();
+  approval = null;
+}
+
+async function observe() {
+  const aggregate = await call({ mode:'aggregate' });
+  snapshots.clear();
+  for (const host of aggregate.hosts) {
+    if (host.snapshot) snapshots.set(host.id, { ...host.snapshot, cached:!host.current, time:host.time });
+    const indicator = [...byId('hub-hosts').querySelectorAll('[data-source]')].find(node => node.dataset.source === host.id);
+    if (indicator) indicator.textContent = !host.enabled ? '停用' : !host.snapshot ? '等待主机同步' :
+      host.current ? '活动 ' + host.snapshot.tasks.filter(task => task.observation === 'ACTIVE').length :
+        '离线缓存 · ' + new Date(host.time).toLocaleString();
+  }
+}
+
+async function refresh() {
+  if (document.hidden || !state || refreshing) return;
+  refreshing = true;
+  const generation = page;
+  try {
+    const status = await call({ mode:'status' });
+    if (generation !== page || document.hidden) return;
+    const previous = state.hosts.find(host => host.id === selected);
+    const next = status.hosts.find(host => host.id === selected);
+    if (status.enabled !== state.enabled || previous?.enabled !== next?.enabled ||
+      previous?.controlBinding !== next?.controlBinding || previous?.url !== next?.url || previous?.pin !== next?.pin) {
+      invalidate();
+      await updateStatus();
+      return;
+    }
+    state = status;
+    if (status.enabled) await observe();
+    if (generation !== page || document.hidden) return;
+    await privileged?.check();
+    await approval?.();
+    await refreshView?.();
+  } catch (error) {
+    if (generation === page) {
+      invalidate();
+      feedback.textContent = error.message;
+    }
+  } finally {
+    refreshing = false;
+  }
+}
+
+function watchVisibility() {
+  clearInterval(timer);
+  if (document.hidden) invalidate();
+  else {
+    timer = setInterval(refresh, 4_000);
+    void refresh();
+  }
+}
+document.addEventListener('visibilitychange', watchVisibility);
+
 
 function element(tag, text) {
   const node = document.createElement(tag);
@@ -37,14 +135,23 @@ async function call(input, signal = AbortSignal.timeout(15_000)) {
   });
   const result = await response.json();
   if ([401,403].includes(response.status)) {
+    ++page;
+    invalidate();
     content.replaceChildren();
     if (dialog.open) dialog.close();
   }
-  if (!response.ok) throw new Error(result.error || result.detail || 'Bridge 返回 ' + response.status);
+  if (!response.ok) {
+    const detail = result.error || result.detail || 'Bridge 返回 ' + response.status;
+    const suffix = result.admission === 'notAccepted' ? ' · 本次派送未接收，请核对原操作' : '';
+    throw new Error(detail + suffix);
+  }
   return result;
 }
 
 function form(title, fields, submit) {
+  const ticket = Symbol();
+  pendingForm.clear();
+  dialog.formTicket = ticket;
   const host = byId('hub-fields');
   host.replaceChildren();
   const controls = fields.map(({ label, name, secret, text, options, value }) => {
@@ -65,8 +172,10 @@ function form(title, fields, submit) {
   byId('hub-form').onsubmit = event => {
     event.preventDefault();
     const data = Object.fromEntries(controls.map(control => [control.name, control.value]));
-    dialog.close();
-    void run(() => submit(data));
+    void run(async () => {
+      await submit(data);
+      if (dialog.open && ticket === dialog.formTicket) dialog.close();
+    }, byId('hub-submit'));
   };
   if (!dialog.open) dialog.showModal();
   return host;
@@ -74,12 +183,15 @@ function form(title, fields, submit) {
 
 dialog.onclose = () => {
   if (dialog.open) return;
+  approval = null;
   byId('hub-fields').replaceChildren();
   byId('hub-form').onsubmit = null;
 };
 byId('hub-close').onclick = () => dialog.close();
 addEventListener('pagehide', () => {
   page++;
+  clearInterval(timer);
+  invalidate();
   content.replaceChildren();
   if (dialog.open) dialog.close();
 });
@@ -92,18 +204,7 @@ async function updateStatus() {
   byId('hub-pair').disabled = !state.enabled;
   byId('hub-workflows').disabled = !state.enabled;
   if (!state.enabled) snapshots.clear();
-  if (state.enabled) {
-    const aggregate = await call({ mode:'aggregate' });
-    snapshots.clear();
-    for (const host of aggregate.hosts) {
-      if (host.snapshot) snapshots.set(host.id, { ...host.snapshot, cached:!host.current, time:host.time });
-    }
-    await Promise.all(state.hosts.map(async host => {
-      if (!host.enabled) return;
-      try { snapshots.set(host.id, await call({ mode: 'read', host: host.id, view: 'snapshot' })); }
-      catch { /* Retain the last observed projection with its cache marker. */ }
-    }));
-  }
+  if (state.enabled) await observe();
   for (const host of state.hosts) {
     const summary = snapshots.get(host.id);
     const label = state.enabled && host.enabled
@@ -112,7 +213,9 @@ async function updateStatus() {
       : '停用';
     const card = element('div');
     card.className = 'panel';
-    card.append(button(host.label, () => showHost(host.id)), element('p', label));
+    const indicator = element('p', label);
+    indicator.dataset.source = host.id;
+    card.append(button(host.label, () => showHost(host.id)), indicator);
     hosts.append(card);
   }
   if (state.enabled && state.hosts.some(host => host.id === selected)) await showHost(selected);
@@ -131,23 +234,89 @@ function uuid7() {
 }
 
 async function command(host, payload) {
-  const operationId = uuid7();
-  const fields = { mode: 'command', host, command: { ...payload, operationId } };
-  const runCommand = async () => {
-    feedback.textContent = '正在核对操作 · ' + operationId;
-    try {
-      const result = await call(fields);
-      feedback.textContent = `${result.state} · ${operationId}${result.reason ? ' · ' + result.reason : ''}`;
-    } catch (error) {
-      feedback.textContent = `${error.message} · 操作 ${operationId}。请查询原回执。`;
-    }
-  };
-  await runCommand();
+  const { id:operationId, binding } = await remember('command', host, payload);
+  try {
+    const receipt = await call({ mode:'command', host, binding, command:{ ...payload, operationId } });
+    if (receipt.operationId === operationId && ['accepted','received','rejected','observed','failed'].includes(receipt.state)) confirmOperation(operationId);
+    feedback.textContent = [receipt.state, operationId, receipt.reason].filter(Boolean).join(' · ');
+    return receipt;
+  } catch (error) {
+    throw new Error(error.message + ' · ' + operationId + '。可核对原操作，或保留原参数重新提交。');
+  }
 }
 
-async function showHost(id) {
+async function showRecovery() {
+  invalidate();
+  refreshView = null;
+  selected = null;
+  ++page;
+  content.replaceChildren(element('h2', '核对浏览器中的原操作'));
+  for (const row of operationIndex().filter(row => row.principal === state.principal).reverse()) {
+    content.append(button((row.kind === 'workflow' ? '工作流 · ' : '控制 · ') + row.id, async () => {
+      const evidence = await call(row.kind === 'workflow' ? { mode:'workflowCreation', operationId:row.id } :
+        { mode:'read', host:row.host, view:'receipt', id:row.id });
+      if (evidence.found || evidence.operationId === row.id && ['received','accepted','rejected','observed','failed'].includes(evidence.state)) {
+        confirmOperation(row.id);
+      }
+      form('原操作核对', []).append(element('pre', JSON.stringify(evidence, null, 2)));
+    }));
+  }
+}
+
+function todoFromUrl() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (!params.has('workspace')) return null;
+  const occurrence = params.get('occurrence');
+  return { context:{ workspaceId:params.get('workspace') }, link:{ dataset:params.get('dataset'),
+    owner:params.get('owner'), task:params.get('task'), occurrence:occurrence ? Number(occurrence) : null } };
+}
+
+async function associateTodo(todo, host, id, remove = false, expected = undefined) {
+  const prior = await call({ mode:'sharedTodo', host, id });
+  if (prior.link && JSON.stringify(prior.link) !== JSON.stringify(todo.link) ||
+    !prior.link && remove) throw new Error('任务已有不同的关联，或关联已经解除');
+  if (expected !== undefined && expected !== prior.revision) throw new Error('页面中的关联修订已变化');
+  if (!remove && prior.link) return showTodo(todo);
+  const saved = await call({ mode:'saveSharedTodo', host, id, revision:prior.revision,
+    link:remove ? null : todo.link, context:todo.context });
+  if (saved.conflict) throw new Error('已有其他客户端更新，请重新读取当前关联');
+  await showTodo(todo);
+}
+
+async function showTodo(todo) {
+  selected = null;
+  invalidate();
+  refreshView = null;
+  const generation = ++page;
+  const query = new URLSearchParams({ view:'todo.task', workspaceId:todo.context.workspaceId, id:todo.link.task });
+  const response = await fetch('./api/productivity?' + query, { cache:'no-store' });
+  if (!response.ok) throw new Error('无法读取 Todo 当前版本');
+  const version = await response.json();
+  const current = { link:todo.link, context:{ workspaceId:version.workspaceId, version:version.version,
+    catalogVersion:version.catalogVersion } };
+  const evidence = await call({ mode:'todoTasks', ...current });
+  if (generation !== page || document.hidden) return;
+  current.title = evidence.text.slice(0, 160);
+  current.prompt = evidence.text;
+  content.replaceChildren(element('h2', 'Todo · AI 任务'), element('p', evidence.text));
+  for (const row of evidence.items) {
+    const host = state.hosts.find(host => host.id === row.host);
+    content.append(element('p', [host?.label, row.id, row.state].filter(Boolean).join(' · ')),
+      button('解除共享关联', () => form('解除共享关联', [], () => associateTodo(current, row.host, row.id, true, row.revision))));
+  }
+  for (const host of state.hosts.filter(row => row.enabled && row.controlPaired)) {
+    content.append(button('选择任务 · ' + host.label, () => showHost(host.id, current)));
+  }
+  const home = element('a', '返回 Todo 确认业务完成');
+  home.href = './#todo';
+  content.append(home);
+}
+
+async function showHost(id, todo = null) {
   const host = state.hosts.find(host => host.id === id);
   if (!host) return;
+  invalidate();
+  refreshView = null;
   selected = id;
   const current = ++page;
   const read = (view, extra) => call({ mode: 'read', host: id, view, ...extra });
@@ -156,10 +325,28 @@ async function showHost(id) {
   const actions = element('nav');
   const result = element('section');
   content.replaceChildren(heading, element('p', `${host.id} · ${host.url}`), actions, result);
-  const show = node => { if (page === current) result.replaceChildren(node); };
+  let view = 0;
+  const show = node => { if (page === current && !document.hidden) result.replaceChildren(node); };
+  const selectView = draw => {
+    invalidate();
+    const version = ++view;
+    refreshView = draw && (() => draw(node => { if (view === version) show(node); }));
+    return refreshView?.();
+  };
+  const live = paint => {
+    const snapshot = snapshots.get(id);
+    const list = taskList(snapshot?.tasks ?? [], false);
+    list.prepend(element('p', snapshot?.cached ? '离线缓存 · ' + new Date(snapshot.time).toLocaleString() :
+      snapshot ? '同步于 ' + new Date(snapshot.time).toLocaleTimeString() : '等待主机同步'));
+    paint(list);
+  };
   const json = value => element('pre', JSON.stringify(value, null, 2));
   actions.append(
     button(host.enabled ? '停用连接' : '启用连接', () => manage('enable', { enabled: !host.enabled })),
+    button('更新地址或证书', () => form('核对同一 Bridge 的新连接', [
+      { label:'显示名称', name:'label', value:host.label }, { label:'HTTPS 地址', name:'url', value:host.url },
+      { label:'SHA-256 指纹', name:'pin', value:host.pin }, { label:'公开证书（PEM）', name:'cert', text:true },
+    ], data => manage('updateHost', data))),
     button('移除主机', () => form('移除 ' + host.label, [], () => manage('remove'))),
   );
   if (!host.enabled) return;
@@ -187,9 +374,9 @@ async function showHost(id) {
       form('解除移动配对', [], () => manage('mobileRevoke', { client:client.id }))));
   }
   actions.append(
-    button('实时任务', async () => show(taskList((await read('snapshot')).tasks, false))),
-    button('历史任务', async () => history()),
-    button('今日统计', async () => show(json((await read('statistics', { zone: Intl.DateTimeFormat().resolvedOptions().timeZone })).total))),
+    button('实时任务', () => selectView(live)),
+    button('历史任务', async () => { selectView(null); await history(); }),
+    button('今日统计', async () => { selectView(null); show(json((await read('statistics', { zone:Intl.DateTimeFormat().resolvedOptions().timeZone })).total)); }),
   );
   async function history(before) {
     const data = await read('history', before ? { before } : {});
@@ -206,16 +393,21 @@ async function showHost(id) {
     }
     return list;
   };
-  const initial = taskList(snapshots.get(id)?.tasks ?? [], false);
-  if (snapshots.get(id)?.cached) initial.prepend(element('p', '以下为上次同步的任务状态。'));
-  show(initial);
+  await selectView(live);
   if (!host.controlPaired) return;
   const readReceipt = () => form('核对原回执', [{ label: '操作 UUIDv7', name: 'id' }],
     async data => show(json(await read('receipt', data))));
   actions.append(
-    button('托管队列', async () => show(taskList((await read('queue')).items, true))),
+    button('托管队列', () => selectView(async paint => {
+      if (snapshots.get(id)?.cached !== false) {
+        paint(element('p', '等待主机权威同步'));
+        return;
+      }
+      paint(taskList((await read('queue')).items, true));
+    })),
     button('项目与工作区', async () => showProjects()),
     button('操作回执', async () => {
+      selectView(null);
       const panel = element('div');
       const [remote, local] = await Promise.all([read('receipts'), read('journal')]);
       panel.append(button('按操作 ID 核对', readReceipt), element('h3', 'Bridge 回执'), json(remote.items),
@@ -224,32 +416,116 @@ async function showHost(id) {
         async () => show(json(await read('receipt', { id:entry.operationId })))));
       show(panel);
     }),
-    button('审计', async () => show(json(await read('audit')))),
+    button('审计', async () => { selectView(null); show(json(await read('audit'))); }),
   );
+  if (todo) {
+    actions.prepend(button('返回关联 Todo', () => showTodo(todo)));
+    await showProjects();
+  }
   async function showProjects() {
-    const { projects } = await read('control');
+    selectView(null);
+    const control = await read('control');
+    const { projects } = control;
     const panel = element('div');
     for (const project of projects) {
       panel.append(element('h3', project.id), element('p', project.scopes.join(' · ')));
       if (project.scopes.includes('task_control') && project.workspaces.length && project.providers.length)
-        panel.append(button('新建任务', () => create(project)));
-      if (project.diff) for (const id of project.workspaces) {
-        panel.append(button('工作区 · ' + id, async () => show(json(await read('workspace', { id, diff: true })))));
+        panel.append(button('新建任务', () => create(project, control, null, todo)));
+      if (project.scopes.includes('git_write') && project.worktree)
+        panel.append(button('新建受管 Worktree', async () => {
+          const facts = await read('workspace', { id:project.id });
+          form('新建受管 Worktree', [
+            { label:'已授权 Git 引用', name:'base', options:[...new Set([project.base, ...facts.branches].filter(Boolean))] },
+          ], data => command(id, { action:'worktreeCreate', project:project.id, base:data.base, confirm:true }));
+        }));
+      for (const workspace of project.workspaces) {
+        panel.append(button('工作区 · ' + workspace, async () => {
+          selectView(null);
+          const lease = lifetime;
+          const data = await read('workspace', { id:workspace, diff:project.diff });
+          if (lease !== lifetime || page !== current || document.hidden) return;
+          const details = element('section');
+          details.append(json(data));
+          if (project.scopes.includes('git_write') &&
+            data.managedWorktrees?.some(row => row.id === workspace && row.state === 'ready')) {
+            details.append(button('检查并移除受管 Worktree', () => form('由 Bridge 核对占用和本地修改', [],
+              () => command(id, { action:'worktreeRemove', workspace, confirm:true }))));
+          }
+          show(details);
+          privileged = { clear:() => result.replaceChildren(), check:async () => {
+            if (snapshots.get(host.id)?.cached !== false) throw new Error('工作区授权待核对');
+            await read('workspace', { id:workspace });
+            if (project.diff) {
+              const current = await read('control');
+              if (!current.projects.some(row => row.id === project.id && row.diff &&
+                row.scopes.includes('session_content') && row.workspaces.includes(workspace))) {
+                throw new Error('工作区 Diff 授权已失效');
+              }
+            }
+          } };
+        }));
       }
+    }
+    if (todo) for (const task of control.tasks.slice(0, 32)) {
+      panel.append(button('关联已有任务 · ' + (task.title ?? task.id), () => form('发布共享关联', [],
+        () => associateTodo(todo, id, task.id))));
     }
     show(panel);
   }
-  function create(project, task) {
-    form(task ? '继续会话' : '新建托管任务', [
-      { label: 'Provider', name: 'provider', options: project.providers, value: task?.provider },
-      { label: '工作区', name: 'workspace', options: project.workspaces, value: task?.workspace },
-      { label: '标题', name: 'title', value: task?.title },
-      { label: '指令', name: 'prompt', text: true },
-    ], data => command(id, { action: 'create', ...data, ...(task && { session: task.session }) }));
+  function create(project, control, task, todo) {
+    const fields = form(task ? '继续会话' : '新建托管任务', [
+      { label:'Provider', name:'provider', options:task ? [task.provider] : project.providers },
+      { label:'工作区', name:'workspace', options:task ? [task.workspace] : project.workspaces },
+      { label:'标题', name:'title', value:task?.title ?? todo?.title },
+      { label:'指令', name:'prompt', text:true, value:todo?.prompt },
+      { label:'优先级', name:'priority', options:Array.from({ length:11 }, (_, i) => String(i - 5)), value:'0' },
+      { label:'执行方式', name:'startMode', options:['加入队列','资源空闲时直接执行'] },
+      { label:'依赖条件', name:'dependencyMode', options:['前序执行成功','前序已人工验收'] },
+      { label:'模型', name:'model', options:['主机默认'] },
+      { label:'推理等级', name:'effort', options:['主机默认'] },
+    ], async data => {
+      const dependencies = Array.from(rows.querySelectorAll('input:checked'), input => input.value);
+      if (dependencies.length > 8) throw new Error('最多选择 8 项依赖');
+      const receipt = await command(id, { ...data, action:'create', priority:Number(data.priority),
+        startMode:data.startMode === '加入队列' ? 'queue' : 'immediate',
+        dependencyMode:data.dependencyMode === '前序执行成功' ? 'success' : 'verified',
+        model:data.model === '主机默认' ? undefined : data.model,
+        effort:data.effort === '主机默认' ? undefined : data.effort, dependencies, session:task?.session });
+      if (todo && receipt.target && ['accepted','received'].includes(receipt.state)) {
+        form('任务已创建，发布 Todo 关联', [], () => associateTodo(todo, id, receipt.target));
+      }
+    });
+    const picker = name => fields.querySelector('[name="' + name + '"]');
+    const rows = element('fieldset');
+    fields.append(rows);
+    const updateDependencies = () => {
+      rows.replaceChildren(element('legend', '可选依赖'));
+      for (const row of control.tasks.filter(row => row.workspace === picker('workspace').value && row.id !== task?.id).slice(0, 16)) {
+        const field = element('label', row.title ?? row.id);
+        const input = element('input');
+        input.type = 'checkbox';
+        input.value = row.id;
+        field.prepend(input);
+        rows.append(field);
+      }
+    };
+    const models = () => control.providers[picker('provider').value]?.models ?? [];
+    const replaceOptions = (name, values) =>
+      picker(name).replaceChildren(...['主机默认', ...values].map(value => new Option(value, value)));
+    const updateEffort = () => replaceOptions('effort', models().find(row => row.id === picker('model').value)?.efforts ?? []);
+    const updateModels = () => { replaceOptions('model', models().map(row => row.id)); updateEffort(); };
+    picker('provider').onchange = updateModels;
+    picker('model').onchange = updateEffort;
+    picker('workspace').onchange = updateDependencies;
+    updateModels();
+    updateDependencies();
   }
   async function openTask(taskId) {
-    const task = await read('task', { id: taskId });
+    selectView(null);
+    const lease = lifetime;
+    const task = await read('task', { id:taskId });
     const control = await read('control');
+    if (lease !== lifetime || page !== current || document.hidden) return;
     const panel = element('div');
     const project = control.projects.find(project => project.id === task.project);
     const provider = control.providers[task.provider];
@@ -273,12 +549,15 @@ async function showHost(id) {
         form('补充指令', [{ label:'指令', name:'prompt', text:true }], data =>
           command(id, { action:'steer', task:taskId, prompt:data.prompt }))));
       if (['succeeded', 'failed', 'cancelled'].includes(task.state))
-        panel.append(button('继续会话', () => create(project, task)));
+        panel.append(button('继续会话', () => create(project, control, task)));
+      if (['failed','cancelled'].includes(task.state)) offer('重试已终结任务', 'retry');
       if (task.state === 'succeeded' && !task.verified) offer('确认业务验收', 'verify');
     }
+    const hostPage = current;
     for (const request of task.requests) {
       panel.append(button(request.kind === 'permission' ? '核对权限请求' : '填写用户输入', async () => {
         const refreshed = await read('task', { id: taskId });
+        if (lease !== lifetime || page !== hostPage || document.hidden) return;
         const current = refreshed.requests.find(row => row.id === request.id && row.fingerprint === request.fingerprint);
         if (!current) throw new Error('请求已失效');
         const binding = { task: taskId, request: current.id, fingerprint: current.fingerprint };
@@ -321,13 +600,32 @@ async function showHost(id) {
             return [question.id, inputs, custom];
           });
         }
+        approval = async () => {
+          const fresh = await read('task', { id:taskId });
+          if (!fresh.requests.some(row => row.id === current.id && row.fingerprint === current.fingerprint)) {
+            approval = null;
+            dialog.close();
+          }
+        };
       }));
     }
     for (const message of task.messages) panel.append(element('h4', message.role), element('pre', message.text));
     show(panel);
+    privileged = { clear:() => result.replaceChildren(), check:async () => {
+      if (snapshots.get(id)?.cached !== false) throw new Error('任务授权待核对');
+      const fresh = await read('task', { id:taskId });
+      if (lease !== lifetime || page !== current || document.hidden) return;
+      if (JSON.stringify(fresh) !== JSON.stringify(task) && !approval && !dialog.open) await openTask(taskId);
+    } };
   }
 }
 
+byId('hub-reload').before(button('恢复原操作', showRecovery),
+  button('整理 Hub 操作日志', async () => {
+    const result = await call({ mode:'compactJournal' });
+    feedback.textContent = '操作日志 · ' + result.capacity.operations + ' / ' + result.capacity.limit +
+      ' · 待核对 ' + result.capacity.unknown;
+  }));
 byId('hub-reload').onclick = () => run(updateStatus);
 byId('hub-enabled').onclick = () => run(async () => {
   await call({ mode: 'configure', enabled: !state.enabled });
@@ -345,6 +643,8 @@ byId('hub-pair').onclick = () => form('添加观察连接', [
 });
 
 async function showIpc() {
+  invalidate();
+  refreshView = null;
   selected = null;
   const current = ++page;
   const [admin, events] = await Promise.all([call({ mode: 'ipcApprovals' }), call({ mode: 'operations' })]);
@@ -370,12 +670,19 @@ async function showIpc() {
 }
 byId('hub-ipc').onclick = () => run(showIpc);
 
-async function showWorkflows() {
-  selected = null;
-  const current = ++page;
-  const data = await call({ mode:'workflowList' });
+async function showWorkflows(archived = false, before = undefined, current = undefined) {
+  if (current === undefined) {
+    invalidate();
+    selected = null;
+    current = ++page;
+    refreshView = archived ? null : () => showWorkflows(false, undefined, current);
+  }
+  const data = await call({ mode:'workflowList', archived, before });
   if (page !== current) return;
-  content.replaceChildren(element('h2', '跨主机工作流'), button('新建工作流', newWorkflow));
+  content.replaceChildren(element('h2', '跨主机工作流'), button('新建工作流', newWorkflow),
+    button(archived ? '活动工作流' : '归档历史', () => showWorkflows(!archived)),
+    element('p', '工作流容量 ' + data.capacity.active + ' / ' + data.capacity.limit));
+  if (data.next) content.append(button('下一页', () => showWorkflows(true, data.next)));
   for (const flow of data.items) {
     const card = element('section');
     card.className = 'panel';
@@ -384,6 +691,13 @@ async function showWorkflows() {
       await call({ mode:'workflowModify', workflow:flow.id, action, ...extra });
       await showWorkflows();
     };
+    if (!archived && ['complete','cancelled'].includes(flow.state) &&
+      !flow.steps.some(step => ['sending','submitted','unknown'].includes(step.state)))
+      card.append(button('归档', () => change('archive')));
+    if (!archived && flow.state === 'cancelled' && flow.steps.some(step => step.state === 'unknown') &&
+      !flow.steps.some(step => ['sending','submitted'].includes(step.state)))
+      card.append(button('保留证据并归档待核对工作流', () =>
+        form('归档后通过步骤回执人工核对', [], () => change('park'))));
     if (flow.state === 'running') card.append(button('暂停', () => change('pause')));
     if (flow.state === 'paused') card.append(button('继续', () => change('resume')));
     if (['running','paused'].includes(flow.state)) card.append(button('取消后续派送', () =>
@@ -391,7 +705,13 @@ async function showWorkflows() {
     for (const [index, step] of flow.steps.entries()) {
       const host = state.hosts.find(row => row.id === step.host);
       card.append(element('h4', `${step.title} · ${host?.label ?? step.host}`),
-        element('p', [step.state, step.taskId, step.operationId].filter(Boolean).join(' · ')));
+        element('p', [step.state, step.reason, step.taskId, step.operationId].filter(Boolean).join(' · ')));
+      if (archived && step.operationId) card.append(button('核对步骤回执', async () => {
+        const evidence = await call({ mode:'read', host:step.host, view:'receipt', id:step.operationId });
+        form('步骤原回执', []).append(element('pre', JSON.stringify(evidence, null, 2)));
+      }));
+      if (['sending','unknown'].includes(step.state) && !archived)
+        card.append(button('核对原操作', () => change('check', { index })));
       if (step.state === 'review') card.append(button('验收并交接摘要', () => form('确认前序结果', [
         { label:'确认过的结果摘要、输入版本证据或交接说明', name:'summary', text:true },
       ], data => change('accept', { index, ...data }))));
@@ -432,15 +752,20 @@ async function newWorkflow() {
         provider:target.provider, after:Number.isInteger(parent) ? [parent] : [],
         acceptance:data.review !== '执行成功' }];
       if (steps.length < 8) stage();
-      else return submit();
+      else return confirmWorkflow();
     });
     if (steps.length >= 2) stageFields.append(button('提交已有步骤 · ' + steps.length, () => {
-      dialog.close();
-      return submit();
+      confirmWorkflow();
     }));
   };
+  const confirmWorkflow = () => form('确认创建工作流', [], submit)
+    .append(element('p', title + ' · ' + steps.length + ' 个步骤'));
   const submit = async () => {
-    await call({ mode:'workflowCreate', title, steps });
+    const bindings = Object.fromEntries(steps.map(({ host }) =>
+      [host, fields.find(row => row.host.id === host)?.host.controlBinding]));
+    const { id:operationId } = await remember('workflow', null, { title, steps }, bindings);
+    await call({ mode:'workflowCreate', operationId, title, steps, bindings });
+    confirmOperation(operationId);
     await showWorkflows();
   };
   form('新建跨主机工作流', [{ label:'工作流名称', name:'title' }], data => { title = data.title; stage(); });
@@ -454,4 +779,7 @@ void run(async () => {
   if (!response.ok) throw new Error('无法核验管理员会话');
   ({ csrf } = await response.json());
   await updateStatus();
+  watchVisibility();
+  const todo = todoFromUrl();
+  if (todo && state.enabled) await showTodo(todo);
 });
