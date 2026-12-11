@@ -615,13 +615,27 @@ async function showHost(id, todo = null) {
         };
       }));
     }
-    for (const message of task.messages) panel.append(element('h4', message.role), element('pre', message.text));
+    const taskFacts = panel.querySelector('p');
+    const messages = element('section');
+    panel.append(messages);
+    let renderedMessages;
+    const updateMessages = rows => {
+      const next = JSON.stringify(rows);
+      if (next === renderedMessages) return;
+      messages.replaceChildren(...rows.flatMap(message =>
+        [element('h4', message.role), element('pre', message.text)]));
+      renderedMessages = next;
+    };
+    updateMessages(task.messages);
     show(panel);
     privileged = { clear:() => result.replaceChildren(), check:async () => {
       if (snapshots.get(id)?.cached !== false) throw new Error('任务授权待核对');
       const fresh = await read('task', { id:taskId });
       if (lease !== lifetime || page !== current || document.hidden) return;
-      if (JSON.stringify(fresh) !== JSON.stringify(task) && !approval && !dialog.open) await openTask(taskId);
+      taskFacts.textContent = [fresh.state, fresh.reason ?? fresh.project].filter(Boolean).join(' · ');
+      updateMessages(fresh.messages);
+      if (!approval && !dialog.open && (fresh.state !== task.state ||
+        JSON.stringify(fresh.requests) !== JSON.stringify(task.requests))) await openTask(taskId);
     } };
   }
 }
