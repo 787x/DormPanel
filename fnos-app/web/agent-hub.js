@@ -406,18 +406,22 @@ async function showHost(id, todo = null) {
       paint(taskList((await read('queue')).items, true));
     })),
     button('项目与工作区', async () => showProjects()),
-    button('操作回执', async () => {
-      selectView(null);
-      const panel = element('div');
-      const [remote, local] = await Promise.all([read('receipts'), read('journal')]);
-      panel.append(button('按操作 ID 核对', readReceipt), element('h3', 'Bridge 回执'), json(remote.items),
-        element('h3', 'Hub 已记下的操作意图'));
-      for (const entry of local.items) panel.append(button(`${entry.action ?? '原操作'} · ${entry.operationId}`,
-        async () => show(json(await read('receipt', { id:entry.operationId })))));
-      show(panel);
-    }),
+    button('操作回执', () => { selectView(null); return showReceipts(); }),
     button('审计', async () => { selectView(null); show(json(await read('audit'))); }),
   );
+  async function showReceipts(before) {
+    const generation = view;
+    const [remote, local] = await Promise.all([read('receipts', before ? { before } : {}), read('journal')]);
+    if (view !== generation || page !== current || document.hidden) return;
+    const panel = element('div');
+    panel.append(button('按操作 ID 核对', readReceipt), element('h3', 'Bridge 回执'), json(remote.items));
+    if (remote.next) panel.append(button('下一页', () => showReceipts(remote.next)));
+    if (before) panel.append(button('第一页', () => showReceipts()));
+    panel.append(element('h3', 'Hub 已记下的操作意图'));
+    for (const entry of local.items) panel.append(button([entry.action ?? '原操作', entry.operationId].join(' · '),
+      async () => show(json(await read('receipt', { id:entry.operationId })))));
+    show(panel);
+  }
   if (todo) {
     actions.prepend(button('返回关联 Todo', () => showTodo(todo)));
     await showProjects();
@@ -600,8 +604,10 @@ async function showHost(id, todo = null) {
             return [question.id, inputs, custom];
           });
         }
+        const ticket = dialog.formTicket;
         approval = async () => {
           const fresh = await read('task', { id:taskId });
+          if (lease !== lifetime || page !== hostPage || ticket !== dialog.formTicket || !dialog.open) return;
           if (!fresh.requests.some(row => row.id === current.id && row.fingerprint === current.fingerprint)) {
             approval = null;
             dialog.close();
