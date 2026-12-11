@@ -494,24 +494,35 @@ class Managed:
             return value
 
     def receipt(self, client, operation):
-        with self.store.tx(False) as db:
-            try:
-                stamp = command_time(operation)
-            except ValueError:
-                raise ControlError(400, "invalid operation identity") from None
-            row = db.execute("SELECT * FROM managed_receipts WHERE owner=? AND id=?", (client, operation)).fetchone()
-            if row is None:
-                if stamp is None or stamp <= command_clock(db, clock()) - COMMAND_TTL:
-                    target = db.execute("SELECT id FROM managed_jobs WHERE owner=? AND creation_operation=?",
-                                        (client, operation)).fetchone()
-                    if target:
-                        self.job(db, client, target[0])
-                        return {"operationId": operation, "action": "create", "state": "received",
-                                "target": target[0], "reason": "retained_creation_identity"}
-                    raise ControlError(410, "operation_window_closed")
-                raise ControlError(404, "receipt unavailable")
-            self.authorize_receipt(db, client, row)
-            return response(row)
+        try:
+            stamp = command_time(operation)
+        except ValueError:
+            raise ControlError(400, "invalid operation identity") from None
+        now = clock()
+        for write in (False, True):
+            with self.store.tx(write) as db:
+                row = db.execute("SELECT * FROM managed_receipts WHERE owner=? AND id=?",
+                                 (client, operation)).fetchone()
+                if row is not None:
+                    self.authorize_receipt(db, client, row)
+                    return response(row)
+                persisted = command_clock(db, 0)
+                latest = max(now, persisted)
+                if stamp is not None and stamp > latest - COMMAND_TTL:
+                    raise ControlError(404, "receipt unavailable")
+                target = db.execute("SELECT id FROM managed_jobs WHERE owner=? AND creation_operation=?",
+                                    (client, operation)).fetchone()
+                if target:
+                    self.job(db, client, target[0])
+                    return {"operationId": operation, "action": "create", "state": "received",
+                            "target": target[0], "reason": "retained_creation_identity"}
+                if stamp is None or stamp <= persisted - COMMAND_TTL:
+                    break
+                # Recheck under the writer lock before committing a new
+                # boundary: a command may have been admitted since the read.
+                if write:
+                    command_clock(db, latest, True)
+        raise ControlError(410, "operation_window_closed")
 
     def authorize_receipt(self, db, client, row):
         scope = self.scope(row["action"])
@@ -600,11 +611,15 @@ class Managed:
 
     def accept(self, client, operation, action, binding, data):
         try:
-            return self.admit(client, operation, action, binding, data)
+            admitted = self.admit(client, operation, action, binding, data)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             error = ControlError(400, "invalid command")
         except ControlError as exc:
             error = exc
+        else:
+            if admitted is None:
+                raise ControlError(410, "operation_window_closed")
+            return admitted
         # Only acknowledge absence inside the live replay window, after the
         # admission transaction has rolled back. A prior hidden receipt, an
         # expired identity or an unrecognized client supplies no such proof.
@@ -638,9 +653,13 @@ class Managed:
                 return response(prior), None
             now = clock()
             stamp = command_time(operation)
+            if stamp is None:
+                return None
             latest = command_clock(db, now, True)
-            if stamp is None or stamp <= latest - COMMAND_TTL:
-                raise ControlError(410, "operation_window_closed")
+            if stamp <= latest - COMMAND_TTL:
+                # Admission has not touched business state. Commit the clock
+                # before the caller reports permanent closure.
+                return None
             if stamp > now + FUTURE_SKEW:
                 raise ControlError(400, "operation_time_in_future")
             self.rate((client, action in CRITICAL))

@@ -1,15 +1,19 @@
 import asyncio
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 import json
 import shutil
+import sqlite3
 import subprocess
 import tempfile
+from threading import Event
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID, uuid4
 from fastapi.testclient import TestClient
 
-from dormpanel_agent.managed import COMMAND_TTL, HISTORY_TTL, ControlError, Execution, Managed, set_grants, share_task
+from dormpanel_agent.managed import COMMAND_TTL, HISTORY_TTL, ControlError, Execution, Managed, command_clock, set_grants, share_task
 from dormpanel_agent.managed_git import Git, GitCommandFailed, inspect, reconcile
 from dormpanel_agent.managed_providers import Codex, CodexPeer, claude_answers, claude_questions, provider_tokens
 from dormpanel_agent.protocol import VERSION, clock
@@ -236,6 +240,163 @@ class ManagedTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ControlError) as unavailable:
             self.managed.receipt(self.alice, operation)
         self.assertEqual(unavailable.exception.status, 410)
+
+    def test_http_window_closure_is_durable_without_maintenance(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                path = root / "agent.sqlite"
+                config = {"projects": {"test": {"root": str(root), "useExisting": True, "providers": ["codex"]}}}
+                store = Store(path)
+                managed = Managed(store, config, {"codex": object()})
+                device = store.pair(store.open_pairing(), "window-test")
+                set_grants(store, device["clientId"], "test", ["task_control"])
+                with store.tx(False) as db:
+                    initial_audit = db.execute("SELECT count(*) FROM managed_audit").fetchone()[0]
+                headers = {"Authorization": "Bearer " + device["token"]}
+                initial = clock()
+                closed = initial + COMMAND_TTL
+                operation = operation_id(initial)
+                payload = dict(operationId=operation, action="create", workspace="test", provider="codex",
+                               title="window test", prompt="fixture")
+                receipt = "/v1/control/receipts/" + operation
+                command = "/v1/control/commands"
+                # No lifespan means no recovery, scheduler or background prune.
+                with closing(TestClient(create_app(store, managed=managed), base_url="https://fixture")) as client:
+                    with patch("dormpanel_agent.managed.clock", return_value=initial):
+                        self.assertEqual(client.get(receipt, headers=headers).status_code, 404)
+                    with patch("dormpanel_agent.managed.clock", return_value=closed):
+                        result = (client.get(receipt, headers=headers) if method == "GET"
+                                  else client.post(command, headers=headers, json=payload))
+                    self.assertEqual((result.status_code, result.json()), (410, {"detail": "operation_window_closed"}))
+                    with store.tx(False) as db:
+                        self.assertEqual(command_clock(db, 0), closed)
+                    with patch("dormpanel_agent.managed.clock", return_value=initial):
+                        self.assertEqual(client.post(command, headers=headers, json=payload).status_code, 410)
+                reopened = Store(path)
+                managed = Managed(reopened, config, {"codex": object()})
+                with closing(TestClient(create_app(reopened, managed=managed), base_url="https://fixture")) as client:
+                    with patch("dormpanel_agent.managed.clock", return_value=initial):
+                        self.assertEqual(client.post(command, headers=headers, json=payload).status_code, 410)
+                    with reopened.tx(False) as db:
+                        for table in ("managed_jobs", "managed_sessions", "managed_receipts"):
+                            self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+                        self.assertEqual(db.execute("SELECT count(*) FROM managed_audit").fetchone()[0], initial_audit)
+                    with patch("dormpanel_agent.managed.clock", return_value=closed):
+                        valid = payload | {"operationId": operation_id(initial + 1)}
+                        accepted = client.post(command, headers=headers, json=valid)
+                        self.assertEqual(accepted.status_code, 200)
+                        self.assertEqual(client.post(command, headers=headers, json=valid).json(), accepted.json())
+
+    def test_http_closure_commit_failure_returns_only_storage_unavailable(self):
+        device = self.store.pair(self.store.open_pairing(), "commit-fault")
+        self.grant(device["clientId"])
+        headers = {"Authorization": "Bearer " + device["token"]}
+        initial = clock()
+        closed = initial + COMMAND_TTL
+        operation = operation_id(initial)
+        payload = dict(operationId=operation, action="create", workspace="test", provider="codex",
+                       title="window test", prompt="fixture")
+        original_connect = self.store.connect
+        attempts = []
+
+        class FaultyCommit:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def commit(self):
+                if command_clock(self.connection, 0) == closed:
+                    attempts.append(closed)
+                    raise sqlite3.OperationalError("injected command clock commit failure")
+                self.connection.commit()
+
+        @contextmanager
+        def connect():
+            with original_connect() as connection:
+                yield FaultyCommit(connection)
+
+        with closing(TestClient(create_app(self.store, managed=self.managed), base_url="https://fixture")) as client:
+            with patch("dormpanel_agent.managed.clock", return_value=closed), patch.object(self.store, "connect", connect):
+                for result in (
+                    client.get("/v1/control/receipts/" + operation, headers=headers),
+                    client.post("/v1/control/commands", headers=headers, json=payload),
+                ):
+                    self.assertEqual(result.status_code, 503)
+                    self.assertNotIn("operation_window_closed", result.text)
+            self.assertEqual(attempts, [closed, closed])
+            with self.store.tx(False) as db:
+                self.assertEqual(command_clock(db, 0), 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM managed_jobs").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM managed_receipts").fetchone()[0], 0)
+            with patch("dormpanel_agent.managed.clock", return_value=closed):
+                self.assertEqual(client.get("/v1/control/receipts/" + operation, headers=headers).status_code, 410)
+            with self.store.tx(False) as db:
+                self.assertEqual(command_clock(db, 0), closed)
+
+    async def test_receipt_rechecks_admission_after_switching_to_writer(self):
+        self.grant(self.alice)
+        initial = clock()
+        operation = operation_id(initial)
+        waiting, release = Event(), Event()
+        original_tx = self.store.tx
+        reading = ContextVar("closing_receipt", default=False)
+
+        @contextmanager
+        def tx(write=True):
+            if write and reading.get():
+                waiting.set()
+                if not release.wait(5):
+                    raise AssertionError("receipt writer barrier timed out")
+            with original_tx(write) as db:
+                yield db
+
+        def verify_receipt():
+            reading.set(True)
+            return self.managed.receipt(self.alice, operation)
+
+        def wall_time():
+            return initial + COMMAND_TTL if reading.get() else initial
+
+        with patch("dormpanel_agent.managed.clock", side_effect=wall_time), patch.object(self.store, "tx", tx):
+            query = asyncio.create_task(asyncio.to_thread(verify_receipt))
+            try:
+                self.assertTrue(await asyncio.to_thread(waiting.wait, 2))
+                created = await self.create(operation)
+            finally:
+                release.set()
+                result, = await asyncio.gather(query, return_exceptions=True)
+            self.assertEqual(result, created)
+        with self.store.tx(False) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM managed_jobs").fetchone()[0], 1)
+
+    async def test_prune_commits_receipt_removal_with_the_clock_boundary(self):
+        self.grant(self.alice)
+        initial = clock()
+        closed = initial + COMMAND_TTL + 1
+        operation = operation_id(initial)
+        with patch("dormpanel_agent.managed.clock", return_value=initial):
+            created = await self.create(operation)
+        with self.assertRaisesRegex(RuntimeError, "interrupt maintenance"):
+            with self.store.tx() as db:
+                self.managed.prune(db, closed)
+                self.assertIsNone(db.execute("SELECT 1 FROM managed_receipts WHERE id=?", (operation,)).fetchone())
+                raise RuntimeError("interrupt maintenance")
+        with self.store.tx(False) as db:
+            self.assertEqual(command_clock(db, 0), initial)
+            self.assertIsNotNone(db.execute("SELECT 1 FROM managed_receipts WHERE id=?", (operation,)).fetchone())
+        with self.store.tx() as db:
+            self.managed.prune(db, closed)
+        with patch("dormpanel_agent.managed.clock", return_value=initial):
+            self.assertEqual(self.managed.receipt(self.alice, operation)["target"], created["target"])
+            with self.assertRaisesRegex(ControlError, "operation_window_closed"):
+                await self.create(operation)
+        with self.store.tx(False) as db:
+            self.assertEqual(command_clock(db, 0), closed)
+            self.assertEqual(db.execute("SELECT count(*) FROM managed_jobs").fetchone()[0], 1)
+            self.assertIsNone(db.execute("SELECT 1 FROM managed_receipts WHERE id=?", (operation,)).fetchone())
 
     async def test_withdrawn_wait_is_closed_once_and_runtime_is_not_counted(self):
         self.grant(self.alice)
