@@ -496,7 +496,12 @@ private class AgentManagedDialog(
                 if (command is AgentControlCommand.Create) root.smoothScrollTo(0, 0)
                 load()
                 notice("命令回执", "${status(receipt.state)} · ${receipt.operationId}\n${receipt.reason.orEmpty()}" +
-                    if (receipt.associationPending) "\nTodo 关联待恢复，请核对同一回执。" else "")
+                    when {
+                        receipt.associationPending -> "\n请保留原操作并核对本机日志或 Todo 关联。"
+                        receipt.associationOutcome in setOf(AgentTodoRecovery.CONFLICT, AgentTodoRecovery.UNLINKED) ->
+                            "\n旧 Todo 恢复意图已终结，保留现有本机关联决定。"
+                        else -> ""
+                    })
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -529,8 +534,12 @@ private class AgentManagedDialog(
             .forEach { (key, label) -> if (key != category) content.receiptButton(label) { launch { receiptList(key) } } }
         if (category == "remote") {
             val page = source.controlReceiptPage(id, before)
-            for (receipt in page.items) content.addView(context.agentText(
-                "${status(receipt.state)} · ${receipt.action} · ${receipt.operationId}", 17f, palette.text))
+            for (receipt in page.items) {
+                val todo = if (receipt.associationOutcome in setOf(AgentTodoRecovery.CONFLICT, AgentTodoRecovery.UNLINKED))
+                    " · 保留后续的 Todo 决定" else ""
+                content.addView(context.agentText(
+                    "${status(receipt.state)} · ${receipt.action} · ${receipt.operationId}$todo", 17f, palette.text))
+            }
             page.next?.let { next -> content.receiptButton("下一页") { launch { receiptList(category, before = next) } } }
             if (before != null) content.receiptButton("返回第一页") { launch { receiptList(category) } }
         } else {
@@ -540,7 +549,13 @@ private class AgentManagedDialog(
             val start = offset.coerceAtMost(((rows.size - 1).coerceAtLeast(0) / 12) * 12)
             content.addView(context.agentText("共 ${rows.size} 条", 17f, palette.text))
             rows.drop(start).take(12).forEach { entry ->
-                content.receiptButton(entry.id + if (entry.todo != null) " · Todo" else "") {
+                val state = when {
+                    entry.recoveryError -> " · 日志待修复"
+                    entry.disposition.stopped -> " · 仅核对"
+                    entry.disposition.retryNotAccepted -> " · 重试未接收"
+                    else -> ""
+                }
+                content.receiptButton(entry.id + state + if (entry.todo != null) " · Todo" else "") {
                     launch { inspectReceipt(id, entry, category, start) }
                 }
             }
@@ -558,13 +573,36 @@ private class AgentManagedDialog(
         if (endpoint != id || !dialog.isShowing) return
         val current = source.localControlOperations(id).find { it.id == entry.id }
         val content = context.agentColumn()
-        content.addView(context.agentText("${entry.id}\n${result?.let { status(it.state) } ?: "暂时无法核对"}", 17f, palette.text))
+        val stateText = when {
+            current?.recoveryError == true -> "本机原子日志无法恢复。原操作身份仍保留。"
+            result == null && controller.currentUi().hosts[id]?.connection == AgentConnection.AUTH_FAILED -> "设备认证失效，回执无法读取。"
+            result == null -> "连接或本机查询异常，结果待核对。"
+            result.state == "notFound" && current?.disposition?.retryNotAccepted == true ->
+                "重试时主机确认当时未接收。原命令仍在接收窗口内或尚未确认关闭。"
+            else -> status(result.state)
+        }
+        val timing = current?.takeUnless { it.disposition.windowClosed }?.windowRemainingMillis?.let {
+            if (it > 0) "\n按主机同步时间估算，距窗口关闭约 ${(it + 59_999) / 60_000} 分钟。"
+            else "\n已到预计关闭时间，等待主机确认。"
+        }.orEmpty()
+        val association = when (result?.associationOutcome) {
+            AgentTodoRecovery.CONFLICT, AgentTodoRecovery.UNLINKED -> "\n保留现有关联决定，旧恢复意图已终结。"
+            else -> ""
+        }
+        content.addView(context.agentText("${entry.id}\n$stateText$timing$association", 17f, palette.text))
         content.receiptButton("返回回执列表") { launch { receiptList(category, offset) } }
+        if (current != null && !current.archived && !current.recoveryError && !current.disposition.stopped) {
+            content.receiptButton("停止主动重试") {
+                confirm("停止主动重试", "后续提交相同参数时只核对原命令。主机仍可能接收迟到请求。") {
+                    launch { source.stopControlRetry(id, entry.id); inspectReceipt(id, entry, category, offset) }
+                }
+            }
+        }
         val todo = current?.todo
         if (todo != null) {
             content.addView(context.agentText("原 Todo · ${todo.dataset ?: "本机"} / ${todo.owner} / ${todo.task}" +
                 (todo.occurrence?.let { " · 期次 $it" } ?: ""), 17f, palette.text))
-            if (result?.state == "archived" || current.target != null) {
+            if (current.disposition.windowClosed || current.target != null) {
                 content.receiptButton("选择已有任务恢复关联") {
                     val link = AgentTodoLink(todo.dataset, todo.owner, todo.task, todo.occurrence)
                     controller.todoActions?.validate(link) { error ->
@@ -579,7 +617,7 @@ private class AgentManagedDialog(
                     launch { source.recoverControlTodo(id, entry.id); receiptList(category, offset) }
                 }
             }
-        } else if (current?.archived == true) {
+        } else if (current?.archived == true && current.disposition.windowClosed && !current.recoveryError) {
             content.receiptButton("解除重试关联") {
                 confirm("解除旧命令的重试关联", "先核对旧操作可能产生的效果。确认后保留记录，后续提交可以成为新操作。") {
                     launch { source.detachControlRetry(id, entry.id); receiptList(category, offset) }
@@ -597,10 +635,25 @@ private class AgentManagedDialog(
         page.items.forEach { task ->
             content.receiptButton("${task.title ?: "托管任务"} · ${task.id}") {
                 confirm("恢复本机关联", "关联到该已有任务 ${task.id}。") {
-                    controller.todoActions?.validate(link) { error ->
-                        if (!dialog.isShowing || endpoint != id) return@validate
-                        if (error == null) launch { source.recoverControlTodo(id, entry.id, task.id); receiptList("todo") }
-                        else notice("原 Todo 关联失效", error)
+                    launch {
+                        val result = source.recoverControlTodo(id, entry.id, task.id)
+                        if (!dialog.isShowing || endpoint != id) return@launch
+                        when (result) {
+                            AgentTodoRecovery.SAVED, AgentTodoRecovery.ALREADY_LINKED -> receiptList("todo")
+                            else -> {
+                                val message = when (result) {
+                                    AgentTodoRecovery.CONFLICT -> "目标任务已有不同关联或操作已有已知目标，原意图仍保留。"
+                                    AgentTodoRecovery.UNLINKED -> "此任务的关联已由用户解除，原意图仍保留。"
+                                    AgentTodoRecovery.INVALID -> "原 Todo、期次或恢复意图已失效，需重新核对。"
+                                    else -> "本地关联写入未完成，原意图仍保留。"
+                                }
+                                val actions = context.agentColumn()
+                                actions.addView(context.agentText(message, 17f, palette.text))
+                                actions.receiptButton("返回选择任务") { launch { chooseRecoveryTask(id, entry, link, before) } }
+                                actions.receiptButton("返回 Todo 待恢复") { launch { receiptList("todo") } }
+                                showChild("关联未完成", actions, null, "关闭")
+                            }
+                        }
                     }
                 }
             }
@@ -690,6 +743,9 @@ private class AgentManagedDialog(
         "dispatching" -> "派送待核对"
         "expired" -> "已过期"
         "archived" -> "命令接收窗口已关闭"
+        "retryNotAccepted" -> "重试时主机未接收，原操作仍待核对"
+        "notFound" -> "主机暂无回执，结果待核对"
+        "forbidden" -> "当前权限无法读取回执"
         else -> value
     }
 }

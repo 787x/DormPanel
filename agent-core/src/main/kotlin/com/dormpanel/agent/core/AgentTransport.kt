@@ -115,7 +115,7 @@ internal class AgentTransport(private val endpoint: AgentEndpoint) : AutoCloseab
                     response.use {
                         if (response.code == 401) throw AgentAuth()
                         if (!response.isSuccessful) {
-                            val error = if (path == "control/commands") runCatching {
+                            val error = if (path == "control/commands" || path.startsWith("control/receipts/")) runCatching {
                                 val bytes = response.body?.source() ?: return@runCatching null
                                 if (bytes.request(4097)) null else JSONObject(bytes.readUtf8())
                             }.getOrNull() else null

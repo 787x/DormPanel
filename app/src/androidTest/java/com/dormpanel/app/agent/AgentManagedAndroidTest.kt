@@ -21,6 +21,7 @@ import com.dormpanel.agent.core.AgentControlCommand
 import com.dormpanel.agent.core.AgentOperationPending
 import com.dormpanel.agent.core.AgentOperationCapacity
 import com.dormpanel.agent.core.AgentTodoIntent
+import com.dormpanel.agent.core.AgentTodoRecovery
 import com.dormpanel.agent.core.AndroidAgentOperations
 import com.dormpanel.agent.core.AndroidAgentCredentials
 import kotlinx.coroutines.Dispatchers
@@ -37,12 +38,14 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class AgentManagedAndroidTest {
+    private fun isolatedPackage(name: String) =
+        name in setOf("com.dormpanel.app.agentpr3.testbed", "com.dormpanel.app.agentpr124r3.testbed")
     private val lostResponseTodo = AgentTodoIntent(null, "isolated-owner", "isolated-todo", 2)
     private val lostResponseTitle = "Codex 响应丢失验收"
     @Test
     fun pendingTodoOperationRestoresActualIdentityFromDisk() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assumeTrue(context.packageName.endsWith(".agentpr3.testbed"))
+        assumeTrue(isolatedPackage(context.packageName))
         val endpoint = UUID.randomUUID().toString()
         val binding = "$endpoint|fixture-host|fixture-device"
         val operation = UUID.randomUUID().toString()
@@ -67,7 +70,7 @@ class AgentManagedAndroidTest {
     @Test
     fun realJournalKeepsCriticalSlotsAndReopensAllArchivedIdentities() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assumeTrue(context.packageName.endsWith(".agentpr3.testbed"))
+        assumeTrue(isolatedPackage(context.packageName))
         val endpoint = UUID.randomUUID().toString()
         val binding = "$endpoint|fixture-host|fixture-device"
         val journal = AndroidAgentOperations(context)
@@ -85,6 +88,8 @@ class AgentManagedAndroidTest {
             val reopened = AndroidAgentOperations(context)
             assertEquals(72, reopened.archived(binding).size)
             assertEquals(ordinary[0], reserve(1))
+            assertTrue(runCatching { reopened.detachRetry(binding, ordinary[0]) }.isFailure)
+            reopened.confirmWindowClosed(binding, ordinary[0])
             reopened.detachRetry(binding, ordinary[0])
             assertNotEquals(ordinary[0], reserve(1))
             assertTrue(reopened.entries(binding).isNotEmpty())
@@ -96,7 +101,7 @@ class AgentManagedAndroidTest {
     @Test
     fun todoTombstonesFollowPendingDiskIntentsAndLaterUserDecisions() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assumeTrue(context.packageName.endsWith(".agentpr3.testbed"))
+        assumeTrue(isolatedPackage(context.packageName))
         val endpoint = UUID.randomUUID().toString()
         val binding = "$endpoint|fixture-host|fixture-device"
         val prefs = "fixture-todo-$endpoint"
@@ -117,12 +122,14 @@ class AgentManagedAndroidTest {
                     original.link("fixture-host", "task-old", null)
                     journal.rememberTarget(binding, operation, "task-old")
                     journal.archive(binding, operation)
+                    val base = journalFile(context, operation)
+                    assertTrue(base.renameTo(java.io.File(base.path + ".bak")))
                     val reopened = AgentTodoActions(isolated, model.productivity, model.productivityData,
                         AndroidAgentOperations(context), capacity = 2)
-                    reopened.restoreLink("fixture-host", "task-old", old)
+                    assertEquals(AgentTodoRecovery.UNLINKED, reopened.restoreLink("fixture-host", "task-old", old))
                     assertTrue(reopened.tasks(old).isEmpty())
                     reopened.link("fixture-host", "task-old", replacement)
-                    reopened.restoreLink("fixture-host", "task-old", old)
+                    assertEquals(AgentTodoRecovery.CONFLICT, reopened.restoreLink("fixture-host", "task-old", old))
                     assertEquals(listOf("fixture-host" to "task-old"), reopened.tasks(replacement))
                     reopened.link("fixture-host", "task-old", null)
                     reopened.link("fixture-host", "task-other", replacement)
@@ -136,6 +143,82 @@ class AgentManagedAndroidTest {
             journal.removeEndpoint(endpoint)
             context.deleteSharedPreferences(prefs)
         }
+    }
+
+    private fun journalFile(context: android.content.Context, operation: String): java.io.File =
+        context.noBackupFilesDir.resolve("agent-operations-v1").listFiles().orEmpty().single { it.name.endsWith(operation) }
+
+    @Test
+    fun atomicJournalRecoversInterruptedWritesAndMovesWithoutResurrecting() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(isolatedPackage(context.packageName))
+        val endpoint = UUID.randomUUID().toString()
+        val binding = "$endpoint|fixture-host|fixture-device"
+        val journal = AndroidAgentOperations(context)
+        val intent = AgentTodoIntent("dataset", "owner", "todo", 3)
+        val valid = (0..2).map { UUID.randomUUID().toString() }
+        try {
+            valid.forEachIndexed { index, op ->
+                val fingerprint = index.toString().repeat(64)
+                journal.reserve(binding, op, fingerprint, intent, critical = true)
+                assertTrue(journal.beginSend(binding, op))
+                journal.rememberTarget(binding, op, "task-$index")
+                val base = journalFile(context, op)
+                assertTrue(base.renameTo(java.io.File(base.path + ".bak")))
+                when (index) {
+                    1 -> base.writeBytes(byteArrayOf())
+                    2 -> base.writeText("{\"attempted\":")
+                }
+                java.io.File(base.path + ".new").writeText("{\"target\":\"uncommitted\"}")
+                val reopened = AndroidAgentOperations(context)
+                assertEquals(setOf(op), reopened.entries(binding))
+                assertTrue("task-$index" in reopened.todoProtection("fixture-host").targets)
+                assertEquals(op, reopened.reserve(binding, UUID.randomUUID().toString(), fingerprint, intent))
+                assertEquals(intent, reopened.todo(binding, op))
+                assertFalse(reopened.beginSend(binding, op))
+                reopened.archive(binding, op)
+                val archived = journalFile(context, op)
+                assertTrue(archived.renameTo(java.io.File(archived.path + ".bak")))
+                assertTrue(op in reopened.archived(binding))
+                assertFalse(op in reopened.entries(binding))
+                assertTrue(runCatching { reopened.beginSend(binding, op) }.isFailure)
+                reopened.confirmWindowClosed(binding, op)
+                reopened.abandonTodo(binding, op)
+                reopened.detachRetry(binding, op)
+                assertFalse(op in reopened.archived(binding))
+            }
+            val legacy = UUID.randomUUID().toString()
+            journal.reserve(binding, legacy, "a".repeat(64), null)
+            journalFile(context, legacy).writeBytes(byteArrayOf())
+            assertTrue(legacy in journal.entries(binding))
+            assertFalse(journal.beginSend(binding, legacy))
+            journal.remove(binding, legacy)
+            val damaged = UUID.randomUUID().toString()
+            journal.reserve(binding, damaged, "b".repeat(64), intent)
+            val damagedFile = journalFile(context, damaged)
+            damagedFile.writeText("{\"todo\":")
+            assertTrue(runCatching {
+                journal.reserve(binding, UUID.randomUUID().toString(), "b".repeat(64), intent)
+            }.isFailure)
+            assertEquals(setOf(damaged), journal.entries(binding))
+            assertTrue(runCatching { journal.todoProtection("fixture-host") }.isFailure)
+            assertTrue(damagedFile.renameTo(java.io.File(damagedFile.path + ".bak")))
+            journal.remove(binding, damaged)
+            assertTrue(journal.entries(binding).isEmpty())
+            val temporary = UUID.randomUUID().toString()
+            journal.reserve(binding, temporary, "c".repeat(64), intent)
+            val unpublished = journalFile(context, temporary)
+            assertTrue(unpublished.renameTo(java.io.File(unpublished.path + ".new")))
+            assertTrue(temporary in journal.entries(binding))
+            assertTrue(runCatching { journal.beginSend(binding, temporary) }.isFailure)
+            journal.remove(binding, temporary)
+        } finally {
+            journal.removeEndpoint(endpoint)
+        }
+        assertTrue(journal.entries(binding).isEmpty())
+        assertTrue(journal.archived(binding).isEmpty())
+        assertFalse(context.noBackupFilesDir.resolve("agent-operations-v1").listFiles().orEmpty()
+            .any { file -> valid.any { it in file.name } })
     }
 
     @Test
@@ -181,7 +264,8 @@ class AgentManagedAndroidTest {
             try {
                 runBlocking {
                     val source = model.agent.source
-                    val before = source.control(endpoint).tasks.size
+                    val baseline = source.control(endpoint)
+                    val before = baseline.tasks.size
                     val existing = source.sendControl(endpoint, "", AgentControlCommand.Create("fixture", "codex",
                         "已有任务关联验收", "Reply DORMPANEL_EXISTING without tools."))
                     val target = checkNotNull(existing.target)
@@ -189,8 +273,18 @@ class AgentManagedAndroidTest {
                     model.agent.operations.reserve(binding, abandoned, "8".repeat(64), intent)
                     assertEquals("archived", source.controlReceipt(endpoint, op).state)
                     assertEquals("archived", source.controlReceipt(endpoint, abandoned).state)
-                    source.recoverControlTodo(endpoint, op, target)
-                    source.recoverControlTodo(endpoint, abandoned)
+                    baseline.tasks.firstOrNull { it.title == lostResponseTitle }?.let { occupied ->
+                        val original = AgentTodoLink(null, lostResponseTodo.owner, lostResponseTodo.task,
+                            lostResponseTodo.occurrence)
+                        if ((credential.hostId to occupied.id) in model.agent.todoActions?.tasks(original).orEmpty()) {
+                            assertEquals(AgentTodoRecovery.CONFLICT, source.recoverControlTodo(endpoint, op, occupied.id))
+                            assertEquals(intent, model.agent.operations.todo(binding, op))
+                            assertNull(model.agent.operations.target(binding, op))
+                            assertTrue((credential.hostId to occupied.id) in model.agent.todoActions?.tasks(original).orEmpty())
+                        }
+                    }
+                    assertEquals(AgentTodoRecovery.SAVED, source.recoverControlTodo(endpoint, op, target))
+                    assertEquals(AgentTodoRecovery.ABANDONED, source.recoverControlTodo(endpoint, abandoned))
                     assertEquals(listOf(credential.hostId to target), model.agent.todoActions?.tasks(link))
                     assertTrue(source.localControlOperations(endpoint).filter { it.id in setOf(op, abandoned) }.all { it.todo == null })
                     assertEquals(before + 1, source.control(endpoint).tasks.size)
@@ -215,6 +309,12 @@ class AgentManagedAndroidTest {
             assertTrue(failure is AgentOperationPending)
             val operation = (failure as AgentOperationPending).operationId
             assertTrue(runBlocking { operation in model.agent.source.pendingControl(endpoint) })
+            if (InstrumentationRegistry.getArguments().getString("managedCrashBackup") == "true") {
+                assertEquals(1, runBlocking { model.agent.source.control(endpoint).tasks.count { it.title == lostResponseTitle } })
+                val base = journalFile(InstrumentationRegistry.getInstrumentation().targetContext, operation)
+                assertTrue(base.renameTo(java.io.File(base.path + ".bak")))
+                assertFalse(base.exists())
+            }
         }
     }
 
@@ -226,7 +326,11 @@ class AgentManagedAndroidTest {
             runBlocking {
                 val source = model.agent.source
                 val pending = source.pendingControl(endpoint).single()
-                val received = source.controlReceipts(endpoint).single { it.operationId == pending }
+                val received = if (InstrumentationRegistry.getArguments().getString("managedCrashBackup") == "true") {
+                    source.sendControl(endpoint, "", AgentControlCommand.Create("fixture", "codex", lostResponseTitle,
+                        "Reply DORMPANEL_RECOVERY and use no tools."), lostResponseTodo)
+                        .also { assertEquals(pending, it.operationId) }
+                } else source.controlReceipts(endpoint).single { it.operationId == pending }
                 assertEquals("received", received.state)
                 assertFalse(received.associationPending)
                 assertTrue(source.pendingControl(endpoint).isEmpty())
@@ -234,6 +338,68 @@ class AgentManagedAndroidTest {
                 val expected = remote.tasks.single { it.title == lostResponseTitle }.id
                 assertEquals(expected, received.target)
                 assertEquals(listOf(remote.hostId to expected), model.agent.todoActions?.tasks(link))
+            }
+        }
+    }
+
+    @Test
+    fun matchingRetryRejectionCanBeStoppedWithoutReleasingIdentity() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("managedRetryEvidence") == "true")
+        withManagedHost { model, endpoint ->
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val credential = checkNotNull(AndroidAgentCredentials(context).read(endpoint))
+            val binding = "$endpoint|${credential.hostId}|${credential.clientId}"
+            val journal = model.agent.operations
+            val command = AgentControlCommand.Create("fixture", "codex", "invalid retry fixture", "fixture", 400)
+            fun identifier(stamp: Long) = UUID((stamp shl 16) or 0x7000, UUID.randomUUID().leastSignificantBits).toString()
+            fun fingerprint(value: AgentControlCommand) = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(value.payload().toString().encodeToByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }
+            val op = identifier(System.currentTimeMillis() - 10_000)
+            val expired = identifier(System.currentTimeMillis() - 4 * 86_400_000)
+            try {
+                journal.reserve(binding, op, fingerprint(command), null)
+                assertTrue(journal.beginSend(binding, op)) // Transport never received this attempt.
+                val before = runBlocking {
+                    val source = model.agent.source
+                    val before = source.control(endpoint).tasks.size
+                    val retry = source.sendControl(endpoint, "", command)
+                    assertEquals(op, retry.operationId)
+                    assertEquals("retryNotAccepted", retry.state)
+                    assertEquals("notFound", source.controlReceipt(endpoint, op).state)
+                    assertTrue(AndroidAgentOperations(context).disposition(binding, op).retryNotAccepted)
+                    before
+                }
+                fun press(label: String) {
+                    val matcher = withText(label)
+                    await { runCatching { onView(matcher).check(matches(isDisplayed())) }.isSuccess }
+                    onView(matcher).perform(click())
+                }
+                press("托管任务")
+                press("托管真机验证")
+                press("核对命令回执")
+                press("$op · 重试未接收")
+                await { runCatching { onView(withText(containsString("重试时主机确认当时未接收"))).check(matches(isDisplayed())) }.isSuccess }
+                press("停止主动重试")
+                press("确认")
+                await { journal.disposition(binding, op).stopped }
+                runBlocking {
+                    val source = model.agent.source
+                    val reopened = AndroidAgentOperations(context)
+                    assertTrue(op in reopened.archived(binding))
+                    assertTrue(reopened.disposition(binding, op).stopped)
+                    assertTrue(runCatching { source.detachControlRetry(endpoint, op) }.isFailure)
+                    val lookup = source.sendControl(endpoint, "", command)
+                    assertEquals(op, lookup.operationId)
+                    assertEquals("notFound", lookup.state)
+                    journal.reserve(binding, expired, "9".repeat(64), null)
+                    assertEquals("archived", source.controlReceipt(endpoint, expired).state)
+                    assertTrue(reopened.disposition(binding, expired).windowClosed)
+                    source.detachControlRetry(endpoint, expired)
+                    assertEquals(before, source.control(endpoint).tasks.size)
+                }
+            } finally {
+                journal.remove(binding, op)
+                journal.remove(binding, expired)
             }
         }
     }
@@ -299,7 +465,7 @@ class AgentManagedAndroidTest {
     private fun withManagedHost(test: (DashboardViewModel, String) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val encoded = InstrumentationRegistry.getArguments().getString("managedBridge")
-        assumeTrue(instrumentation.targetContext.packageName.endsWith(".agentpr3.testbed") && encoded != null)
+        assumeTrue(isolatedPackage(instrumentation.targetContext.packageName) && encoded != null)
         val pair = JSONObject(android.util.Base64.decode(encoded, android.util.Base64.DEFAULT).decodeToString())
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var model: DashboardViewModel

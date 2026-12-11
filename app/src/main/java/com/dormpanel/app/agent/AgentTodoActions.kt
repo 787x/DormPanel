@@ -6,6 +6,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import com.dormpanel.agent.core.AgentControlMessage
 import com.dormpanel.agent.core.AndroidAgentOperations
+import com.dormpanel.agent.core.AgentTodoRecovery
 import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.productivity.*
 import com.dormpanel.app.schedule.*
@@ -17,6 +18,7 @@ data class AgentTodoLink(val dataset: String?, val owner: String, val task: Stri
 internal class AgentTodoActions(context: Context, private val local: ProductivitySource, private val shared: AndroidProductivity,
     private val operations: AndroidAgentOperations, private val capacity: Int = 1024) {
     private val links = context.getSharedPreferences("agent-todo-links-v1", Context.MODE_PRIVATE)
+    private val failedWrites = mutableSetOf<String>()
     private fun key(host: String, task: String) = "$host/$task"
     private fun encode(link: AgentTodoLink) = JSONObject().put("dataset", link.dataset).put("owner", link.owner)
         .put("task", link.task).put("occurrence", link.occurrence).toString()
@@ -26,23 +28,41 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
         val current = links.all
         if (!current.containsKey(key) && current.size >= capacity) compact(current)
         check(links.contains(key) || links.all.size < capacity) { "Todo 关联容量已满，请核对待恢复操作或解除无需保留的关联。" }
-        check(links.edit().putString(key, link?.let(::encode) ?: "").commit())
+        if (!links.edit().putString(key, link?.let(::encode) ?: "").commit()) {
+            failedWrites += key
+            error("Todo 关联写入未确认")
+        }
+        failedWrites -= key
         if (link == null) compact(links.all)
         Unit
     }
 
     fun restoreLink(host: String, task: String, link: AgentTodoLink) = synchronized(operations) {
         val key = key(host, task)
-        if (links.contains(key)) return@synchronized
-        link(host, task, link)
+        if (key in failedWrites) {
+            if (decode(links.getString(key, null)) != link) return@synchronized AgentTodoRecovery.STORAGE_FAILED
+            return@synchronized if (runCatching { link(host, task, link) }.isSuccess) AgentTodoRecovery.SAVED
+            else AgentTodoRecovery.STORAGE_FAILED
+        }
+        when (val old = links.getString(key, null)) {
+            null -> if (runCatching { link(host, task, link) }.isSuccess)
+                AgentTodoRecovery.SAVED else AgentTodoRecovery.STORAGE_FAILED
+            "" -> AgentTodoRecovery.UNLINKED
+            else -> when (decode(old)) {
+                null -> AgentTodoRecovery.STORAGE_FAILED
+                link -> AgentTodoRecovery.ALREADY_LINKED
+                else -> AgentTodoRecovery.CONFLICT
+            }
+        }
     }
 
     private fun compact(rows: Map<String, *>) {
         val protected = mutableMapOf<String, com.dormpanel.agent.core.AgentTodoProtection>()
         val removable = rows.filter { (key, value) ->
-            if (value != "" || '/' !in key) false else {
+            if (value != "" || '/' !in key || key in failedWrites) false else {
                 val retention = protected.getOrPut(key.substringBefore('/')) {
-                    operations.todoProtection(key.substringBefore('/'))
+                    runCatching { operations.todoProtection(key.substringBefore('/')) }
+                        .getOrElse { com.dormpanel.agent.core.AgentTodoProtection(true, emptySet()) }
                 }
                 !retention.unresolvedTarget && key.substringAfter('/') !in retention.targets
             }
@@ -125,7 +145,9 @@ internal class AgentTodoActions(context: Context, private val local: Productivit
             button("查看关联 Todo${link.occurrence?.let { " · 期次 $it" }.orEmpty()}") { review(context, link) }
             button("解除 Todo 关联") {
                 message(context, "解除 Todo 关联", "此操作只移除本机关联。", "解除") {
-                    link(host, task, null)
+                    if (runCatching { link(host, task, null) }.isFailure) {
+                        message(context, "本机 Todo 关联", "写入结果待核对，请检查本机存储。")
+                    }
                 }
             }
         } else button("关联已有 Todo") {

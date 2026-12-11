@@ -88,9 +88,10 @@ data class AgentControlDetail(val task: AgentManagedTask, val messages: List<Age
 }
 
 data class AgentControlReceipt(val operationId: String, val action: String, val target: String?, val state: String,
-    val reason: String?, val associationPending: Boolean = false) {
+    val reason: String?, val associationPending: Boolean = false, val associationOutcome: AgentTodoRecovery? = null) {
     internal constructor(row: JSONObject) : this(row.getString("operationId"), row.getString("action"),
-        row.optional("target"), row.getString("state"), row.optional("reason"), row.optBoolean("associationPending"))
+        row.optional("target"), row.getString("state"), row.optional("reason"), row.optBoolean("associationPending"),
+        row.optional("associationOutcome")?.let(AgentTodoRecovery::valueOf))
 }
 
 data class AgentControlPage(val items: List<AgentManagedTask>, val total: Int, val next: String?) {
@@ -108,7 +109,12 @@ data class AgentTodoIntent(val dataset: String?, val owner: String, val task: St
 class AgentOperationPending(val operationId: String, cause: Exception) : java.io.IOException("Control receipt pending", cause)
 class AgentOperationCapacity(val critical: Boolean) : java.io.IOException("Local control journal is full")
 data class AgentReceiptPage(val items: List<AgentControlReceipt>, val next: String?)
-data class AgentLocalOperation(val id: String, val archived: Boolean, val todo: AgentTodoIntent?, val target: String?)
+data class AgentOperationDisposition(val retryNotAccepted: Boolean = false, val stopped: Boolean = false,
+    val windowClosed: Boolean = false)
+data class AgentLocalOperation(val id: String, val archived: Boolean, val todo: AgentTodoIntent?, val target: String?,
+    val disposition: AgentOperationDisposition = AgentOperationDisposition(), val recoveryError: Boolean = false,
+    val windowRemainingMillis: Long? = null)
+enum class AgentTodoRecovery { SAVED, ALREADY_LINKED, CONFLICT, UNLINKED, INVALID, STORAGE_FAILED, ABANDONED }
 data class AgentTodoProtection(val unresolvedTarget: Boolean, val targets: Set<String>)
 
 internal fun newOperationId(now: Long): String {
@@ -186,4 +192,13 @@ interface AgentOperationJournal {
     /** Durably marks the first possible transmission; legacy entries are already attempted. */
     fun beginSend(binding: String, operation: String): Boolean = false
     fun abandonTodo(binding: String, operation: String) = Unit
+    fun disposition(binding: String, operation: String): AgentOperationDisposition = AgentOperationDisposition()
+    fun noteRetryNotAccepted(binding: String, operation: String) = Unit
+    fun stopRetry(binding: String, operation: String) = Unit
+    fun confirmWindowClosed(binding: String, operation: String) = Unit
+}
+
+internal fun commandWindowRemaining(operation: String, bridgeNow: Long): Long? {
+    val id = java.util.UUID.fromString(operation)
+    return if (id.version() == 7) ((id.mostSignificantBits ushr 16) + 3 * 86_400_000L - bridgeNow).coerceAtLeast(0) else null
 }

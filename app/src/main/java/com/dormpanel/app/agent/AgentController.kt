@@ -59,6 +59,17 @@ internal class AgentController(
         completeTodo = { host, task, intent ->
             checkNotNull(todoActions).restoreLink(host, task, AgentTodoLink(intent.dataset, intent.owner, intent.task, intent.occurrence))
         }
+        validateRecoveryTodo = { intent ->
+            withContext(Dispatchers.Main.immediate) {
+                suspendCancellableCoroutine { continuation ->
+                    val actions = todoActions
+                    if (actions == null) continuation.resumeWith(Result.success(false))
+                    else actions.validate(AgentTodoLink(intent.dataset, intent.owner, intent.task, intent.occurrence)) { error ->
+                        if (continuation.isActive) continuation.resumeWith(Result.success(error == null))
+                    }
+                }
+            }
+        }
     } else null
     val source: AgentDataSource = fake ?: checkNotNull(repository)
     var todoActions: AgentTodoActions? = null
