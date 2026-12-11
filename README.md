@@ -37,7 +37,7 @@ X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不
 - **可选 fnOS 集中管理**。在 fnOS 管理页启用 Agent Hub，添加多台 Bridge，为每个控制主体单独配对。管理员可管理队列、审批和跨主机工作流，也可以通过独立 HTTPS/WSS 监听向 Android 设备提供连接。
 - **可选 Home Assistant**。在现有 DormPanel 集成中配对只读来源，使用有限状态实体和脱敏事件触发确定性的自动化。
 
-搭建、授权、跨端协作和升级见 [AI 智能体多端使用指南](docs/agent-ecosystem-guide.md)。上方版本表记录公开版本，多端功能的现场验证以候选验收记录为准。
+搭建、授权、跨端协作和升级见 [AI 智能体多端使用指南](docs/agent-ecosystem-guide.md)。上方版本表记录公开版本，实测平台与候选包状态见 [候选验收记录](docs/agent-ecosystem-candidate.md)。
 
 ### 1. X08E：可自由布置的桌面卡片
 

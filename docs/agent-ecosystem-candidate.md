@@ -1,0 +1,32 @@
+# AI 多端候选验收
+
+本轮由一个 PR 交付。候选包用于隔离验证，公开版本与正式签名沿用仓库发布流程。
+
+## 构建
+
+| 产物 | 构建及验证环境 |
+| --- | --- |
+| X08E、Phone 测试 APK | Android 构建任务 `:app:assembleX08eTest` 与 `:phone-app:assembleX08eTest`。签名验证使用隔离测试身份 |
+| fnOS FPK | 官方 fnpack 构建，`verify-package.mjs` 对包内 66 个源码文件和运行依赖布局验证。测试清单版本 0.8.4，保持既有安装身份 |
+| HA ZIP | 既有构建脚本生成，逐项对照集成文件与 SHA-256 |
+| Windows x64 ZIP | PyInstaller 使用 CPython 3.12.14 打包，包含 CLI、管理窗口与托盘 |
+| Linux / macOS wheel 与脚本 | 通用 `py3-none-any` wheel，依赖版本与哈希来自 `uv.lock`。Linux x86_64 与 CPython 3.14.4 已实测 |
+
+产品构建源码提交为 `2c780b84507f3f67e5a7e8f188ba4f3a31c09b24`。Windows 便携包由提交 `713438a` 重新构建，补入 CPython 与第三方许可证。所有本地产物可使用同目录的 `SHA256SUMS.txt` 复核。
+
+## 已验证
+
+- **Bridge 与 Agent Core**：Bridge 共 73 项测试通过，Agent Core 共 13 项 JVM 单测通过。物理 API 28 分别经直连和 Hub 运行两项测试，覆盖 Keystore、TLS、提醒恢复、独立确认与拒绝主机身份不匹配的路由。
+- **Phone**：API 37 模拟器使用正式入口，完成 TLS 配对与重新打开后的状态同步、系统通知授权与拒绝降级、离开页面后显式后台监控与用户停止。已将 AI 近期任务小组件添加到桌面，并验证点按进入对应应用页面。
+- **真实 Codex**：Phone 从正式队列入口创建任务，Codex CLI 0.152.0 完成一轮，Bridge 账本仅增加唯一对应作业。另一轮在 Phone 打开真实权限请求并拒绝，Bridge 记录 `resolved / deny`，隔离工作区没有生成目标文件。
+- **Hub 与 Web**：两个逻辑独立的真实 HTTPS/WSS Bridge 使用确定性 Provider。验证响应丢失后重开 Hub 仍核对同一 UUIDv7、不同主体不能查看未共享任务、跨主机步骤经过人工验收才派送、移动客户端撤销立即断流，以及旧 Todo 修订无法复活已解除关联。浏览器通过隔离 HTTPS 网关打开正式 Web 导航和执行观察配对。Phone API 37 正式入口通过 Hub 配对并读到原 Bridge 状态。
+- **fnOS 升级**：通过指定测试机应用中心将 0.8.1 原位更新至 0.8.3，再更新至测试清单版本 0.8.4。应用保持运行。升级前后，安装身份文件、课程目录和业务 CLI/MCP 账本哈希一致。两个 Unix Socket 保留 `0600` 包用户权限。
+- **CLI / MCP**：既有 AgentService 专项与新增双 Bridge 集成合计 30 项通过，另有 2 项外部业务夹具跳过。已升级 FPK 的 CLI 与独立 MCP stdio 各发现 16 个 AI 工具，默认权限为只读。独立管理员批准、原操作号解析、禁用 Hub 时的隔离行为均有实际请求证据。
+- **Home Assistant**：27 项 Python 测试通过。Home Assistant Core 2026.9.3 在隔离环境中通过配置选项配对真 TLS Bridge，注册稳定来源实体。实时事件触发实际 HA 自动化并将测试用 `input_boolean` 打开，随后卸载集成。语音组件缺少 WSL 构建依赖，其启动错误不影响本次 AI 用例。
+- **Windows 与 Linux**：从 ZIP 解压运行 Bridge 并通过 HTTPS 访问。更换程序后，Windows 保留原主机身份、证书和客户端配对，撤销后快照返回 401。管理窗口实际启停隔离进程。Linux wheel 原位更换通过，systemd 用户实例启动、重启及停止均已实测。
+
+## 验收边界
+
+- 当前环境缺少 Android 正式签名口令。候选 APK 使用独立测试包身份，正式签名原位升级尚无证据。
+- 当前环境没有 macOS 与可用的 Claude SDK 凭据。LaunchAgent、真实 Claude 请求与 Codex → Claude → Todo 全链路仍待验证。Windows 托盘、登录自启及卸载保留数据尚无完整的干净 Windows 验收。
+- X08E Wi-Fi 无 ADB 转发直连、黑屏与勿扰组合、小米系统顶部手势和生产设备原位升级尚未完整验收。两项 fnOS 业务外部夹具不计为本轮通过。
