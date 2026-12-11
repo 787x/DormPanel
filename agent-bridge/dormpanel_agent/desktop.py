@@ -288,13 +288,12 @@ class Window:
         editor.title("采集、隐私、托管与项目配置")
         ttk.Label(editor, text="编辑 JSON。TLS 及监听配置请使用 LAN / 证书。").pack(padx=12, pady=8)
         text = tk.Text(editor, width=84, height=24, undo=True)
-        text.insert("1.0", json.dumps({key: current.get(key) for key in (
-            "adapters", "publicLabels", "hostLabel", "managed", "gitProjects") if key in current}, ensure_ascii=False, indent=2))
+        keys = {"adapters", "publicLabels", "publicQueueCount", "hostLabel", "managed", "gitProjects"}
+        text.insert("1.0", json.dumps({key: value for key, value in current.items() if key in keys}, ensure_ascii=False, indent=2))
         text.pack(fill="both", expand=True, padx=12)
         def save():
             def write():
                 updates = json.loads(value)
-                keys = {"adapters", "publicLabels", "hostLabel", "managed", "gitProjects"}
                 if not isinstance(updates, dict) or updates.keys() - keys:
                     raise ValueError("invalid keys")
                 with server_lock(self.root):

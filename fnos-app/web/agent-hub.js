@@ -177,8 +177,10 @@ async function showHost(id) {
     actions.append(button('签发移动端配对', () => form('签发移动端配对', [
       { label:'设备名称', name:'label' }, { label:'Bridge 新签发的独立配对码', name:'code', secret:true },
       { label:'提醒与 Todo 关系', name:'collaboration', options:['本设备独立', '加入本管理员的协作范围'] },
+      { label:'fnOS 业务操作摘要', name:'business', options:['不共享', '共享给此设备'] },
     ], async data => {
-      const material = await call({ mode:'mobileInvite', host:id, ...data, collaborate:data.collaboration !== '本设备独立' });
+      const material = await call({ mode:'mobileInvite', host:id, ...data,
+        collaborate:data.collaboration !== '本设备独立', businessEvents:data.business !== '不共享' });
       form('移动端短期配对 JSON', []).append(json(material));
     })));
     for (const client of host.mobileClients) actions.append(button('解除移动配对 · ' + client.label, () =>
@@ -252,6 +254,11 @@ async function showHost(id) {
     const project = control.projects.find(project => project.id === task.project);
     const provider = control.providers[task.provider];
     panel.append(element('h3', task.title || task.provider), element('p', `${task.state} · ${task.reason ?? task.project}`));
+    panel.append(button('查看共享 Todo', async () => {
+      const { link, revision } = await call({ mode:'sharedTodo', host:id, id:taskId });
+      const facts = form('协作 Todo · 修订 ' + revision, []);
+      facts.append(link ? json(link) : element('p', '当前没有共享关系。'));
+    }));
     const offer = (label, action) => panel.append(button(label, () =>
       form(label, [], () => command(id, { action, task: taskId }))));
     if (project?.scopes.includes('task_control')) {

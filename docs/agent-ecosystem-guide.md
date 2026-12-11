@@ -31,7 +31,7 @@ Phone 默认在应用前台同步。主机设置可开启独立系统通知，�
 
 监听默认关闭。启用后在 Web 主机详情选择「签发移动端配对」，为每个设备准备独立的 Bridge 短期配对码。Phone 可粘贴 Hub JSON。X08E 可在 AI 主机配置中填写 JSON 的 URL、指纹、hostId 和短期 code。Hub URL 包含 `/hub/v1/<sourceHostId>`；它保留源主机身份，同时绑定独立的 Hub 设备身份和上游 Bridge 设备。旧 Android 客户端仍可直连 Bridge。需要切换同一源的连接路径时，先核对未完成的原操作，然后通过新配对显式切换该设备的路由。
 
-签发时可选择加入管理员的协作范围。同一范围可共享提醒处理标记与已明确发布的 Todo 关系。Bridge 设备已读、通知消费、协作标记和 Provider 请求终态分别记录。协作标记随在线同步边界传播，已经显示的通知或声音无法撤回。Todo 关系只存身份与修订号，解除写入修订标记。恢复设备先回读修订，再决定是否分享。
+签发时可选择加入管理员的协作范围。同一范围可共享提醒处理标记与已明确发布的 Todo 关系。Bridge 设备已读、通知消费、协作标记和 Provider 请求终态分别记录。协作标记随在线同步边界传播，已经显示的通知或声音无法撤回。Todo 关系只存身份与修订号，解除写入修订标记。恢复设备先回读修订，再决定是否分享。移动配对也可单独授权查看 fnOS 业务操作摘要，包括独立管理员待批、正在执行、已结束、失败和未知结果。业务记录以 fnOS 安装身份为来源。
 
 ### 跨主机工作流
 
@@ -47,7 +47,7 @@ Phone 默认在应用前台同步。主机设置可开启独立系统通知，�
 
 ## Home Assistant
 
-在「设置 → 设备与服务 → DormPanel → 配置」添加只读短期配对 JSON 和对应公开证书。Bridge 直连使用 `pair`，Hub 使用独立移动配对，并选择本设备独立。对同一源只保留一条路径。实体按稳定源主机 ID 注册。离线后指标不可用，未知 Token 保持未知。Bridge v1 的观察授权无法证明全主机排队数量时，排队传感器保持未知。
+在「设置 → 设备与服务 → DormPanel → 配置」添加只读短期配对 JSON 和对应公开证书。Bridge 直连使用 `pair`，Hub 使用独立移动配对，并选择本设备独立。对同一源只保留一条路径。实体按稳定源主机 ID 注册。离线后指标不可用，未知 Token 保持未知。管理员可在 Bridge 配置中显式设置 `"publicQueueCount": true`，向观察设备提供全主机排队总数，该投影不含工作区或队列任务。未开启时排队传感器保持未知。
 
 下例在**用户配置**后用权限请求点亮指示灯。替换灯实体与源主机 ID，按需复制到通知自动化并把 `kind` 改为 `COMPLETED` 或 `FAILED`。持续离线可用连接传感器的状态触发器，设置 `to: offline` 和适当的 `for`。
 
@@ -77,7 +77,7 @@ HA 将事件去重记录持久化后才派送自动化。两步之间若进程�
 
 ### macOS 与 Linux
 
-使用 Python 3.11 或以上，需有可用的 `venv` 和 pip。候选 wheel 为通用 Python 包；各架构仍需相应运行依赖的 wheel。用 `uv build --wheel` 生成 wheel，`uv export --locked --no-dev --no-emit-project --output-file requirements.lock` 生成含哈希依赖表。使用 `sh deploy/install-posix.sh <wheel> requirements.lock` 安装或原位升级。脚本在验证新运行环境后切换用户级 CLI。默认入口为 `~/.local/bin/dormpanel-agent`。
+使用 Python 3.11 或以上，需有可用的 `venv` 和 pip；也可以将 `DORMPANEL_BRIDGE_UV` 指向已安装的 uv 可执行文件。候选 wheel 为通用 Python 包，各架构仍需相应运行依赖的 wheel。用 `uv build --wheel` 生成 wheel，`uv export --locked --no-dev --no-emit-project --output-file requirements.lock` 生成含哈希依赖表。使用 `sh deploy/install-posix.sh <wheel> requirements.lock` 安装或原位升级。脚本在验证新运行环境后切换用户级 CLI。默认入口为 `~/.local/bin/dormpanel-agent`。
 
 先运行 `dormpanel-agent init`。可前台用 `dormpanel-agent serve`，也可用 `sh deploy/service-posix.sh install` 配置用户服务，再通过同一脚本的 `start`、`stop`、`restart`、`status`、`logs` 管理。Linux 使用 systemd 用户实例，macOS 使用 LaunchAgent。官方 Provider 仍由用户自行安装并授权；Claude SDK 是按需组件。
 
@@ -86,3 +86,5 @@ HA 将事件去重记录持久化后才派送自动化。两步之间若进程�
 升级前正常停服，单独保留 Bridge 的私有工作目录（默认 `~/.dormpanel-agent`），包括配置、TLS、SQLite 和任何未核对的操作。更换程序文件时继续使用同一 `--home`。关闭用户服务或删除程序包不影响数据目录。回退前核对数据库的版本兼容性，格式无法读取应停止并从升级前快照恢复。工作区占用不明时先人工核对，沿用 `control-doctor` 与明确的 `--verified`、`--verified-stopped` 操作。
 
 fnOS Hub 存储在 FPK 私有 `var/agent-hub/`，独立于课程 Workspace。原位 FPK 更新保留该目录；课程加密备份的保留范围仍按课程备份说明。需要单独备份 Hub 时，在应用正常停止后保护其凭据、TLS 私钥及操作账本，并按私有权限还原。
+
+若测试机已安装相同版本，构建和验证 FPK 时可显式设置 `DORMPANEL_FPK_CANDIDATE_VERSION` 为更高的测试安装版本。该选项只更改候选 FPK 的安装清单版本，应用身份与已签名公开版本仍按仓库既有发布约定管理。

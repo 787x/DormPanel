@@ -59,9 +59,10 @@ async def body(request, *, control=False):
 
 
 def create_app(store, adapters=(), days=30, demo=False, scan_interval=3, *, host_label=None, public_labels=False,
-               git_projects=None, managed=None):
+               git_projects=None, managed=None, public_queue_count=False):
     store.public_labels = public_labels or demo
     store.managed_enabled = managed is not None
+    store.public_queue_count = managed is not None and public_queue_count is True
     host_label = (display_text(host_label, 64) or "DormPanel Agent") if store.public_labels else None
     projects = GitProjects(git_projects if git_projects is not None else {}, store.host, store.public_labels)
     loop = None

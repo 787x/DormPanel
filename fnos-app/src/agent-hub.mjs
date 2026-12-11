@@ -213,7 +213,7 @@ export class AgentHub {
           const grant = await pair(host, input.code, 'fnOS-mobile-' + id);
           const expires = now + 300_000;
           state.mobile[id] = { id, owner, hostId:host.id, label:input.label.trim(), codeHash:digest(code), expires, grant,
-            collaborate:input.collaborate === true };
+            collaborate:input.collaborate === true, businessEvents:input.businessEvents === true };
           await this.persist(state);
           return this.mobileListener.material(host.id, code);
         }
@@ -263,10 +263,11 @@ export class AgentHub {
       ensure(client, '配对不可用');
       const token = randomBytes(32).toString('base64url');
       const row = { id:client.id, owner:client.owner, hostId, label:client.label, grant:client.grant, tokenHash:digest(token),
-        collaborate:client.collaborate };
+        collaborate:client.collaborate, businessEvents:client.businessEvents };
       await this.persist({ ...this.state, mobile: { ...this.state.mobile, [row.id]: row } });
       return { version: 1, hubVersion: 1, hostId, clientId:row.id, token,
-        scopes:[...row.grant.scopes, ...(row.collaborate ? ['collaboration'] : [])] };
+        scopes:[...row.grant.scopes, ...(row.collaborate ? ['collaboration'] : []),
+          ...(row.businessEvents ? ['business_events'] : [])] };
     });
   }
 
@@ -323,7 +324,8 @@ export class AgentHub {
         typeof payload.operationId === 'string' && operationId.test(payload.operationId), '命令身份或类型无效');
       const host = own(this.state.hosts, hostId);
       ensure(host?.enabled, '主机不可用');
-      ensure(owner !== IPC_PRINCIPAL || host.ipcObserve && ['create', 'cancel', 'interrupt', 'priority'].includes(payload.action),
+      ensure(owner !== IPC_PRINCIPAL || host.ipcObserve && this.ipcMayControl?.() &&
+        ['create', 'cancel', 'interrupt', 'priority'].includes(payload.action),
         '此命令未授权给本机 CLI/MCP');
       const grant = this.grant(host, owner);
       ensure(grant, '当前管理员需要独立配对');

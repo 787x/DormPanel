@@ -79,6 +79,7 @@ interface AgentDataSource {
     suspend fun alerts(endpointId: String): JSONObject
     suspend fun acknowledge(endpointId: String, id: String)
     suspend fun shareAlert(endpointId: String, id: String): Unit = error("Collaboration unavailable")
+    suspend fun businessEvents(endpointId: String): AgentBusinessEvents = error("fnOS business events unavailable")
     suspend fun sharedTodo(endpointId: String, task: String): AgentSharedTodo = error("Collaboration unavailable")
     suspend fun saveSharedTodo(endpointId: String, task: String, revision: Long, link: AgentTodoIntent?): AgentSharedTodo =
         error("Collaboration unavailable")
@@ -525,6 +526,8 @@ class AgentRepository(
     override suspend fun shareAlert(endpointId: String, id: String) {
         check(collaboration(endpointId, "handleAlert", id).optBoolean("sharedHandled"))
     }
+
+    override suspend fun businessEvents(endpointId: String) = AgentBusinessEvents(query(endpointId, "business-events"))
 
     override suspend fun sharedTodo(endpointId: String, task: String) =
         AgentSharedTodo(collaboration(endpointId, "readTodo", task))

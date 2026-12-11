@@ -6,11 +6,23 @@ const identity = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const key = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const validId = value => typeof value === 'string' && identity.test(value);
+const todoRow = (hub, group, task) => {
+  const rows = hub.state.collaboration?.[group]?.todos ?? {};
+  return (Object.hasOwn(rows, task) ? rows[task] : null) ?? { revision:0, link:null };
+};
 export function sharedHandled(hub, client) {
   if (!client?.collaborate) return [];
   const group = key(client.owner, client.hostId);
   return Object.entries(hub.state.collaboration?.[group]?.alerts ?? {})
     .filter(([, time]) => time > Date.now() - 7 * 86_400_000).map(([id]) => id);
+}
+
+export async function webTodo(hub, owner, input) {
+  ensure(validId(input.id), '任务身份无效');
+  const { status } = await hub.call(owner, { host:input.host, view:'task', id:input.id });
+  ensure(status === 200, '源 Bridge 未确认任务授权');
+  const group = key(owner, input.host);
+  return todoRow(hub, group, input.id);
 }
 const alive = (hub, hostId, token) => {
   const auth = hub.mobileAuth(hostId, token);
@@ -35,8 +47,7 @@ export async function collaborate(hub, hostId, token, input) {
     '源 Bridge 无法确认关联对象');
   if (todoRead) {
     alive(hub, hostId, token);
-    const row = Object.hasOwn(readRows().todos, input.id) ? readRows().todos[input.id] : null;
-    return row ?? { revision:0, link:null };
+    return todoRow(hub, group, input.id);
   }
   return hub.change(async () => {
     alive(hub, hostId, token);

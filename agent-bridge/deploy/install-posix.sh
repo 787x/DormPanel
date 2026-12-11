@@ -23,9 +23,15 @@ fi
 env_dir=$(mktemp -d "$prefix/runtime.XXXXXXXX")
 python=${DORMPANEL_BRIDGE_PYTHON:-python3}
 "$python" -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11+ required"'
-"$python" -m venv "$env_dir"
-"$env_dir/bin/python" -m pip install --require-hashes -r "$requirement_lock"
-"$env_dir/bin/python" -m pip install --no-deps "$wheel"
+if [ -n "${DORMPANEL_BRIDGE_UV:-}" ]; then
+    "$DORMPANEL_BRIDGE_UV" venv --python "$python" "$env_dir"
+    "$DORMPANEL_BRIDGE_UV" pip install --python "$env_dir/bin/python" --require-hashes -r "$requirement_lock"
+    "$DORMPANEL_BRIDGE_UV" pip install --python "$env_dir/bin/python" --no-deps "$wheel"
+else
+    "$python" -m venv "$env_dir"
+    "$env_dir/bin/python" -m pip install --require-hashes -r "$requirement_lock"
+    "$env_dir/bin/python" -m pip install --no-deps "$wheel"
+fi
 "$env_dir/bin/dormpanel-agent" --version
 "$env_dir/bin/python" - "$env_dir/bin/dormpanel-agent" "$bin/dormpanel-agent" <<'PY'
 import os

@@ -5,6 +5,7 @@ import asyncio
 from pathlib import Path
 
 import uvicorn
+from fastapi.responses import JSONResponse
 
 from dormpanel_agent.cli import certificates
 from dormpanel_agent.managed import Managed, set_grants
@@ -28,6 +29,20 @@ async def serve(root, host, port):
     managed = Managed(store, {"projects": {"fixture": {"root": str(repo), "useExisting": True,
                       "providers": ["codex"]}}}, {"codex": FixtureProvider()})
     app = create_app(store, managed=managed)
+    hidden = False
+
+    @app.middleware("http")
+    async def lose_test_response(request, call_next):
+        nonlocal hidden
+        if request.method == "POST" and request.url.path == "/v1/control/commands":
+            command = await request.json()
+            result = await call_next(request)
+            if not hidden and command.get("title") == "Lost response fixture" and result.status_code == 200:
+                hidden = True
+                return JSONResponse({"detail": "fixture_hid_committed_response"}, status_code=503)
+            return result
+        return await call_next(request)
+
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, ssl_certfile=str(root / "tls.pem"),
         ssl_keyfile=str(root / "tls.key"), access_log=False, proxy_headers=False))
     await server.serve()

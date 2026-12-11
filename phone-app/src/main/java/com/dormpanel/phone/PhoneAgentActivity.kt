@@ -305,6 +305,7 @@ class PhoneAgentActivity : AppCompatActivity() {
     }
 
     private fun dialog(title: String, body: View, submit: (() -> Unit)? = null) {
+        if (!active) return
         modal?.dismiss()
         val scroll = ScrollView(this).apply {
             addView(body)
@@ -347,6 +348,7 @@ class PhoneAgentActivity : AppCompatActivity() {
                 requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 32)
             }
         })
+        list.addView(scheduleButton("通知筛选与免打扰") { showNotificationRules() })
         list.addView(scheduleButton(if (agents.backgroundActive) "停止后台监控" else "开启后台监控（2 小时）") {
             modal?.dismiss()
             val service = android.content.Intent(this, PhoneAgentMonitor::class.java)
@@ -395,6 +397,32 @@ class PhoneAgentActivity : AppCompatActivity() {
                     }
                 }
             }
+    }
+
+    private fun showNotificationRules() {
+        val view = column()
+        val settings = agents.presentation
+        fun toggle(label: String, enabled: Boolean, update: (Boolean) -> Unit) {
+            view.addView(android.widget.CheckBox(this).apply {
+                text = label
+                isChecked = enabled
+                setOnCheckedChangeListener { _, value -> update(value) }
+            })
+        }
+        toggle("免打扰", settings.quiet) { settings.quiet = it }
+        toggle("通知已取消的任务", settings.cancelled) { settings.cancelled = it }
+        view.label("主机")
+        agents.endpoints.read().forEach { endpoint ->
+            val name = source.hosts.value[endpoint.endpointId]?.snapshot?.hostLabel ?: endpoint.hostId
+            toggle(name, !settings.mutedHost(endpoint.hostId)) { settings.muteHost(endpoint.hostId, !it) }
+        }
+        view.label("Provider")
+        val providers = source.hosts.value.values.flatMap { it.snapshot?.providers.orEmpty().keys }.toSet() +
+            setOf("codex", "claude", "antigravity", "custom")
+        providers.sorted().forEach { provider ->
+            toggle(engine(provider), !settings.mutedProvider(provider)) { settings.muteProvider(provider, !it) }
+        }
+        dialog("通知筛选与免打扰", view)
     }
 
     private fun LinearLayout.field(hint: String, value: String = "") = EditText(this@PhoneAgentActivity).apply {
@@ -458,6 +486,19 @@ class PhoneAgentActivity : AppCompatActivity() {
         val waiting = snapshot.waitingTasks.count { it.observation == AgentObservation.ACTIVE }
         val link = agents.endpoints.read().find { it.endpointId == host.endpointId }
         card(hostName, "活动 $online   ·   待处理 $waiting   ·   ${if (link?.hub == true) "fnOS Hub" else "Bridge 直连"}")
+        if ("business_events" in agents.credentials.read(host.endpointId)?.scopes.orEmpty()) {
+            content.addView(chip("查看 fnOS 业务操作") {
+                runAction {
+                    val events = source.businessEvents(host.endpointId)
+                    dialog("fnOS 业务操作", column().apply {
+                        if (events.items.isEmpty()) label("没有待处理或近期业务操作。")
+                        events.items.sortedByDescending(AgentBusinessEvent::time).forEach {
+                            label("${it.operation} · ${it.state} · ${it.id}")
+                        }
+                    })
+                }
+            })
+        }
         val task = detail
         val tab = section
         val id = host.endpointId
@@ -565,12 +606,21 @@ class PhoneAgentActivity : AppCompatActivity() {
             if ("task_control" in project.scopes) {
                 content.addView(scheduleButton("新建任务 · ${project.id}") { create(endpoint, project) })
             }
-            if ("git_read" in project.scopes || "git_write" in project.scopes) {
+            if ("session_content" in project.scopes || "git_write" in project.scopes) {
                 project.workspaces.forEach { workspace ->
                     content.addView(scheduleButton("工作区 · $workspace") {
                         runAction { message(source.controlWorkspace(endpoint, workspace, project.diff).toString(2)) }
                     })
                 }
+            }
+            if ("git_write" in project.scopes && project.worktree) {
+                content.addView(scheduleButton("新建 Git 工作区 · ${project.id}") {
+                    val form = column()
+                    val base = form.field("基于当前授权的本地引用", project.base)
+                    dialog("新建受管 Git 工作区", form) {
+                        runAction { send(endpoint, AgentControlCommand.WorktreeCreate(project.id, base.text.toString())) }
+                    }
+                })
             }
         }
         source.controlPage(endpoint, emptyMap()).items.forEach {
@@ -589,20 +639,24 @@ class PhoneAgentActivity : AppCompatActivity() {
         })
     }
 
-    private fun create(endpoint: String, project: AgentControlProject, existing: AgentManagedTask? = null) {
+    private fun create(endpoint: String, project: AgentControlProject, existing: AgentManagedTask? = null,
+        edited: List<String> = emptyList()) {
         val form = column()
-        val workspace = form.field("工作区 · ${project.workspaces.joinToString()}", existing?.workspace ?: project.workspaces.firstOrNull().orEmpty())
-        val provider = form.field("Provider · ${project.providers.joinToString()}", existing?.provider ?: project.providers.firstOrNull().orEmpty())
-        val title = form.field("任务标题", existing?.title.orEmpty())
-        val prompt = form.field("任务指令")
-        val priority = form.field("优先级", "0")
-        val dependencies = form.field("依赖任务 ID，以逗号分隔")
+        val workspace = form.field("工作区 · ${project.workspaces.joinToString()}",
+            edited.getOrNull(0) ?: existing?.workspace ?: project.workspaces.firstOrNull().orEmpty())
+        val provider = form.field("Provider · ${project.providers.joinToString()}",
+            edited.getOrNull(1) ?: existing?.provider ?: project.providers.firstOrNull().orEmpty())
+        val title = form.field("任务标题", edited.getOrNull(2) ?: existing?.title.orEmpty())
+        val prompt = form.field("任务指令", edited.getOrNull(3).orEmpty())
+        val priority = form.field("优先级", edited.getOrNull(4) ?: "0")
+        val dependencies = form.field("依赖任务 ID，以逗号分隔", edited.getOrNull(5).orEmpty())
         var todo = todoDraft
         val todoButton = scheduleButton(if (todo == null) "关联现有 Todo" else "更换关联 Todo") {
             runAction {
                 chooseTodo { chosen ->
                     todoDraft = chosen
-                    create(endpoint, project, existing)
+                    create(endpoint, project, existing,
+                        listOf(workspace, provider, title, prompt, priority, dependencies).map { it.text.toString() })
                 }
             }
         }
@@ -788,6 +842,7 @@ class PhoneAgentActivity : AppCompatActivity() {
             it.id == request.id && it.fingerprint == request.fingerprint
         } ?: error("Expired")
         val form = column()
+        form.label("请求有效期至 " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(current.expires)))
         if (current.kind == "permission") {
             form.label(current.description)
             if (current.canApprove) form.addView(scheduleButton("允许本次请求") {
@@ -803,13 +858,22 @@ class PhoneAgentActivity : AppCompatActivity() {
             val answers = current.questions.associate { question ->
                 form.label(question.text)
                 question.options.forEach { form.label(it + " " + question.descriptions[it].orEmpty()) }
-                val choices = question.options.associateWith {
-                    android.widget.CheckBox(this).apply { text = it; form.addView(this) }
+                val group = if (question.multiple) null else android.widget.RadioGroup(this).also(form::addView)
+                val choices = question.options.associateWith { value ->
+                    val option = if (group == null) android.widget.CheckBox(this) else android.widget.RadioButton(this)
+                    option.text = value
+                    option.id = View.generateViewId()
+                    (group ?: form).addView(option)
+                    option
                 }
                 val custom = if (question.custom) form.field("自定义选项") else null
                 question.id to { choices.filterValues { it.isChecked }.keys.toList() +
                     listOfNotNull(custom?.text?.toString()?.takeIf(String::isNotBlank)) }
             }
+            form.addView(scheduleButton("拒绝提供输入") {
+                modal?.dismiss()
+                runAction { send(endpoint, AgentControlCommand.Answer(id, current, null)) }
+            })
             dialog("提交用户输入", form) {
                 runAction { send(endpoint, AgentControlCommand.Answer(id, current, answers.mapValues { it.value() })) }
             }

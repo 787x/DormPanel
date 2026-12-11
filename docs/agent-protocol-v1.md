@@ -94,3 +94,12 @@ Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产�
 Codex 用会话累计值之差报告轮次用量。Bridge 无法确证续接基线时只保留可归属部分，标注 `tokensPartial`。Claude 从 SDK 结果分别读取非缓存输入、输出、缓存写入和缓存读取，字段缺失时保持未知或标注部分。
 
 最后一个等待请求失效或撤回时结算等待区间。有效期截止是已知边界，未确认的撤回只计入已观察区间并设置 `waitingPartial`。聚合统计通过 `partialWaitingSamples` 标注这些样本。撤回仍使用观察更新，原生解决通知独立处理。
+
+## Hub 接入版本 1
+
+- Hub 移动端以显式基地址 `https://<hub>/hub/v1/<sourceHostId>` 接入。其健康和短期配对响应在 Bridge 协议 `version: 1` 外返回 `hubVersion: 1`。源主机 ID 沿用 Bridge，Hub 客户端 ID 与上游 Bridge 客户端 ID 分别保存。
+- 匹配该源的 REST 和 WSS 路由以 `/v1/` 追加在基地址后。WSS 保留源代次、源序列与初始同步边界，Hub 每个源独立观察，汇总页面无跨主机全局序列。
+- `sharedHandled` 为可选 Hub 字段，由获授权客户端的快照和同步边界返回。它表示协作范围中的提醒处理证据。设备已读与真实请求状态继续来自 Bridge。
+- `POST /v1/collaboration` 的 `saveTodo` 比较先前读取的修订值。关联用已共享 datasetId、清单 owner、Todo task 和 occurrence 表达。传入 `link: null` 写解除标记。冲突返回当前修订以及权威关联，客户端需再次确认才可提交。
+- `GET /v1/business-events` 只对明确获授权的独立 Hub 客户端开放，返回 fnOS 安装来源和脱敏操作进度。该来源具有独立身份，不能据此推断 Provider 会话。
+- Bridge 可由本机配置选择公开 `hostQueued` 聚合计数；原有 `managedQueued` 仍代表当前 Bridge 设备可见的排队任务。统计新增 `total.endedInRange` 和 `total.failedInRange`，按实际结束时间计数。历史用量仍沿用原统计时间口径。

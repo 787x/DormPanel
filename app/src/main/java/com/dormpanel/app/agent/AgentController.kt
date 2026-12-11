@@ -374,7 +374,14 @@ internal class AgentController(
         val credential = runCatching { credentials.read(endpointId) }.getOrNull()
         credential?.let { cache.remove("$endpointId|${it.hostId}|${it.clientId}") }
         cache.removeEndpoint(endpointId)
-        operations.removeEndpoint(endpointId)
+        // Re-pairing creates a new route. Keep evidence for operations whose
+        // original Bridge identity may already have produced effects.
+        credential?.let {
+            val binding = "$endpointId|${it.hostId}|${it.clientId}"
+            if (operations.entries(binding).isEmpty() && operations.archived(binding).isEmpty()) {
+                operations.removeEndpoint(endpointId)
+            }
+        }
         credentials.write(endpointId, null)
     }
 

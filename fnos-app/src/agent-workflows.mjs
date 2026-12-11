@@ -145,6 +145,11 @@ export class AgentWorkflows {
     if (flow.owner === IPC_PRINCIPAL && !this.ipcAllowed?.()) return;
     if (step.state === 'pending') {
       if (flow.steps.filter(item => ['sending','submitted'].includes(item.state)).length >= 2) return;
+      for (const parent of step.after) {
+        const previous = flow.steps[parent];
+        const evidence = await this.hub.call(flow.owner, { host:previous.host, view:'task', id:previous.taskId }).catch(() => null);
+        if (evidence?.status !== 200 || evidence.body.id !== previous.taskId || evidence.body.state !== 'succeeded') return;
+      }
       const operationId = uuid7();
       const reserved = await this.editStep(flow.id, index,
         (current, item) => current.state === 'running' && item.state === 'pending' &&
@@ -185,8 +190,9 @@ export class AgentWorkflows {
       ['received','accepted'].includes(body.state) && typeof body.target === 'string' && id.test(body.target) ? body.target : null;
     const rejected = status === 200 && body.operationId === operationId && body.state === 'rejected' ||
       body.admission === 'notAccepted' && body.operationId === operationId;
-    return this.editStep(flow, index, (_, row) => row.operationId === operationId && !row.taskId, row => {
-      row.state = target ? 'submitted' : rejected ? 'failed' : 'unknown';
+    const state = target ? 'submitted' : rejected ? 'failed' : 'unknown';
+    return this.editStep(flow, index, (_, row) => row.operationId === operationId && !row.taskId && row.state !== state, row => {
+      row.state = state;
       if (target) row.taskId = target;
       delete row.prompt;
     });

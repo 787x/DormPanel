@@ -10,6 +10,7 @@ import { AgentHub } from "./agent-hub.mjs";
 import { startHubListener } from "./agent-hub-listener.mjs";
 import { HubObservation } from "./agent-hub-observation.mjs";
 import { AgentWorkflows } from "./agent-workflows.mjs";
+import { webTodo } from "./agent-collaboration.mjs";
 import { HistoryManager, cachedGraph, historySummary, commitAt, versionDifferences, differences } from './history.mjs';
 import { DatasetMigration } from './migration.mjs';
 import { V3DatasetMigration } from './v3-migration.mjs';
@@ -226,6 +227,7 @@ export async function createApp({
             if (rawInput.mode === 'workflowList') { send(200, workflows.list(user)); return; }
             if (rawInput.mode === 'workflowCreate') { send(200, await workflows.create(user, rawInput)); return; }
             if (rawInput.mode === 'workflowModify') { send(200, await workflows.modify(user, rawInput)); return; }
+            if (rawInput.mode === 'sharedTodo') { send(200, await webTodo(hub, user, rawInput)); return; }
             if (rawInput.mode === 'aggregate') {
               send(200, { version:1, enabled:hub.state.enabled, hosts:hub.state.enabled ?
                 hub.status(user).hosts.map(host => {
@@ -793,6 +795,7 @@ export async function createApp({
     return { scope:operation.startsWith('migration.') ? '按现有迁移保护验证执行；设备声明仅为管理员登记，非自动发现证明' : '输出至已授权目录，不删除旧库' };
   } });
   if (workflows) workflows.ipcAllowed = () => agents.state.permissions.includes('ai-control');
+  if (hub) hub.businessEvents = () => agents.observationEvents();
   const agentServer = agents.createServer();
   const server = http.createServer((req, res) => handle(req, res));
   server.once('listening', () => {

@@ -32,20 +32,39 @@ internal class PhoneAgentPresentation(private val context: Context, private val 
     var enabled: Boolean
         get() = prefs.getBoolean("notifications", false)
         set(value) { prefs.edit().putBoolean("notifications", value).apply() }
+    var quiet: Boolean
+        get() = prefs.getBoolean("quiet", false)
+        set(value) { prefs.edit().putBoolean("quiet", value).apply() }
+    var cancelled: Boolean
+        get() = prefs.getBoolean("cancelled", false)
+        set(value) { prefs.edit().putBoolean("cancelled", value).apply() }
+
+    fun mutedHost(id: String) = prefs.getBoolean("mute_host:$id", false)
+    fun mutedProvider(id: String) = prefs.getBoolean("mute_provider:$id", false)
+    fun muteHost(id: String, muted: Boolean) { prefs.edit().putBoolean("mute_host:$id", muted).apply() }
+    fun muteProvider(id: String, muted: Boolean) { prefs.edit().putBoolean("mute_provider:$id", muted).apply() }
 
     fun start() {
         if (collect?.isActive == true) return
         collect = scope.launch {
-            launch { agents.repository.hosts.collect { updateWidgets(it, false) } }
+            launch {
+                agents.repository.hosts.collect { hosts ->
+                    val rejected = hosts.values.filter { it.connection == com.dormpanel.agent.core.AgentConnection.AUTH_FAILED }
+                    rejected.forEach { remove(it.endpointId) }
+                    updateWidgets(hosts, false)
+                }
+            }
             agents.repository.updates.collect { notice ->
-                if (!enabled || !notice.newLiveAlert || !manager.areNotificationsEnabled()) return@collect
+                if (!enabled || quiet || !notice.newLiveAlert || !manager.areNotificationsEnabled()) return@collect
                 val state = agents.repository.hosts.value[notice.endpointId] ?: return@collect
                 val alert = state.notificationCandidates().singleOrNull { it.id == notice.alertId } ?: return@collect
+                if (mutedHost(state.hostId) || alert.provider?.let(::mutedProvider) == true) return@collect
                 val title = when (alert.kind) {
                     "PERMISSION" -> "AI 等待权限确认"
                     "INPUT" -> "AI 等待用户输入"
                     "COMPLETED" -> "AI 执行已结束"
                     "FAILED" -> "AI 执行异常"
+                    "CANCELLED" -> if (cancelled) "AI 任务已取消" else return@collect
                     else -> return@collect
                 }
                 val channel = if (alert.requestId == null) "agent_results" else "agent_requests"
@@ -59,7 +78,8 @@ internal class PhoneAgentPresentation(private val context: Context, private val 
                     }
                     if (!saved) return@collect
                     val current = agents.repository.hosts.value[state.endpointId]?.notificationCandidates()
-                    if (enabled && current?.any { it == alert } == true) {
+                    if (enabled && !quiet && !mutedHost(state.hostId) &&
+                        alert.provider?.let(::mutedProvider) != true && current?.any { it == alert } == true) {
                         manager.notify(state.endpointId, alert.id.hashCode(),
                             NotificationCompat.Builder(context, channel)
                                 .setSmallIcon(R.drawable.ic_timetable)
@@ -108,7 +128,9 @@ internal class PhoneAgentPresentation(private val context: Context, private val 
             connected.isEmpty() && freshness != null -> "已缓存 · " + DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(freshness))
             connected.isEmpty() -> "等待连接"
             connected.size < matching.size -> "${connected.size}/${matching.size} 台在线 · 部分覆盖"
-            else -> "${connected.size} 台主机在线"
+            else -> freshness?.let {
+                "更新于 " + DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it))
+            } ?: "${connected.size} 台主机在线"
         }
         val summary = if (connected.isEmpty()) status else "活动 ${tasks.size} · 待处理 $waiting\n$status"
         val manager = AppWidgetManager.getInstance(context)

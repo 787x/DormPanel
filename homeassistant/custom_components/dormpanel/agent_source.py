@@ -87,12 +87,12 @@ def metrics(snapshot, statistics):
     requests = [request for task in tasks for request in task.get("requests", [])]
     return {
         "active": len(tasks),
-        # Bridge v1 counts only queues visible to the authenticated control grant.
-        "queued": None,
+        # The Bridge administrator explicitly opts in to the aggregate observation.
+        "queued": snapshot.get("hostQueued"),
         "approval": sum(row.get("kind") == "PERMISSION" for row in requests),
         "input": sum(row.get("kind") == "INPUT" for row in requests),
-        "ended": statistics.get("ended"),
-        "failed": statistics.get("failed"),
+        "ended": statistics.get("endedInRange"),
+        "failed": statistics.get("failedInRange"),
         "tokens": statistics.get("tokens"),
         "needs_attention": bool(requests) or any(task.get("wait") for task in tasks),
         "partial": bool(snapshot.get("alertsOverflow") or snapshot.get("alertCoverageGaps") or

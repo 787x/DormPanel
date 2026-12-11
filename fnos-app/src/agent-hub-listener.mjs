@@ -1,5 +1,5 @@
 import https from 'node:https';
-import { readFile } from 'node:fs/promises';
+import { readFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { X509Certificate } from 'node:crypto';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -49,7 +49,11 @@ export async function startHubListener(hub) {
   const origin = bridgeAddress(config.url);
   const address = new URL(origin);
   const cert = await readFile(join(hub.store.dir, 'listener.pem'));
-  const key = await readFile(join(hub.store.dir, 'listener.key'));
+  const keyPath = join(hub.store.dir, 'listener.key');
+  const info = await lstat(keyPath);
+  ensure(info.isFile() && (process.platform === 'win32' || info.uid === process.getuid() && (info.mode & 0o077) === 0),
+    'Hub TLS 私钥须为包用户的私有文件');
+  const key = await readFile(keyPath);
   const identity = new X509Certificate(cert);
   ensure(identity.checkIP(address.hostname), 'Hub 证书需包含监听 IP');
   const pin = identity.fingerprint256.replaceAll(':', '').toLowerCase();
@@ -86,7 +90,10 @@ export async function startHubListener(hub) {
         const auth = hub.mobileAuth(hostId, token);
         if (!auth) { send(401, {}); return; }
         let result;
-        if (req.method === 'POST' && path === 'collaboration' && !query.size) {
+        if (req.method === 'GET' && path === 'business-events' && !query.size) {
+          if (!auth.client.businessEvents || !hub.businessEvents) { send(403, {}); return; }
+          result = { status:200, body:hub.businessEvents() };
+        } else if (req.method === 'POST' && path === 'collaboration' && !query.size) {
           result = { status:200, body:await collaborate(hub, hostId, token, await body(req)) };
         } else if (req.method === 'GET' && allowedGet(path) &&
             [...query].every(([key, value]) => queryKeys.has(key) && value.length <= 256)) {

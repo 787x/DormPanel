@@ -91,21 +91,23 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   t.after(() => snapshots.stop());
   await until(() => hub.observed.get(left.id)?.current && hub.observed.get(right.id)?.current);
 
-  const command = { operationId:makeUuid7(), action:'create', title:'TLS and receipt', prompt:'Fixture', workspace:'fixture', provider:'codex' };
+  const command = { operationId:makeUuid7(), action:'create', title:'Lost response fixture', prompt:'Fixture', workspace:'fixture', provider:'codex' };
   const created = await hub.command('1', left.id, command);
-  assert.equal(created.status, 200, JSON.stringify(created));
-  assert.ok(created.body.target);
+  assert.equal(created.status, 503, JSON.stringify(created));
+  assert.equal(created.body.admission, undefined);
   snapshots.stop();
   hub = await AgentHub.open(data);
   const receipt = await hub.call('1', { host:left.id, view:'receipt', id:command.operationId });
-  assert.equal(receipt.body.target, created.body.target);
+  assert.ok(receipt.body.target);
   await assert.rejects(hub.command('1', right.id, command), /已绑定/);
   await assert.rejects(hub.command('1', left.id, { ...command, title:'changed' }), /已绑定/);
   const repeated = await hub.command('1', left.id, command);
-  assert.equal(repeated.body.target, created.body.target);
+  assert.equal(repeated.body.target, receipt.body.target);
+  const queue = await hub.call('1', { host:left.id, view:'queue' });
+  assert.equal(queue.body.items.filter(row => row.id === receipt.body.target).length, 1);
   await hub.admin('2', { mode:'bind', host:left.id, code:left.issue() });
   left.grant('fnOS-admin-2');
-  const hidden = await hub.call('2', { host:left.id, view:'task', id:created.body.target });
+  const hidden = await hub.call('2', { host:left.id, view:'task', id:receipt.body.target });
   assert.notEqual(hidden.status, 200);
 
   const workflows = new AgentWorkflows(hub);
@@ -129,14 +131,29 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   const listener = { ...left, url:'https://' + lan + ':' + (port + 2) };
   await hub.store.save('listener.json', { enabled:true, url:listener.url });
   await writeFile(join(hub.store.dir, 'listener.pem'), left.cert);
-  await writeFile(join(hub.store.dir, 'listener.key'), await readFile(join(left.dir, 'tls.key')));
+  await writeFile(join(hub.store.dir, 'listener.key'), await readFile(join(left.dir, 'tls.key')), { mode:0o600 });
   hub.mobileListener = await startHubListener(hub);
   t.after(() => hub.mobileListener?.close());
-  const material = await hub.admin('1', { mode:'mobileInvite', host:left.id, label:'Phone', code:left.issue() });
+  const material = await hub.admin('1', { mode:'mobileInvite', host:left.id, label:'Phone', code:left.issue(),
+    collaborate:true });
   const client = await hub.mobilePair(left.id, material.code);
   await assert.rejects(hub.mobilePair(left.id, material.code));
   assert.equal(hub.mobileAuth(right.id, client.token), null);
   const bound = hub.mobileAuth(left.id, client.token);
+  left.grant('fnOS-mobile-' + client.clientId);
+  const mobileCreate = await hub.command('mobile:' + client.clientId, left.id,
+    { ...row, action:'create', operationId:makeUuid7() });
+  assert.equal(mobileCreate.status, 200);
+  const collabPath = '../hub/v1/' + left.id + '/v1/collaboration';
+  const requestCollab = payload => upstream(listener, collabPath, { grant:client, payload });
+  const task = mobileCreate.body.target;
+  const link = { dataset:randomUUID(), owner:randomUUID(), task:randomUUID(), occurrence:null };
+  const linked = await requestCollab({ action:'saveTodo', id:task, revision:0, link });
+  assert.deepEqual(linked.body, { revision:1, link });
+  const unlinked = await requestCollab({ action:'saveTodo', id:task, revision:1, link:null });
+  assert.deepEqual(unlinked.body, { revision:2, link:null });
+  const stale = await requestCollab({ action:'saveTodo', id:task, revision:1, link });
+  assert.deepEqual(stale.body, { conflict:true, revision:2, link:null });
   const { body } = await upstream(left, 'snapshot', { grant:bound.client.grant });
   const url = new URL(material.url + '/v1/events');
   url.protocol = 'wss:';
@@ -172,5 +189,5 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   const remote = await agents.execute({ operation:'ai.receipts.get', input:{ host:left.id, originalOperationId } }, 'cli');
   assert.equal(remote.data.target, sent.data.bridgeReceipt.target);
   await assert.rejects(hub.command(IPC_PRINCIPAL, left.id,
-    { action:'decide', operationId:makeUuid7(), task:created.body.target, approve:true }), /未授权/);
+    { action:'decide', operationId:makeUuid7(), task:receipt.body.target, approve:true }), /未授权/);
 });

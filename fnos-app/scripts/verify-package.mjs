@@ -14,7 +14,10 @@ assert(!files.some(p => /^wizard\/install(?:\/|$)/.test(p)), '安装包不能残
 assert(files.includes('wizard/config'), '必须保留 fnOS 配置与目录授权入口');
 assert.deepEqual(JSON.parse(tar(['-xOf', path, 'config/resource'])), { 'data-share': { shares: [{ name: 'dormpanel-schedule-manager/schedules' }] } });
 const pkg = JSON.parse(await readFile(new URL('package.json', root)));
-assert.match(tar(['-xOf', path, 'manifest']).toString(), new RegExp('version\\s*=\\s*' + pkg.version.replaceAll('.', '\\.')));
+const packageVersion = process.env.DORMPANEL_FPK_CANDIDATE_VERSION ?? pkg.version;
+assert.match(packageVersion, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
+const manifest = tar(['-xOf', path, 'manifest']).toString();
+assert.equal(manifest.match(/^version\s*=\s*(.*?)\s*$/m)?.[1], packageVersion);
 const app = tar(['-xOf', path, 'app.tgz']), appFiles = tar(['-tzf', '-'], app).toString();
 assert(!/server\/node_modules\/(?:playwright|playwright-core)(?:\/|\n)/.test(appFiles), '不得包含开发期浏览器依赖');
 assert(!/server\/node_modules\/@modelcontextprotocol\/client\//.test(appFiles), '不得包含开发期 MCP 客户端 SDK');
@@ -35,4 +38,4 @@ for (const file of ['package.json', 'package-lock.json']) {
   assert.deepEqual(tar(['-xzOf', '-', 'server/' + file], app), await readFile(new URL(file, root)), file); checked++;
 }
 for (const hook of ['install_callback', 'config_callback', 'upgrade_callback']) assert.match(tar(['-xOf', path, 'cmd/' + hook]).toString(), /src\/configure\.mjs/);
-console.log(JSON.stringify({ version: pkg.version, noInstallWizard: true, folderAuthorizationPreserved: true, sourceFilesVerified: checked, sha256: createHash('sha256').update(await readFile(path)).digest('hex') }, null, 2));
+console.log(JSON.stringify({ version: packageVersion, noInstallWizard: true, folderAuthorizationPreserved: true, sourceFilesVerified: checked, sha256: createHash('sha256').update(await readFile(path)).digest('hex') }, null, 2));

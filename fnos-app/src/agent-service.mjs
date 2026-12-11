@@ -9,9 +9,12 @@ const fail = code => { throw Object.assign(new Error(code), { agentCode:code });
 export class AgentService {
   static async open({ store, catalog, dispatch, approvalSummary = () => ({}), hub = null, workflows = null }) {
     const self = new AgentService();
-    Object.assign(self, { store, catalog, dispatch, approvalSummary, hub, workflows, active:0, queue:Promise.resolve() });
+    Object.assign(self, { store, catalog, dispatch, approvalSummary, hub, workflows, active:0,
+      executing:new Set(), queue:Promise.resolve() });
     self.state = await store.read('agent-control.json') ?? { schema:1, key:randomBytes(32).toString('hex'), permissions:['read'], receipts:[], approvals:[], audit:[] };
-    await self.save(); return self;
+    await self.save();
+    if (hub) hub.ipcMayControl = () => self.state.permissions.includes('ai-control');
+    return self;
   }
   save() { return this.store.save('agent-control.json', this.state); }
   digest(value) { return createHmac('sha256', this.state.key).update(canonical(value)).digest('hex'); }
@@ -44,14 +47,15 @@ export class AgentService {
   observationEvents() {
     const receipts = this.state.receipts.filter(row => row.operation).slice(-64).map(row => ({
       id: row.operationId, operation: row.operation, time: row.time,
-      state: row.result?.error?.code === 'UNKNOWN' || !row.result ? 'unknown' : row.result.ok ? 'finished' : 'failed',
+      state: this.executing.has(row.operationId) ? 'running' :
+        row.result?.error?.code === 'UNKNOWN' || !row.result ? 'unknown' : row.result.ok ? 'finished' : 'failed',
     }));
     const approvals = this.state.approvals.filter(row => !row.consumed && row.expires > Date.now()).map(row => ({
       id: row.operationId, operation: row.operation, time: row.expires - 600_000,
       state: row.approvedBy ? 'approved' : 'awaiting_admin',
     }));
     const byId = new Map([...approvals, ...receipts].map(row => [row.id, row]));
-    return { source: 'fnos-agent-service', items: [...byId.values()] };
+    return { source: 'fnos-' + this.store.identity.installationId, items: [...byId.values()] };
   }
   bridgeId(operationId) {
     const time = Number(operationId.slice(0, 13)).toString(16).padStart(12, '0');
@@ -162,9 +166,11 @@ export class AgentService {
         // 先保存意图：崩溃后为 unknown，不重新执行可能已提交的业务操作。
         await this.save(); intentSaved = true;
         let result;
+        this.executing.add(operationId);
         try { result = aiControl ? await this.bridge(op, input, operationId) : await this.perform(op, input); }
         catch (e) { result = { ok:false, error:op.route === productivityEditRoute || op.name === 'conflicts.resolve'
           || aiControl ? errorValue(null, 'UNKNOWN') : errorValue(e, e.agentCode) }; }
+        finally { this.executing.delete(operationId); }
         result.operationId = operationId;
         receipt.result = result;
         // 回执持久化上限；大预览通过读取工具重新取得。
