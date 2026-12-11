@@ -13,7 +13,7 @@ import { expect } from 'playwright/test';
 import { createApp, PREFIX } from '../src/server.mjs';
 
 const fixture = process.env.DORMPANEL_BRIDGE_UI_FIXTURE;
-test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:80_000 }, async t => {
+test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:100_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'dormpanel-hub-web-'));
   const app = await createApp({ dataDir:root, configPath:join(root, 'config.json') });
   const socket = process.platform === 'win32' ? '\\\\.\\pipe\\dp-agent-ui-' + randomUUID() : join(root, 'app.sock');
@@ -122,6 +122,17 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     await page.getByRole('button', { name:'关闭', exact:true }).click();
     await page.getByRole('button', { name:'跨主机工作流', exact:true }).click();
     await expect(page.getByRole('heading', { name:'浏览器响应丢失验收', exact:true })).toHaveCount(1);
+
+    await page.getByRole('button', { name:'Windows · 开发主机' }).click();
+    await page.getByRole('button', { name:'托管队列' }).click();
+    const waiting = page.getByRole('button', { name:'Browser first · waiting', exact:true });
+    await expect(waiting).toBeVisible({ timeout:20_000 });
+    await waiting.click();
+    await page.getByRole('button', { name:'核对权限请求' }).click();
+    await expect(page.getByRole('dialog')).toContainText('Fixture private permission');
+    bridgeCommand('--revoke', 'fnOS-admin-1000');
+    await expect(page.getByRole('dialog')).not.toBeVisible({ timeout:20_000 });
+    await expect(page.getByText('Fixture private permission')).toHaveCount(0);
 
   }
   assert.deepEqual(errors, []);

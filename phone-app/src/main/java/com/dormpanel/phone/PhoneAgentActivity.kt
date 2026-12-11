@@ -1066,31 +1066,10 @@ class PhoneAgentActivity : AppCompatActivity() {
 
     private suspend fun saveAgentResult(view: ProductivityView, host: String, task: String, list: String?, copy: String,
         title: String, text: String) {
-        require(text.isNotBlank() && copy.length <= 80)
-        val version = checkNotNull(view.version)
+        val expectedDataset = checkNotNull(view.version).datasetId
         val dataset = PhoneProductivity.dataset(PhoneProductivity.mode())
-        require(dataset == null || dataset == version.datasetId)
-        val latest = agents.productivity(dataset)
-        require(latest.version?.datasetId == version.datasetId && latest.writeBlock == null)
-        val suffix = if (copy.isEmpty()) "" else "|copy:$copy"
-        val id = UUID.nameUUIDFromBytes("agent-result|$host|$task|${version.datasetId}|${list.orEmpty()}$suffix"
-            .encodeToByteArray()).toString()
-        fun exists(current: ProductivityView) = current.version?.datasetId == version.datasetId &&
-            (current.content.tasks.any { it.id == id } || current.content.memos.any { it.id == id })
-        if (exists(latest)) {
-            message("此回复已保存到该位置，已保留现有记录。")
-            return
-        }
-        require(list == null || latest.content.lists.any { it.id == list })
-        val record = if (list == null) ProductivityRecord.Memo(id, title, text)
-        else ProductivityRecord.Task(id, list, text, false,
-            (latest.content.tasks.filter { it.listId == list }.maxOfOrNull { it.position } ?: -1) + 1)
-        val outcome = suspendCancellableCoroutine<Result<Unit>> { continuation ->
-            PhoneProductivity.data.save(checkNotNull(latest.version), listOf(ProductivityEdit.Create(record)),
-                { continuation.resume(it) })
-        }
-        if (outcome.isSuccess || exists(agents.productivity(dataset))) message("已保存。")
-        else error("保存结果待核对，请保留原保存位置及用途后重试。")
+        val saved = savePhoneAgentResult(PhoneProductivity.data, dataset, expectedDataset, host, task, list, copy, title, text)
+        message(if (saved) "已保存。" else "此回复已保存到该位置，已保留现有记录。")
     }
 
     private fun saveProductivity(view: ProductivityView, edit: ProductivityEdit) {

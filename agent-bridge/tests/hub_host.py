@@ -18,6 +18,9 @@ from dormpanel_agent.store import Store
 class FixtureProvider:
     async def run(self, execution):
         execution.started("fixture-" + execution.job["id"], None)
+        if execution.job["title"] == "Browser first":
+            await execution.ask("browser-fixture", "permission",
+                {"type": "commandExecution", "canApprove": True, "command": "Fixture private permission"}, ttl=90_000)
         return "succeeded", "Hub integration fixture", 12
 
 
@@ -57,6 +60,7 @@ if __name__ == "__main__":
     parser.add_argument("port", type=int)
     parser.add_argument("--issue", action="store_true")
     parser.add_argument("--grant")
+    parser.add_argument("--revoke")
     parser.add_argument("--rotate-cert", action="store_true")
     parser.add_argument("--emit", choices=["start", "wait", "finish"])
     args = parser.parse_args()
@@ -78,10 +82,10 @@ if __name__ == "__main__":
         with store.tx() as db:
             store.ingest(db, {"version": 1, "id": "browser-live-" + str(order), "sessionId": "browser",
                 "turnId": "live", "type": kind, "time": clock(), "order": order, "data": data}, "custom", "browser")
-    elif args.grant:
+    elif args.grant or args.revoke:
         store = Store(args.root / "agent.sqlite")
         with store.tx(False) as db:
-            client = db.execute("SELECT id FROM clients WHERE label=?", (args.grant,)).fetchone()
-        set_grants(store, client[0], "fixture", ["task_control", "approval", "session_content"])
+            client = db.execute("SELECT id FROM clients WHERE label=?", (args.grant or args.revoke,)).fetchone()
+        set_grants(store, client[0], "fixture", ["task_control", "approval", "session_content"] if args.grant else [])
     else:
         asyncio.run(serve(args.root, args.host, args.port))
