@@ -98,7 +98,12 @@ android {
 
 tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) dependsOn(airPlayBuilds)
-    if (name.startsWith("merge") && name.endsWith("Assets")) dependsOn(airPlayBuilds.first())
+    // Lint reads the same generated license assets as Android's asset merger.
+    if ((name.startsWith("merge") && name.endsWith("Assets")) ||
+        (name.startsWith("generate") && (name.endsWith("LintReportModel") || name.endsWith("LintVitalReportModel"))) ||
+        name.startsWith("lintAnalyze") || name.startsWith("lintVitalAnalyze")) {
+        dependsOn(airPlayBuilds.first())
+    }
 }
 
 dependencies {
