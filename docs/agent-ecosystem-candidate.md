@@ -62,13 +62,13 @@
 
 | 产物 | 构建源码 | SHA-256 |
 | --- | --- | --- |
-| fnOS FPK 0.8.3 | e7b10ddbcb2d3ae50c15b9509ce039f0cd089243 | 5a69e1987e3a9cd0b53b5b863733f204b36752e0ebaad481c04c5e6de3483ab5 |
+| fnOS FPK 0.8.3 | 3a20e77ff5cfa797e407063522df1bee6c576783 | cc768e17ab9e8ba7b25b8d08677fd01546f1490edaa938c935426afd2149fbe9 |
 | Phone 测试 APK | 2a7f07454c8704a7d3535baec28166bda8ed7dfc | b16679fe2bd64b0005e73c6231b84d94466f04eabc4b01d9050cd4ca316ed9b6 |
 | X08E 测试 APK | 2a7f07454c8704a7d3535baec28166bda8ed7dfc | 81b1adafac5b500f0bc3bd06a74c6b283e57b53a03c56fedffbdea8e9e15c5db |
 
 - 真实 HTTPS/WSS Bridge 3 项专项通过。确定性 Provider 验证 `interrupt + accepted` 在接收窗口关闭、归档压力和 Hub 重启下保留路由，后续进入 `observed` 时可回收，进入 `unknown` 或管理员结束核对时继续受保护。真实 Bridge 权限请求进入 `expired` 后可归档，旧请求无法再次提交。停放步骤恢复真实任务身份后先维持保护，取得终态证据后才解除。归档索引写入失败后旧版本仍可读，后续取消步骤保持取消，旧创建身份不可重放。
 - 观察专项验证普通离线缓存、真实 HTTPS 401 和 WSS 4401，以及撤权后迟到快照无法重新发布。注入撤权及快照落盘失败后重启仍不展示旧数据。仅观察重新配对后恢复同步，原个人授权保持有效。
-- 隔离 HTTPS Edge 通过正式入口验证撤权清除任务、重配恢复、过期回执结束待核对状态，以及控制响应丢失和换绑后查看原操作。第二个标签页停止并解除本地恢复。退出 Edge 并重开同一测试配置后，相同参数仍提示原操作可能已经执行，取消确认未创建重复任务，独立任务可正常创建。既有 Todo 关联写入丢回执仍按原任务恢复。
+- 隔离 HTTPS Edge 通过正式入口验证撤权清除任务、重配恢复、过期回执结束待核对状态，以及控制响应丢失和换绑后查看原操作。第二个标签页停止并解除本地恢复。退出 Edge 并重开同一测试配置后，相同参数仍提示原操作可能已经执行，取消确认未创建重复任务，独立任务可正常创建。已核对创建回执且待关联时，从同一 Todo 再次提交复用原任务。关联写入丢回执后仍可按该任务恢复。
 - fnOS AgentService、实际 CLI/MCP stdio、Todo Writer 和效率 Web 回归 46 项通过、2 项依赖外部业务夹具而跳过。JavaScript 静态语法检查通过。官方 fnpack 构建通过，包内容校验覆盖 67 个源码文件及权限、依赖布局。现有依赖 `fast-xml-parser` 的 npm 审计报告仍有一项中等发现。
 - Agent Core JVM 14 项通过，含真实 Bridge 重启及 Android 对管理员关闭与接收窗口关闭的归约。Phone JVM 89 项通过。API 28 X08E 配置模拟器通过 2 项 Android AtomicFile 日志与归档保护测试。Phone 和 X08E 调试候选构建通过。
 - 本轮没有重装 NAS 候选或复跑物理设备。Edge 已验证跨标签页和跨浏览器进程的索引持久化，同时写入的故障组合及手动放弃 Todo 恢复未单独复跑。真实 Claude、macOS、正式 Android 签名升级、干净 Windows 安装及部分 X08E 厂商系统仍沿用前轮待验收范围。
