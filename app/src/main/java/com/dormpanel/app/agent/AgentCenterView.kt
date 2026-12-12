@@ -2,6 +2,10 @@ package com.dormpanel.app.agent
 
 import android.app.AlertDialog
 import android.content.Context
+import android.view.MotionEvent
+import com.dormpanel.app.navigation.SwipeDirection
+import com.dormpanel.app.ui.PageInteraction
+import com.dormpanel.app.ui.PageReturnHeader
 import android.widget.*
 import android.view.View
 import android.view.ViewGroup
@@ -29,7 +33,7 @@ internal class AgentCenterState {
 internal class AgentCenterView(
     context: Context, private val controller: AgentController, private val state: AgentCenterState,
     back: () -> Unit, appearance: AppearanceState,
-) : LinearLayout(context), AppearanceAware {
+) : LinearLayout(context), AppearanceAware, PageInteraction {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var collector: Job? = null
     private var request: Job? = null
@@ -38,6 +42,7 @@ internal class AgentCenterView(
     private var ui = controller.currentUi()
     private var palette = PanelPalette.forMode(appearance.themeMode)
     private val title = context.agentLabel("AI 智能体中心", 28f)
+    private val returnHeader = PageReturnHeader(context, title)
     private val summary = context.agentLabel("", 17f)
     private val tools = context.agentRow().apply { gravity = Gravity.CENTER_VERTICAL }
     private val metrics = context.agentRow()
@@ -97,7 +102,7 @@ internal class AgentCenterView(
             gravity = Gravity.CENTER_VERTICAL
             addView(context.agentButton("返回", back).also(headerButtons::add))
             agentGap(12)
-            addView(title, LayoutParams(0, -2, 1f))
+            addView(returnHeader, LayoutParams(0, -2, 1f))
             addView(context.agentButton("托管任务") { managed() }.also(headerButtons::add))
             addView(context.agentButton("fnOS 操作") { businessEvents() }.also(headerButtons::add))
             addView(context.agentButton("AI 设置") { context.agentPreferences(scope, controller, palette) }.also(headerButtons::add))
@@ -230,6 +235,9 @@ internal class AgentCenterView(
         super.onDetachedFromWindow()
     }
 
+    override fun shouldObservePageSwipe(event: MotionEvent) = returnHeader.accepts(event)
+    override fun setHorizontalReturn(direction: SwipeDirection?) = returnHeader.setDirection(direction)
+
     override fun applyAppearance(state: AppearanceState) {
         palette = PanelPalette.forMode(state.themeMode)
         title.apply {
@@ -237,6 +245,7 @@ internal class AgentCenterView(
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(palette.text)
         }
+        returnHeader.style(palette)
         summary.setTextColor(palette.secondary)
         left.background = context.agentSurface(palette.surface, 14)
         right.background = context.agentSurface(palette.surface, 14)

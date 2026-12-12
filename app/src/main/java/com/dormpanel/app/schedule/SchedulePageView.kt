@@ -27,6 +27,9 @@ import com.dormpanel.app.icloud.CloudCalendarDialogs
 import com.dormpanel.app.icloud.CloudCalendarService
 import com.dormpanel.app.icloud.CloudRange
 import com.dormpanel.app.ui.PageInteraction
+import com.dormpanel.app.ui.PageReturnHeader
+import com.dormpanel.app.navigation.SwipeDirection
+import com.dormpanel.app.R
 import java.time.*
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
@@ -41,7 +44,8 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     private val f1Calendar: com.dormpanel.app.f1.F1CalendarService? = null,
     private val importedCalendars: ImportedCalendars? = null,
     private val calendarFiles: CalendarFileUi? = null,
-    private val openCalendarPortal: ((LocalDate) -> Unit)? = null) : LinearLayout(context), PageInteraction, AppearanceAware {
+    private val openCalendarPortal: ((LocalDate) -> Unit)? = null,
+    private val backToControlCenter: Boolean = false) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val editors = ScheduleEditors(context, source, appearance)
     private val academicsData by lazy { AndroidProductivity(context, source.syncStore) }
     private var academicsDialog: android.app.AlertDialog? = null
@@ -119,8 +123,14 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         }
         doOnLayout { scrollTo(0, saved.coerceAtMost((content.height - height).coerceAtLeast(0))) }
     }
+    private lateinit var returnHeader: PageReturnHeader
+    private var returnDirection: SwipeDirection? = null
     init { orientation = VERTICAL; setPadding(context.dp(20), context.dp(10), context.dp(20), context.dp(10)); render() }
-    override fun shouldObservePageSwipe(event: MotionEvent) = false
+    override fun shouldObservePageSwipe(event: MotionEvent) = returnHeader.accepts(event)
+    override fun setHorizontalReturn(direction: SwipeDirection?) {
+        returnDirection = direction
+        returnHeader.setDirection(direction)
+    }
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         latestSync = sharedSchedule?.latestSyncId ?: 0L
@@ -225,7 +235,10 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
         weekView = null
         removeAllViews(); accents.clear()
         val header = LinearLayout(context)
-        header.addView(context.scheduleLabel(tr("日历与课表", "Schedule"), 26f), LayoutParams(0, context.dp(56), 1f))
+        returnHeader = PageReturnHeader(context, context.scheduleLabel(tr("日历与课表", "Schedule"), 26f)).apply {
+            setDirection(returnDirection)
+        }
+        header.addView(returnHeader, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         ScheduleMode.entries.forEach { mode ->
             val button = button(if (mode == ScheduleMode.CALENDAR) tr("日历", "Calendar") else tr("课表", "Timetable")) {
                 if (mode == ScheduleMode.CALENDAR) resetSyncFeedback()
@@ -246,7 +259,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             calendarOffset = null
             render()
         })
-        header.addView(button(tr("返回首页", "Home"), returnHome).apply {
+        header.addView(button(if (backToControlCenter) context.getString(R.string.page_back_to_controls) else tr("返回首页", "Home"), returnHome).apply {
             minWidth = context.dp(112); minimumWidth = context.dp(112)
             minHeight = context.dp(56); minimumHeight = context.dp(56)
             setPadding(context.dp(16),paddingTop,context.dp(16),paddingBottom)
@@ -800,6 +813,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
             val child=getChildAt(index)
             if (includeContent || child !== swipeContent) applyAppearanceTree(child, state)
         }
+        returnHeader.style(PanelPalette.forMode(state.themeMode))
         accents.forEach { it() }
         updateSyncButton(state)
         paintCalendarChooser(state)

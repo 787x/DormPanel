@@ -1,0 +1,22 @@
+<resources>
+    <string name="page_layout">页面布局</string>
+    <string name="page_layout_left">左侧页面</string>
+    <string name="page_layout_right">右侧页面</string>
+    <string name="page_layout_fixed">固定</string>
+    <string name="page_layout_disabled">不启用</string>
+    <string name="page_layout_swap">交换左右</string>
+    <string name="page_layout_reset">恢复默认</string>
+    <string name="page_layout_save">保存</string>
+    <string name="page_layout_save_error">页面布局保存失败，请重试。</string>
+    <string name="page_home">主页</string>
+    <string name="page_weather">天气中心</string>
+    <string name="page_ai">AI 智能体中心</string>
+    <string name="page_back_to_controls">返回控制中心</string>
+    <string name="page_return_swipe_left">← 在此左滑返回主页</string>
+    <string name="page_return_swipe_right">在此右滑返回主页 →</string>
+    <string name="page_return_swipe_down">↓ 在此下滑返回主页</string>
+    <string name="page_layout_calendar">日历与课表</string>
+    <string name="home_control_title">智能家居</string>
+    <string name="calendar_title">日历与课表</string>
+    <string name="apps_navigation">长按应用查看更多选项</string>
+</resources>

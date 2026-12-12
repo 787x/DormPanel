@@ -33,7 +33,7 @@ class WeatherCenterAndroidTest {
     @Test fun controlCenterOpensWeatherAndOfflineMapFillsCoordinates() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             onView(withId(R.id.page_container)).perform(swipeDown())
-            onView(withText("天气中心")).perform(click())
+            onView(withId(R.id.open_weather_page)).perform(click())
             onView(withText("‹ 返回")).check(matches(isDisplayed()))
             onView(withText("添加地点")).perform(click())
             onView(withText("在地图上选点")).perform(scrollTo(), click())
@@ -317,6 +317,7 @@ class WeatherCenterAndroidTest {
                 }
                 // The fixture replaces the factory view. Route gestures through that page as the Activity normally does.
                 MainActivity::class.java.getDeclaredField("activePageInteraction").apply { isAccessible = true }.set(activity, view)
+                view.setHorizontalReturn(com.dormpanel.app.navigation.SwipeDirection.LEFT)
                 view.applyAppearance(vm.appearance.state.copy(themeMode = ThemeMode.DARK))
                 assertEquals(Color.BLACK, (view.background as ColorDrawable).color)
             }
@@ -335,7 +336,12 @@ class WeatherCenterAndroidTest {
                 onView(withContentDescription(containsString("列表测试 10 · 8°C"))).check(matches(isDisplayed()))
                 assertTrue(stopped.any { it.first == beijing && it.second.block == WeatherBlock.CURRENT })
                 repeat(3) { cities.perform(swipeDown()) }
-                chart.perform(scrollTo(), swipeLeft())
+                chart.perform(scrollTo(), swipeRight()) // At the leading boundary.
+                chart.check { widget, error ->
+                    if (error != null) throw error
+                    assertEquals(0, widget.scrollX)
+                }
+                chart.perform(swipeLeft())
                 chart.check { widget, error ->
                     if (error != null) throw error
                     assertTrue(widget.scrollX > 0)
@@ -343,6 +349,19 @@ class WeatherCenterAndroidTest {
                 chart.perform(click())
                 onView(withText(containsString("温度  "))).check(matches(isDisplayed()))
                 onView(withText("关闭")).perform(click())
+                var beforeBoundary = 0
+                scenario.onActivity {
+                    val viewport = view.findViewWithTag<android.widget.HorizontalScrollView>("forecast_scroll")
+                    beforeBoundary = viewport.scrollX
+                    viewport.scrollTo(viewport.getChildAt(0).width, 0)
+                    assertFalse(viewport.canScrollHorizontally(1))
+                }
+                chart.perform(swipeLeft()).check(matches(isDisplayed())) // At the trailing boundary.
+                chart.perform(swipeRight()).check(matches(isDisplayed()))
+                scenario.onActivity {
+                    assertSame(view, it.findViewById<ViewGroup>(R.id.page_container).getChildAt(0))
+                    view.findViewWithTag<android.widget.HorizontalScrollView>("forecast_scroll").scrollTo(beforeBoundary, 0)
+                }
                 checkLongestForecast(scenario, started, wuhan)
                 onView(withText("日月天文")).perform(scrollTo(), click())
                 assertTrue(stopped.any { it.first == wuhan && it.second.block == WeatherBlock.HOURLY && it.second.hours == 240 })

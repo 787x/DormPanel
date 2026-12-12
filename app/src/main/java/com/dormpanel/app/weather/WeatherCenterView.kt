@@ -17,6 +17,8 @@ import com.dormpanel.app.data.DashboardData
 import com.dormpanel.app.ha.BackendMode
 import com.dormpanel.app.ha.DashboardBackend
 import com.dormpanel.app.ui.PageInteraction
+import com.dormpanel.app.ui.PageReturnHeader
+import com.dormpanel.app.navigation.SwipeDirection
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
@@ -75,6 +77,8 @@ internal class WeatherCenterView(
     private var requestedHistory: LocalDate? = null
     private var shownPlace: WeatherPlace? = initial.selectedPlace(places)
     private var active = true
+    private lateinit var returnHeader: PageReturnHeader
+    private var returnDirection: SwipeDirection? = null
     private lateinit var header: LinearLayout
     private lateinit var hero: LinearLayout
     private lateinit var refreshFeedback: TextView
@@ -99,7 +103,11 @@ internal class WeatherCenterView(
         applyAppearance(appearance.state)
     }
 
-    override fun shouldObservePageSwipe(event: MotionEvent) = false
+    override fun shouldObservePageSwipe(event: MotionEvent) = returnHeader.accepts(event)
+    override fun setHorizontalReturn(direction: SwipeDirection?) {
+        returnDirection = direction
+        returnHeader.setDirection(direction)
+    }
 
     override fun handleBack(): Boolean {
         back()
@@ -146,7 +154,13 @@ internal class WeatherCenterView(
     private fun buildSidebar() = with(ui) {
         sidebar.removeAllViews()
         sidebar.setPadding(dp(12), dp(12), dp(8), dp(12))
-        sidebar.addView(row(button("‹ 返回", back), label("天气中心", 23f, bold = true)))
+        returnHeader = PageReturnHeader(context, label("天气中心", 23f, bold = true)).apply {
+            setDirection(returnDirection)
+            style(palette)
+        }
+        sidebar.addView(row(button("‹ 返回", back)).apply {
+            addView(returnHeader, LayoutParams(0, -2, 1f))
+        })
         sidebar.addView(button("搜索城市或区县", settings::search))
         sidebar.addView(button("添加地点") { settings.edit(null) })
         sidebar.addView(cityScroll, LayoutParams(-1, 0, 1f))

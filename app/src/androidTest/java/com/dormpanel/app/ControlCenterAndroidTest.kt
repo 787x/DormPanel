@@ -104,7 +104,7 @@ class ControlCenterAndroidTest {
                 onView(withText(R.string.control_center_blackout)).perform(scrollTo(), click())
                 onView(withId(R.id.blackout_surface)).check(matches(isDisplayed())).perform(click())
                 onView(withContentDescription(R.string.control_center_home_description)).perform(click())
-                onView(withText(R.string.control_center_title)).check(doesNotExist())
+                onView(withId(R.id.control_center_scroll)).check(doesNotExist())
             }
         } finally {
             ha.write(savedHa)
@@ -145,7 +145,7 @@ class ControlCenterAndroidTest {
                     assertEquals(savedOffset, viewport.scrollY)
                 }
                 onView(withText(R.string.return_home_up_here)).perform(swipeUpFrom(.50f, .50f))
-                onView(withText(R.string.control_center_title)).check(doesNotExist())
+                onView(withId(R.id.control_center_scroll)).check(doesNotExist())
 
                 for ((x, y) in listOf(.25f to .70f, .75f to .47f)) {
                     openControlCenter()
@@ -156,7 +156,7 @@ class ControlCenterAndroidTest {
                     }
                     onView(withText(R.string.return_home_up)).check(matches(isDisplayed()))
                     scroll.perform(swipeUpFrom(x, y))
-                    onView(withText(R.string.control_center_title)).check(doesNotExist())
+                    onView(withId(R.id.control_center_scroll)).check(doesNotExist())
                 }
             }
         } finally {
