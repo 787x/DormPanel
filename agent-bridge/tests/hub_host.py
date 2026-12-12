@@ -42,6 +42,12 @@ async def serve(root, host, port):
             command = await request.json()
             result = await call_next(request)
             title = command.get("title")
+            if title == "Late authorization fixture" and result.status_code == 200:
+                (root / "late-receipt-ready").touch()
+                for _ in range(100):
+                    if (root / "late-receipt-release").exists():
+                        break
+                    await asyncio.sleep(0.05)
             if title in ("Lost response fixture", "Recovery at response") and title not in hidden and result.status_code == 200:
                 hidden.add(title)
                 return JSONResponse({"detail": "fixture_hid_committed_response"}, status_code=503)
@@ -85,7 +91,8 @@ if __name__ == "__main__":
     elif args.grant or args.revoke:
         store = Store(args.root / "agent.sqlite")
         with store.tx(False) as db:
-            client = db.execute("SELECT id FROM clients WHERE label=?", (args.grant or args.revoke,)).fetchone()
+            target = args.grant or args.revoke
+            client = db.execute("SELECT id FROM clients WHERE id=? OR label=? ORDER BY rowid DESC", (target, target)).fetchone()
         set_grants(store, client[0], "fixture", ["task_control", "approval", "session_content"] if args.grant else [])
     else:
         asyncio.run(serve(args.root, args.host, args.port))

@@ -1,3 +1,4 @@
+import { readdir } from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { request } from 'node:https';
 import { checkServerIdentity } from 'node:tls';
@@ -138,6 +139,7 @@ export class AgentHub {
     this.waiting = 0;
     this.observed = new Map();
     this.dispatches = new Map();
+    this.archiveBucketLimit = 16;
     this.changed = new Set();
     this.mobileListener = null;
   }
@@ -159,11 +161,10 @@ export class AgentHub {
   status(owner) {
     const operations = Object.values(this.state.operations);
     return { version: 1, principal:digest(JSON.stringify(['web', owner])), enabled: this.state.enabled, capacity:{ operations:operations.length, ordinaryLimit:normalJournalLimit,
-      limit:journalLimit, unknown:operations.filter(row => !row.settled).length,
+      limit:journalLimit, archiveBuckets:4096, archiveBucketLimit:this.archiveBucketLimit, unknown:operations.filter(row => !row.settled).length,
       closedBefore:this.state.commandClosedBefore ?? 0 }, lan: Boolean(this.mobileListener), hosts: Object.values(this.state.hosts).map(host => ({
       id: host.id, label: host.label, url: host.url, enabled: host.enabled, pin: host.pin,
-      controlPaired: !!own(host.grants, owner), controlBinding:own(host.grants, owner)?.clientId ?
-        digest(JSON.stringify([host.id, owner, host.grants[owner].clientId])) : null, ipcObserve: host.ipcObserve === true,
+      controlPaired: !!own(host.grants, owner), controlBinding:this.binding(owner, host.id), ipcObserve: host.ipcObserve === true,
       ipcControlPaired: !!own(host.grants, IPC_PRINCIPAL), lastSynchronizedAt: this.observed.get(host.id)?.time ?? null,
       mobileClients: Object.values(this.state.mobile ?? {}).filter(row => row.hostId === host.id)
         .map(({ id, label, owner, tokenHash }) => ({ id, label, owner, paired: Boolean(tokenHash) })),
@@ -173,7 +174,7 @@ export class AgentHub {
   async admin(owner, input) {
     if (input.mode === 'status') return this.status(owner);
     if (input.mode === 'compactJournal') return this.change(async () => {
-      await this.compactJournal();
+      await this.compactJournal(true);
       return this.status(owner);
     });
     return this.change(async () => {
@@ -226,6 +227,7 @@ export class AgentHub {
           break;
         case 'enableIpcObservation':
           ensure(host && typeof input.enabled === 'boolean', '主机设置无效');
+          if (host.ipcObserve !== input.enabled) host.ipcGeneration = randomUUID();
           host.ipcObserve = input.enabled;
           break;
         case 'bindIpc':
@@ -313,7 +315,72 @@ export class AgentHub {
     return row?.hostId === host.id && row.tokenHash ? row.grant : null;
   }
 
-  async call(owner, { host: hostId, view, id, before, diff, zone }) {
+  binding(owner, hostId) {
+    const host = own(this.state.hosts, hostId);
+    const grant = this.grant(host, owner);
+    if (!grant || !host.enabled || !this.state.enabled) return null;
+    if (owner === IPC_PRINCIPAL) {
+      if (!host.ipcObserve || !this.ipcMayControl?.()) return null;
+      return digest(JSON.stringify([hostId, owner, grant.clientId, host.ipcGeneration ?? null,
+        this.ipcGeneration?.() ?? null]));
+    }
+    return digest(JSON.stringify([hostId, owner, grant.clientId]));
+  }
+
+  requireBindings(owner, bindings) {
+    for (const [host, binding] of Object.entries(bindings))
+      ensure(typeof binding === 'string' && binding === this.binding(owner, host), '原上游授权已变化');
+  }
+
+  workflowAuthorized(owner, steps) {
+    return steps.every(step => {
+      const host = own(this.state.hosts, step.host);
+      const binding = this.binding(owner, step.host);
+      return binding && this.grant(host, owner)?.clientId === step.clientId &&
+        (step.binding ? step.binding === binding : owner !== IPC_PRINCIPAL);
+    });
+  }
+
+  sameRoute(owner, host, grant, readOnly = false) {
+    const current = own(this.state.hosts, host.id);
+    return this.state.enabled && current?.enabled && current.url === host.url && current.pin === host.pin &&
+      (owner !== IPC_PRINCIPAL || current.ipcObserve) &&
+      (readOnly ? current.observe.clientId : this.grant(current, owner)?.clientId) === grant.clientId;
+  }
+
+  async recordReceipt(owner, host, grant, id, result, fingerprint, binding, fromPost = false) {
+    const { status, body } = result;
+    if (body?.operationId !== id) return;
+    const state = status === 200 && ['received','accepted','rejected','observed','failed','archived',
+      'dispatching','unknown'].includes(body.state) ? body.state :
+      fromPost && status >= 400 && status < 600 && status !== 410 &&
+      body.admission === 'notAccepted' ? 'notAccepted' : null;
+    if (!state) return;
+    const score = { notAccepted:0, dispatching:1, received:2, accepted:2, unknown:3,
+      rejected:4, observed:4, failed:4, archived:5 };
+    await this.change(async () => {
+      if (!this.sameRoute(owner, host, grant) || binding !== undefined &&
+        binding !== this.binding(owner, host.id)) return;
+      const hot = own(this.state.operations, id);
+      const archive = hot ? null : await this.store.read(archiveName(id));
+      if (!this.sameRoute(owner, host, grant) || binding !== undefined &&
+        binding !== this.binding(owner, host.id)) return;
+      const row = hot ?? own(archive ?? {}, id);
+      if (!row?.fingerprint || row.owner !== owner || row.hostId !== host.id ||
+        row.clientId !== grant.clientId || row.fingerprint !== fingerprint ||
+        status === 200 && row.action && row.action !== body.action ||
+        (score[row.receiptState] ?? (row.settled ? score.received : -1)) >= score[state]) return;
+      const updated = { ...row, receiptState:state,
+        settled:!['dispatching','unknown'].includes(state) && body.reason !== 'operator_closed_unknown' };
+      if (hot) {
+        await this.persist({ ...this.state, operations:{ ...this.state.operations, [id]:updated } });
+      } else {
+        await this.store.save(archiveName(id), { ...archive, [id]:updated });
+      }
+    }).catch(() => {}); // A failed checkpoint retains the original route for another GET.
+  }
+
+  async call(owner, { host: hostId, view, id, before, diff, zone, binding }) {
     ensure(this.state.enabled && typeof hostId === 'string' && identity.test(hostId), 'Agent Hub 已关闭或主机无效');
     const host = own(this.state.hosts, hostId);
     ensure(host?.enabled, '主机不可用');
@@ -321,6 +388,7 @@ export class AgentHub {
     const readOnly = observation.has(view);
     const grant = readOnly ? host.observe : this.grant(host, owner);
     ensure(grant, '当前管理员需要独立配对');
+    if (binding !== undefined) this.requireBindings(owner, { [hostId]:binding });
     if (view === 'journal') {
       return { status:200, body:{ items:Object.entries(this.state.operations)
         .filter(([, row]) => row.owner === owner && row.hostId === hostId && row.clientId === grant.clientId)
@@ -336,16 +404,18 @@ export class AgentHub {
     }
     if (view === 'workspace' && diff === true) query.diff = 'true';
     if (view === 'statistics' && typeof zone === 'string' && zone.length <= 64) query.zone = zone;
+    let receipt;
     if (view === 'receipt') {
-      const row = await this.operation(id);
-      ensure(row && row.owner === owner && row.hostId === hostId && row.clientId === grant.clientId, '原始回执路由不可用');
+      receipt = await this.operation(id);
+      if (!receipt && operationId.test(id ?? '') && issuedAt(id) <= (this.state.commandClosedBefore ?? 0))
+        return { status:410, body:{ operationId:id, detail:'hub_receipt_history_unavailable' } };
+      ensure(receipt && receipt.owner === owner && receipt.hostId === hostId && receipt.clientId === grant.clientId, '原始回执路由不可用');
     }
+    ensure(this.sameRoute(owner, host, grant, readOnly), '连接或授权已变更');
     const result = await upstream(host, path, { grant, query });
-    const current = own(this.state.hosts, hostId);
-    ensure(this.state.enabled && current?.enabled && current.url === host.url && current.pin === host.pin &&
-      (owner !== IPC_PRINCIPAL || current.ipcObserve) &&
-      (readOnly ? current.observe.clientId : this.grant(current, owner)?.clientId) === grant.clientId,
-    '连接或授权已变更');
+    if (receipt) await this.recordReceipt(owner, host, grant, id, result, receipt.fingerprint, binding);
+    ensure(this.sameRoute(owner, host, grant, readOnly), '连接或授权已变更');
+    if (binding !== undefined) this.requireBindings(owner, { [hostId]:binding });
     if (view === 'snapshot' && result.status === 200) {
       ensure(result.body.hostId === hostId && result.body.version === 1, '源主机响应错误');
     }
@@ -357,26 +427,49 @@ export class AgentHub {
     return own(this.state.operations, id) ?? own(await this.store.read(archiveName(id)) ?? {}, id);
   }
 
-  async compactJournal() {
+  async compactJournal(sweep = false) {
+    const closedBefore = Math.max(this.state.commandClosedBefore ?? 0, Date.now() - windowMs);
+    if (closedBefore !== this.state.commandClosedBefore)
+      await this.persist({ ...this.state, commandClosedBefore:closedBefore });
     const state = this.state;
-    const closedBefore = Math.max(state.commandClosedBefore ?? 0, Date.now() - windowMs);
     const retained = { ...state.operations };
     const inUse = new Set(Object.values(state.workflows ?? {}).flatMap(flow =>
-      flow.steps.filter(step => ['sending','submitted','unknown'].includes(step.state)).map(step => step.operationId)));
+      flow.steps.flatMap(step => [step.operationId, ...(step.previous ?? []).map(row => row.operationId)])));
+    for (const flow of Object.values(state.workflowArchive ?? {})) {
+      for (const id of flow.protectedOperations ?? []) inUse.add(id);
+    }
     const buckets = new Map();
     for (const [id, row] of Object.entries(state.operations)) {
       if (!row.settled && row.phase !== 'reserved' || inUse.has(id) || issuedAt(id) > closedBefore) continue;
       const name = archiveName(id);
       if (!buckets.has(name)) buckets.set(name, {});
       buckets.get(name)[id] = row;
-      delete retained[id];
       if (buckets.size >= 128) break;
     }
-    // Keep the original routing and fingerprint in private archives. Copy before dropping the hot record.
-    for (const [name, rows] of buckets) {
-      await this.store.save(name, { ...await this.store.read(name), ...rows });
+    let archiveCursor = state.archiveCursor ?? '';
+    if (sweep) {
+      const names = (await readdir(this.store.dir)).filter(name => /^operations-[a-f0-9]{3}\.json$/.test(name)).sort();
+      const pages = names.filter(name => name > archiveCursor).slice(0, 128);
+      archiveCursor = pages.at(-1) ?? '';
+      for (const name of pages) if (!buckets.has(name)) buckets.set(name, {});
     }
-    await this.persist({ ...state, commandClosedBefore:closedBefore, operations:retained });
+    for (const [name, rows] of buckets) {
+      const archive = { ...await this.store.read(name), ...rows };
+      let remaining = Object.keys(archive).length;
+      const removable = Object.keys(archive).filter(id => operationId.test(id) &&
+        issuedAt(id) <= closedBefore && !inUse.has(id) &&
+        (archive[id].settled || archive[id].phase === 'reserved')).sort();
+      for (const id of removable) {
+        if (remaining <= this.archiveBucketLimit &&
+          Date.now() - issuedAt(id) <= 30 * 86_400_000) break;
+        delete archive[id];
+        remaining--;
+      }
+      // A crash before this copy or the final hot commit leaves the hot route readable.
+      await this.store.save(name, archive);
+      for (const id of Object.keys(rows)) delete retained[id];
+    }
+    await this.persist({ ...state, archiveCursor, operations:retained });
   }
 
   async command(owner, hostId, payload, step, webBinding = undefined) {
@@ -391,13 +484,13 @@ export class AgentHub {
         '此命令未授权给本机 CLI/MCP');
       const grant = this.grant(host, owner);
       ensure(grant, '当前管理员需要独立配对');
-      if (webBinding !== undefined)
-        ensure(webBinding === digest(JSON.stringify([hostId, owner, grant.clientId])), '原 Web 授权已变化');
+      if (webBinding !== undefined || owner === IPC_PRINCIPAL)
+        this.requireBindings(owner, { [hostId]:webBinding ?? step?.binding });
       if (step) {
         const flow = this.state.workflows?.[step.flowId];
         const item = flow?.steps[step.index];
-        ensure(flow?.owner === owner && flow.state === 'running' && item.host === hostId &&
-          item.state === 'sending' && item.operationId === payload.operationId && step.clientId === grant.clientId,
+        ensure(flow?.owner === owner && flow.state === 'running' && this.workflowAuthorized(owner, flow.steps) && item.host === hostId &&
+          item.state === 'sending' && (!item.binding || item.binding === this.binding(owner, hostId)) && item.operationId === payload.operationId && step.clientId === grant.clientId,
         '工作流已暂停、取消或授权变化');
       }
       const parameters = JSON.stringify(canonical(payload));
@@ -405,8 +498,8 @@ export class AgentHub {
       const fingerprint = createHash('sha256').update(parameters).digest('hex');
       const id = payload.operationId;
       let recorded = own(this.state.operations, id);
-      if (!recorded && issuedAt(id) <= (this.state.commandClosedBefore ?? 0)) {
-        recorded = await this.operation(id);
+      if (issuedAt(id) <= (this.state.commandClosedBefore ?? 0)) {
+        recorded ??= await this.operation(id);
         if (!recorded) return { result:{ status:410, body:{ operationId:id, detail:'hub_window_closed' } } };
         ensure(recorded.owner === owner && recorded.hostId === hostId && recorded.clientId === grant.clientId &&
           recorded.fingerprint === fingerprint, '操作已绑定到不同的授权、资源或参数');
@@ -438,9 +531,12 @@ export class AgentHub {
       }
       // Start the request under the serialization used for pause, cancellation and authorization.
       // Only its asynchronous network wait is outside the state queue.
+      if (webBinding !== undefined || owner === IPC_PRINCIPAL)
+        this.requireBindings(owner, { [hostId]:webBinding ?? step?.binding });
+      if (step) ensure(this.workflowAuthorized(owner, this.state.workflows[step.flowId].steps), '原工作流授权已变化');
       const request = upstream(host, 'control/commands', { grant, payload }).catch(() =>
         ({ status:502, body:{ operationId:id, detail:'bridge_outcome_unknown' } }));
-      const flight = { request, host, grant };
+      const flight = { request, host, grant, fingerprint };
       this.dispatches.set(id, flight);
       return flight;
     });
@@ -449,24 +545,13 @@ export class AgentHub {
 
     const id = payload.operationId;
     const result = await relay.request;
-    const { status, body } = result;
     if (this.dispatches.get(id) === relay) this.dispatches.delete(id);
-    if (body.operationId === id && (status === 200 &&
-      ['accepted','received','rejected','observed','failed','archived'].includes(body.state) ||
-      body.admission === 'notAccepted')) {
-      await this.change(async () => {
-        const row = own(this.state.operations, id);
-        if (!row || row.settled) return;
-        const operations = { ...this.state.operations, [id]:{ ...row, settled:true } };
-        await this.persist({ ...this.state, operations });
-      }).catch(() => {
-        // Keep the entry hot when optional compaction metadata cannot be saved.
-      });
-    }
+    await this.recordReceipt(owner, relay.host, relay.grant, id, result, relay.fingerprint, webBinding ?? step?.binding, true);
     const latest = own(this.state.hosts, hostId);
     if (!this.state.enabled || !latest?.enabled || latest.url !== relay.host.url || latest.pin !== relay.host.pin ||
       this.grant(latest, owner)?.clientId !== relay.grant.clientId ||
-      owner === IPC_PRINCIPAL && (!latest.ipcObserve || !this.ipcMayControl?.()))
+      owner === IPC_PRINCIPAL && (!latest.ipcObserve || !this.ipcMayControl?.()) ||
+      (webBinding ?? step?.binding) !== undefined && (webBinding ?? step?.binding) !== this.binding(owner, hostId))
       return { status:502, body:{ operationId:id, detail:'bridge_outcome_unknown' } };
     return result;
   }

@@ -1,9 +1,13 @@
+import { unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { ensure } from './protocol.mjs';
+import { workflowIdentity } from './operations.mjs';
 import { IPC_PRINCIPAL } from './agent-hub.mjs';
 
 const id = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const uuid7Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const workflowHistoryAge = 30 * 86_400_000;
 const creationWindow = 3 * 86_400_000;
 const terminal = new Set(['failed', 'cancelled', 'unknown']);
 const text = (value, limit) => typeof value === 'string' && value.trim().length > 0 &&
@@ -17,8 +21,8 @@ function uuid7() {
 }
 
 function publicWorkflow(flow) {
-  const { owner, fingerprint, creationId, ...meta } = flow;
-  return { ...meta, steps:flow.steps.map(({ prompt, summary, clientId, ...step }) =>
+  const { owner, fingerprint, creationId, protectedOperations, archiveDigest, ...meta } = flow;
+  return { ...meta, steps:flow.steps.map(({ prompt, summary, clientId, binding, ...step }) =>
     ({ ...step, summaryPresent: Boolean(summary) })) };
 }
 
@@ -28,13 +32,15 @@ export class AgentWorkflows {
     this.timer = null;
     this.running = null;
     this.cursor = 0;
+    this.historyLimit = 512;
   }
 
   list(owner) {
     const rows = Object.values(this.hub.state.workflows ?? {});
     const history = Object.values(this.hub.state.workflowArchive ?? {}).filter(flow => flow.owner === owner);
     return { items:rows.filter(flow => flow.owner === owner).map(publicWorkflow),
-      capacity:{ active:rows.length, limit:32, archived:history.length } };
+      capacity:{ active:rows.length, limit:32, archived:history.length, archiveLimit:this.historyLimit,
+        archivePressure:Object.keys(this.hub.state.workflowArchive ?? {}).length >= this.historyLimit } };
   }
 
   async history(owner, before) {
@@ -50,10 +56,14 @@ export class AgentWorkflows {
   }
 
   async details(flow) {
+    if (flow.retired) return { id:flow.id, historyUnavailable:true };
     if (flow.steps) return publicWorkflow(flow);
     const loaded = await this.hub.store.read('workflow-' + flow.id + '.json');
     ensure(loaded?.id === flow.id && loaded.owner === flow.owner &&
-      loaded.creationId === flow.creationId && loaded.fingerprint === flow.fingerprint, '归档记录无法核验');
+      loaded.creationId === flow.creationId && loaded.fingerprint === flow.fingerprint &&
+      Array.isArray(loaded.steps) && loaded.steps.length <= 8 &&
+      (!flow.archiveDigest || flow.archiveDigest === createHash('sha256').update(JSON.stringify(loaded)).digest('hex')),
+    '归档记录无法核验');
     return publicWorkflow(loaded);
   }
 
@@ -64,7 +74,7 @@ export class AgentWorkflows {
       .find(flow => flow.owner === owner && (flow.creationId ?? flow.id) === creationId);
   }
 
-  async create(owner, input, creationId = input.operationId) {
+  async create(owner, input, creationId = input.operationId, expected = input.bindings) {
     ensure(this.hub.state.enabled && uuid7Pattern.test(creationId ?? '') &&
       text(input.title, 120) && Array.isArray(input.steps) &&
       input.steps.length > 1 && input.steps.length <= 8, '工作流需要 UUIDv7 和 2 至 8 个有界步骤');
@@ -83,13 +93,16 @@ export class AgentWorkflows {
     };
     const existing = this.lookup(owner, creationId);
     if (existing) return replay(existing);
-    if (input.mode === 'workflowCreate') this.verifyWebBindings(owner, input);
+    const bindings = Object.fromEntries(steps.map(({ host }) => [host,
+      expected ? expected[host] : owner === IPC_PRINCIPAL || input.mode === 'workflowCreate' ? null : this.hub.binding(owner, host)]));
+    this.hub.requireBindings(owner, bindings);
     const authorized = await Promise.all(steps.map(async row => {
       const grant = this.hub.grant(this.hub.state.hosts[row.host], owner);
-      const { status, body } = await this.hub.call(owner, { host:row.host, view:'control' });
-      ensure(grant && status === 200 && body.projects.some(project => project.workspaces.includes(row.workspace) &&
+      const binding = bindings[row.host];
+      const { status, body } = await this.hub.call(owner, { host:row.host, view:'control', binding });
+      ensure(status === 200 && body.projects.some(project => project.workspaces.includes(row.workspace) &&
         project.providers.includes(row.provider) && project.scopes.includes('task_control')), '步骤工作区或 Provider 未获授权');
-      return { ...row, state:'pending', clientId:grant.clientId };
+      return { ...row, state:'pending', clientId:grant.clientId, binding };
     }));
     return this.hub.change(async () => {
       const state = this.hub.state;
@@ -98,8 +111,11 @@ export class AgentWorkflows {
       const rows = state.workflows ?? {};
       const closedBefore = Math.max(Date.now() - creationWindow, state.workflowClosedBefore ?? 0);
       const stamp = Number.parseInt(creationId.slice(0, 8) + creationId.slice(9, 13), 16);
+      if (stamp <= closedBefore && closedBefore !== state.workflowClosedBefore)
+        await this.hub.persist({ ...state, workflowClosedBefore:closedBefore });
       ensure(stamp > closedBefore && stamp <= Date.now() + 300_000, '工作流创建操作超出接收窗口');
       ensure(Object.keys(rows).length < 32, '工作流容量已满，请归档已结束的工作流');
+      this.hub.requireBindings(owner, bindings);
       ensure(state.enabled && authorized.every(step => this.hub.grant(state.hosts[step.host], owner)?.clientId === step.clientId),
         '步骤授权已变化');
       const workflowId = createHash('sha256').update(JSON.stringify([owner, creationId])).digest('hex');
@@ -110,38 +126,94 @@ export class AgentWorkflows {
     });
   }
 
-  verifyWebBindings(owner, input) {
-    if (this.lookup(owner, input.operationId)) return;
-    ensure(Array.isArray(input.steps) && input.steps.length <= 8 && input.steps.every(step =>
-      typeof step?.host === 'string' && this.hub.status(owner).hosts.some(host =>
-        host.id === step.host && host.controlBinding && host.controlBinding === input.bindings?.[host.id])),
-    '原工作流授权已变化');
+  async get(owner, id) {
+    if (!workflowIdentity.test(id ?? '')) return null;
+    const flow = this.hub.state.workflows?.[id] ?? this.hub.state.workflowArchive?.[id];
+    return flow?.owner === owner ? this.details(flow) : null;
   }
 
   async getCreation(owner, operationId) {
     const flow = this.lookup(owner, operationId);
-    return { found:Boolean(flow), workflow:flow ? await this.details(flow) : null };
+    const time = Number.parseInt(operationId.slice(0, 8) + operationId.slice(9, 13), 16);
+    return { found:Boolean(flow), workflow:flow ? await this.details(flow) : null,
+      ...(!flow && time <= (this.hub.state.workflowClosedBefore ?? 0) && { historyUnavailable:true }) };
+  }
+
+  compact() {
+    return this.hub.change(() => this.compactHistory());
+  }
+
+  async compactHistory(reserve = 0) {
+    const state = this.hub.state;
+    const rows = { ...state.workflowArchive };
+    const now = Date.now();
+    const closedBefore = Math.max(state.workflowClosedBefore ?? 0, now - creationWindow);
+    const candidates = [];
+    const count = Object.keys(rows).length;
+    for (const row of Object.values(rows).sort((a, b) => a.archivedAt - b.archivedAt)) {
+      const id = row.creationId ?? row.id;
+      const stamp = uuid7Pattern.test(id) ? Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16) : 0;
+      if (!row.retired && (stamp > closedBefore ||
+        count - candidates.length + reserve <= this.historyLimit && now - row.archivedAt < workflowHistoryAge)) continue;
+      if (!row.retired && row.unresolved !== false) {
+        const details = await this.details(row).catch(() => null);
+        if (!details || details.steps.some(step => ['sending','submitted','unknown'].includes(step.state))) continue;
+      }
+      rows[row.id] = { ...row, retired:true };
+      candidates.push(row.id);
+      if (candidates.length >= 32) break;
+    }
+    if (candidates.length) {
+      // Commit admission closure and deletion intents before unlinking any full history.
+      await this.hub.persist({ ...state, workflowClosedBefore:closedBefore, workflowArchive:{ ...rows } });
+    }
+    let unlinkFailures = 0;
+    for (const id of candidates) {
+      try {
+        await unlink(join(this.hub.store.dir, 'workflow-' + id + '.json')).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        delete rows[id];
+      } catch {
+        unlinkFailures++; // The retained marker makes a failed unlink retryable.
+      }
+    }
+    if (candidates.length > unlinkFailures) await this.hub.persist({ ...this.hub.state, workflowArchive:rows });
+    const archived = count - candidates.length + unlinkFailures;
+    return { archived, limit:this.historyLimit, pressure:archived + reserve > this.historyLimit, unlinkFailures };
   }
 
   async modify(owner, input) {
     return this.hub.change(async () => {
-      const state = this.hub.state;
+      let state = this.hub.state;
       const original = state.workflows?.[input.workflow];
       ensure(state.enabled && original?.owner === owner, '工作流不可用');
       const flow = structuredClone(original);
       const step = Number.isInteger(input.index) ? flow.steps[input.index] : null;
+      if (['resume','accept','retry'].includes(input.action) && input.mode === 'workflowModify') {
+        const bindings = Object.fromEntries(flow.steps.map(row => [row.host, input.bindings?.[row.host]]));
+        this.hub.requireBindings(owner, bindings);
+        ensure(flow.steps.every(row => row.clientId === this.hub.grant(state.hosts[row.host], owner)?.clientId &&
+          (!row.binding || bindings[row.host] === row.binding)), '工作流仍绑定原授权');
+      }
       if (input.action === 'archive' || input.action === 'park') {
         const park = input.action === 'park';
         ensure(park ? flow.state === 'cancelled' && flow.steps.some(item => item.state === 'unknown') &&
           !flow.steps.some(item => ['sending','submitted'].includes(item.state)) :
           ['complete','cancelled'].includes(flow.state) &&
           !flow.steps.some(item => ['sending','submitted','unknown'].includes(item.state)), '仍有远端结果需要核对');
-        const archived = { ...flow, archivedAt:Date.now() };
+        const budget = await this.compactHistory(1);
+        ensure(!budget.pressure, '工作流归档空间不足，保留活动记录与待核对证据');
+        state = this.hub.state;
+        const archived = { ...flow, archivedAt:Date.now(), unresolved:park };
         for (const step of archived.steps) {
           delete step.prompt;
           delete step.summary;
         }
         const { steps, ...index } = archived;
+        index.archiveDigest = createHash('sha256').update(JSON.stringify(archived)).digest('hex');
+        if (park) index.protectedOperations = steps.filter(row => row.state === 'unknown')
+          .map(row => row.operationId).filter(Boolean);
         const rows = { ...state.workflows };
         delete rows[flow.id];
         await this.hub.store.save('workflow-' + flow.id + '.json', archived);
@@ -232,7 +304,15 @@ export class AgentWorkflows {
     const context = { host:step.host };
     const host = this.hub.state.hosts[step.host];
     if (!host?.enabled || this.hub.grant(host, flow.owner)?.clientId !== step.clientId ||
-      flow.owner === IPC_PRINCIPAL && (!host.ipcObserve || !this.ipcAllowed?.())) {
+      step.binding && step.binding !== this.hub.binding(flow.owner, step.host) ||
+      flow.owner === IPC_PRINCIPAL && (!step.binding || !host.ipcObserve || !this.ipcAllowed?.())) {
+      if (step.reason !== 'workflow_binding_unavailable') await this.editStep(flow.id, index,
+        (_, row) => row.state === step.state && row.operationId === step.operationId,
+        row => { row.reason = 'workflow_binding_unavailable'; });
+      return;
+    }
+    if (step.state === 'pending' && flow.state === 'running' &&
+      !this.hub.workflowAuthorized(flow.owner, flow.steps)) {
       if (step.reason !== 'workflow_binding_unavailable') await this.editStep(flow.id, index,
         (_, row) => row.state === step.state && row.operationId === step.operationId,
         row => { row.reason = 'workflow_binding_unavailable'; });
@@ -242,7 +322,7 @@ export class AgentWorkflows {
       if (flow.steps.filter(item => ['sending','submitted'].includes(item.state)).length >= 2) return;
       for (const parent of step.after) {
         const previous = flow.steps[parent];
-        const evidence = await this.hub.call(flow.owner, { host:previous.host, view:'task', id:previous.taskId }).catch(() => null);
+        const evidence = await this.hub.call(flow.owner, { host:previous.host, view:'task', id:previous.taskId, binding:previous.binding }).catch(() => null);
         if (evidence?.status !== 200 || evidence.body.id !== previous.taskId || evidence.body.state !== 'succeeded') return;
       }
       const operationId = uuid7();
@@ -268,13 +348,13 @@ export class AgentWorkflows {
       if (step.state === 'sending' && flow.state === 'running') {
         await this.dispatch(flow, index);
       } else if (Object.hasOwn(this.hub.state.operations, step.operationId)) {
-        const result = await this.hub.call(flow.owner, { ...context, view:'receipt', id:step.operationId }).catch(() => null);
+        const result = await this.hub.call(flow.owner, { ...context, view:'receipt', id:step.operationId, binding:step.binding }).catch(() => null);
         if (result && !(flow.state === 'paused' && step.state === 'sending' && result.status === 404))
           await this.applyReceipt(flow.id, index, step.operationId, result);
       }
       return;
     }
-    const { status, body } = await this.hub.call(flow.owner, { ...context, view:'task', id:step.taskId });
+    const { status, body } = await this.hub.call(flow.owner, { ...context, view:'task', id:step.taskId, binding:step.binding });
     if (status !== 200 || body.id !== step.taskId) return;
     const state = body.state === 'succeeded' ? (step.acceptance ? 'review' : 'complete') :
       ['failed','cancelled','unknown','isolated'].includes(body.state) ?
@@ -296,19 +376,25 @@ export class AgentWorkflows {
     const payload = { action:'create', operationId:step.operationId, workspace:step.workspace,
       provider:step.provider, title:step.title, prompt };
     if (Object.hasOwn(this.hub.state.operations, step.operationId)) {
-      const evidence = await this.hub.call(flow.owner, { host:step.host, view:'receipt', id:step.operationId }).catch(() => null);
+      const evidence = await this.hub.call(flow.owner, { host:step.host, view:'receipt', id:step.operationId, binding:step.binding }).catch(() => null);
       if (!evidence || evidence.status !== 404 || !step.prompt) {
         if (evidence) await this.applyReceipt(flow.id, index, step.operationId, evidence);
         return;
       }
       // A 404 can hide an existing side effect. Only the original command is eligible here.
     }
+    if (!this.hub.workflowAuthorized(flow.owner, flow.steps)) {
+      if (step.reason !== 'workflow_binding_unavailable') await this.editStep(flow.id, index,
+        (_, row) => row.state === step.state && row.operationId === step.operationId,
+        row => { row.reason = 'workflow_binding_unavailable'; });
+      return;
+    }
     if (!step.prompt) {
       await this.applyReceipt(flow.id, index, step.operationId, { status:502, body:{} });
       return;
     }
     const result = await this.hub.command(flow.owner, step.host, payload,
-      { flowId:flow.id, index, clientId:step.clientId });
+      { flowId:flow.id, index, clientId:step.clientId, binding:step.binding });
     await this.applyReceipt(flow.id, index, step.operationId, result);
   }
 

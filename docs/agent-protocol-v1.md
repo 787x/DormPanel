@@ -109,3 +109,9 @@ Codex 用会话累计值之差报告轮次用量。Bridge 无法确证续接基�
 Web 工作流创建单独接受 UUIDv7。Hub 以管理员主体和创建 UUIDv7 查询持久化身份，并绑定规范化标题和步骤参数。重新提交相同参数会读取原工作流；修改参数会被拒绝。CLI/MCP 继续使用 fnOS 操作号映射。工作流创建窗口由 Hub 持久化，已登记的创建身份保留查询能力。
 
 派送经过步骤预留、Hub 转发记录预留、可能已派送以及 Bridge 回执核对。只有 Bridge 可证明操作已接收。缺少回执时允许受授权用户核对原 UUIDv7；仍留在可派送状态时可以用原参数及原 Bridge 主体恢复该次派送。Bridge 确认的接收窗口关闭保留远端结果未知状态。Hub 本机容量回收边界返回独立的 `hub_window_closed`，无 `admission: notAccepted`，不能作为 Bridge 已拒绝原操作的证据。
+
+### 关联授权与历史可用性
+
+Web 控制请求和工作流创建携带用户确认时的授权绑定。Hub 在读取项目、保存工作流和实际派送时使用相同绑定。fnOS IPC 的独立审批另外绑定源主机、Bridge 客户端、项目、工作区及任务身份。工作流本体接受 SHA-256 ID 和旧 UUID。创建 UUIDv7、fnOS 操作号以及步骤任务 ID 各自有独立语义。
+
+POST 或 GET 获得的原回执在核对主体、源主机、Bridge 身份和参数指纹后，更新 Hub 的回执证据。收到或接受只表示录入或受理。正在派送和外部结果未知保留待核对状态。Hub 已回收的完整记录可返回 hub_receipt_history_unavailable 或 hub_window_closed，其中没有 Bridge 的 admission 证明。恢复仍沿用原操作身份。

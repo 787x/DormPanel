@@ -5,38 +5,36 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { expect } from 'playwright/test';
-import { createApp, PREFIX } from '../src/server.mjs';
+import { PREFIX } from '../src/server.mjs';
+import { productivityFixture } from '../test-fixtures/productivity-fixture.mjs';
 
 const fixture = process.env.DORMPANEL_BRIDGE_UI_FIXTURE;
-test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:100_000 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), 'dormpanel-hub-web-'));
-  const app = await createApp({ dataDir:root, configPath:join(root, 'config.json') });
-  const socket = process.platform === 'win32' ? '\\\\.\\pipe\\dp-agent-ui-' + randomUUID() : join(root, 'app.sock');
-  await new Promise(resolve => app.server.listen(socket, resolve));
+test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:130_000 }, async t => {
+  const business = await productivityFixture(t);
+  const { app, web:socket } = business;
   const [cert, key, pairing] = await Promise.all(['tls.pem','tls.key','browser-pair.json']
     .map(name => readFile(join(fixture, name))));
   // This proxy simulates the fnOS gateway for the isolated fixture.
   let committed;
-  let dropWorkflowResponse = false;
+  let dropMode;
   const proxy = https.createServer({ key, cert }, (req, res) => {
     const chunks = [];
-    if (dropWorkflowResponse && req.url.endsWith('/api/agent-hub')) {
+    if (dropMode && req.url.endsWith('/api/agent-hub')) {
       req.on('data', bytes => chunks.push(bytes));
     }
     const request = http.request({ socketPath:socket, path:req.url, method:req.method,
       headers:{ ...req.headers, 'x-trim-userid':'1000', 'x-trim-isadmin':'true' },
     }, answer => {
-      if (chunks.length && JSON.parse(Buffer.concat(chunks)).mode === 'workflowCreate') {
+      if (chunks.length && JSON.parse(Buffer.concat(chunks)).mode === dropMode) {
         const body = [];
         answer.on('data', bytes => body.push(bytes));
         answer.on('end', () => {
           committed = JSON.parse(Buffer.concat(body));
-          dropWorkflowResponse = false;
+          dropMode = null;
           res.destroy();
         });
         return;
@@ -56,10 +54,6 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
   t.after(async () => {
     await browser.close();
     await new Promise(resolve => proxy.close(resolve));
-    await new Promise(resolve => app.server.close(resolve));
-    await app.backups.close();
-    await app.catalog.close();
-    await rm(root, { recursive:true, force:true });
   });
   const page = await browser.newPage({ viewport:{ width:1280, height:800 } });
   const errors = [];
@@ -112,7 +106,7 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
       await page.getByRole('button', { name:'确认', exact:true }).click();
     }
     await page.getByRole('button', { name:'提交已有步骤', exact:false }).click();
-    dropWorkflowResponse = true;
+    dropMode = 'workflowCreate';
     await page.getByRole('button', { name:'确认', exact:true }).click();
     await expect.poll(() => committed?.id).toMatch(/^[a-f0-9]{64}$/);
     await page.reload();
@@ -133,6 +127,60 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     bridgeCommand('--revoke', 'fnOS-admin-1000');
     await expect(page.getByRole('dialog')).not.toBeVisible({ timeout:20_000 });
     await expect(page.getByText('Fixture private permission')).toHaveCount(0);
+
+    const { hostId } = JSON.parse(pairing);
+    const a = app.hub.grant(app.hub.state.hosts[hostId], '1000');
+    bridgeCommand('--grant', a.clientId);
+    const openProjects = async () => {
+      await page.getByRole('button', { name:'Windows · 开发主机' }).click();
+      await page.getByRole('button', { name:'项目与工作区' }).click();
+    };
+    await page.reload();
+    await openProjects();
+    await page.getByRole('button', { name:'新建任务' }).click();
+    await page.getByLabel('标题', { exact:true }).fill('Old authority fixture');
+    await page.getByLabel('指令', { exact:true }).fill('Should never be sent');
+    await app.hub.admin('1000', { mode:'bind', host:hostId, code:bridgeCommand('--issue') });
+    const b = app.hub.grant(app.hub.state.hosts[hostId], '1000');
+    assert.notEqual(a.clientId, b.clientId);
+    bridgeCommand('--grant', b.clientId);
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect(page.locator('#hub-feedback')).toContainText(/授权已(失效|变化)/);
+    await expect(page.getByLabel('指令', { exact:true })).toHaveValue('Should never be sent');
+    assert.ok((await app.hub.call('1000', { host:hostId, view:'queue' })).body.items.every(task =>
+      task.title !== 'Old authority fixture'));
+
+    const list = randomUUID(), task = randomUUID();
+    assert.equal((await business.edit('todo.createList', { id:list, name:'Agent Todo fixture' })).status, 200);
+    assert.equal((await business.edit('todo.createTask', { id:task, listId:list, text:'恢复原 Todo 业务测试' })).status, 200);
+    await page.goto('https://127.0.0.1:' + proxy.address().port + PREFIX + '/');
+    await page.getByRole('button', { name:'Todo', exact:true }).click();
+    await page.getByRole('button', { name:'关联 AI 任务', exact:true }).click();
+    await expect(page.getByRole('heading', { name:'Todo · AI 任务' })).toBeVisible();
+    await page.getByRole('button', { name:'选择任务 · Windows · 开发主机' }).click();
+    await page.getByRole('button', { name:'新建任务' }).click();
+    committed = null;
+    dropMode = 'command';
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect.poll(() => committed?.target).toBeTruthy();
+    const target = committed.target, operation = committed.operationId;
+    const recoverTodo = async () => {
+      await page.reload();
+      await page.getByRole('button', { name:'恢复原操作' }).click();
+      await page.getByRole('button', { name:'控制 · ' + operation, exact:true }).click();
+      await page.getByRole('button', { name:'恢复原 Todo 关联', exact:true }).click();
+    };
+    await recoverTodo();
+    committed = null;
+    dropMode = 'saveSharedTodo';
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect.poll(() => committed?.revision).toBe(1);
+    await recoverTodo();
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect(page.getByRole('dialog')).not.toBeVisible();
+    const published = await app.hub.call('1000', { host:hostId, view:'queue' });
+    assert.deepEqual(published.body.items.filter(row => row.title === '恢复原 Todo 业务测试').map(row => row.id), [target]);
+    assert.equal((await business.read('todo.task', { id:task })).data.task.text, '恢复原 Todo 业务测试');
 
   }
   assert.deepEqual(errors, []);

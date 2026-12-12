@@ -170,6 +170,8 @@ internal class AgentTransport(private val endpoint: AgentEndpoint) : AutoCloseab
         return AgentStream(socket, frames)
     }
 
+    fun discardIdleConnections() = client.connectionPool.evictAll()
+
     override fun close() {
         client.dispatcher.cancelAll()
         client.connectionPool.evictAll()

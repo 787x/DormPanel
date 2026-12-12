@@ -27,7 +27,10 @@ async function changeTodo(hub, group, input, validate) {
   ensure(link === null || link && typeof link.dataset === 'string' && uuid.test(link.dataset) &&
     validId(link.owner) && validId(link.task) && (link.occurrence === null ||
       Number.isSafeInteger(link.occurrence) && link.occurrence >= 0), '需要已验证的共享 Todo 和期次');
-  if (link ?? current.link) await validate(link ?? current.link);
+  if (link === null) {
+    ensure(current.revision > 0, '此范围中没有可解除的关系');
+    if (current.link === null) return current;
+  } else await validate(link);
   ensure(current.revision > 0 || Object.keys(scope.todos).length < 1024, 'Todo 协作已达容量，解除标记继续保护离线设备');
   const result = { revision:current.revision + 1, link:link && {
     dataset:link.dataset, owner:link.owner, task:link.task, occurrence:link.occurrence,
@@ -38,17 +41,31 @@ async function changeTodo(hub, group, input, validate) {
 }
 
 export async function webTodo(hub, owner, input, validate) {
+  ensure(validId(input.host), '源主机身份无效');
+  const group = key(owner, input.host);
+  if (input.mode === 'listTodoReferences') {
+    const rows = hub.state.collaboration?.[group]?.todos ?? {};
+    const offset = input.offset ?? 0;
+    ensure(Number.isSafeInteger(offset) && offset >= 0 && offset <= 1024, '无效分页');
+    const active = Object.entries(rows).filter(([, row]) => row.link);
+    return { items:active.slice(offset, offset + 32).map(([id, row]) => ({ id, ...row })),
+      next:offset + 32 < active.length ? offset + 32 : null };
+  }
   ensure(validId(input.id), '任务身份无效');
+  if (input.mode === 'clearTodoReference') {
+    ensure(input.confirm === true, '需要管理员明确确认清理失效引用');
+    return hub.change(() => changeTodo(hub, group, { ...input, link:null }, validate));
+  }
   const authorize = async () => {
-    const { status } = await hub.call(owner, { host:input.host, view:'task', id:input.id });
+    const { status } = await hub.call(owner, { host:input.host, view:'task', id:input.id, binding:input.binding });
     ensure(status === 200, '源 Bridge 未确认任务授权');
   };
-  const group = key(owner, input.host);
   if (input.mode === 'sharedTodo') {
     await authorize();
     return todoRow(hub, group, input.id);
   }
   return hub.change(async () => {
+    hub.requireBindings(owner, { [input.host]:input.binding });
     await authorize();
     return await changeTodo(hub, group, input, validate);
   });

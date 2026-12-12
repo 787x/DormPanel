@@ -13,7 +13,10 @@ export class AgentService {
       executing:new Set(), queue:Promise.resolve() });
     self.state = await store.read('agent-control.json') ?? { schema:1, key:randomBytes(32).toString('hex'), permissions:['read'], receipts:[], approvals:[], audit:[] };
     await self.save();
-    if (hub) hub.ipcMayControl = () => self.state.permissions.includes('ai-control');
+    if (hub) {
+      hub.ipcMayControl = () => self.state.permissions.includes('ai-control');
+      hub.ipcGeneration = () => self.state.aiControlGeneration;
+    }
     return self;
   }
   save() { return this.store.save('agent-control.json', this.state); }
@@ -23,11 +26,16 @@ export class AgentService {
     const run = this.queue.then(async () => {
       if (input.action === 'permissions') {
         if (!Array.isArray(input.permissions) || input.permissions.some(p => !['read','edit','admin','maintenance','ai-control'].includes(p))) fail('VALIDATION');
+        if (this.state.permissions.includes('ai-control') && !input.permissions.includes('ai-control'))
+          this.state.aiControlGeneration = randomUUID();
         this.state.permissions = [...new Set(['read', ...input.permissions])];
       } else if (input.action === 'approve') {
         const p = this.state.approvals.find(p => p.id === input.id && p.expires > Date.now() && !p.consumed);
         if (!p) fail('STALE');
-        if (p.operation.startsWith('ai.') && !secureAI) fail('PERMISSION');
+        if (p.operation.startsWith('ai.')) {
+          if (!secureAI) fail('PERMISSION');
+          await this.checkApprovalTargets(p);
+        }
         p.approvedBy = user; p.approvedAt = Date.now();
       } else fail('VALIDATION');
       this.audit('web', null, 'agent.' + input.action, 'ok', user);
@@ -38,7 +46,11 @@ export class AgentService {
   adminSummary(secureAI = false) {
     return { permissions:this.state.permissions, approvals:this.state.approvals
       .filter(p => p.expires > Date.now() && (secureAI || !p.operation.startsWith('ai.')))
-      .map(({ digest, ...p }) => p), audit:this.state.audit };
+      .map(approval => {
+        const { digest, bindingDigest, upstream, ...visible } = approval;
+        return { ...visible,
+          ...(visible.operation.startsWith('ai.') && { bindingCurrent:this.validApprovalBinding(approval) }) };
+      }), audit:this.state.audit };
   }
   audit(interfaceType, workspaceId, operation, result, identity = 'package-os', operationId = undefined) {
     this.state.audit.push({ at:new Date().toISOString(), interfaceType, workspaceId, operation, result, identity, operationId });
@@ -63,20 +75,62 @@ export class AgentService {
     const variant = (8 | (parseInt(random[3], 16) & 3)).toString(16);
     return `${time.slice(0,8)}-${time.slice(8)}-7${random.slice(0,3)}-${variant}${random.slice(4,7)}-${random.slice(7,19)}`;
   }
-  async bridge(op, input, originalOperationId) {
+  validApprovalBinding(approval) {
+    const { upstream, digest, bindingDigest } = approval;
+    return upstream?.principal === IPC_PRINCIPAL && Array.isArray(upstream.targets) && upstream.targets.length > 0 &&
+      bindingDigest === this.digest({ approval:digest, upstream }) &&
+      upstream.targets.every(({ host, binding, clientId }) => binding &&
+        this.hub?.binding(IPC_PRINCIPAL, host) === binding &&
+        this.hub.grant(this.hub.state.hosts[host], IPC_PRINCIPAL)?.clientId === clientId);
+  }
+
+  async approvalBinding(input) {
+    if (!this.hub?.state.enabled) fail('UNAVAILABLE');
+    const targets = (input.steps ?? [input]).map(row => {
+      const binding = this.hub.binding(IPC_PRINCIPAL, row.host);
+      const clientId = this.hub.grant(this.hub.state.hosts[row.host], IPC_PRINCIPAL)?.clientId;
+      if (!binding || !clientId) fail('PERMISSION');
+      return { host:row.host, binding, clientId, workspace:row.workspace, provider:row.provider, task:row.task };
+    });
+    const resolved = await Promise.all(targets.map(async target => {
+      const { status, body } = await this.hub.call(IPC_PRINCIPAL, { host:target.host, binding:target.binding,
+        view:target.task ? 'task' : 'control', id:target.task });
+      if (status !== 200) fail('PERMISSION');
+      const project = target.task ? body.project : body.projects.find(row => row.workspaces.includes(target.workspace) &&
+        row.providers.includes(target.provider) && row.scopes.includes('task_control'))?.id;
+      if (!project) fail('PERMISSION');
+      return { host:target.host, binding:target.binding, clientId:target.clientId, project,
+        workspace:target.task ? body.workspace : target.workspace, task:target.task ?? null,
+        provider:target.task ? body.provider : target.provider };
+    }));
+    const upstream = { principal:IPC_PRINCIPAL, targets:resolved };
+    if (!upstream.targets.every(row => row.binding === this.hub.binding(IPC_PRINCIPAL, row.host))) fail('STALE');
+    return upstream;
+  }
+
+  async checkApprovalTargets(approval) {
+    if (!this.validApprovalBinding(approval)) fail('STALE');
+    const targets = approval.upstream.targets.map(row => ({ ...row, task:row.task ?? undefined }));
+    const observed = await this.approvalBinding({ steps:targets }).catch(() => fail('STALE'));
+    if (canonical(observed) !== canonical(approval.upstream) || !this.validApprovalBinding(approval)) fail('STALE');
+  }
+
+  async bridge(op, input, originalOperationId, upstream) {
     if (!this.hub?.state.enabled) fail('UNAVAILABLE');
     const { host, ...parameters } = input;
     if (op.name === 'ai.workflows.get') {
       const result = this.workflows?.list(IPC_PRINCIPAL);
       if (!result) fail('UNAVAILABLE');
-      if (!input.workflow) return { ok:true, data:result };
-      const flow = result.items.find(row => row.id === input.workflow);
-      if (!flow) fail('NOT_FOUND');
+      if (!input.workflow) return { ok:true, data:input.archived ?
+        await this.workflows.history(IPC_PRINCIPAL, input.before) : result };
+      const flow = await this.workflows.get(IPC_PRINCIPAL, input.workflow);
+      if (!flow) return { ok:false, error:{ code:'NOT_FOUND', message:'当前主体无法查询工作流，保留期外的完整历史可能已回收' } };
       return { ok:true, data:flow };
     }
+    const bindings = upstream && Object.fromEntries(upstream.targets.map(row => [row.host, row.binding]));
     if (op.name === 'ai.workflows.create') {
       if (!this.workflows) fail('UNAVAILABLE');
-      return { ok:true, data:await this.workflows.create(IPC_PRINCIPAL, input, this.bridgeId(originalOperationId)) };
+      return { ok:true, data:await this.workflows.create(IPC_PRINCIPAL, input, this.bridgeId(originalOperationId), bindings) };
     }
     if (op.name === 'ai.hosts.list') {
       const status = this.hub.status(IPC_PRINCIPAL);
@@ -88,7 +142,7 @@ export class AgentService {
       const operationId = this.bridgeId(originalOperationId);
       const { status, body } = await this.hub.command(IPC_PRINCIPAL, host, {
         ...parameters, operationId, action:op.name.split('.').at(-1),
-      });
+      }, undefined, bindings?.[host]);
       if (status !== 200) return { ok:false, data:{ bridgeStatus:status, bridgeReceipt:body }, error:errorValue(null,
         status === 403 ? 'PERMISSION' : status === 502 || status === 410 ? 'UNKNOWN' : 'VALIDATION') };
       return { ok:true, data:{ bridgeReceipt:body } };
@@ -143,6 +197,11 @@ export class AgentService {
           const parameters = Object.fromEntries(Object.entries(targetInput).filter(([k]) =>
             !['password','token','base64'].includes(k) && !(target.name === 'todo.deleteList' && k === 'taskIds')));
           const approval = { id:randomUUID(), operation:target.name, operationId:input.targetOperationId, digest:this.digest({ operation:target.name, input:targetInput, operationId:input.targetOperationId }), summary:{ parameters:redact(parameters), preview:redact(await this.approvalSummary(target.name, targetInput)) }, expires:now + 10 * 60000 };
+          if (target.permission === 'ai-control') {
+            approval.upstream = await this.approvalBinding(targetInput);
+            approval.bindingDigest = this.digest({ approval:approval.digest, upstream:approval.upstream });
+            approval.summary.authority = approval.upstream.targets.map(({ binding, ...row }) => row);
+          }
           if (Buffer.byteLength(JSON.stringify(approval)) > 16384) fail('LIMIT');
           this.state.approvals.push(approval); await this.save();
           return { ok:true, data:{ approvalId:approval.id, expires:approval.expires, next:'请管理员在 fnOS 管理网页核对操作摘要并批准；重试执行时带 approvalId' } };
@@ -154,20 +213,24 @@ export class AgentService {
           const db = await c.load(input.workspaceId);
           if (db.frame.datasetId !== input.datasetId || db.frame.revision !== input.version || c.manifest.revision !== input.catalogVersion) fail('STALE');
         } else if (this.state.receipts.filter(row => row.operation?.startsWith('ai.') && row.time > now - 3_600_000).length >= 8) fail('LIMIT');
+        let upstream;
+        if (this.state.receipts.length >= 512) fail('LIMIT');
         if (op.approval) {
           const p = this.state.approvals.find(p => p.id === request.approvalId && p.digest === digest && p.approvedBy && !p.consumed && p.expires > now);
           if (!p) fail('APPROVAL');
+          if (aiControl) await this.checkApprovalTargets(p);
+          upstream = p.upstream;
           p.consumed = true;
         }
-        if (this.state.receipts.length >= 512) fail('LIMIT');
         const receipt = { operationId, digest, time:now, operation:op.name,
+          ...(upstream && { upstream }),
           ...(op.name==='endpoint.confirm'?{workspaceId:input.workspaceId,endpointToken:input.token}:{}) };
         this.state.receipts.push(receipt);
         // 先保存意图：崩溃后为 unknown，不重新执行可能已提交的业务操作。
         await this.save(); intentSaved = true;
         let result;
         this.executing.add(operationId);
-        try { result = aiControl ? await this.bridge(op, input, operationId) : await this.perform(op, input); }
+        try { result = aiControl ? await this.bridge(op, input, operationId, upstream) : await this.perform(op, input); }
         catch (e) { result = { ok:false, error:op.route === productivityEditRoute || op.name === 'conflicts.resolve'
           || aiControl ? errorValue(null, 'UNKNOWN') : errorValue(e, e.agentCode) }; }
         finally { this.executing.delete(operationId); }

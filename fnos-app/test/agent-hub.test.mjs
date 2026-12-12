@@ -9,6 +9,10 @@ import { join } from 'node:path';
 import { randomUUID, X509Certificate } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket from 'ws';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { productivityFixture } from '../test-fixtures/productivity-fixture.mjs';
+import { webTodo } from '../src/agent-collaboration.mjs';
 import { AgentHub, IPC_PRINCIPAL, upstream } from '../src/agent-hub.mjs';
 import { startHubListener } from '../src/agent-hub-listener.mjs';
 import { AgentWorkflows } from '../src/agent-workflows.mjs';
@@ -19,6 +23,7 @@ import { Store } from '../src/store.mjs';
 const lan = process.env.BRIDGE_TEST_LAN;
 const python = process.env.BRIDGE_TEST_PYTHON;
 const bridge = fileURLToPath(new URL('../../agent-bridge/', import.meta.url));
+const fnos = fileURLToPath(new URL('../', import.meta.url));
 const fixture = join(bridge, 'tests', 'hub_host.py');
 const makeUuid7 = () => {
   const stamp = Date.now().toString(16).padStart(12, '0');
@@ -37,7 +42,7 @@ async function until(check, timeout = 12_000) {
 }
 
 test('Bridge target restrictions and Hub route with independent principals, durable receipts and a real two-host DAG', {
-  skip: !(lan && python), timeout:60_000,
+  skip: !(lan && python), timeout:115_000,
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'dormpanel-hub-'));
   const servers = [];
@@ -97,8 +102,22 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   assert.equal(created.body.admission, undefined);
   snapshots.stop();
   hub = await AgentHub.open(data);
+  assert.equal(hub.state.operations[command.operationId].settled, undefined);
+  const write = hub.store.save.bind(hub.store);
+  const viewReceipt = { host:left.id, view:'receipt', id:command.operationId };
+  hub.store.save = async (name, value) => {
+    if (name === 'hub.json' && value.operations[command.operationId]?.settled) throw new Error('checkpoint failed');
+    await write(name, value);
+  };
+  assert.ok((await hub.call('1', viewReceipt)).body.target);
+  assert.equal(hub.state.operations[command.operationId].settled, undefined);
+  hub.store.save = write;
   const receipt = await hub.call('1', { host:left.id, view:'receipt', id:command.operationId });
   assert.ok(receipt.body.target);
+  assert.equal(hub.state.operations[command.operationId].settled, true);
+  hub = await AgentHub.open(data);
+  assert.equal(hub.state.operations[command.operationId].settled, true);
+  assert.equal((await hub.call('1', viewReceipt)).body.target, receipt.body.target);
   await assert.rejects(hub.command('1', right.id, command), /已绑定/);
   await assert.rejects(hub.command('1', left.id, { ...command, title:'changed' }), /已绑定/);
   const repeated = await hub.command('1', left.id, command);
@@ -110,12 +129,45 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   const hidden = await hub.call('2', { host:left.id, view:'task', id:receipt.body.target });
   assert.notEqual(hidden.status, 200);
 
+  const oldWebGrant = hub.grant(hub.state.hosts[left.id], '2');
+  const oldWebBinding = hub.binding('2', left.id);
+  const lateCommand = { ...command, operationId:makeUuid7(), title:'Late authorization fixture' };
+  const late = hub.command('2', left.id, lateCommand, undefined, oldWebBinding);
+  await until(() => readFile(join(left.dir, 'late-receipt-ready')).then(() => true));
+  const audited = await hub.call('2', { host:left.id, view:'receipt', id:lateCommand.operationId, binding:oldWebBinding });
+  assert.ok(audited.body.target);
+  await hub.admin('2', { mode:'bind', host:left.id, code:left.issue() });
+  left.grant(hub.grant(hub.state.hosts[left.id], '2').clientId);
+  await writeFile(join(left.dir, 'late-receipt-release'), '');
+  assert.equal((await late).body.detail, 'bridge_outcome_unknown');
+  assert.equal(hub.state.operations[lateCommand.operationId].clientId, oldWebGrant.clientId);
+  assert.equal(hub.state.operations[lateCommand.operationId].settled, true);
+  await assert.rejects(hub.call('2', { host:left.id, view:'receipt', id:lateCommand.operationId }));
+  await assert.rejects(hub.command('2', left.id, lateCommand, undefined, hub.binding('2', left.id)));
+  const oldQueue = await upstream(left, 'control/tasks', { grant:oldWebGrant });
+  assert.deepEqual(oldQueue.body.items.filter(row => row.title === lateCommand.title).map(row => row.id), [audited.body.target]);
+
   let workflows = new AgentWorkflows(hub);
   const row = { workspace:'fixture', provider:'codex', title:'Fixture workflow', prompt:'Test' };
   const creation = { operationId:makeUuid7(), title:'Two hosts', steps:[
     { ...row, host:left.id, after:[], acceptance:true },
     { ...row, host:right.id, after:[0] },
   ] };
+  await hub.admin('2', { mode:'bind', host:right.id, code:right.issue() });
+  right.grant(hub.grant(hub.state.hosts[right.id], '2').clientId);
+  const expected = Object.fromEntries([left,right].map(host => [host.id, hub.binding('2', host.id)]));
+  const call = hub.call.bind(hub);
+  hub.call = async (owner, request) => {
+    const result = await call(owner, request);
+    if (owner === '2' && request.host === right.id && request.view === 'control') {
+      hub.call = call;
+      await hub.admin('2', { mode:'bind', host:right.id, code:right.issue() });
+      right.grant(hub.grant(hub.state.hosts[right.id], '2').clientId);
+    }
+    return result;
+  };
+  await assert.rejects(workflows.create('2', { ...creation, mode:'workflowCreate', bindings:expected }), /授权已变化/);
+  assert.equal(workflows.list('2').items.length, 0);
   const flow = await workflows.create('1', creation);
   const recovered = new AgentWorkflows(await AgentHub.open(data));
   assert.deepEqual(await recovered.getCreation('1', creation.operationId), { found:true, workflow:flow });
@@ -135,6 +187,14 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   });
   assert.deepEqual(workflows.list('2').items, []);
   const finished = workflows.list('1').items[0];
+  const saveArchive = hub.store.save.bind(hub.store);
+  hub.store.save = async (name, value) => {
+    if (name === 'workflow-' + flow.id + '.json') throw new Error('archive interrupted');
+    await saveArchive(name, value);
+  };
+  await assert.rejects(workflows.modify('1', { workflow:flow.id, action:'archive' }), /archive interrupted/);
+  assert.equal((await workflows.get('1', flow.id)).state, 'complete');
+  hub.store.save = saveArchive;
   await workflows.modify('1', { workflow:flow.id, action:'archive' });
   assert.equal(workflows.list('1').capacity.active, 0);
   const archived = await workflows.create('1', creation);
@@ -225,10 +285,14 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   hub.validateTodo = async input => assert.deepEqual(input, link);
   const linked = await requestCollab({ action:'saveTodo', id:task, revision:0, link });
   assert.deepEqual(linked.body, { revision:1, link });
+  hub.validateTodo = async () => { throw new Error('Todo no longer exists'); };
   const unlinked = await requestCollab({ action:'saveTodo', id:task, revision:1, link:null });
   assert.deepEqual(unlinked.body, { revision:2, link:null });
   const stale = await requestCollab({ action:'saveTodo', id:task, revision:1, link });
   assert.deepEqual(stale.body, { conflict:true, revision:2, link:null });
+  const adminScope = { mode:'clearTodoReference', host:left.id, id:task, revision:2, confirm:true };
+  await assert.rejects(webTodo(hub, '2', { ...adminScope, revision:0 }), /没有可解除/);
+  assert.deepEqual(await webTodo(hub, '1', adminScope), { revision:2, link:null });
   const { body } = await upstream(left, 'snapshot', { grant:bound.client.grant });
   const url = new URL(material.url + '/v1/events');
   url.protocol = 'wss:';
@@ -240,11 +304,54 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   await hub.admin('1', { mode:'mobileRevoke', host:left.id, client:client.clientId });
   assert.equal((await closed)[0], 4401);
 
+  const cleanup = { host:left.id, id:receipt.body.target, binding:hub.binding('1', left.id) };
+  const savedReference = await webTodo(hub, '1', { ...cleanup, mode:'saveSharedTodo', revision:0, link }, async () => {});
+  assert.equal(savedReference.revision, 1);
+  await hub.admin('1', { mode:'enable', host:left.id, enabled:false });
+  assert.equal((await webTodo(hub, '1', { ...cleanup, mode:'listTodoReferences' })).items.length, 1);
+  assert.equal((await webTodo(hub, '2', { ...cleanup, mode:'listTodoReferences' })).items.length, 0);
+  assert.deepEqual(await webTodo(hub, '1', { ...cleanup, mode:'clearTodoReference', revision:1, confirm:true }), { revision:2, link:null });
+  await hub.admin('1', { mode:'enable', host:left.id, enabled:true });
+
+  const business = await productivityFixture(t);
+  const validate = (link, context) => business.app.hub.validateTodo(link, context);
+  const cases = [
+    ['task deletion', async ({ id }) => business.edit('todo.deleteTask', { id })],
+    ['list deletion', async ({ id, listId }) => business.edit('todo.deleteList', { id:listId, taskIds:[id] })],
+    ['advance occurrence', async ({ id }) => business.edit('todo.setCompleted', { id, completed:true, occurrence:0 })],
+    ['switch dataset', async () => { await business.createWorkspace('Another isolated workspace'); return { status:200 }; }],
+  ];
+  for (const [label, expire] of cases) {
+    const listId = randomUUID(), id = randomUUID();
+    assert.equal((await business.edit('todo.createList', { id:listId, name:label })).status, 200);
+    const repeat = label === 'advance occurrence';
+    const plan = repeat ? { anchor:{ date:'2026-12-10', time:null, offset:null }, repeat:'DAILY',
+      priority:'NORMAL', rule:{ interval:1, weekdays:0, monthEnd:false, until:null, count:null, zone:null } } : undefined;
+    const todo = await business.edit('todo.createTask', { id, listId, text:label, ...(plan && { plan }) });
+    assert.equal(todo.status, 200, JSON.stringify(todo.data));
+    const link = { dataset:business.ctx().datasetId, owner:listId, task:id, occurrence:repeat ? 0 : null };
+    const prior = await webTodo(hub, '1', { ...cleanup, mode:'sharedTodo' });
+    const published = await webTodo(hub, '1', { ...cleanup, mode:'saveSharedTodo', revision:prior.revision, link },
+      candidate => validate(candidate, business.ctx()));
+    assert.equal(published.revision, prior.revision + 1);
+    const changed = await expire({ id, listId });
+    assert.equal(changed.status, 200, label + ': ' + JSON.stringify(changed.data));
+    const snapshot = await business.read('todo.lists');
+    const removed = await webTodo(hub, '1', { ...cleanup, mode:'saveSharedTodo', revision:published.revision, link:null },
+      candidate => validate(candidate, business.ctx()));
+    assert.equal(removed.revision, published.revision + 1);
+    assert.deepEqual((await business.read('todo.lists')).data, snapshot.data);
+    const stale = await webTodo(hub, '1', { ...cleanup, mode:'saveSharedTodo', revision:published.revision, link }, async () => {
+      throw new Error('stale revision should be rejected before touching the writer');
+    });
+    assert.deepEqual(stale, { conflict:true, ...removed });
+  }
+
   await hub.admin('1', { mode:'enableIpcObservation', host:left.id, enabled:true });
   await hub.admin('1', { mode:'bindIpc', host:left.id, code:left.issue() });
   left.grant('fnOS-CLI-MCP');
   const store = await new Store(join(root, 'service')).init();
-  const agents = await AgentService.open({ store, hub, catalog:() => { throw new Error('AI touched Writer'); } });
+  const agents = await AgentService.open({ store, hub, workflows, catalog:() => { throw new Error('AI touched Writer'); } });
   const input = { ...row, host:left.id };
   const originalOperationId = Date.now() + '-' + randomUUID();
   const req = { operation:'ai.tasks.create', input, operationId:originalOperationId };
@@ -265,6 +372,84 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   assert.equal(remote.data.target, sent.data.bridgeReceipt.target);
   await assert.rejects(hub.command(IPC_PRINCIPAL, left.id,
     { action:'decide', operationId:makeUuid7(), task:receipt.body.target, approve:true }), /未授权/);
+
+  const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\dp-hub-ipc-' + randomUUID() : join(root, 'agent.sock');
+  const ipc = agents.createServer();
+  await new Promise(resolve => ipc.listen(socketPath, resolve));
+  const env = { ...process.env, DORMPANEL_AGENT_SOCKET:socketPath };
+  const mcp = new Client({ name:'hub-workflow-test', version:'1' });
+  await mcp.connect(new StdioClientTransport({ command:process.execPath, args:['src/mcp.mjs'], cwd:fnos, env, stderr:'pipe' }));
+  t.after(async () => { await mcp.close(); await new Promise(resolve => ipc.close(resolve)); });
+  const cli = async (name, input) => {
+    const child = spawn(process.execPath, ['src/cli.mjs', name, '--json'], { cwd:fnos, env });
+    const closed = once(child, 'close');
+    let output = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+    child.stdin.end(JSON.stringify(input));
+    await closed;
+    return JSON.parse(output);
+  };
+  const mcpTool = async (name, args) => (await mcp.callTool({ name, arguments:args })).structuredContent;
+  assert.ok((await mcp.listTools()).tools.some(row => row.name === 'ai_workflows_get'));
+  const propose = async (operation, input) => {
+    const operationId = Date.now() + '-' + randomUUID();
+    const request = await mcpTool('ai_approvals_request', { operation, input, targetOperationId:operationId,
+      operationId:Date.now() + '-' + randomUUID() });
+    assert.ok(request.ok, JSON.stringify(request));
+    return { operationId, approvalId:request.data.approvalId };
+  };
+  const bind = async host => {
+    await hub.admin('1', { mode:'bindIpc', host:host.id, code:host.issue() });
+    host.grant(hub.grant(hub.state.hosts[host.id], IPC_PRINCIPAL).clientId);
+  };
+  await hub.admin('1', { mode:'enableIpcObservation', host:right.id, enabled:true });
+  await bind(right);
+
+  const old = await propose('ai.tasks.create', { ...input, title:'Stale approval fixture' });
+  await bind(left);
+  await assert.rejects(agents.admin({ action:'approve', id:old.approvalId }, '1', true), /STALE/);
+  const approved = await propose('ai.tasks.create', { ...input, title:'Consumed approval fixture' });
+  await agents.admin({ action:'approve', id:approved.approvalId }, '1', true);
+  const writeIntent = agents.save.bind(agents);
+  agents.save = async () => {
+    await writeIntent();
+    if (agents.state.receipts.some(row => row.operationId === approved.operationId && !row.result)) {
+      agents.save = writeIntent;
+      await bind(left);
+    }
+  };
+  const stopped = await mcpTool('ai_tasks_create', { ...input, title:'Consumed approval fixture', ...approved });
+  assert.equal(stopped.ok, false);
+  assert.ok(agents.state.receipts.find(row => row.operationId === approved.operationId).upstream);
+  assert.equal(hub.state.operations[agents.bridgeId(approved.operationId)], undefined);
+  const currentQueue = await hub.call(IPC_PRINCIPAL, { host:left.id, view:'queue' });
+  assert.ok(currentQueue.body.items.every(row => row.title !== 'Consumed approval fixture'));
+
+  const workflowInput = { title:'IPC workflow', steps:creation.steps.map(step => ({ ...step, acceptance:false })) };
+  const staleWorkflow = await propose('ai.workflows.create', workflowInput);
+  await agents.admin({ action:'approve', id:staleWorkflow.approvalId }, '1', true);
+  await bind(right);
+  assert.equal((await mcpTool('ai_workflows_create', { ...workflowInput, ...staleWorkflow })).error.code, 'STALE');
+
+  const validWorkflow = await propose('ai.workflows.create', workflowInput);
+  await agents.admin({ action:'approve', id:validWorkflow.approvalId }, '1', true);
+  const ipcFlow = await mcpTool('ai_workflows_create', { ...workflowInput, ...validWorkflow });
+  assert.ok(ipcFlow.ok, JSON.stringify(ipcFlow));
+  const workflow = ipcFlow.data.id;
+  assert.match(workflow, /^[0-9a-f]{64}$/);
+  assert.equal((await cli('ai.workflows.get', { workflow })).data.id, workflow);
+  assert.equal(await workflows.get('1', workflow), null);
+  workflows.ipcAllowed = () => agents.state.permissions.includes('ai-control');
+  await until(async () => {
+    await workflows.tick();
+    return (await workflows.get(IPC_PRINCIPAL, workflow))?.state === 'complete';
+  });
+  await workflows.modify(IPC_PRINCIPAL, { workflow, action:'archive' });
+  assert.equal((await mcpTool('ai_workflows_get', { workflow })).data.id, workflow);
+  const legacyWorkflow = randomUUID();
+  await hub.persist({ ...hub.state, workflowArchive:{ ...hub.state.workflowArchive,
+    [legacyWorkflow]:{ ...ipcFlow.data, id:legacyWorkflow, owner:IPC_PRINCIPAL, archivedAt:Date.now() } } });
+  assert.equal((await cli('ai.workflows.get', { workflow:legacyWorkflow })).data.id, legacyWorkflow);
 
   for (let i = 0; i < 34; i++) {
     const input = { ...creation, operationId:makeUuid7(), title:'Archive capacity ' + i };
@@ -305,4 +490,24 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   assert.equal(expiredResult.body.admission, undefined);
   assert.equal(hub.state.operations[expired], undefined);
   await assert.rejects(workflows.create('1', { ...creation, operationId:expired }), /接收窗口/);
+  const active = await workflows.create('1', { ...creation, operationId:makeUuid7() });
+  const protectedId = makeUuid7();
+  await hub.persist({ ...hub.state, operations:{ ...hub.state.operations,
+    [protectedId]:{ phase:'dispatching', receiptState:'unknown', settled:false } } });
+  workflows.historyLimit = 2;
+  hub.archiveBucketLimit = 1;
+  try {
+    Date.now = () => now() + 35 * 86_400_000;
+    await workflows.compact();
+    await hub.admin('1', { mode:'compactJournal' });
+  } finally {
+    Date.now = now;
+  }
+  assert.equal(await workflows.get('1', flow.id), null);
+  assert.equal((await workflows.get('1', active.id)).id, active.id);
+  assert.ok(hub.state.operations[protectedId]);
+  assert.equal(await hub.operation(command.operationId), undefined);
+  assert.equal((await hub.call('1', viewReceipt)).body.detail, 'hub_receipt_history_unavailable');
+  assert.equal((await hub.command('1', left.id, command)).status, 410);
+  await assert.rejects(workflows.create('1', creation), /接收窗口/);
 });

@@ -26,7 +26,8 @@ add('ai.projects.list', '读取独立 CLI/MCP 配对身份下的授权项目', {
 add('ai.queue.list', '读取独立 CLI/MCP 身份下的托管队列', { host:agentHost, before:text.optional() }, null);
 add('ai.tasks.get', '查询指定授权任务的脱敏状态', agentTask, null);
 add('ai.workspace.list', '查询独立 CLI/MCP 身份可见的工作区', { host:agentHost }, null);
-add('ai.workflows.get', '读取当前 CLI/MCP 授权主体的工作流', { workflow:id.optional() }, null);
+export const workflowIdentity = /^(?:[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+add('ai.workflows.get', '读取当前 CLI/MCP 授权主体的工作流', { workflow:z.string().regex(workflowIdentity).optional(), archived:z.boolean().optional(), before:text.optional() }, null);
 add('ai.workflows.create', '申请独立批准后创建有界跨主机工作流', {
   title:z.string().min(1).max(120),
   steps:z.array(z.strictObject({ host:agentHost, workspace:agentHost, provider:agentHost, title:z.string().min(1).max(120),

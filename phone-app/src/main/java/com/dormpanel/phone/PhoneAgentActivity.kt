@@ -1046,7 +1046,7 @@ class PhoneAgentActivity : AppCompatActivity() {
         val shared = row.link
         if (shared != null) {
             val found = runCatching { agents.todo(shared) }.getOrNull()
-            form.label(found?.second?.text ?: "共享待办 · ${shared.task}")
+            form.label(found?.second?.text ?: "原共享 Todo 或期次不可用 · ${shared.task}")
             form.addView(scheduleButton("解除共享关联") {
                 runAction {
                     val result = source.saveSharedTodo(endpoint, task, row.revision, null)

@@ -673,8 +673,14 @@ private class AgentManagedDialog(
             launch {
                 val row = source.sharedTodo(route, task.id)
                 val view = context.agentColumn()
-                view.addView(context.agentText(row.link?.let { "共享待办 ${it.task} · 修订 ${row.revision}" }
-                    ?: "当前没有共享关联 · 修订 ${row.revision}", 17f, palette.text))
+                val linkedStatus = context.agentText(row.link?.let { "共享待办 ${it.task} · 修订 ${row.revision}" }
+                    ?: "当前没有共享关联 · 修订 ${row.revision}", 17f, palette.text)
+                view.addView(linkedStatus)
+                row.link?.let { link ->
+                    actions.validate(AgentTodoLink(link.dataset, link.owner, link.task, link.occurrence)) { issue ->
+                        if (issue != null) linkedStatus.text = issue
+                    }
+                }
                 val local = actions.linked(host, task.id)?.takeIf { it.dataset != null }
                 if (local != null) view.receiptButton("共享本机已关联的待办") {
                     actions.validate(local) { issue ->

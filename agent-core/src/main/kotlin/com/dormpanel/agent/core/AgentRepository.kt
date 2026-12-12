@@ -329,6 +329,9 @@ class AgentRepository(
                     if (exception is AgentGap || exception is JSONException || exception is IllegalArgumentException) {
                         cursorValid = false
                     }
+                    // A restarted peer can leave idle HTTPS sockets from the previous epoch in the pool.
+                    // Keep command transports independent and reconnect observation on fresh sockets.
+                    transport.discardIdleConnections()
                     val retry = when {
                         exception is SSLException && !interruptedHandshake(exception) -> AgentConnection.TLS_FAILED
                         failures == 0 -> AgentConnection.RECONNECTING

@@ -9,12 +9,31 @@ const pendingForm = new Map();
 const indexKey = 'dormpanel.agent.operations.v1';
 const operationIndex = () => JSON.parse(localStorage.getItem(indexKey) ?? '[]');
 
-async function remember(kind, host, payload, workflowBindings = null) {
-  const principal = state.principal;
-  const binding = host ? state.hosts.find(row => row.id === host)?.controlBinding : JSON.stringify(workflowBindings);
+function authority(hosts) {
+  return Object.freeze({ principal:state.principal, page, bindings:Object.freeze(
+    Object.fromEntries(hosts.map(host => [host.id, host.controlBinding]))) });
+}
+
+function currentAuthority(scope) {
+  return scope?.page === page && scope.principal === state.principal && !document.hidden && state.enabled &&
+    Object.entries(scope.bindings).every(([id, binding]) => binding &&
+      state.hosts.some(host => host.id === id && host.enabled && host.controlBinding === binding));
+}
+
+function requireAuthority(scope, ticket = dialog.formTicket) {
+  if (!currentAuthority(scope) || ticket !== dialog.formTicket || !dialog.open)
+    throw new Error('原确认授权已失效。请保留需要的输入，重新打开目标并确认。');
+}
+
+async function remember(kind, host, payload, scope, todo = null) {
+  const ticket = dialog.formTicket;
+  requireAuthority(scope, ticket);
+  const principal = scope.principal;
+  const binding = host ? scope.bindings[host] : JSON.stringify(scope.bindings);
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
     n => n.toString(16).padStart(2, '0')).join('');
+  requireAuthority(scope, ticket);
   const rows = operationIndex();
   const previousForm = pendingForm.get(dialog.formTicket);
   if (dialog.open && previousForm && (previousForm.hash !== hash || previousForm.kind !== kind ||
@@ -22,15 +41,17 @@ async function remember(kind, host, payload, workflowBindings = null) {
     throw new Error('当前表单已有待核对操作。请恢复原参数，或先核对回执。');
   const existing = rows.find(row => !row.confirmed && row.kind === kind && row.host === host && row.hash === hash && row.principal === principal);
   if (existing) {
+    if (JSON.stringify(existing.todo ?? null) !== JSON.stringify(todo))
+      throw new Error('待核对操作使用了不同的 Todo 意图，请从恢复原操作入口核对');
     if (existing.binding !== binding) throw new Error('原操作授权已变化，只能按原操作身份核对');
     if (dialog.open) pendingForm.set(dialog.formTicket, existing);
     return existing;
   }
   const id = uuid7();
-  const outstanding = rows.filter(row => !row.confirmed);
+  const outstanding = rows.filter(row => !row.confirmed || row.todo);
   if (outstanding.length >= 128) throw new Error('请先核对浏览器中的原操作');
-  const entry = { id, kind, host, hash, principal, binding };
-  localStorage.setItem(indexKey, JSON.stringify([...rows.filter(row => row.confirmed).slice(-32),
+  const entry = { id, kind, host, hash, principal, binding, ...(todo && { todo }) };
+  localStorage.setItem(indexKey, JSON.stringify([...rows.filter(row => row.confirmed && !row.todo).slice(-32),
     ...outstanding, entry]));
   if (dialog.open) pendingForm.set(dialog.formTicket, entry);
   return entry;
@@ -70,7 +91,7 @@ async function refresh() {
     if (generation !== page || document.hidden) return;
     const previous = state.hosts.find(host => host.id === selected);
     const next = status.hosts.find(host => host.id === selected);
-    if (status.enabled !== state.enabled || previous?.enabled !== next?.enabled ||
+    if (status.principal !== state.principal || status.enabled !== state.enabled || previous?.enabled !== next?.enabled ||
       previous?.controlBinding !== next?.controlBinding || previous?.url !== next?.url || previous?.pin !== next?.pin) {
       invalidate();
       await updateStatus();
@@ -148,7 +169,7 @@ async function call(input, signal = AbortSignal.timeout(15_000)) {
   return result;
 }
 
-function form(title, fields, submit) {
+function form(title, fields, submit, scope) {
   const ticket = Symbol();
   pendingForm.clear();
   dialog.formTicket = ticket;
@@ -168,11 +189,13 @@ function form(title, fields, submit) {
     return control;
   });
   byId('hub-dialog-title').textContent = title;
+  byId('hub-submit').textContent = '确认';
   byId('hub-submit').hidden = !submit;
   byId('hub-form').onsubmit = event => {
     event.preventDefault();
     const data = Object.fromEntries(controls.map(control => [control.name, control.value]));
     void run(async () => {
+      if (scope) requireAuthority(scope, ticket);
       await submit(data);
       if (dialog.open && ticket === dialog.formTicket) dialog.close();
     }, byId('hub-submit'));
@@ -233,13 +256,15 @@ function uuid7() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
 }
 
-async function command(host, payload) {
-  const { id:operationId, binding } = await remember('command', host, payload);
+async function command(host, payload, scope, todo = null) {
+  const ticket = dialog.formTicket;
+  const { id:operationId, binding } = await remember('command', host, payload, scope, todo);
+  requireAuthority(scope, ticket);
   try {
     const receipt = await call({ mode:'command', host, binding, command:{ ...payload, operationId } });
     if (receipt.operationId === operationId && ['accepted','received','rejected','observed','failed'].includes(receipt.state)) confirmOperation(operationId);
     feedback.textContent = [receipt.state, operationId, receipt.reason].filter(Boolean).join(' · ');
-    return receipt;
+    return { ...receipt, operationId };
   } catch (error) {
     throw new Error(error.message + ' · ' + operationId + '。可核对原操作，或保留原参数重新提交。');
   }
@@ -258,7 +283,16 @@ async function showRecovery() {
       if (evidence.found || evidence.operationId === row.id && ['received','accepted','rejected','observed','failed'].includes(evidence.state)) {
         confirmOperation(row.id);
       }
-      form('原操作核对', []).append(element('pre', JSON.stringify(evidence, null, 2)));
+      const fields = form('原操作核对', []);
+      fields.append(element('pre', JSON.stringify(evidence, null, 2)));
+      if (row.todo) {
+        if (evidence.target && evidence.action === 'create' && ['received','accepted'].includes(evidence.state))
+          fields.append(button('恢复原 Todo 关联', () => confirmTodoIntent(row, evidence.target)));
+        fields.append(button('放弃 Todo 关联恢复', () => {
+          clearTodoIntent(row.id);
+          dialog.close();
+        }));
+      }
     }));
   }
 }
@@ -271,16 +305,53 @@ function todoFromUrl() {
     owner:params.get('owner'), task:params.get('task'), occurrence:occurrence ? Number(occurrence) : null } };
 }
 
-async function associateTodo(todo, host, id, remove = false, expected = undefined) {
-  const prior = await call({ mode:'sharedTodo', host, id });
-  if (prior.link && JSON.stringify(prior.link) !== JSON.stringify(todo.link) ||
-    !prior.link && remove) throw new Error('任务已有不同的关联，或关联已经解除');
+function clearTodoIntent(id) {
+  localStorage.setItem(indexKey, JSON.stringify(operationIndex().map(row => {
+    if (row.id !== id) return row;
+    const { todo, ...rest } = row;
+    return rest;
+  })));
+}
+
+async function confirmTodoIntent(row, target) {
+  const host = state.hosts.find(host => host.id === row.host);
+  if (!host || state.principal !== row.principal || host.controlBinding !== row.binding)
+    throw new Error('原授权已变更，保留 Agent 任务及关联意图');
+  const scope = authority([host]);
+  form('恢复原 Todo 关联', [], async () => {
+    const ticket = dialog.formTicket;
+    const evidence = await call({ mode:'read', host:row.host, view:'receipt', id:row.id, binding:row.binding });
+    if (evidence.target !== target || evidence.action !== 'create' ||
+      !['received','accepted'].includes(evidence.state)) throw new Error('未能核验原创建回执');
+    const query = new URLSearchParams({ view:'todo.task', workspaceId:row.todo.workspaceId, id:row.todo.link.task });
+    const response = await fetch('./api/productivity?' + query, { cache:'no-store' });
+    if (!response.ok) throw new Error('原 Todo 不可读取，Agent 任务仍保留');
+    const version = await response.json();
+    const todo = { link:row.todo.link, context:{ workspaceId:version.workspaceId, version:version.version,
+      catalogVersion:version.catalogVersion } };
+    requireAuthority(scope, ticket);
+    await associateTodo(todo, row.host, target, scope, false, 0);
+    clearTodoIntent(row.id);
+  }, scope).append(element('p', 'Todo ' + row.todo.link.task + ' · Agent 任务 ' + target));
+}
+
+async function associateTodo(todo, host, id, scope, remove = false, expected = undefined) {
+  const ticket = dialog.formTicket;
+  requireAuthority(scope, ticket);
+  const binding = scope.bindings[host];
+  const prior = await call({ mode:'sharedTodo', host, id, binding });
+  const same = prior.link && ['dataset','owner','task','occurrence'].every(key => prior.link[key] === todo.link[key]);
+  if (prior.link && !same || !prior.link && remove) throw new Error('任务已有不同的关联，或关联已经解除');
+  if (!remove && same) {
+    await call({ mode:'todoTasks', context:todo.context, link:todo.link });
+    return;
+  }
   if (expected !== undefined && expected !== prior.revision) throw new Error('页面中的关联修订已变化');
-  if (!remove && prior.link) return showTodo(todo);
-  const saved = await call({ mode:'saveSharedTodo', host, id, revision:prior.revision,
+  requireAuthority(scope, ticket);
+  const saved = await call({ mode:'saveSharedTodo', host, id, binding, revision:prior.revision,
     link:remove ? null : todo.link, context:todo.context });
   if (saved.conflict) throw new Error('已有其他客户端更新，请重新读取当前关联');
-  await showTodo(todo);
+  feedback.textContent = remove ? '已解除共享关联' : '已确认共享关联';
 }
 
 async function showTodo(todo) {
@@ -302,7 +373,13 @@ async function showTodo(todo) {
   for (const row of evidence.items) {
     const host = state.hosts.find(host => host.id === row.host);
     content.append(element('p', [host?.label, row.id, row.state].filter(Boolean).join(' · ')),
-      button('解除共享关联', () => form('解除共享关联', [], () => associateTodo(current, row.host, row.id, true, row.revision))));
+      button('解除共享关联', () => {
+        const scope = authority([host]);
+        return form('解除共享关联', [], async () => {
+          await associateTodo(current, row.host, row.id, scope, true, row.revision);
+          await showTodo(current);
+        }, scope);
+      }));
   }
   for (const host of state.hosts.filter(row => row.enabled && row.controlPaired)) {
     content.append(button('选择任务 · ' + host.label, () => showHost(host.id, current)));
@@ -319,7 +396,13 @@ async function showHost(id, todo = null) {
   refreshView = null;
   selected = id;
   const current = ++page;
-  const read = (view, extra) => call({ mode: 'read', host: id, view, ...extra });
+  const scope = authority([host]);
+  const scopedForm = (title, fields, submit) => {
+    if (!currentAuthority(scope)) throw new Error('原授权已失效，请重新打开目标');
+    return form(title, fields, submit, scope);
+  };
+  const submitCommand = (payload, todo = null) => command(id, payload, scope, todo);
+  const read = (view, extra) => call({ mode: 'read', host: id, view, ...(view === 'snapshot' || view === 'history' || view === 'statistics' ? {} : { binding:scope.bindings[id] }), ...extra });
   const manage = async (mode, data) => { await call({ mode, host: id, ...data }); await updateStatus(); };
   const heading = element('h2', host.label);
   const actions = element('nav');
@@ -438,9 +521,9 @@ async function showHost(id, todo = null) {
       if (project.scopes.includes('git_write') && project.worktree)
         panel.append(button('新建受管 Worktree', async () => {
           const facts = await read('workspace', { id:project.id });
-          form('新建受管 Worktree', [
+          scopedForm('新建受管 Worktree', [
             { label:'已授权 Git 引用', name:'base', options:[...new Set([project.base, ...facts.branches].filter(Boolean))] },
-          ], data => command(id, { action:'worktreeCreate', project:project.id, base:data.base, confirm:true }));
+          ], data => submitCommand({ action:'worktreeCreate', project:project.id, base:data.base, confirm:true }));
         }));
       for (const workspace of project.workspaces) {
         panel.append(button('工作区 · ' + workspace, async () => {
@@ -452,8 +535,8 @@ async function showHost(id, todo = null) {
           details.append(json(data));
           if (project.scopes.includes('git_write') &&
             data.managedWorktrees?.some(row => row.id === workspace && row.state === 'ready')) {
-            details.append(button('检查并移除受管 Worktree', () => form('由 Bridge 核对占用和本地修改', [],
-              () => command(id, { action:'worktreeRemove', workspace, confirm:true }))));
+            details.append(button('检查并移除受管 Worktree', () => scopedForm('由 Bridge 核对占用和本地修改', [],
+              () => submitCommand({ action:'worktreeRemove', workspace, confirm:true }))));
           }
           show(details);
           privileged = { clear:() => result.replaceChildren(), check:async () => {
@@ -471,13 +554,13 @@ async function showHost(id, todo = null) {
       }
     }
     if (todo) for (const task of control.tasks.slice(0, 32)) {
-      panel.append(button('关联已有任务 · ' + (task.title ?? task.id), () => form('发布共享关联', [],
-        () => associateTodo(todo, id, task.id))));
+      panel.append(button('关联已有任务 · ' + (task.title ?? task.id), () => scopedForm('发布共享关联', [],
+        () => associateTodo(todo, id, task.id, scope))));
     }
     show(panel);
   }
   function create(project, control, task, todo) {
-    const fields = form(task ? '继续会话' : '新建托管任务', [
+    const fields = scopedForm(task ? '继续会话' : '新建托管任务', [
       { label:'Provider', name:'provider', options:task ? [task.provider] : project.providers },
       { label:'工作区', name:'workspace', options:task ? [task.workspace] : project.workspaces },
       { label:'标题', name:'title', value:task?.title ?? todo?.title },
@@ -490,13 +573,15 @@ async function showHost(id, todo = null) {
     ], async data => {
       const dependencies = Array.from(rows.querySelectorAll('input:checked'), input => input.value);
       if (dependencies.length > 8) throw new Error('最多选择 8 项依赖');
-      const receipt = await command(id, { ...data, action:'create', priority:Number(data.priority),
+      const intent = todo && { link:todo.link, workspaceId:todo.context.workspaceId };
+      const receipt = await submitCommand({ ...data, action:'create', priority:Number(data.priority),
         startMode:data.startMode === '加入队列' ? 'queue' : 'immediate',
         dependencyMode:data.dependencyMode === '前序执行成功' ? 'success' : 'verified',
         model:data.model === '主机默认' ? undefined : data.model,
-        effort:data.effort === '主机默认' ? undefined : data.effort, dependencies, session:task?.session });
+        effort:data.effort === '主机默认' ? undefined : data.effort, dependencies, session:task?.session }, intent);
       if (todo && receipt.target && ['accepted','received'].includes(receipt.state)) {
-        form('任务已创建，发布 Todo 关联', [], () => associateTodo(todo, id, receipt.target));
+        const row = operationIndex().find(row => row.id === receipt.operationId);
+        if (row && page === scope.page && dialog.open) await confirmTodoIntent(row, receipt.target);
       }
     });
     const picker = name => fields.querySelector('[name="' + name + '"]');
@@ -535,23 +620,26 @@ async function showHost(id, todo = null) {
     const provider = control.providers[task.provider];
     panel.append(element('h3', task.title || task.provider), element('p', `${task.state} · ${task.reason ?? task.project}`));
     panel.append(button('查看共享 Todo', async () => {
-      const { link, revision } = await call({ mode:'sharedTodo', host:id, id:taskId });
-      const facts = form('协作 Todo · 修订 ' + revision, []);
+      const { link, revision } = await call({ mode:'sharedTodo', host:id, id:taskId, binding:scope.bindings[id] });
+      if (lease !== lifetime || document.hidden) return;
+      const facts = scopedForm('协作 Todo · 修订 ' + revision, [], link ? () =>
+        associateTodo({ link }, id, taskId, scope, true, revision) : undefined);
       facts.append(link ? json(link) : element('p', '当前没有共享关系。'));
+      if (link) byId('hub-submit').textContent = '解除共享关联';
     }));
     const offer = (label, action) => panel.append(button(label, () =>
-      form(label, [], () => command(id, { action, task: taskId }))));
+      scopedForm(label, [], () => submitCommand({ action, task: taskId }))));
     if (project?.scopes.includes('task_control')) {
       if (['queued', 'resource', 'dependency'].includes(task.state)) {
         offer('取消排队', 'cancel');
-        panel.append(button('调整优先级', () => form('调整优先级', [
+        panel.append(button('调整优先级', () => scopedForm('调整优先级', [
           { label:'优先级', name:'priority', options:['-5','-4','-3','-2','-1','0','1','2','3','4','5'], value:String(task.priority) },
-        ], data => command(id, { action:'priority', task:taskId, priority:Number(data.priority) }))));
+        ], data => submitCommand({ action:'priority', task:taskId, priority:Number(data.priority) }))));
       }
       if (['waiting', 'running'].includes(task.state) && provider?.interrupt) offer('中断', 'interrupt');
       if (['waiting', 'running'].includes(task.state) && provider?.steer) panel.append(button('补充指令', () =>
-        form('补充指令', [{ label:'指令', name:'prompt', text:true }], data =>
-          command(id, { action:'steer', task:taskId, prompt:data.prompt }))));
+        scopedForm('补充指令', [{ label:'指令', name:'prompt', text:true }], data =>
+          submitCommand({ action:'steer', task:taskId, prompt:data.prompt }))));
       if (['succeeded', 'failed', 'cancelled'].includes(task.state))
         panel.append(button('继续会话', () => create(project, control, task)));
       if (['failed','cancelled'].includes(task.state)) offer('重试已终结任务', 'retry');
@@ -566,21 +654,23 @@ async function showHost(id, todo = null) {
         if (!current) throw new Error('请求已失效');
         const binding = { task: taskId, request: current.id, fingerprint: current.fingerprint };
         if (current.kind === 'permission') {
-          const fields = form('权限请求', []);
+          const fields = scopedForm('权限请求', []);
           fields.append(json(current.context));
           if (current.context.canApprove) fields.append(button('允许本次', async () => {
-            dialog.close();
-            await command(id, { ...binding, action: 'decide', approve: true });
+            requireAuthority(scope, ticket);
+            await submitCommand({ ...binding, action:'decide', approve:true });
+            if (ticket === dialog.formTicket) dialog.close();
           }));
           fields.append(button('拒绝本次', async () => {
-            dialog.close();
-            await command(id, { ...binding, action: 'decide', approve: false });
+            requireAuthority(scope, ticket);
+            await submitCommand({ ...binding, action:'decide', approve:false });
+            if (ticket === dialog.formTicket) dialog.close();
           }));
         } else {
-          const fields = form('提交结构化输入', [], () => {
+          const fields = scopedForm('提交结构化输入', [], () => {
             const answers = Object.fromEntries(entries.map(([key, inputs, custom]) =>
               [key, [...inputs.filter(input => input.checked).map(input => input.value), ...(custom?.value ? [custom.value] : [])]]));
-            return command(id, { ...binding, action: 'answer', answers });
+            return submitCommand({ ...binding, action: 'answer', answers });
           });
           const entries = current.context.questions.map(question => {
             const field = element('fieldset');
@@ -640,7 +730,26 @@ async function showHost(id, todo = null) {
   }
 }
 
-byId('hub-reload').before(button('恢复原操作', showRecovery),
+async function manageTodoReferences(host, offset = 0) {
+  const principal = state.principal;
+  const { items, next } = await call({ mode:'listTodoReferences', host, offset });
+  if (principal !== state.principal || document.hidden) return;
+  const fields = form('管理失效 Todo 引用', []);
+  for (const row of items) {
+    fields.append(element('p', row.id + ' · ' + row.link.task), button('清理此引用', () =>
+      form('确认以协作管理员身份清理此引用', [], async () => {
+        if (state.principal !== principal) throw new Error('管理员身份已变更');
+        const result = await call({ mode:'clearTodoReference', host, id:row.id, revision:row.revision, confirm:true });
+        if (result.conflict) throw new Error('修订已变化，请重新读取');
+        await manageTodoReferences(host, offset);
+      })));
+  }
+  if (next !== null) fields.append(button('下一页', () => manageTodoReferences(host, next)));
+}
+
+byId('hub-reload').before(button('管理失效 Todo 引用', () => form('按源主机查找本协作范围的引用', [
+  { label:'源 Host ID', name:'host' },
+], data => manageTodoReferences(data.host))), button('恢复原操作', showRecovery),
   button('整理 Hub 操作日志', async () => {
     const result = await call({ mode:'compactJournal' });
     feedback.textContent = '操作日志 · ' + result.capacity.operations + ' / ' + result.capacity.limit +
@@ -678,6 +787,10 @@ async function showIpc() {
       await showIpc();
     }), element('h3', '待批准的 AI 操作'));
   for (const approval of admin.approvals.filter(row => row.operation.startsWith('ai.') && !row.consumed && !row.approvedBy)) {
+    if (approval.bindingCurrent === false) {
+      content.append(element('p', approval.operation + ' · 原审批授权已失效，请重新申请'));
+      continue;
+    }
     content.append(button(approval.operation, () => {
       form('批准具体 CLI/MCP 操作', [], async () => {
         await call({ mode: 'ipcManage', action: 'approve', id: approval.id });
@@ -701,14 +814,26 @@ async function showWorkflows(archived = false, before = undefined, current = und
   if (page !== current) return;
   content.replaceChildren(element('h2', '跨主机工作流'), button('新建工作流', newWorkflow),
     button(archived ? '活动工作流' : '归档历史', () => showWorkflows(!archived)),
-    element('p', '工作流容量 ' + data.capacity.active + ' / ' + data.capacity.limit));
+    element('p', '工作流容量 ' + data.capacity.active + ' / ' + data.capacity.limit +
+      ' · 归档 ' + data.capacity.archived + ' / ' + data.capacity.archiveLimit));
+  if (archived) content.append(button('整理到期归档', async () => {
+    const result = await call({ mode:'workflowCompact' });
+    await showWorkflows(true);
+    feedback.textContent = '保留 ' + result.archived + ' 条归档；' + result.unlinkFailures + ' 个文件待重试清理。';
+  }));
   if (data.next) content.append(button('下一页', () => showWorkflows(true, data.next)));
   for (const flow of data.items) {
     const card = element('section');
     card.className = 'panel';
+    if (flow.historyUnavailable) {
+      card.append(element('p', flow.id + ' · 完整历史已回收'));
+      content.append(card);
+      continue;
+    }
     card.append(element('h3', flow.title), element('p', flow.state));
+    const scope = authority(state.hosts.filter(host => flow.steps.some(step => step.host === host.id)));
     const change = async (action, extra) => {
-      await call({ mode:'workflowModify', workflow:flow.id, action, ...extra });
+      await call({ mode:'workflowModify', workflow:flow.id, action, bindings:scope.bindings, ...extra });
       await showWorkflows();
     };
     if (!archived && ['complete','cancelled'].includes(flow.state) &&
@@ -719,7 +844,8 @@ async function showWorkflows(archived = false, before = undefined, current = und
       card.append(button('保留证据并归档待核对工作流', () =>
         form('归档后通过步骤回执人工核对', [], () => change('park'))));
     if (flow.state === 'running') card.append(button('暂停', () => change('pause')));
-    if (flow.state === 'paused') card.append(button('继续', () => change('resume')));
+    if (flow.state === 'paused') card.append(button('继续', () =>
+      form('确认继续原工作流', [], () => change('resume'), scope)));
     if (['running','paused'].includes(flow.state)) card.append(button('取消后续派送', () =>
       form('取消后续派送，已派送的任务由各 Bridge 管理。', [], () => change('cancel'))));
     for (const [index, step] of flow.steps.entries()) {
@@ -734,11 +860,11 @@ async function showWorkflows(archived = false, before = undefined, current = und
         card.append(button('核对原操作', () => change('check', { index })));
       if (step.state === 'review') card.append(button('验收并交接摘要', () => form('确认前序结果', [
         { label:'确认过的结果摘要、输入版本证据或交接说明', name:'summary', text:true },
-      ], data => change('accept', { index, ...data }))));
+      ], data => change('accept', { index, ...data }), scope)));
       if (['failed','cancelled'].includes(step.state) && flow.state !== 'cancelled')
         card.append(button('重试此步骤', () => form('创建一次新的执行尝试', [
           { label:'本次任务指令', name:'prompt', text:true },
-        ], data => change('retry', { index, ...data }))));
+        ], data => change('retry', { index, ...data }), scope)));
     }
     content.append(card);
   }
@@ -747,8 +873,10 @@ async function showWorkflows(archived = false, before = undefined, current = und
 async function newWorkflow() {
   const fields = [];
   const current = page;
-  for (const host of state.hosts.filter(row => row.controlPaired && row.enabled)) {
-    const data = await call({ mode:'read', host:host.id, view:'control' });
+  const hosts = state.hosts.filter(row => row.controlPaired && row.enabled);
+  const scope = authority(hosts);
+  for (const host of hosts) {
+    const data = await call({ mode:'read', host:host.id, view:'control', binding:scope.bindings[host.id] });
     for (const project of data.projects.filter(row => row.scopes.includes('task_control'))) {
       for (const workspace of project.workspaces)
         for (const provider of project.providers) fields.push({ host, workspace, provider });
@@ -778,12 +906,15 @@ async function newWorkflow() {
       confirmWorkflow();
     }));
   };
-  const confirmWorkflow = () => form('确认创建工作流', [], submit)
+  const confirmWorkflow = () => form('确认创建工作流', [], submit, scope)
     .append(element('p', title + ' · ' + steps.length + ' 个步骤'));
   const submit = async () => {
     const bindings = Object.fromEntries(steps.map(({ host }) =>
       [host, fields.find(row => row.host.id === host)?.host.controlBinding]));
-    const { id:operationId } = await remember('workflow', null, { title, steps }, bindings);
+    const selectedScope = { ...scope, bindings };
+    const ticket = dialog.formTicket;
+    const { id:operationId } = await remember('workflow', null, { title, steps }, selectedScope);
+    requireAuthority(selectedScope, ticket);
     await call({ mode:'workflowCreate', operationId, title, steps, bindings });
     confirmOperation(operationId);
     await showWorkflows();

@@ -240,9 +240,11 @@ export async function createApp({
             if (rawInput.mode === 'ipcManage') { send(200, await agents.admin(rawInput, user, true)); return; }
             if (rawInput.mode === 'workflowList') { send(200, rawInput.archived === true ? await workflows.history(user, rawInput.before) : workflows.list(user)); return; }
             if (rawInput.mode === 'workflowCreation') { send(200, await workflows.getCreation(user, rawInput.operationId)); return; }
+            if (rawInput.mode === 'workflowGet') { send(200, await workflows.get(user, rawInput.workflow)); return; }
             if (rawInput.mode === 'workflowCreate') { send(200, await workflows.create(user, rawInput)); return; }
+            if (rawInput.mode === 'workflowCompact') { send(200, await workflows.compact()); return; }
             if (rawInput.mode === 'workflowModify') { send(200, await workflows.modify(user, rawInput)); return; }
-            if (['sharedTodo','saveSharedTodo'].includes(rawInput.mode)) {
+            if (['sharedTodo','saveSharedTodo','listTodoReferences','clearTodoReference'].includes(rawInput.mode)) {
               send(200, await webTodo(hub, user, rawInput, link => verifyTodo(link, rawInput.context))); return;
             }
             if (rawInput.mode === 'todoTasks') {
