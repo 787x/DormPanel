@@ -47,16 +47,17 @@ test('AI 智能体正式导航、观察撤权与原操作恢复', { skip:!fixtur
   });
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
   const pin = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type:'spki', format:'der' })).digest('base64');
-  const browser = await chromium.launch({
+  const launch = () => chromium.launchPersistentContext(join(fixture, 'edge-profile'), {
     channel:process.env.BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : 'chromium'),
     args:['--ignore-certificate-errors-spki-list=' + pin],
+    viewport:{ width:1280, height:800 },
   });
+  let context = await launch();
   t.after(async () => {
-    await browser.close();
+    await context.close();
     await new Promise(resolve => proxy.close(resolve));
   });
-  const context = await browser.newContext({ viewport:{ width:1280, height:800 } });
-  const page = await context.newPage();
+  let page = context.pages()[0];
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const base = 'https://127.0.0.1:' + proxy.address().port + PREFIX + '/';
@@ -241,8 +242,12 @@ test('AI 智能体正式导航、观察撤权与原操作恢复', { skip:!fixtur
     await other.getByRole('button', { name:'解除本地重试关联' }).click();
     await other.getByRole('button', { name:'确认', exact:true }).click();
     await expect.poll(async () => (await recoveryIndex(page)).find(row => row.id === lost)?.detached).toBe(true);
-    await other.close();
-    await page.reload();
+    await context.close();
+    context = await launch();
+    page = context.pages()[0];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(base);
+    await page.getByRole('link', { name:'AI 智能体' }).click();
     await reserveTask(lostTitle);
     const refused = new Promise(resolve => page.once('dialog', async dialog => {
       await dialog.dismiss();
