@@ -237,7 +237,14 @@ class AgentBridgeIntegrationTest {
                         assertFalse(offline.current)
                         assertNotNull(offline.snapshot?.tasks?.get(aTask.id))
                         a.start()
-                        val restarted = wait("a") { online(it) && it.snapshot?.epoch != epoch }
+                        val restartedEpoch = AgentTransport(a.endpoint).use { transport ->
+                            val snapshot = transport.rest("snapshot", client)
+                            assertEquals(a.endpoint.hostId, snapshot.getString("hostId"))
+                            snapshot.getString("epoch")
+                        }
+                        assertNotEquals(epoch, restartedEpoch)
+                        val restarted = wait("a") { online(it) && it.snapshot?.epoch == restartedEpoch }
+                        assertTrue(restarted.notificationCandidates().isEmpty())
                         assertEquals(AgentObservation.STALE, restarted.snapshot!!.tasks.getValue(aTask.id).observation)
                         assertEquals("STALE", repository.task("a", aTask.id).getString("observation"))
                         assertTrue(restarted.snapshot.alerts.getValue(alert.id).acknowledged)

@@ -751,6 +751,10 @@ class Store:
             if getattr(self, "managed_enabled", False):
                 from .managed import queue_count
                 managed["managedQueued"] = queue_count(db, client)
+                if getattr(self, "public_queue_count", False):
+                    managed["hostQueued"] = db.execute(
+                        "SELECT COUNT(*) FROM managed_jobs WHERE state IN ('queued','resource','dependency')"
+                    ).fetchone()[0]
             return {"version": VERSION, "hostId": self.host, "epoch": self.meta(db, "epoch"),
                     "cursor": self.head(db), **managed, "tasks": [
                         self.visible_task(json.loads(row[0]), (row[1], row[2]))
@@ -914,6 +918,10 @@ def statistics(db, start, end):
     total = dict(db.execute(sql, params).fetchone())
     groups = [dict(row) for row in db.execute(
         sql + " GROUP BY provider,project ORDER BY COUNT(*) DESC,provider,project LIMIT 101", params)]
+    ended = db.execute("""SELECT COUNT(*) AS endedInRange,
+        COUNT(CASE WHEN state='FAILED' THEN 1 END) AS failedInRange
+        FROM tasks WHERE ended>=? AND ended<?""", (start, end)).fetchone()
+    total.update(dict(ended))
     total.pop("provider")
     total.pop("project")
     return {"start": start, "end": end, "total": total, "groups": groups[:100], "partialGroups": len(groups) > 100}

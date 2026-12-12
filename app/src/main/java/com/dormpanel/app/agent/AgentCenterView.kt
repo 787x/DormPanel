@@ -99,6 +99,7 @@ internal class AgentCenterView(
             agentGap(12)
             addView(title, LayoutParams(0, -2, 1f))
             addView(context.agentButton("托管任务") { managed() }.also(headerButtons::add))
+            addView(context.agentButton("fnOS 操作") { businessEvents() }.also(headerButtons::add))
             addView(context.agentButton("AI 设置") { context.agentPreferences(scope, controller, palette) }.also(headerButtons::add))
         })
         agentGap(10)
@@ -136,6 +137,26 @@ internal class AgentCenterView(
         toolbar()
         render()
         left.post { left.setSelection(state.scroll[state.tab]) }
+    }
+
+    private fun businessEvents() {
+        val routes = ui.settings.hosts.filter { it.enabled && "business_events" in it.scopes }
+        if (routes.isEmpty()) {
+            note("fnOS 业务操作", "移动端配对时可选择共享脱敏业务事件。")
+            return
+        }
+        scope.agentAction(context, "无法读取 fnOS 业务记录") {
+            val events = routes.mapNotNull {
+                runCatching { controller.source.businessEvents(it.endpoint.endpointId) }.getOrNull()
+            }.distinctBy(AgentBusinessEvents::source)
+            if (events.isEmpty()) note("fnOS 业务操作", "原授权来源暂不可用。")
+            else {
+                val list = events.flatMap(AgentBusinessEvents::items).sortedByDescending(AgentBusinessEvent::time)
+                note("fnOS 业务操作", list.joinToString("\n") {
+                    "${agentDate(it.time)} · ${it.operation} · ${it.state}"
+                }.ifEmpty { "没有待处理或近期业务操作。" })
+            }
+        }
     }
 
     fun active(value: Boolean) {
@@ -597,6 +618,15 @@ internal class AgentCenterView(
                     val saved = alert.copy(acknowledged = true)
                     alerts = alerts.map { if (it.first.hostId == host.hostId && it.second.id == alert.id) it.first to saved else it }
                     alertDetail(host, saved)
+                }
+            }
+        }
+        if (ui.settings.hosts.any { it.endpoint.endpointId == host.endpointId && "collaboration" in it.scopes }) {
+            if (alert.id in host.snapshot?.sharedHandled.orEmpty()) note("协作范围已处理", "Provider 请求状态由 Bridge 单独维护。")
+            else action("在协作范围标记已处理") {
+                scope.agentAction(context, "协作标记待核对") {
+                    controller.source.shareAlert(host.endpointId, alert.id)
+                    note("已保存协作标记", "Provider 请求状态由 Bridge 单独维护。")
                 }
             }
         }

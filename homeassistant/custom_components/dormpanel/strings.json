@@ -1,1 +1,20 @@
-{"config":{"step":{"user":{"title":"DormPanel","description":"Enable the private timetable relay and sidebar panel."}},"abort":{"already_configured":"DormPanel is already configured."}}}
+{
+  "config": {
+    "step": { "user": { "title": "DormPanel", "description": "Enable the private timetable relay and sidebar panel." } },
+    "abort": { "already_configured": "DormPanel is already configured." }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Agent Bridge sources",
+        "description": "Use an observe-only pairing code and verify the matching public certificate.",
+        "data": {
+          "pairing": "Short-lived pairing JSON",
+          "certificate": "Public TLS certificate (PEM)",
+          "remove": "Remove source"
+        }
+      }
+    },
+    "error": { "agent_pair_failed": "Pairing failed. Verify the HTTPS address, certificate and observe-only code." }
+  }
+}

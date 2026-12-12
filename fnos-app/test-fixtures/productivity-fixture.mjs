@@ -92,6 +92,6 @@ export async function productivityFixture(t, { url, format = 4, proxy = false, t
     const { candidates } = await app.catalog.discover(ctx().workspaceId);
     return post('/api/sync', { ...ctx(), ...candidates[0], bind:true });
   }
-  return { app, agent, request, post, ctx, read, edit, createWorkspace, sync, settle, joinDataset, transport:memory,
+  return { app, web, agent, request, post, ctx, read, edit, createWorkspace, sync, settle, joinDataset, transport:memory,
     url:frontend && `http://127.0.0.1:${frontend.address().port}${PREFIX}/` };
 }

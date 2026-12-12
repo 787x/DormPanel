@@ -94,3 +94,32 @@ Bridge 可在任务帧附带新提醒。等待提醒按任务和请求身份产�
 Codex 用会话累计值之差报告轮次用量。Bridge 无法确证续接基线时只保留可归属部分，标注 `tokensPartial`。Claude 从 SDK 结果分别读取非缓存输入、输出、缓存写入和缓存读取，字段缺失时保持未知或标注部分。
 
 最后一个等待请求失效或撤回时结算等待区间。有效期截止是已知边界，未确认的撤回只计入已观察区间并设置 `waitingPartial`。聚合统计通过 `partialWaitingSamples` 标注这些样本。撤回仍使用观察更新，原生解决通知独立处理。
+
+## Hub 接入版本 1
+
+- Hub 移动端以显式基地址 `https://<hub>/hub/v1/<sourceHostId>` 接入。其健康和短期配对响应在 Bridge 协议 `version: 1` 外返回 `hubVersion: 1`。源主机 ID 沿用 Bridge，Hub 客户端 ID 与上游 Bridge 客户端 ID 分别保存。
+- 匹配该源的 REST 和 WSS 路由以 `/v1/` 追加在基地址后。WSS 保留源代次、源序列与初始同步边界，Hub 每个源独立观察，汇总页面无跨主机全局序列。
+- `sharedHandled` 为可选 Hub 字段，由获授权客户端的快照和同步边界返回。它表示协作范围中的提醒处理证据。设备已读与真实请求状态继续来自 Bridge。
+- `POST /v1/collaboration` 的 `saveTodo` 比较先前读取的修订值。关联用已共享 datasetId、清单 owner、Todo task 和 occurrence 表达。传入 `link: null` 写解除标记。冲突返回当前修订以及权威关联，客户端需再次确认才可提交。
+- `GET /v1/business-events` 只对明确获授权的独立 Hub 客户端开放，返回 fnOS 安装来源和脱敏操作进度。该来源具有独立身份，不能据此推断 Provider 会话。
+- Bridge 可由本机配置选择公开 `hostQueued` 聚合计数；原有 `managedQueued` 仍代表当前 Bridge 设备可见的排队任务。统计新增 `total.endedInRange` 和 `total.failedInRange`，按实际结束时间计数。历史用量仍沿用原统计时间口径。
+
+### Hub 的工作流与回执索引
+
+Web 工作流创建单独接受 UUIDv7。Hub 以管理员主体和创建 UUIDv7 查询持久化身份，并绑定规范化标题和步骤参数。重新提交相同参数会读取原工作流；修改参数会被拒绝。CLI/MCP 继续使用 fnOS 操作号映射。工作流创建窗口由 Hub 持久化，已登记的创建身份保留查询能力。
+
+派送经过步骤预留、Hub 转发记录预留、可能已派送以及 Bridge 回执核对。只有 Bridge 可证明操作已接收。缺少回执时允许受授权用户核对原 UUIDv7；仍留在可派送状态时可以用原参数及原 Bridge 主体恢复该次派送。Bridge 确认的接收窗口关闭保留远端结果未知状态。Hub 本机容量回收边界返回独立的 `hub_window_closed`，无 `admission: notAccepted`，不能作为 Bridge 已拒绝原操作的证据。
+
+Hub 对 POST 和按原身份查询的 GET 使用同一套回执归约。`create/retry + received` 并带任务 ID 证明任务已受理。`interrupt + accepted` 保留原路由，后续可转为 `observed` 或 `unknown`。`steer + accepted` 表示 Provider 已接受指令，Hub 可按需核对原任务已正常终结以及原回执仍为 `accepted`。Git 工作区身份待核对时继续保护原路由。归约按 Bridge 允许的状态转换及同状态 `updated` 证据处理迟到响应。`settled` 表示日志可按保留规则整理，任务最终执行结果仍通过源任务核对。
+
+`expired` 是真实请求过期的权威回执，可以结束该请求的浏览器恢复记录。`archived / operator_closed_unknown` 表示管理员结束未知操作管理，原外部效果仍未知。`dispatching`、效果未确认的 `accepted`、`unknown` 和管理员关闭记录继续保留原路由。`operation_window_closed`、`hub_window_closed`、`hub_receipt_history_unavailable`、回执缺失及网络错误均保留结果不确定性。匹配的 `admission: notAccepted` 只证明该次接收失败。
+
+Hub 保留逻辑 `operationId` 和原授权、参数绑定，并在每次实际 POST 前持久化独立的派送尝试标识。重试前撤销旧拒收的归档资格。一次派送的并发调用共享上游请求及回执落盘，迟到的拒收只在对应尝试仍为最新时参与归约。Bridge 的真实接收及终结回执仍按逻辑操作归约。派送尝试标识只在 Hub 内部使用，客户端和 Bridge 公共协议无需传递。
+
+Android 仅在收到 Bridge 的 `410 operation_window_closed` 证据时确认本地重试窗口已关闭。管理员关闭未知操作时继续保留原日志和核对身份。
+
+### 关联授权与历史可用性
+
+Web 控制请求和工作流创建携带用户确认时的授权绑定。Hub 在读取项目、保存工作流和实际派送时使用相同绑定。fnOS IPC 的独立审批另外绑定源主机、Bridge 客户端、项目、工作区及任务身份。工作流本体接受 SHA-256 ID 和旧 UUID。创建 UUIDv7、fnOS 操作号以及步骤任务 ID 各自有独立语义。
+
+POST 或 GET 获得的原回执在核对主体、源主机、Bridge 身份和参数指纹后，更新 Hub 的回执证据。收到或接受只表示录入或受理。正在派送和外部结果未知保留待核对状态。Hub 已回收的完整记录可返回 hub_receipt_history_unavailable 或 hub_window_closed，其中没有 Bridge 的 admission 证明。恢复仍沿用原操作身份。

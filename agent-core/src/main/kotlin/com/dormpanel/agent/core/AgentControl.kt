@@ -106,6 +106,21 @@ data class AgentTodoIntent(val dataset: String?, val owner: String, val task: St
         row.takeUnless { it.isNull("occurrence") }?.getInt("occurrence"))
 }
 
+data class AgentSharedTodo(val revision: Long, val link: AgentTodoIntent?, val conflict: Boolean) {
+    internal constructor(row: JSONObject) : this(row.optLong("revision"), row.optJSONObject("link")?.let(::AgentTodoIntent),
+        row.optBoolean("conflict"))
+}
+
+data class AgentBusinessEvent(val id: String, val operation: String, val state: String, val time: Long)
+
+data class AgentBusinessEvents(val source: String, val items: List<AgentBusinessEvent>) {
+    internal constructor(row: JSONObject) : this(AgentProtocol.identity(row.getString("source")),
+        row.getJSONArray("items").objects().also { require(it.size <= 96) }.map {
+            AgentBusinessEvent(AgentProtocol.identity(it.getString("id")), AgentProtocol.identity(it.getString("operation")),
+                AgentProtocol.identity(it.getString("state")), it.getLong("time"))
+        })
+}
+
 class AgentOperationPending(val operationId: String, cause: Exception) : java.io.IOException("Control receipt pending", cause)
 class AgentOperationCapacity(val critical: Boolean) : java.io.IOException("Local control journal is full")
 data class AgentReceiptPage(val items: List<AgentControlReceipt>, val next: String?)

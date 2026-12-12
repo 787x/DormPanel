@@ -1,6 +1,6 @@
 # AI 智能体基础设施
 
-`agent-bridge` 是主机上的独立观察服务。`agent-core` 是 X08E 和 Phone 共用的 Android 库。课表、WebDAV、Todo、HA 和 Android 应用启动路径各自独立。X08E 从正式应用入口持有并按设置启用 Repository。Phone 共享数据层。
+`agent-bridge` 是电脑上的独立观察和托管执行服务。`agent-core` 是 X08E 和 Phone 共用的 Android 库，两端各由应用持有 Repository。fnOS 可运行独立授权的 Agent Hub，HA 可消费只读状态。课表和 Todo 继续通过现有数据层保存。
 
 ```text
 Provider 日志 / Claude Hook / 本机发布者

@@ -1971,3 +1971,7 @@ $('exportIcs').onclick=()=>{
  save.onclick=()=>{if(!blob||scope!==workspaceId){invalidate();return;}const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);};
  cancel.onclick=()=>dialog.close();dialog.onclose=()=>{invalidate();dialog.remove();};document.body.append(dialog);dialog.showModal();
 };
+
+if (location.hash === '#todo') {
+  document.getElementById('todoPage')?.click();
+}

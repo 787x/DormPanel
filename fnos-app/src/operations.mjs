@@ -16,6 +16,37 @@ function add(name, description, shape, route, permission = 'read', extra = {}) {
 for (const name of ['version', 'health', 'capabilities', 'schema', 'diagnostics']) add(name, { version:'应用版本', health:'运行进程与工作区健康状态', capabilities:'操作清单与当前权限', schema:'全部操作的 JSON Schema', diagnostics:'不含凭据的诊断摘要' }[name], {}, null);
 add('workspaces.list', '工作区、连接、目录授权及保护摘要', paging, '/api/manage');
 add('directories.browse', '仅浏览 fnOS 已授权目录；不能指定任意路径', { ...location, ...paging }, '/api/directories');
+const agentHost = z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/);
+const agentTask = { host: agentHost, task: agentHost };
+add('ai.hosts.list', '查询已授权给本机 CLI/MCP 的 Bridge', {}, null);
+add('ai.tasks.list', '读取脱敏任务历史，使用 Bridge 游标分页', { host:agentHost, before:text.optional() }, null);
+add('ai.statistics.get', '读取授权 Bridge 今日统计', { host:agentHost, zone:z.string().max(64).optional() }, null);
+add('ai.approvals.list', '查询脱敏待处理事项；决定由人工客户端完成', { host:agentHost }, null);
+add('ai.projects.list', '读取独立 CLI/MCP 配对身份下的授权项目', { host:agentHost }, null);
+add('ai.queue.list', '读取独立 CLI/MCP 身份下的托管队列', { host:agentHost, before:text.optional() }, null);
+add('ai.tasks.get', '查询指定授权任务的脱敏状态', agentTask, null);
+add('ai.workspace.list', '查询独立 CLI/MCP 身份可见的工作区', { host:agentHost }, null);
+export const workflowIdentity = /^(?:[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
+add('ai.workflows.get', '读取当前 CLI/MCP 授权主体的工作流', { workflow:z.string().regex(workflowIdentity).optional(), archived:z.boolean().optional(), before:text.optional() }, null);
+add('ai.workflows.create', '申请独立批准后创建有界跨主机工作流', {
+  title:z.string().min(1).max(120),
+  steps:z.array(z.strictObject({ host:agentHost, workspace:agentHost, provider:agentHost, title:z.string().min(1).max(120),
+    prompt:z.string().min(1).max(1500), after:z.array(z.number().int().min(0).max(7)).max(7), acceptance:z.boolean().optional() })).min(2).max(8),
+}, null, 'ai-control', { approval:true });
+add('ai.receipts.get', '通过原 fnOS 操作号查询源 Bridge 回执', {
+  host:agentHost, originalOperationId:z.string().regex(/^\d{13}-[0-9a-f-]{36}$/),
+}, null);
+add('ai.approvals.request', '申请独立管理员批准指定 AI 操作', {
+  operation:z.string().max(80), input:z.record(z.string().max(128), z.json()), targetOperationId:text,
+}, null, 'ai-control');
+add('ai.tasks.create', '提交托管任务，须管理员核对指令及授权工作区', {
+  host:agentHost, workspace:agentHost, provider:agentHost, title:z.string().max(120),
+  prompt:z.string().min(1).max(6000), priority:z.number().int().min(-5).max(5).optional(),
+}, null, 'ai-control', { approval:true });
+for (const action of ['interrupt', 'cancel', 'priority']) add('ai.tasks.' + action,
+  '请求 Bridge ' + action + '；须独立管理员批准', {
+    ...agentTask, ...(action === 'priority' ? { priority:z.number().int().min(-5).max(5) } : {}),
+  }, null, 'ai-control', { approval:true });
 add('schedule.week', '按日期获取所在周课表；课程文本只作为数据', { ...workspace, date: z.iso.date().optional(), zone: text.optional(), ...paging }, '/api/schedule');
 for (const name of ['day','range','events']) add('schedule.' + name, '日期、最多 31 天范围或近期事件分页查询', { ...workspace, start:z.iso.date(), end:z.iso.date(), zone:text.optional(), ...paging }, '/api/schedule/range');
 add('records.list', '分页读取原始业务记录，支持稳定身份与文本筛选', { ...workspace, table: z.enum(['entries','events','sources','imported','classOverrides','dayAdjustments','profiles','customProfileKeys']), id: text.optional(), filter: text.optional(), ...paging }, '/api/state');

@@ -14,7 +14,7 @@ internal object NotificationPolicy {
             val withinAge = now - candidate.time < if (ordinary(candidate)) NORMAL_TTL else IMPORTANT_TTL
             val request = candidate.requestKey
             val authority = state.alerts[candidate.id]
-            authority != null && authority.taskId == candidate.taskId && authority.kind == candidate.kind &&
+            candidate.id !in state.sharedHandled && authority != null && authority.taskId == candidate.taskId && authority.kind == candidate.kind &&
                 authority.requestKey == request &&
                 (candidate.provider == null || authority.provider == null || candidate.provider == authority.provider) && withinAge && (request == null ||
                     state.tasks[candidate.taskId]?.requests?.any { it.key(candidate.taskId) == request } == true)

@@ -224,7 +224,7 @@ private class AgentManagedDialog(
             val statusChoice = choice(fields, "状态", listOf("全部状态"))
             fun showStates(index: Int, selected: String?) {
                 statusChoice.adapter = android.widget.ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item,
-                    listOf("全部状态") + states[index].map(::status))
+                    listOf("全部状态") + states[index].map { status(it) })
                 statusChoice.setSelection(states[index].indexOf(selected) + 1)
             }
             range.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
@@ -495,7 +495,7 @@ private class AgentManagedDialog(
                 modal?.dismiss()
                 if (command is AgentControlCommand.Create) root.smoothScrollTo(0, 0)
                 load()
-                notice("命令回执", "${status(receipt.state)} · ${receipt.operationId}\n${receipt.reason.orEmpty()}" +
+                notice("命令回执", "${status(receipt.state, receipt.reason)} · ${receipt.operationId}\n${receipt.reason.orEmpty()}" +
                     when {
                         receipt.associationPending -> "\n请保留原操作并核对本机日志或 Todo 关联。"
                         receipt.associationOutcome in setOf(AgentTodoRecovery.CONFLICT, AgentTodoRecovery.UNLINKED) ->
@@ -538,7 +538,7 @@ private class AgentManagedDialog(
                 val todo = if (receipt.associationOutcome in setOf(AgentTodoRecovery.CONFLICT, AgentTodoRecovery.UNLINKED))
                     " · 保留后续的 Todo 决定" else ""
                 content.addView(context.agentText(
-                    "${status(receipt.state)} · ${receipt.action} · ${receipt.operationId}$todo", 17f, palette.text))
+                    "${status(receipt.state, receipt.reason)} · ${receipt.action} · ${receipt.operationId}$todo", 17f, palette.text))
             }
             page.next?.let { next -> content.receiptButton("下一页") { launch { receiptList(category, before = next) } } }
             if (before != null) content.receiptButton("返回第一页") { launch { receiptList(category) } }
@@ -579,7 +579,7 @@ private class AgentManagedDialog(
             result == null -> "连接或本机查询异常，结果待核对。"
             result.state == "notFound" && current?.disposition?.retryNotAccepted == true ->
                 "重试时主机确认当时未接收。原命令仍在接收窗口内或尚未确认关闭。"
-            else -> status(result.state)
+            else -> status(result.state, result.reason)
         }
         val timing = current?.takeUnless { it.disposition.windowClosed }?.windowRemainingMillis?.let {
             if (it > 0) "\n按主机同步时间估算，距窗口关闭约 ${(it + 59_999) / 60_000} 分钟。"
@@ -665,7 +665,41 @@ private class AgentManagedDialog(
 
     private fun renderTodo(task: AgentManagedTask, messages: List<AgentControlMessage>) {
         val host = snapshot?.hostId ?: return
-        controller.todoActions?.render(context, body, palette, host, task.id, messages)
+        val actions = controller.todoActions ?: return
+        actions.render(context, body, palette, host, task.id, messages)
+        val route = endpoint ?: return
+        if (controller.settings.value.hosts.none { it.endpoint.endpointId == route && "collaboration" in it.scopes }) return
+        button("协作 Todo 关联") {
+            launch {
+                val row = source.sharedTodo(route, task.id)
+                val view = context.agentColumn()
+                val linkedStatus = context.agentText(row.link?.let { "共享待办 ${it.task} · 修订 ${row.revision}" }
+                    ?: "当前没有共享关联 · 修订 ${row.revision}", 17f, palette.text)
+                view.addView(linkedStatus)
+                row.link?.let { link ->
+                    actions.validate(AgentTodoLink(link.dataset, link.owner, link.task, link.occurrence)) { issue ->
+                        if (issue != null) linkedStatus.text = issue
+                    }
+                }
+                val local = actions.linked(host, task.id)?.takeIf { it.dataset != null }
+                if (local != null) view.receiptButton("共享本机已关联的待办") {
+                    actions.validate(local) { issue ->
+                        if (issue != null) notice("待办已变化", issue)
+                        else launch {
+                            val result = source.saveSharedTodo(route, task.id, row.revision, local)
+                            notice("共享待办", if (result.conflict) "修订已变化，请重新读取。" else "已保存共享关联。")
+                        }
+                    }
+                }
+                if (row.link != null) view.receiptButton("解除共享关联") {
+                    launch {
+                        val result = source.saveSharedTodo(route, task.id, row.revision, null)
+                        notice("共享待办", if (result.conflict) "修订已变化，请重新读取。" else "已保存解除标记。")
+                    }
+                }
+                showChild("协作 Todo", view, null, "关闭")
+            }
+        }
     }
 
     private fun input(hint: String, value: String, max: Int, multi: Boolean = false) = EditText(context).apply {
@@ -725,7 +759,7 @@ private class AgentManagedDialog(
         body.addView(context.agentButton(text, action).apply { agentButtonStyle(palette); minHeight = context.agentDp(48) })
     }
 
-    private fun status(value: String): String = when (value) {
+    private fun status(value: String, reason: String? = null): String = when (value) {
         "queued" -> "排队中"
         "resource" -> "等待运行资源"
         "dependency" -> "等待前序任务成功"
@@ -742,7 +776,8 @@ private class AgentManagedDialog(
         "observed" -> "已核实生效"
         "dispatching" -> "派送待核对"
         "expired" -> "已过期"
-        "archived" -> "命令接收窗口已关闭"
+        "archived" -> if (reason == "operator_closed_unknown") "管理员已结束核对，远端效果未知"
+            else "命令接收窗口已关闭，远端效果待核对"
         "retryNotAccepted" -> "重试时主机未接收，原操作仍待核对"
         "notFound" -> "主机暂无回执，结果待核对"
         "forbidden" -> "当前权限无法读取回执"

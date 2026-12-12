@@ -42,6 +42,7 @@ data class AgentHostState(
     val connection: AgentConnection,
     val snapshot: AgentSnapshot? = null,
     val lastSynchronizedAt: Long? = null,
+    val notificationPrincipal: String? = null,
 ) {
     val current: Boolean get() = connection == AgentConnection.ONLINE
     fun notificationCandidates(monotonicNow: Long = monotonicMillis()): List<AgentAlert> =
@@ -72,12 +73,22 @@ interface AgentDataSource {
     val updates: SharedFlow<AgentNotice>
     /** Remove an already-dispatched local candidate. This does not acknowledge it on the Bridge. */
     suspend fun consumeNotification(endpointId: String, id: String)
+    suspend fun consumeNotification(endpointId: String, id: String, principal: String?) = consumeNotification(endpointId, id)
     suspend fun tasks(endpointId: String, filters: AgentTaskQuery = AgentTaskQuery()): JSONObject
     suspend fun task(endpointId: String, id: String): JSONObject
+    suspend fun observedTask(endpointId: String, id: String): AgentTask {
+        val host = hosts.value[endpointId] ?: throw AgentAuth()
+        return AgentProtocol.task(task(endpointId, id), host.hostId, host.snapshot?.bridgeTime)
+    }
     suspend fun statistics(endpointId: String, filters: AgentStatisticsQuery = AgentStatisticsQuery()): JSONObject
     suspend fun git(endpointId: String, project: String): JSONObject = error("Git information unavailable")
     suspend fun alerts(endpointId: String): JSONObject
     suspend fun acknowledge(endpointId: String, id: String)
+    suspend fun shareAlert(endpointId: String, id: String): Unit = error("Collaboration unavailable")
+    suspend fun businessEvents(endpointId: String): AgentBusinessEvents = error("fnOS business events unavailable")
+    suspend fun sharedTodo(endpointId: String, task: String): AgentSharedTodo = error("Collaboration unavailable")
+    suspend fun saveSharedTodo(endpointId: String, task: String, revision: Long, link: AgentTodoIntent?): AgentSharedTodo =
+        error("Collaboration unavailable")
     suspend fun control(endpointId: String): AgentControlSnapshot = error("Managed control unavailable")
     suspend fun controlTask(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
     suspend fun managedObservation(endpointId: String, id: String): AgentControlDetail = error("Managed control unavailable")
@@ -205,6 +216,7 @@ class AgentRepository(
         state.value = state.value + (endpoint.endpointId to AgentHostState(
             endpoint.endpointId, endpoint.hostId, connection,
             snapshot.takeIf { host.synchronizedGrant && !host.rejected && connection != AgentConnection.AUTH_FAILED }, now,
+            host.credential?.clientId.takeIf { host.synchronizedGrant && !host.rejected },
         ))
     }
 
@@ -266,6 +278,10 @@ class AgentRepository(
                                         if (frame.getString("type") == "ready") {
                                             AgentProtocol.ready(frame, next, online)
                                             next = AgentProtocol.synchronize(frame, next, !online)
+                                            if (endpoint.hub) {
+                                                val handled = with(AgentProtocol) { frame.sharedHandled() }
+                                                next = next.copy(sharedHandled = handled)
+                                            }
                                             online = true
                                             failures = 0
                                         } else {
@@ -313,6 +329,9 @@ class AgentRepository(
                     if (exception is AgentGap || exception is JSONException || exception is IllegalArgumentException) {
                         cursorValid = false
                     }
+                    // A restarted peer can leave idle HTTPS sockets from the previous epoch in the pool.
+                    // Keep command transports independent and reconnect observation on fresh sockets.
+                    transport.discardIdleConnections()
                     val retry = when {
                         exception is SSLException && !interruptedHandshake(exception) -> AgentConnection.TLS_FAILED
                         failures == 0 -> AgentConnection.RECONNECTING
@@ -348,10 +367,14 @@ class AgentRepository(
         host.committed = snapshot
     }
 
-    override suspend fun consumeNotification(endpointId: String, id: String) = withContext(Dispatchers.IO) {
+    override suspend fun consumeNotification(endpointId: String, id: String) =
+        consumeNotification(endpointId, id, state.value[endpointId]?.notificationPrincipal)
+
+    override suspend fun consumeNotification(endpointId: String, id: String, principal: String?) = withContext(Dispatchers.IO) {
         val host = configured[endpointId] ?: throw AgentAuth()
         val request = scope.async(host.lifecycle) {
             host.write.withLock {
+                if (host.rejected || host.credential?.clientId != principal) return@withLock
                 val snapshot = host.committed ?: return@withLock
                 if (id !in snapshot.pendingNotifications) return@withLock
                 val consumed = NotificationPolicy.consume(snapshot, id,
@@ -359,7 +382,6 @@ class AgentRepository(
                 try {
                     persist(host, checkNotNull(host.cacheKey), consumed)
                 } catch (error: AgentCacheException) {
-                    publish(host, AgentConnection.CACHE_FAILED, snapshot)
                     throw error
                 }
                 val connection = state.value[endpointId]?.connection ?: AgentConnection.OFFLINE
@@ -426,6 +448,7 @@ class AgentRepository(
                                 (actual != null || path.startsWith("control/receipts/")) ->
                                 JSONObject().put("operationId", actual ?: path.substringAfterLast('/'))
                                     .put("action", body?.optString("action").orEmpty()).put("state", "archived")
+                                    .put("reason", "operation_window_closed")
                             path.startsWith("control/receipts/") && error.status in setOf(403, 404) ->
                                 JSONObject().put("operationId", path.substringAfterLast('/')).put("action", "")
                                     .put("state", if (error.status == 403) "forbidden" else "notFound")
@@ -475,7 +498,9 @@ class AgentRepository(
                 journal.noteRetryNotAccepted(binding, operation)
                 return
             }
-            if (state == "archived") journal.confirmWindowClosed(binding, operation)
+            if (state == "archived" && row.optString("reason") == "operation_window_closed") {
+                journal.confirmWindowClosed(binding, operation)
+            }
             val todo = journal.todo(binding, operation)
             if (todo != null && (state == "received" || state == "archived")) {
                 val target = (if (state == "received") row.optString("target").ifBlank { null } else null)
@@ -511,6 +536,24 @@ class AgentRepository(
         query(endpointId, "statistics", filters.parameters())
     override suspend fun git(endpointId: String, project: String) = query(endpointId, "projects/" + AgentProtocol.identity(project) + "/git")
     override suspend fun alerts(endpointId: String) = query(endpointId, "alerts")
+    private suspend fun collaboration(endpointId: String, action: String, id: String, configure: JSONObject.() -> Unit = {}) =
+        query(endpointId, "collaboration", body = JSONObject().put("action", action).put("id", AgentProtocol.identity(id)).apply(configure))
+
+    override suspend fun shareAlert(endpointId: String, id: String) {
+        check(collaboration(endpointId, "handleAlert", id).optBoolean("sharedHandled"))
+    }
+
+    override suspend fun businessEvents(endpointId: String) = AgentBusinessEvents(query(endpointId, "business-events"))
+
+    override suspend fun sharedTodo(endpointId: String, task: String) =
+        AgentSharedTodo(collaboration(endpointId, "readTodo", task))
+
+    override suspend fun saveSharedTodo(endpointId: String, task: String, revision: Long, link: AgentTodoIntent?) =
+        AgentSharedTodo(collaboration(endpointId, "saveTodo", task) {
+            put("revision", revision)
+            val row = link?.json()?.apply { if (link.occurrence == null) put("occurrence", JSONObject.NULL) }
+            put("link", row ?: JSONObject.NULL)
+        })
     override suspend fun control(endpointId: String) = AgentControlSnapshot(query(endpointId, "control")).also {
         check(it.hostId == configured[endpointId]?.endpoint?.hostId)
     }

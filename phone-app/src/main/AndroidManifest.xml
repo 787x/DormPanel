@@ -1,5 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -37,6 +40,19 @@
 <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/><action android:name="android.intent.action.DATE_CHANGED"/><action android:name="android.intent.action.TIME_SET"/><action android:name="android.intent.action.TIMEZONE_CHANGED"/><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
 <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_week"/></receiver>
         <activity android:name=".ProductivityActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".PhoneAgentActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <service android:name=".PhoneAgentMonitor" android:exported="false" android:foregroundServiceType="dataSync" />
+        <activity android:name=".AgentWidgetConfiguration" android:exported="true">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE"/></intent-filter>
+        </activity>
+        <receiver android:name=".AgentStatusWidget" android:exported="false" android:label="DormPanel · AI 状态">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_agent_status"/>
+        </receiver>
+        <receiver android:name=".AgentTasksWidget" android:exported="false" android:label="DormPanel · AI 近期任务">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_agent_tasks"/>
+        </receiver>
         <activity android:name=".ProductivityWidgetClickActivity" android:exported="false"
             android:excludeFromRecents="true" android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
