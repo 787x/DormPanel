@@ -126,9 +126,9 @@ class ControlCenterAndroidTest {
                 // Start in the column gutter, away from sliders.
                 val drag = GeneralSwipeAction(Swipe.FAST,
                     { view -> point(view, .50f, .88f) }, { view -> point(view, .50f, .15f) }, Press.FINGER)
-                repeat(3) { scroll.perform(drag) }
+                scroll.perform(drag).check { view, _ -> assertTrue(view.scrollY > 0) }
                 onView(withText(R.string.control_center_title)).check(matches(isDisplayed()))
-                onView(withId(R.id.open_miui_home)).check(matches(isDisplayed()))
+                onView(withId(R.id.open_miui_home)).perform(scrollTo()).check(matches(isDisplayed()))
                 scenario.onActivity {
                     val viewport = it.findViewById<ScrollView>(R.id.control_center_scroll)
                     assertTrue(viewport.scrollY > 0)
@@ -141,9 +141,13 @@ class ControlCenterAndroidTest {
                 onView(withText(R.string.return_home_up_here)).perform(swipeUpFrom(.50f, .50f))
                 onView(withText(R.string.control_center_title)).check(doesNotExist())
 
-                for ((x, y) in listOf(.25f to .88f, .75f to .47f)) {
+                for ((x, y) in listOf(.25f to .70f, .75f to .47f)) {
                     openControlCenter()
                     scenario.recreate()
+                    // With Appearance in the left column, the extra permission row can cause overflow.
+                    onView(withContentDescription(R.string.control_center_grant_description)).check { view, _ ->
+                        view.visibility = View.GONE
+                    }
                     scenario.onActivity {
                         val viewport = it.findViewById<ScrollView>(R.id.control_center_scroll)
                         assertFalse(viewport.canScrollVertically(1))

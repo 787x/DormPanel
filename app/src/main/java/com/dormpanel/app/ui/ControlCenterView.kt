@@ -309,6 +309,7 @@ class ControlCenterView internal constructor(
         val title = label(context.getString(R.string.control_center_title), 28f, heading = true)
         val home = action(context.getString(R.string.control_center_home), context.getString(R.string.control_center_home_description), onReturnHome)
         val headerActions = listOfNotNull(
+            action("AI 智能体中心") { openAgentCenter() },
             openLayoutBackup?.let { action("桌面备份与恢复", click = it) },
             diagnosticSnapshot?.let { action("设备诊断", click = ::openDiagnostics) },
             openPortal?.let { action("扫码配置", click = it) }, home,
@@ -350,11 +351,11 @@ class ControlCenterView internal constructor(
                 minWidth = dp(96)
             }))
 
-        right.addView(action("AI 智能体中心") { openAgentCenter() })
-        right.heading(context.getString(R.string.control_center_appearance))
-        right.addView(row(label(context.getString(R.string.control_center_theme), 18f), modes))
-        right.addView(opacityLabel)
-        right.addView(opacity)
+        left.heading(context.getString(R.string.control_center_appearance))
+        left.addView(row(label(context.getString(R.string.control_center_theme), 18f), modes))
+        left.addView(opacityLabel)
+        left.addView(opacity)
+
         if (backend != null) {
             right.heading("天气",
                 action("天气中心") { openWeatherCenter?.invoke() },
