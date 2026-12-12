@@ -114,6 +114,8 @@ Hub 对 POST 和按原身份查询的 GET 使用同一套回执归约。`create/
 
 `expired` 是真实请求过期的权威回执，可以结束该请求的浏览器恢复记录。`archived / operator_closed_unknown` 表示管理员结束未知操作管理，原外部效果仍未知。`dispatching`、效果未确认的 `accepted`、`unknown` 和管理员关闭记录继续保留原路由。`operation_window_closed`、`hub_window_closed`、`hub_receipt_history_unavailable`、回执缺失及网络错误均保留结果不确定性。匹配的 `admission: notAccepted` 只证明该次接收失败。
 
+Android 仅在收到 Bridge 的 `410 operation_window_closed` 证据时确认本地重试窗口已关闭。管理员关闭未知操作时继续保留原日志和核对身份。
+
 ### 关联授权与历史可用性
 
 Web 控制请求和工作流创建携带用户确认时的授权绑定。Hub 在读取项目、保存工作流和实际派送时使用相同绑定。fnOS IPC 的独立审批另外绑定源主机、Bridge 客户端、项目、工作区及任务身份。工作流本体接受 SHA-256 ID 和旧 UUID。创建 UUIDv7、fnOS 操作号以及步骤任务 ID 各自有独立语义。

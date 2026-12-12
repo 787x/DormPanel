@@ -664,6 +664,18 @@ test('real observation revocation suppresses cached authority even when invalida
   await until(() => hub.observed.get(bridge.id)?.current);
 
   const oldGrant = hub.state.hosts[bridge.id].observe;
+  const readSnapshot = observation.snapshot.bind(observation);
+  const deferredSnapshot = Promise.withResolvers();
+  const releaseSnapshot = Promise.withResolvers();
+  t.after(() => releaseSnapshot.resolve());
+  observation.snapshot = async source => {
+    const body = await readSnapshot(source);
+    deferredSnapshot.resolve(body);
+    await releaseSnapshot.promise;
+    return body;
+  };
+  bridge.emit('wait');
+  assert.ok((await deferredSnapshot.promise).tasks.length);
   const write = hub.store.save.bind(hub.store);
   hub.store.save = async (name, value) => {
     if (value.hosts?.[bridge.id]?.observationRevoked || name === cache) throw new Error('invalidation storage unavailable');
@@ -680,6 +692,8 @@ test('real observation revocation suppresses cached authority even when invalida
   assert.equal((await closed)[0], 4401);
   assert.equal((await upstream(bridge, 'snapshot', { grant:oldGrant })).status, 401);
   await until(() => hub.observed.get(bridge.id)?.status === 'authorization_revoked');
+  releaseSnapshot.resolve();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(hub.observed.get(bridge.id).snapshot, undefined);
   assert.ok((await hub.store.read(cache)).snapshot);
   observation.stop();

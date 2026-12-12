@@ -665,11 +665,13 @@ class PhoneAgentActivity : AppCompatActivity() {
         when (receipt.state) {
             "received" -> "Bridge 已接收"
             "accepted" -> "Bridge 已接受操作"
-            "dispatched" -> "已派送"
+            "dispatching" -> "正在派送，结果待核对"
             "observed" -> "已观察生效"
+            "expired" -> "原请求已过期"
             "rejected" -> "明确拒绝"
             "forbidden" -> "当前授权不可查询"
-            "archived" -> "接收窗口已关闭，远端效果仍需核对"
+            "archived" -> if (receipt.reason == "operator_closed_unknown") "管理员已结束核对，远端效果未知"
+                else "接收窗口已关闭，远端效果仍需核对"
             "retryNotAccepted" -> "本次重试未接收，原结果待核对"
             "notFound", "unknown" -> "结果待核对"
             else -> receipt.state

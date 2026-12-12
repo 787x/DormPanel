@@ -8,6 +8,7 @@ class AgentControlRecoveryTest {
     private class Journal : AgentOperationJournal {
         val entries = mutableMapOf<String, AgentTodoIntent?>()
         val archived = mutableSetOf<String>()
+        val closed = mutableSetOf<String>()
         val targets = mutableMapOf<String, String>()
         override fun reserve(binding: String, operation: String, fingerprint: String, todo: AgentTodoIntent?): String {
             entries[operation] = todo
@@ -19,6 +20,7 @@ class AgentControlRecoveryTest {
         override fun rememberTarget(binding: String, operation: String, task: String) { targets[operation] = task }
         override fun remove(binding: String, operation: String) { entries.remove(operation) }
         override fun archive(binding: String, operation: String) { archived += operation }
+        override fun confirmWindowClosed(binding: String, operation: String) { closed += operation }
         override fun abandonTodo(binding: String, operation: String) { entries[operation] = null }
     }
 
@@ -29,6 +31,21 @@ class AgentControlRecoveryTest {
         override fun read(key: String): String? = null
         override fun write(key: String, snapshot: String) = Unit
     }, journal)
+
+    @Test fun administratorArchiveDoesNotProveTheOperationWindowClosed() {
+        val journal = Journal()
+        val operation = newOperationId(1_790_000_000_100)
+        journal.reserve("binding", operation, "fingerprint", null)
+        val receipt = JSONObject().put("operationId", operation).put("action", "interrupt")
+            .put("state", "archived").put("reason", "operator_closed_unknown")
+        repository(journal).use { repo ->
+            repo.reconcileReceipt("binding", "host", receipt)
+            assertTrue(operation in journal.archived)
+            assertFalse(operation in journal.closed)
+            repo.reconcileReceipt("binding", "host", receipt.put("reason", "operation_window_closed"))
+            assertTrue(operation in journal.closed)
+        }
+    }
 
     @Test fun acceptedCreateRetainsTodoIntentAcrossWriteFailureAndRepositoryRestart() {
         val journal = Journal()

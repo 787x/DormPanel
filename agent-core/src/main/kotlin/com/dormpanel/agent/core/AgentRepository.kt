@@ -448,6 +448,7 @@ class AgentRepository(
                                 (actual != null || path.startsWith("control/receipts/")) ->
                                 JSONObject().put("operationId", actual ?: path.substringAfterLast('/'))
                                     .put("action", body?.optString("action").orEmpty()).put("state", "archived")
+                                    .put("reason", "operation_window_closed")
                             path.startsWith("control/receipts/") && error.status in setOf(403, 404) ->
                                 JSONObject().put("operationId", path.substringAfterLast('/')).put("action", "")
                                     .put("state", if (error.status == 403) "forbidden" else "notFound")
@@ -497,7 +498,9 @@ class AgentRepository(
                 journal.noteRetryNotAccepted(binding, operation)
                 return
             }
-            if (state == "archived") journal.confirmWindowClosed(binding, operation)
+            if (state == "archived" && row.optString("reason") == "operation_window_closed") {
+                journal.confirmWindowClosed(binding, operation)
+            }
             val todo = journal.todo(binding, operation)
             if (todo != null && (state == "received" || state == "archived")) {
                 val target = (if (state == "received") row.optString("target").ifBlank { null } else null)
