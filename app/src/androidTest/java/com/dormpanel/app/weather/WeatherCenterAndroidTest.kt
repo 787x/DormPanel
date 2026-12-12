@@ -5,6 +5,7 @@ import android.graphics.drawable.ColorDrawable
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -18,6 +19,10 @@ import com.dormpanel.app.R
 import com.dormpanel.app.appearance.ThemeMode
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.ha.MainHaScheduler
+import com.dormpanel.app.navigation.HorizontalPageLayout
+import com.dormpanel.app.navigation.HorizontalPagePosition
+import com.dormpanel.app.navigation.PageLayoutStore
+import com.dormpanel.app.navigation.PanelPage
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.containsString
 import org.json.JSONObject
@@ -28,6 +33,99 @@ import java.time.Instant
 import java.time.ZoneId
 
 class WeatherCenterAndroidTest {
+    @Test fun forecastSwipesStayInTheChartOnBothSidesOfHome() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val layouts = PageLayoutStore(context)
+        val saved = layouts.read()
+        val now = Instant.now()
+        val source = WeatherSourceRef.QWeatherCity("101200101")
+        val place = WeatherPlace("spatial-weather", "手势测试城市", ZoneId.of("Asia/Shanghai"), listOf(source))
+        val provider = object : WeatherProvider {
+            override fun plan(source: WeatherSourceRef, zone: ZoneId, query: WeatherQuery, time: Instant): WeatherPlan {
+                val conditions = WeatherConditions("100", temperature = 23.0)
+                val data = when (query.block) {
+                    WeatherBlock.CURRENT -> WeatherData.Current(conditions)
+                    WeatherBlock.HOURLY -> WeatherData.Forecast(List(24) { hour ->
+                        WeatherForecast(WeatherPeriod(start = now.plusSeconds(hour * 3600L)),
+                            conditions.copy(temperature = 23.0 + hour % 5))
+                    })
+                    else -> null
+                }
+                val parsed = ParsedWeather(data, WeatherAttribution(sources = listOf("手势测试数据")))
+                return WeatherPlan(query.block.name, place.id, query, { _, _ -> parsed }, { done ->
+                    val stop: () -> Unit = {}
+                    done(WeatherResult.Data(JSONObject(), parsed, zone))
+                    stop
+                })
+            }
+        }
+        val cache = object : WeatherCache {
+            override fun read(group: String, key: String, done: (WeatherCacheRecord?) -> Unit) =
+                done(WeatherCacheRecord(JSONObject(), now))
+            override fun write(group: String, key: String, value: WeatherCacheRecord, done: (Boolean) -> Unit) = done(true)
+            override fun clear(groups: Set<String>?, done: (Boolean) -> Unit) = done(true)
+        }
+        val previousFactory = WeatherServices.repositoryOverride
+        WeatherServices.repositoryOverride = { scheduler ->
+            val places = WeatherPlaceStore("[]") { true }.apply { save(place) }
+            WeatherRepository(places, { provider }, cache, scheduler) { now }
+        }
+        try {
+            for (side in HorizontalPagePosition.entries) {
+                assertTrue(layouts.save(HorizontalPageLayout(null, null).select(side, PanelPage.WEATHER)))
+                val left = side == HorizontalPagePosition.LEFT
+                val hint = if (left) R.string.page_return_swipe_left else R.string.page_return_swipe_right
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    onView(withId(R.id.page_container)).perform(horizontalHomeSwipe(towardsRight = left))
+                    onView(withText(hint)).check(matches(isDisplayed()))
+                    lateinit var weather: WeatherCenterView
+                    scenario.onActivity { activity ->
+                        weather = pageContainer(activity).getChildAt(pageContainer(activity).childCount - 1) as WeatherCenterView
+                        assertEquals(place.id, weather.selection.placeId)
+                    }
+
+                    val chart = onView(withTagValue(org.hamcrest.Matchers.equalTo<Any>("forecast_scroll")))
+                    chart.perform(scrollTo(), swipeRight()) // Leading edge, including the return direction when on the right.
+                    chart.check { widget, error -> if (error != null) throw error else assertEquals(0, widget.scrollX) }
+                    chart.perform(swipeLeft()) // Same direction as return when on the left.
+                    chart.check { widget, error -> if (error != null) throw error else assertTrue(widget.scrollX > 0) }
+                    chart.perform(click())
+                    onView(withText(containsString("温度  "))).check(matches(isDisplayed()))
+                    onView(withText("关闭")).perform(click())
+
+                    scenario.onActivity {
+                        val viewport = weather.findViewWithTag<HorizontalScrollView>("forecast_scroll")
+                        viewport.scrollTo(viewport.getChildAt(0).width, 0)
+                        assertFalse(viewport.canScrollHorizontally(1))
+                    }
+                    chart.perform(swipeLeft()) // Trailing edge, including the return direction when on the left.
+                    chart.check { widget, error -> if (error != null) throw error else assertFalse(widget.canScrollHorizontally(1)) }
+                    chart.perform(swipeRight()) // Same direction as return when on the right.
+                    chart.check { widget, error -> if (error != null) throw error else assertTrue(widget.canScrollHorizontally(1)) }
+                    scenario.onActivity { assertSame(weather, pageContainer(it).getChildAt(0)) }
+
+                    val header = onView(withId(R.id.page_return_header))
+                    header.perform(if (left) swipeRight() else swipeLeft())
+                    onView(withText(hint)).check(matches(isDisplayed()))
+                    header.perform(if (left) swipeLeft() else swipeRight())
+                    onView(withId(R.id.dashboard_grid)).check(matches(isDisplayed()))
+                }
+            }
+        } finally {
+            WeatherServices.repositoryOverride = previousFactory
+            assertTrue(layouts.save(saved))
+        }
+    }
+
+    private fun pageContainer(activity: MainActivity) = activity.findViewById<ViewGroup>(R.id.page_container)
+
+    private fun horizontalHomeSwipe(towardsRight: Boolean) = androidx.test.espresso.action.GeneralSwipeAction(
+        androidx.test.espresso.action.Swipe.FAST,
+        { view -> floatArrayOf(view.width * (if (towardsRight) .22f else .78f), view.resources.displayMetrics.density * 46f) },
+        { view -> floatArrayOf(view.width * (if (towardsRight) .78f else .22f), view.resources.displayMetrics.density * 46f) },
+        androidx.test.espresso.action.Press.FINGER,
+    )
+
     @get:Rule val dashboard = IsolatedDashboardRule()
 
     @Test fun controlCenterOpensWeatherAndOfflineMapFillsCoordinates() {
@@ -304,24 +402,20 @@ class WeatherCenterAndroidTest {
             override fun write(group: String, key: String, record: WeatherCacheRecord, done: (Boolean) -> Unit) = done(true)
             override fun clear(groups: Set<String>?, done: (Boolean) -> Unit) = done(true)
         }
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            lateinit var view: WeatherCenterView
-            lateinit var repository: WeatherRepository
-            scenario.onActivity { activity ->
-                val vm = ViewModelProvider(activity)[DashboardViewModel::class.java]
-                repository = WeatherRepository(places, { provider }, cache, MainHaScheduler(), Instant::now)
-                view = WeatherCenterView(activity, vm.dataSource, vm.appearance, WeatherCenterSelection("wuhan", wuhan), {}, repository)
-                activity.findViewById<FrameLayout>(R.id.page_container).apply {
-                    removeAllViews()
-                    addView(view, FrameLayout.LayoutParams(-1, -1))
+        val previousFactory = WeatherServices.repositoryOverride
+        WeatherServices.repositoryOverride = { scheduler -> WeatherRepository(places, { provider }, cache, scheduler, Instant::now) }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                onView(withId(R.id.page_container)).perform(swipeDown())
+                onView(withId(R.id.open_weather_page)).perform(click())
+                lateinit var view: WeatherCenterView
+                scenario.onActivity { activity ->
+                    val vm = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                    view = pageContainer(activity).getChildAt(0) as WeatherCenterView
+                    assertEquals(wuhan, view.selection.source)
+                    view.applyAppearance(vm.appearance.state.copy(themeMode = ThemeMode.DARK))
+                    assertEquals(Color.BLACK, (view.background as ColorDrawable).color)
                 }
-                // The fixture replaces the factory view. Route gestures through that page as the Activity normally does.
-                MainActivity::class.java.getDeclaredField("activePageInteraction").apply { isAccessible = true }.set(activity, view)
-                view.setHorizontalReturn(com.dormpanel.app.navigation.SwipeDirection.LEFT)
-                view.applyAppearance(vm.appearance.state.copy(themeMode = ThemeMode.DARK))
-                assertEquals(Color.BLACK, (view.background as ColorDrawable).color)
-            }
-            try {
                 onView(withContentDescription("当前温度 23°C")).check(matches(isDisplayed()))
                 onView(withText("逐小时预报")).check(matches(isDisplayed()))
                 val chart = onView(withTagValue(org.hamcrest.Matchers.equalTo<Any>("forecast_scroll")))
@@ -336,12 +430,7 @@ class WeatherCenterAndroidTest {
                 onView(withContentDescription(containsString("列表测试 10 · 8°C"))).check(matches(isDisplayed()))
                 assertTrue(stopped.any { it.first == beijing && it.second.block == WeatherBlock.CURRENT })
                 repeat(3) { cities.perform(swipeDown()) }
-                chart.perform(scrollTo(), swipeRight()) // At the leading boundary.
-                chart.check { widget, error ->
-                    if (error != null) throw error
-                    assertEquals(0, widget.scrollX)
-                }
-                chart.perform(swipeLeft())
+                chart.perform(scrollTo(), swipeLeft())
                 chart.check { widget, error ->
                     if (error != null) throw error
                     assertTrue(widget.scrollX > 0)
@@ -349,19 +438,6 @@ class WeatherCenterAndroidTest {
                 chart.perform(click())
                 onView(withText(containsString("温度  "))).check(matches(isDisplayed()))
                 onView(withText("关闭")).perform(click())
-                var beforeBoundary = 0
-                scenario.onActivity {
-                    val viewport = view.findViewWithTag<android.widget.HorizontalScrollView>("forecast_scroll")
-                    beforeBoundary = viewport.scrollX
-                    viewport.scrollTo(viewport.getChildAt(0).width, 0)
-                    assertFalse(viewport.canScrollHorizontally(1))
-                }
-                chart.perform(swipeLeft()).check(matches(isDisplayed())) // At the trailing boundary.
-                chart.perform(swipeRight()).check(matches(isDisplayed()))
-                scenario.onActivity {
-                    assertSame(view, it.findViewById<ViewGroup>(R.id.page_container).getChildAt(0))
-                    view.findViewWithTag<android.widget.HorizontalScrollView>("forecast_scroll").scrollTo(beforeBoundary, 0)
-                }
                 checkLongestForecast(scenario, started, wuhan)
                 onView(withText("日月天文")).perform(scrollTo(), click())
                 assertTrue(stopped.any { it.first == wuhan && it.second.block == WeatherBlock.HOURLY && it.second.hours == 240 })
@@ -424,13 +500,10 @@ class WeatherCenterAndroidTest {
                     view.setActive(true)
                 }
                 onView(withContentDescription("当前温度 8°C")).check(matches(isDisplayed()))
-            } finally {
-                scenario.onActivity {
-                    (view.parent as? ViewGroup)?.removeView(view)
-                    repository.close()
-                }
             }
             assertTrue(stopped.any { it.first == beijing && it.second.block == WeatherBlock.CURRENT })
+        } finally {
+            WeatherServices.repositoryOverride = previousFactory
         }
     }
 

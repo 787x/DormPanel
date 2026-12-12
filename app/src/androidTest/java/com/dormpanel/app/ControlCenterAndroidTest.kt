@@ -133,7 +133,7 @@ class ControlCenterAndroidTest {
                 val drag = GeneralSwipeAction(Swipe.FAST,
                     { view -> point(view, .50f, .88f) }, { view -> point(view, .50f, .15f) }, Press.FINGER)
                 scroll.perform(drag).check { view, _ -> assertTrue(view.scrollY > 0) }
-                onView(withText(R.string.control_center_title)).check(matches(isDisplayed()))
+                onView(withId(R.id.control_center_scroll)).check(matches(isDisplayed()))
                 onView(withId(R.id.start_after_boot)).perform(scrollTo()).check(matches(isDisplayed()))
                 scenario.onActivity {
                     val viewport = it.findViewById<ScrollView>(R.id.control_center_scroll)

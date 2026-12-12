@@ -5,6 +5,7 @@ import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -13,7 +14,6 @@ import androidx.appcompat.app.AlertDialog
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.PanelPalette
 import com.dormpanel.app.appearance.matchActivityBrightness
-import com.dormpanel.app.appearance.showMatchingBrightness
 import com.dormpanel.app.navigation.HorizontalPageLayout
 import com.dormpanel.app.navigation.HorizontalPagePosition
 import com.dormpanel.app.navigation.PanelPage
@@ -103,8 +103,6 @@ internal class PageLayoutDialog(
             right.text = "${context.getString(R.string.page_layout_right)}\n${context.getString(draft.rightPage.layoutName())}"
             error.visibility = android.view.View.GONE
         }
-        left.setOnClickListener { choose(HorizontalPagePosition.LEFT) { render() } }
-        right.setOnClickListener { choose(HorizontalPagePosition.RIGHT) { render() } }
         body.addView(fixed(PanelPage.CONTROL_CENTER), LinearLayout.LayoutParams(dp(176), dp(60)))
         body.addView(LinearLayout(context).apply {
             addView(left, LinearLayout.LayoutParams(0, -1, 1f))
@@ -129,8 +127,9 @@ internal class PageLayoutDialog(
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.page_layout_save, null)
             .create()
+        left.setOnClickListener { choose(dialog, HorizontalPagePosition.LEFT, ::render) }
+        right.setOnClickListener { choose(dialog, HorizontalPagePosition.RIGHT, ::render) }
         dialog.setOnShowListener {
-            dialog.matchActivityBrightness()
             dialog.window?.setBackgroundDrawable(surface(palette.background, palette.surface, radius = 22))
             val width = minOf(dp(680), context.resources.displayMetrics.widthPixels - dp(48))
             dialog.window?.setLayout(width, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -151,7 +150,7 @@ internal class PageLayoutDialog(
                 if (save(draft)) dialog.dismiss() else error.visibility = android.view.View.VISIBLE
             }
         }
-        dialog.show()
+        dialog.showImmersive()
         return dialog
     }
 
@@ -165,9 +164,9 @@ internal class PageLayoutDialog(
         setPadding(dp(8), dp(4), dp(8), dp(4))
     }
 
-    private fun choose(position: HorizontalPagePosition, changed: () -> Unit) {
+    private fun choose(parent: AlertDialog, position: HorizontalPagePosition, changed: () -> Unit) {
         val choices = HorizontalPageLayout.choices + listOf(null)
-        AlertDialog.Builder(context, theme)
+        val chooser = AlertDialog.Builder(context, theme)
             .setTitle(if (position == HorizontalPagePosition.LEFT) R.string.page_layout_left else R.string.page_layout_right)
             .setSingleChoiceItems(choices.map { context.getString(it.layoutName()) }.toTypedArray(), choices.indexOf(draft[position])) { dialog, index ->
                 draft = draft.select(position, choices[index])
@@ -175,6 +174,24 @@ internal class PageLayoutDialog(
                 dialog.dismiss()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .showMatchingBrightness()
+            .create()
+        chooser.setOnDismissListener {
+            if (parent.isShowing) parent.window?.hidePanelSystemBars()
+        }
+        chooser.showImmersive()
+    }
+
+    private fun AlertDialog.showImmersive() {
+        val dialogWindow = window
+        // Set up the floating window before it takes focus from its immersive parent.
+        dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        try {
+            dialogWindow?.hidePanelSystemBars()
+            show()
+            dialogWindow?.hidePanelSystemBars()
+        } finally {
+            dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        }
+        matchActivityBrightness()
     }
 }

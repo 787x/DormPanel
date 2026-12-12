@@ -207,7 +207,7 @@ class CoreDashboardTest {
             navigate(swipe(.5f, .2f, .5f, .8f))
             onView(withText(R.string.theme_light)).perform(ViewActions.click())
             onView(withContentDescription(R.string.card_opacity)).perform(swipe(.9f, .5f, .05f, .5f))
-            onView(withText(R.string.control_center_title)).check(matches(isDisplayed()))
+            onView(withId(R.id.control_center_scroll)).check(matches(isDisplayed()))
             scenario.onActivity {
                 assertEquals(ThemeMode.LIGHT, model(it).appearance.state.themeMode)
                 assertTrue(model(it).appearance.state.cardSurfaceOpacity < .15f)

@@ -183,9 +183,17 @@ class SpatialNavigationAndroidTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 capture("home-default-dark")
                 openLayout(scenario)
-                capture("layout-default-dark")
+                checkImmersiveWindow(R.id.page_layout_left)
+                capture("layout-immersive-dark")
+                onView(withId(R.id.page_layout_left)).perform(click())
+                checkImmersiveWindow(android.R.id.button2)
+                capture("chooser-immersive-dark")
+                pressBack()
+                checkImmersiveWindow(R.id.page_layout_left)
                 onView(withId(R.id.page_layout_swap)).perform(click())
                 onView(withId(android.R.id.button2)).perform(click())
+                checkImmersiveWindow(R.id.open_page_layout)
+                capture("layout-closed-dark")
                 homeFromControls()
                 scenario.onActivity { hint(it, R.id.page_left_hint, PanelPage.HOME_CONTROL) }
 
@@ -438,8 +446,15 @@ class SpatialNavigationAndroidTest {
                 }
                 capture("home-custom-light-zh")
                 openLayout(scenario)
-                capture("layout-custom-light-zh")
+                checkImmersiveWindow(R.id.page_layout_right)
+                capture("layout-immersive-light-zh")
+                onView(withId(R.id.page_layout_right)).perform(click())
+                checkImmersiveWindow(android.R.id.button2)
+                capture("chooser-immersive-light-zh")
                 pressBack()
+                checkImmersiveWindow(R.id.page_layout_right)
+                pressBack()
+                checkImmersiveWindow(R.id.open_page_layout)
                 homeFromControls()
                 scenario.onActivity { homeSwipe(it, SwipeDirection.RIGHT) }
                 settle()
@@ -457,6 +472,18 @@ class SpatialNavigationAndroidTest {
         } finally {
             instrumentation.runOnMainSync { AppCompatDelegate.setApplicationLocales(oldLocale) }
             appearance.write(originalAppearance)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun checkImmersiveWindow(viewId: Int) {
+        onView(withId(viewId)).check { view, error ->
+            if (error != null) throw error
+            assertTrue(view.isShown)
+            if (android.os.Build.VERSION.SDK_INT < 30) {
+                val flags = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                assertEquals(flags, view.rootView.systemUiVisibility and flags)
+            }
         }
     }
 
