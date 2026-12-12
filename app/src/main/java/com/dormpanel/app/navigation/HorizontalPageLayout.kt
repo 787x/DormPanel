@@ -36,6 +36,7 @@ data class HorizontalPageLayout(
             PanelPage.CALENDAR to "calendar",
             PanelPage.WEATHER to "weather",
             PanelPage.AI_CENTER to "ai_center",
+            PanelPage.F1_CENTER to "f1_center",
             null to "disabled",
         )
         private val pagesById = ids.entries.associate { (page, id) -> id to page }

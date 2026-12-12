@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.dormpanel.app.calendar.CalendarDisplaySettings
 import com.dormpanel.app.calendar.sha256
+import com.dormpanel.app.f1.*
 import com.dormpanel.app.weather.WeatherRefreshMode
 import com.dormpanel.app.weather.WeatherServices
 import org.json.JSONArray
@@ -144,7 +145,9 @@ internal class ConfigBackupPortal(private val sections: Map<String, ConfigBackup
     }
 }
 
-internal fun standardBackupSections(context: Context, weather: WeatherServices): Map<String, ConfigBackupSection> {
+internal fun standardBackupSections(
+    context: Context, weather: WeatherServices, f1: F1CalendarService? = null,
+): Map<String, ConfigBackupSection> {
     val display = CalendarDisplaySettings(context)
     val options = CalendarDisplaySettings.Option.entries
     val keys = arrayOf("week", "courses", *options.map { it.key }.toTypedArray())
@@ -170,8 +173,44 @@ internal fun standardBackupSections(context: Context, weather: WeatherServices):
             weather.setRefreshPolicy(weather.refreshPolicy.copy(mode = mode))
             if (weather.refreshPolicy.mode == mode) null else "保存后状态不匹配"
         }),
-    )
+    ) + if (f1 == null) emptyMap() else mapOf("f1" to f1Backup(f1))
 }
+
+private fun f1Backup(service: F1CalendarService): ConfigBackupSection {
+    fun capture() = JSONObject().put("f1Display",
+        JSONObject(encodeF1Settings(service.settings)).apply {
+            remove("center")
+            remove("reminders")
+        })
+        .put("f1Center", service.settings.center.json(includeRevealed = false))
+        .put("f1Reminders", service.settings.reminders.json())
+
+    fun parse(value: JSONObject): F1Settings {
+        value.requireKeys("f1Display", "f1Center", "f1Reminders")
+        val display = value.getJSONObject("f1Display")
+        display.requireKeys("enabled", "types", "rounds")
+        require(display.get("enabled") is Boolean)
+        val center = value.getJSONObject("f1Center")
+        val prefs = decodeF1Preferences(center)
+        require(prefs.target != F1Target.FIXED && center.similarF1(prefs.json(includeRevealed = false)))
+        val reminders = value.getJSONObject("f1Reminders")
+        val options = decodeF1Reminders(reminders)
+        require(reminders.similarF1(options.json()))
+        val settings = decodeF1Settings(display.toString())
+        require(settings.selections.size <= 80 && settings.selections.all { (season, ids) ->
+            season in 1950..2200 && ids.size <= 100 && ids.all { it.matches(Regex("[a-z0-9-]{1,140}")) }
+        })
+        require(display.getJSONArray("types").length() == settings.types.size)
+        return settings.copy(center = prefs.copy(revealed = service.settings.center.revealed), reminders = options)
+    }
+
+    return ConfigBackupSection("F1 中心与日历", "恢复关注、显示筛选、刷新、防剧透和赛事提醒偏好。", ::capture,
+        { parse(it) }, { if (service.repository.updateSettings(parse(it))) null else "保存失败" })
+}
+
+private fun JSONObject.similarF1(other: JSONObject): Boolean =
+    keys().asSequence().toSet() == other.keys().asSequence().toSet() &&
+        keys().asSequence().all { get(it).toString() == other.get(it).toString() }
 
 private val backupLabels = mapOf(
     "brightness" to "应用亮度", "follow" to "跟随系统亮度", "awake" to "常亮", "startup" to "开机自启",
@@ -181,6 +220,7 @@ private val backupLabels = mapOf(
     "quietStart" to "静默开始", "quietEnd" to "静默结束", "todo" to "待办提醒",
     "homework" to "作业提醒", "exam" to "考试提醒", "visual" to "应用内视觉提示",
     "sound" to "提示音", "tone" to "音效", "volume" to "音量", "blackoutSound" to "黑屏提示音",
+    "f1Display" to "日历显示和分站", "f1Center" to "中心与关注", "f1Reminders" to "赛事提醒",
     "mixMedia" to "媒体播放时允许提示音", "week" to "周视图", "courses" to "课程叠加", "mode" to "天气刷新策略",
 ) + CalendarDisplaySettings.Option.entries.associate { it.key to it.label }
 

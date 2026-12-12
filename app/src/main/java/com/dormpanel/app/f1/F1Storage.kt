@@ -31,13 +31,16 @@ internal class F1Storage(context: Context) {
         runCatching {
             val record = JSONObject(file(year).readFully().toString(Charsets.UTF_8))
             val payload = F1Payload(F1Feed.valueOf(record.getString("feed")), record.getString("body"))
-            F1Season(payload.feed, Instant.parse(record.getString("updatedAt")), payload.parse(year))
+            val cancelled = record.optJSONArray("cancelled")?.let { array ->
+                List(array.length(), array::getString).toSet()
+            } ?: if (payload.feed == F1Feed.CALENDAR_F1) parseCalendarF1(year, payload.body).cancelled else emptySet()
+            F1Season(payload.feed, Instant.parse(record.getString("updatedAt")), payload.parse(year), cancelled)
         }.getOrNull()
     }
 
-    fun write(year: Int, payload: F1Payload, updatedAt: Instant) = synchronized(diskLock) {
+    fun write(year: Int, payload: F1Payload, updatedAt: Instant, cancelled: Set<String> = emptySet()) = synchronized(diskLock) {
         val record = JSONObject().put("feed", payload.feed.name).put("body", payload.body)
-            .put("updatedAt", updatedAt.toString()).toString().toByteArray(Charsets.UTF_8)
+            .put("updatedAt", updatedAt.toString()).put("cancelled", JSONArray(cancelled.sorted())).toString().toByteArray(Charsets.UTF_8)
         val file = file(year)
         val stream = file.startWrite()
         try {
@@ -60,7 +63,7 @@ internal fun encodeF1Settings(settings: F1Settings): String {
     settings.selections.forEach { (year, ids) -> rounds.put(year.toString(), JSONArray(ids.sorted())) }
     return JSONObject().put("enabled", settings.enabled)
         .put("types", JSONArray(settings.types.map { it.name }))
-        .put("rounds", rounds).toString()
+        .put("rounds", rounds).put("center", settings.center.json()).put("reminders", settings.reminders.json()).toString()
 }
 
 internal fun decodeF1Settings(text: String): F1Settings {
@@ -74,7 +77,22 @@ internal fun decodeF1Settings(text: String): F1Settings {
         val ids = rounds.getJSONArray(key)
         key.toInt() to List(ids.length()) { ids.getString(it) }.toSet()
     }.orEmpty()
-    return F1Settings(raw.optBoolean("enabled"), types, selections)
+    return F1Settings(raw.optBoolean("enabled"), types, selections, decodeF1Preferences(raw.optJSONObject("center")),
+        decodeF1Reminders(raw.optJSONObject("reminders")))
+}
+
+internal fun F1ReminderOptions.json() = JSONObject().put("mode", mode.name).put("lead", lead)
+    .put("types", JSONArray(types.sortedBy(F1SessionType::ordinal).map(F1SessionType::name)))
+
+internal fun decodeF1Reminders(json: JSONObject?): F1ReminderOptions {
+    if (json == null) return F1ReminderOptions()
+    val defaults = F1ReminderOptions()
+    val types = json.optJSONArray("types")?.let { array ->
+        val names = (0 until array.length()).map(array::optString).toSet()
+        F1SessionType.entries.filter { it.name in names }.toSet()
+    } ?: defaults.types
+    return F1ReminderOptions(json.enum("mode", defaults.mode), types,
+        json.f1Int("lead")?.takeIf { it in F1ReminderOptions.leads } ?: defaults.lead)
 }
 
 internal val f1RefreshInterval: Duration = Duration.ofHours(24)
@@ -96,6 +114,8 @@ internal fun refreshF1Season(
     val payload = api.fetch(year, previous?.feed)
     check(previous?.feed != F1Feed.JOLPICA || payload.feed == F1Feed.JOLPICA)
     val rounds = payload.parse(year)
+    var cancellations = previous?.cancelled.orEmpty()
+    if (payload.feed == F1Feed.CALENDAR_F1) cancellations += parseCalendarF1(year, payload.body).cancelled
     if (previous != null) {
         val incoming = rounds.associateBy { it.id }
         val missing = previous.rounds.filter { it.id !in incoming }.mapTo(mutableSetOf()) { it.id }
@@ -107,11 +127,12 @@ internal fun refreshF1Season(
                 F1Feed.JOLPICA -> api.confirmedCancellations(year)
             }
             require(cancelled.containsAll(missing)) { "Missing rounds without cancellation confirmation" }
+            cancellations += cancelled
         }
     }
     val updatedAt = now()
     save(payload, updatedAt)
-    return F1Season(payload.feed, updatedAt, rounds)
+    return F1Season(payload.feed, updatedAt, rounds, cancellations - rounds.map(F1GrandPrix::id).toSet())
 }
 
 

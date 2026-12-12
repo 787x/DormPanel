@@ -260,6 +260,14 @@ class DashboardStateHolder(
         return saveCardSettings(card.copy(configurationJson = config.encode().toString()), saved)
     }
 
+    internal fun updateF1Config(cardId: String, expected: String, json: String, saved: (Boolean) -> Unit): Boolean {
+        val card = state.cards.firstOrNull { it.id == cardId } ?: return false
+        if (!canRestore() || card.configurationJson != expected ||
+            com.dormpanel.app.f1.F1CardType.fromType(card.providerType) == null ||
+            !validConfiguration(card.providerType, json, editing = true)) return false
+        return saveCardSettings(card.copy(configurationJson = json), saved) is LayoutMutationResult.Success
+    }
+
     private fun saveCardSettings(card: PlacedCard, saved: (Boolean) -> Unit): LayoutMutationResult {
         val cards = state.cards.map { if (it.id == card.id) card else it }
         if (cards == state.cards) {
@@ -293,6 +301,9 @@ class DashboardStateHolder(
 
     private fun validConfiguration(type: String, json: String, editing: Boolean) = when {
         HaCardKind.forType(type) != null -> HaCardConfiguration.decode(checkNotNull(HaCardKind.forType(type)), json) != null
+        com.dormpanel.app.f1.F1CardType.fromType(type) != null -> runCatching {
+            com.dormpanel.app.f1.F1CardConfig.validate(org.json.JSONObject(json))
+        }.isSuccess
         type.isWeatherCard() -> WeatherCardConfiguration.decode(json).canSave(weatherPlaces)
         type.isSwitchCard() -> SwitchCardConfiguration.decode(json)?.canSave(type) == true
         type == com.dormpanel.app.today.TodayCardProvider.TYPE -> runCatching {

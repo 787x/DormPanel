@@ -118,7 +118,7 @@ internal class SettingsPortal(
         private val calendar = CalendarPortal(context, f1Calendar, calendarDate ?: LocalDate.now(), sources)
         val layouts = backup?.let(::LayoutFilePortal)
         val incoming = incomingFiles?.invoke()
-        val backups = ConfigBackupPortal(standardBackupSections(context, weather) + management?.backupSections().orEmpty())
+        val backups = ConfigBackupPortal(standardBackupSections(context, weather, f1Calendar) + management?.backupSections().orEmpty())
         private val operations = ReviewedPortalOperations(context, ::active)
         private val sessionGeneration = generation
         private val browserScope = UUID.randomUUID().toString()

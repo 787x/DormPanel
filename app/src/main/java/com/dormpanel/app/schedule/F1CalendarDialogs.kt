@@ -181,7 +181,7 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         update()
     }
 
-    fun details(event: F1Event, zone: ZoneId, stale: Boolean) {
+    fun details(event: F1Event, zone: ZoneId, stale: Boolean, openCenter: (() -> Unit)? = null) {
         val session = event.session
         val time = session.start?.let { context.scheduleTime(it, zone) } ?: "时间待定"
         val fields = context.scheduleColumn().apply { setPadding(context.dp(16), 0, context.dp(16), context.dp(12)) }
@@ -193,7 +193,9 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         if (stale) fields.addView(context.scheduleLabel("缓存可能过期", 16f))
         show(AlertDialog.Builder(context).setTitle("F1 · ${event.gp.label}")
             .setView(ScrollView(context).apply { addView(fields) })
-            .setPositiveButton("关闭", null))
+            .setPositiveButton("关闭", null).apply {
+                openCenter?.let { setNeutralButton("F1 中心") { _, _ -> it() } }
+            })
     }
 
     private fun checkBox(label: String, checked: Boolean, onChange: (Boolean) -> Unit) = CheckBox(context).apply {

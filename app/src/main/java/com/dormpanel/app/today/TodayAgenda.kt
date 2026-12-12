@@ -42,6 +42,20 @@ internal class TodayAgenda(
 
     fun watch(owner: Any, range: CloudRange?) = cloud.watch(owner, range)
 
+    fun setReminderDemand(enabled: Boolean) = f1.setReminderDemand(enabled)
+
+    fun observeF1(change: () -> Unit): AutoCloseable {
+        f1.addStatusListener(change)
+        return AutoCloseable { f1.removeStatusListener(change) }
+    }
+
+    fun readF1Reminders(first: LocalDate, last: LocalDate, zone: ZoneId): AgendaWindow {
+        if (!f1.settings.reminders.active) return AgendaWindow(emptyList(), emptyList())
+        val items = f1.reminderEvents().filter { it.session.day(zone) in first..last }
+            .map { CalendarAgendaItem.Formula1(it, zone, f1.settings.reminders.lead) }
+        return AgendaWindow(items, emptyList(), f1.loadingReminderCache(first.year..last.year))
+    }
+
     fun read(first: LocalDate, last: LocalDate, zone: ZoneId, now: Instant,
         forReminder: Boolean = false,
         localState: ScheduleState? = schedule.state.takeIf { schedule.ready && !schedule.error && !schedule.applyingSnapshot },
@@ -56,7 +70,9 @@ internal class TodayAgenda(
         val remote = range.months.associate { month ->
             month.month to cloud.events(CloudRange(setOf(month))).map { CalendarAgendaItem.Cloud(it, zone) }
         }
-        val races = f1.events.map { CalendarAgendaItem.Formula1(it, zone) }
+        val races = if (forReminder) f1.reminderEvents().map {
+            CalendarAgendaItem.Formula1(it, zone, f1.settings.reminders.lead.takeIf { _ -> f1.settings.reminders.active })
+        } else f1.events.map { CalendarAgendaItem.Formula1(it, zone) }
         val days = generateSequence(first) { it.plusDays(1) }.takeWhile { it <= last }.toList()
         val importsForProjection = imports?.events.orEmpty().filterNot {
             forReminder && localState == null && it.event.originalIdentity != null

@@ -28,6 +28,10 @@ import com.dormpanel.app.icloud.CardCalendars
 import com.dormpanel.app.icloud.CloudCalendarDialogs
 import com.dormpanel.app.icloud.CloudCalendarService
 import com.dormpanel.app.today.*
+import com.dormpanel.app.f1.F1CardType
+import com.dormpanel.app.f1.F1Repository
+import com.dormpanel.app.f1.F1Destination
+import com.dormpanel.app.f1.showF1CardConfiguration
 
 class DashboardPageView @JvmOverloads constructor(
     context: Context,
@@ -47,7 +51,19 @@ class DashboardPageView @JvmOverloads constructor(
         }
     }
 
-    internal fun setTodayActive(active: Boolean) = gridView.setTodayActive(active)
+    private var f1Repository: F1Repository? = null
+    private var f1Config: androidx.appcompat.app.AlertDialog? = null
+
+    internal fun bindF1(repository: F1Repository, open: (F1Destination) -> Unit) {
+        f1Repository = repository
+        gridView.openF1 = open
+        gridView.configureF1 = ::configureF1
+    }
+
+    internal fun setTodayActive(active: Boolean) {
+        if (!active) f1Config?.dismiss()
+        gridView.setTodayActive(active)
+    }
     internal fun openLocalTodo(owner: String) = gridView.openLocalTodo(owner)
 
     private var backend: com.dormpanel.app.ha.DashboardBackend? = null
@@ -171,6 +187,8 @@ class DashboardPageView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        f1Config?.dismiss()
+        f1Config = null
         todaySettings?.close()
         backend?.ha?.removeStatusListener(haListener)
         picker?.dismiss(); picker = null
@@ -328,9 +346,20 @@ class DashboardPageView @JvmOverloads constructor(
         }
     }
 
+    private fun configureF1(cardId: String) {
+        val repository = f1Repository ?: return
+        val card = stateHolder.state.cards.firstOrNull { it.id == cardId } ?: return
+        val type = F1CardType.fromType(card.providerType) ?: return
+        f1Config?.dismiss()
+        f1Config = showF1CardConfiguration(context, appearance.state, type, card.configurationJson, repository) { json, done ->
+            stateHolder.updateF1Config(cardId, card.configurationJson, json, done)
+        }
+    }
+
     private fun configureCard(cardId: String) {
         if (!editing) return
         val card = stateHolder.state.cards.firstOrNull { it.id == cardId } ?: return
+        if (F1CardType.fromType(card.providerType) != null) { configureF1(cardId); return }
         if (card.providerType == com.dormpanel.app.agent.AI_CARD) {
             agentSettings?.invoke(card.configurationJson) { configuration ->
                 editing && stateHolder.state.cards.any { it.id == cardId && it.configurationJson == card.configurationJson } &&

@@ -193,6 +193,24 @@ internal class DeviceDiagnostics(context: Context, private val model: DashboardV
             else -> Health.OK to "当前赛季有有效缓存。"
         }
         add(DiagnosticRow("F1 赛历", f1Health, f1Detail, season?.updatedAt?.toEpochMilli() ?: 0, DiagnosticModule.CALENDAR))
+        val f1Repository = f1.repository
+        val api = f1Repository.diagnostics
+        val retry = com.dormpanel.app.f1.f1JolpicaBudget.retryAt.takeIf { it > java.time.Instant.now() }
+            ?: api.retryAt?.takeIf { it > java.time.Instant.now() }
+        val apiHealth = when {
+            !f1Repository.online || retry != null || api.lastError != null -> Health.NOTICE
+            api.lastSuccess == null -> Health.UNKNOWN
+            else -> Health.OK
+        }
+        val apiDetail = buildList {
+            add(season?.feed?.label?.let { "赛程 $it · 查询 Jolpica F1" } ?: "Jolpica F1")
+            if (!f1Repository.online) add("离线")
+            if (f1.stale(year)) add("赛程缓存已过期")
+            api.cacheBytes?.let { add("赛事缓存 ${it / 1024} KiB") }
+            api.lastError?.let { add("最近错误 $it") }
+            retry?.let { add("退避至 $it") }
+        }.joinToString(" · ")
+        add(DiagnosticRow("F1 API", apiHealth, apiDetail, api.lastSuccess?.toEpochMilli() ?: 0, DiagnosticModule.CALENDAR))
         val schedule = model.schedule
         add(DiagnosticRow("本机课表", when {
             schedule.error -> Health.ERROR

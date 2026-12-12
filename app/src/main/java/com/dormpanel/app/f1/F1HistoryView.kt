@@ -1,0 +1,262 @@
+package com.dormpanel.app.f1
+
+import android.view.Gravity
+import android.widget.EditText
+import android.widget.LinearLayout
+import androidx.appcompat.app.AlertDialog
+
+internal fun F1CenterView.history(body: LinearLayout) = with(ui) {
+    val header = row()
+    listOf("赛季与冠军", "赛道档案", "车手生涯", "车队历史").forEachIndexed { i, label ->
+        header.addView(button(label, i == historyMode) {
+            if (historyMode != i) historyComparison = emptyList()
+            historyMode = i
+            render()
+        })
+    }
+    body.addView(header)
+    val sections = row().apply { gravity = Gravity.TOP; setPadding(0, dp(8), 0, 0) }
+    when (historyMode) {
+        1 -> circuitHistory(sections)
+        2, 3 -> careerHistory(sections, historyMode == 2)
+        else -> seasonHistory(sections)
+    }
+    body.addView(sections, LinearLayout.LayoutParams(-1, 0, 1f))
+}
+
+private fun F1CenterView.seasonHistory(sections: LinearLayout) = with(ui) {
+    val years = data(F1Query(F1Kind.SEASONS))
+    val list = panel("历史赛季")
+    list.addView(text(status(years), 13f, true))
+    years.rows.mapNotNull { it.data.f1Int("season") }.distinct().sortedDescending().forEach { season ->
+        list.addView(button(season.toString(), season == year) {
+            go(selection.copy(year = season), remember = false)
+        }, LinearLayout.LayoutParams(-1, -2))
+    }
+    within(sections, scroll(list), .28f)
+    val detail = panel("$year 赛季")
+    if (year >= calendar.currentYear) detail.addView(text("查看最新已发布的积分榜与赛绩。年度冠军按历史赛季最后一站快照展示。", 14f, true))
+    f1BoardKinds.forEach { kind ->
+        val state = data(F1Query(kind, year))
+        val top = state.rows.firstOrNull { it.data.f1Int("position") == 1 }
+        val final = year < calendar.currentYear && state.lastRoundMatches(calendar.season(year))
+        detail.addView(heading("${kind.resultLabel}${if (final) "年度冠军" else "积分榜首"}", 19f))
+        if (top != null) detail.addView(text("${top.name()}   ${top.points()?.toPlainString() ?: "—"} 分", 24f))
+        else detail.addView(text(status(state), 15f, true))
+        detail.addView(button("完整${kind.resultLabel}积分榜") { go(F1Destination(F1Section.STANDINGS, year, kind = kind)) })
+    }
+    detail.addView(button("全年赛历与分站成绩") { go(F1Destination(F1Section.SCHEDULE, year)) })
+    detail.addView(button("历史车手与车队目录") { go(F1Destination(F1Section.PEOPLE, year)) })
+    within(sections, scroll(detail), .72f)
+}
+
+private fun F1CenterView.circuitHistory(sections: LinearLayout) = with(ui) {
+    val circuits = data(F1Query(F1Kind.CIRCUITS))
+    val list = panel("赛道目录")
+    list.addView(text(status(circuits), 13f, true))
+    val entries = circuits.rows.map { it.data }.sortedBy { it.f1Text("circuitName") }
+    val chosen = historyCircuit ?: entries.firstOrNull()?.f1Text("circuitId")
+    entries.forEach { circuit ->
+        val id = circuit.f1Text("circuitId") ?: return@forEach
+        list.addView(button(circuit.f1Text("circuitName") ?: id, chosen == id) {
+            historyCircuit = id
+            render()
+        }, LinearLayout.LayoutParams(-1, -2))
+    }
+    within(sections, scroll(list), .36f)
+    val circuit = entries.firstOrNull { it.f1Text("circuitId") == chosen }
+    val detail = panel(circuit?.f1Text("circuitName") ?: "选择赛道")
+    if (chosen != null && circuit != null) {
+        val location = circuit.optJSONObject("Location")
+        if (location != null) {
+            detail.addView(text(listOfNotNull(location.f1Text("locality"), location.f1Text("country")).joinToString(" · "), 18f))
+            val coordinates = listOfNotNull(location.f1Text("lat"), location.f1Text("long"))
+            if (coordinates.size == 2) detail.addView(text(coordinates.joinToString(", "), 14f, true))
+        }
+        val filters = mapOf(F1Filter.CIRCUIT to chosen)
+        val archive = data(F1Query(F1Kind.RACES, filters = filters))
+        detail.addView(heading("$year 分站记录", 18f))
+        f1ResultKinds.take(2).forEach { kind ->
+            val state = data(F1Query(kind, year, filters = filters))
+            val leaders = state.rows.filter { it.rankText() == "1" }
+            val fastest = state.rows.filter { it.data.optJSONObject("FastestLap")?.f1Int("rank") == 1 }
+            if (leaders.isEmpty()) detail.addView(text("${kind.resultLabel} · ${status(state)}", 14f, true))
+            leaders.forEach { detail.addView(text("R${it.round} · ${if (kind == F1Kind.RESULTS) "分站冠军" else "排位第一"} · ${it.name()}", 15f)) }
+            fastest.forEach { detail.addView(text("R${it.round} · 最快圈 · ${it.name()} ${it.fastest() ?: "—"}", 15f)) }
+        }
+        detail.addView(heading("历史举办记录", 18f))
+        detail.addView(text(status(archive), 13f, true))
+        val weights = listOf(.85f, .55f, 1.8f, 1.1f)
+        detail.addView(tableRow(listOf("赛季", "站", "大奖赛", "日期"), weights, header = true))
+        archive.rows.sortedWith(compareByDescending<F1Row> { it.season }.thenByDescending { it.round }).forEach { row ->
+            detail.addView(tableRow(listOf(row.season?.toString() ?: "—", row.round?.toString() ?: "—",
+                row.race ?: "—", row.data.f1Text("date") ?: "—"), weights) {
+                row.season?.let { season ->
+                    racePickerFromHistory(season, row)
+                }
+            })
+        }
+
+    }
+    within(sections, scroll(detail), .64f)
+}
+
+private fun F1CenterView.racePickerFromHistory(season: Int, row: F1Row) {
+    val gp = calendar.season(season)?.rounds?.firstOrNull { it.round == row.round }
+    if (gp != null) go(F1Destination(F1Section.RESULTS, season, gp.id, F1Kind.RESULTS))
+    else {
+        val id = row.race?.let(::grandPrixId)
+        go(F1Destination(F1Section.RESULTS, season, id, F1Kind.RESULTS))
+    }
+}
+
+private fun F1CenterView.careerHistory(sections: LinearLayout, driver: Boolean) = with(ui) {
+    val kind = if (driver) F1Kind.DRIVERS else F1Kind.TEAMS
+    val filter = if (driver) F1Filter.DRIVER else F1Filter.TEAM
+    val idKey = if (driver) "driverId" else "constructorId"
+    val catalog = data(F1Query(kind))
+    val labels = catalog.rows.mapNotNull { item ->
+        item.data.f1Text(idKey)?.let { it to if (driver) item.data.driverLabel() else item.data.f1Text("name").orEmpty() }
+    }.sortedBy { it.second }
+    val panel = panel(if (driver) "历史车手对比" else "历史车队对比")
+    panel.addView(button("搜索并选择比较对象") {
+        val input = EditText(context).apply { setSingleLine() }
+        track(AlertDialog.Builder(context).setTitle("搜索历史档案").setView(input).setPositiveButton("搜索") { _, _ ->
+            val term = input.text.toString().trim()
+            val matching = labels.filter { it.second.contains(term, true) || it.first.contains(term, true) }
+            val options = matching.take(70)
+            choose("选择比较对象", options.map { it.second }) {
+                historyComparison = (historyComparison + options[it].first).distinct().takeLast(3)
+                render()
+            }
+        }.setNegativeButton("取消", null).show())
+    })
+    panel.addView(text(status(catalog), 13f, true))
+    if (prefs.spoilers) {
+        panel.addView(text("生涯数据可能包含尚未揭晓的分站，防剧透期间隐藏。", 16f))
+    } else if (historyComparison.isEmpty()) {
+        panel.addView(text("最多并列比较三个对象的上游正赛记录。", 16f))
+    } else {
+        val columns = row().apply { gravity = Gravity.TOP }
+        historyComparison.forEach { id ->
+            val part = column()
+            part.addView(heading(labels.firstOrNull { it.first == id }?.second ?: id, 21f))
+            part.addView(button("移除此比较对象") { historyComparison = historyComparison - id; render() })
+            val result = data(F1Query(F1Kind.RESULTS, filters = mapOf(filter to id)))
+            val finishStates = data(F1Query(F1Kind.STATUS, filters = mapOf(filter to id)))
+            val rows = result.rows
+            part.addView(text(status(result), 13f, true))
+            if (rows.isNotEmpty()) {
+                val events = rows.map { it.season to it.round }.distinct().size
+                val wins = rows.count { it.rankText() == "1" }
+                val podiums = rows.count { it.rankText().toIntOrNull() in 1..3 }
+                part.addView(text("正赛 · $events 站 · $wins 胜 · $podiums 次领奖台", 16f))
+                val statuses = finishStates.rows.take(4).mapNotNull {
+                    val state = it.data.f1Text("status")
+                    val count = it.data.f1Text("count")
+                    if (state != null && count != null) "$state $count" else null
+                }
+                if (statuses.isNotEmpty()) part.addView(text(statuses.joinToString(" · "), 13f, true))
+                rows.groupBy(F1Row::season).entries.sortedByDescending { it.key }.forEach { (season, records) ->
+                    if (season != null) part.addView(button("$season · ${records.map(F1Row::round).distinct().size} 站") {
+                        go(F1Destination(F1Section.PEOPLE, season, kind = kind, objectId = id))
+                    }, LinearLayout.LayoutParams(-1, -2))
+                }
+            }
+            within(columns, part)
+        }
+        panel.addView(columns, LinearLayout.LayoutParams(-1, -2))
+    }
+    within(sections, scroll(panel))
+}
+
+internal fun F1CenterView.settings(body: LinearLayout) = with(ui) {
+    val frame = row().apply { gravity = Gravity.TOP }
+    val left = panel("显示与更新")
+    left.addView(button("时间 · ${prefs.time.label}") {
+        choose("场次时间显示", F1TimeMode.entries.map { it.label }) {
+            repository.update(prefs.copy(time = F1TimeMode.entries[it])); render()
+        }
+    }, LinearLayout.LayoutParams(-1, -2))
+    left.addView(button("默认倒计时 · ${prefs.target.label}") {
+        val options = F1Target.entries.filter { it != F1Target.FIXED }
+        choose("默认倒计时", options.map { it.label }) { repository.update(prefs.copy(target = options[it])); render() }
+    }, LinearLayout.LayoutParams(-1, -2))
+    left.addView(button("刷新策略 · ${prefs.refresh.label}") {
+        choose("刷新策略", F1RefreshMode.entries.map { it.label }) {
+            repository.update(prefs.copy(refresh = F1RefreshMode.entries[it])); render()
+        }
+    }, LinearLayout.LayoutParams(-1, -2))
+    left.addView(text("仅手动模式适用于 F1 中心和卡片。已启用的日历与提醒继续维护赛程。", 14f, true))
+    left.addView(button("防剧透 · ${if (prefs.spoilers) "已开启" else "已关闭"}", prefs.spoilers) {
+        repository.update(prefs.copy(spoilers = !prefs.spoilers))
+        render()
+    }, LinearLayout.LayoutParams(-1, -2))
+    if (prefs.revealed.isNotEmpty()) left.addView(button("重置已揭晓分站") {
+        track(AlertDialog.Builder(context).setTitle("重新隐藏全部分站成绩？").setPositiveButton("重置") { _, _ ->
+            repository.update(prefs.copy(revealed = emptySet())); render()
+        }.setNegativeButton("取消", null).show())
+    })
+    left.addView(button("关注车手与车队") { go(F1Destination(F1Section.PEOPLE, year)) })
+    left.addView(button("收藏分站 · ${prefs.grandsPrix.size}") { go(F1Destination(F1Section.SCHEDULE, year)) })
+    left.addView(button("日历叠加与筛选") { calendarDialogs.settings(calendar, deviceZone) })
+    val reminders = calendar.settings.reminders
+    left.addView(button("赛事提醒 · ${reminders.mode.label}") {
+        choose("赛事提醒", F1ReminderMode.entries.map { it.label }) {
+            calendar.update(calendar.settings.copy(reminders = reminders.copy(mode = F1ReminderMode.entries[it])))
+            render()
+        }
+    })
+    if (reminders.mode == F1ReminderMode.ENABLED) {
+        left.addView(button("提醒场次 · ${reminders.types.size} 项") {
+            multiSelect("选择提醒场次", F1SessionType.entries.map { it.name to it.label },
+                reminders.types.map { it.name }.toSet(), F1SessionType.entries.size) { types ->
+                calendar.update(calendar.settings.copy(reminders = reminders.copy(types = types.map(F1SessionType::valueOf).toSet())))
+                render()
+            }
+        })
+        left.addView(button("提前 ${reminders.lead} 分钟") {
+            choose("提醒提前时间", F1ReminderOptions.leads.map { if (it == 0) "准时" else "$it 分钟" }) {
+                calendar.update(calendar.settings.copy(reminders = reminders.copy(lead = F1ReminderOptions.leads[it])))
+                render()
+            }
+        })
+        left.addView(text("沿用日历分站筛选，只对有确定开始时间的场次设提醒。", 14f, true))
+    }
+    openReminders?.let { left.addView(button("打开提醒总设置", action = it)) }
+    within(frame, scroll(left))
+    val right = panel("数据与缓存")
+    val status = repository.diagnostics
+    leaseYear(calendar.currentYear)
+    val schedule = calendar.season(calendar.currentYear)
+    right.addView(text("赛程 · ${scheduleState(calendar.currentYear)}", 16f))
+    right.addView(text("赛程最近成功 · ${schedule?.updatedAt?.atZone(deviceZone)?.toLocalDateTime() ?: "—"}", 14f, true))
+    right.addView(text("其他数据 · Jolpica F1", 16f))
+    right.addView(text("最近成功 · ${status.lastSuccess?.atZone(deviceZone)?.toLocalDateTime() ?: "—"}", 14f, true))
+    right.addView(text("最近错误 · ${status.lastError ?: "—"}", 14f, true))
+    right.addView(text("缓存 · ${status.cacheBytes?.let { "${it / 1024} KiB" } ?: "尚未统计"}", 14f, true))
+    right.addView(button("刷新当前赛程") { calendar.refresh(calendar.currentYear) })
+    right.addView(button("刷新本赛季赛事数据") { refreshSettingsData() })
+    if (showRefreshStatus) {
+        val season = calendar.currentYear
+        f1BoardKinds.forEach { kind ->
+            right.addView(text("${kind.resultLabel}积分榜 · ${status(data(F1Query(kind, season)))}", 13f, true))
+        }
+        listOf(F1Kind.DRIVERS, F1Kind.TEAMS).forEach { kind ->
+            right.addView(text("${kind.resultLabel}资料 · ${status(data(F1Query(kind, season)))}", 13f, true))
+        }
+        repository.recentRounds(season, F1Kind.RESULTS, 1).firstOrNull { it.season == season }
+            ?.query(F1Kind.RESULTS)?.let { right.addView(text("最近正赛 · ${status(data(it, waiting = true))}", 13f, true)) }
+    }
+    right.addView(button("清理赛事数据缓存") {
+        track(AlertDialog.Builder(context).setTitle("清理 F1 成绩和资料缓存？")
+            .setMessage("清理后，离线查询可能需要等待下次联网加载。保留日历缓存、布局、关注和提醒设置。")
+            .setPositiveButton("清理") { _, _ -> repository.clearCache { render() } }
+            .setNegativeButton("取消", null).show())
+    })
+    right.addView(link("Jolpica F1 数据与使用条款", "https://github.com/jolpica/jolpica-f1/blob/main/TERMS.md"))
+    right.addView(link("CC BY-NC-SA 4.0", "https://creativecommons.org/licenses/by-nc-sa/4.0/"))
+    right.addView(link("CalendarF1 赛程来源", "https://calendarf1.com"))
+    within(frame, scroll(right))
+    body.addView(frame, LinearLayout.LayoutParams(-1, -1))
+}

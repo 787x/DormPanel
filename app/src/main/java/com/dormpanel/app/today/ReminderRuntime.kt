@@ -235,7 +235,8 @@ internal class ReminderRuntime internal constructor(
         fun observe(calendar: Boolean, change: () -> Unit): AutoCloseable {
             if (calendar && agenda != null) return agenda.observe(change)
             schedule.subscribe(change)
-            return AutoCloseable { schedule.unsubscribe(change) }
+            val f1 = agenda?.observeF1(change)
+            return AutoCloseable { schedule.unsubscribe(change); f1?.close() }
         }
     }
 
@@ -305,6 +306,7 @@ internal class ReminderRuntime internal constructor(
         return AutoCloseable {
             if (live === feed) {
                 live?.agenda?.watch(this, null)
+                live?.agenda?.setReminderDemand(false)
                 live = null
                 verifyingDelivery = null
                 updateObservation()
@@ -316,6 +318,7 @@ internal class ReminderRuntime internal constructor(
     private fun updateObservation() {
         observation?.close()
         val options = settings()
+        live?.agenda?.setReminderDemand(options.enabled)
         observation = if (options.enabled) live?.observe(options.calendarEnabled, ::changed) else null
         if (observation == null) live?.agenda?.watch(this, null)
     }
@@ -385,7 +388,7 @@ internal class ReminderRuntime internal constructor(
         }
         val agenda = feed.agenda?.takeIf { settings.calendarEnabled }
             ?.read(today, through, zone, now, forReminder = true, localState = data)
-            ?: AgendaWindow(emptyList(), emptyList())
+            ?: feed.agenda?.readF1Reminders(today, through, zone) ?: AgendaWindow(emptyList(), emptyList())
         if (live == null && !expiredWait && (!feed.schedule.ready && !feed.schedule.error || agenda.loading)) return
         if (live != null && completeBroadcasts.isNotEmpty() && !expiredWait && (feed.schedule.applyingSnapshot || !feed.schedule.ready && !feed.schedule.error)) return
         val localSelected = settings.todo.enabled && settings.todoSources.any { it.startsWith("local:") }
@@ -454,14 +457,14 @@ internal class ReminderRuntime internal constructor(
             override fun load(callback: (Result<ScheduleState>) -> Unit) = store.loadPresentation(callback)
         }
         val schedule = ScheduleSource(reader, profileResolver = profiles::get)
-        val active = if (settings().calendarEnabled) {
+        val active = if (settings().calendarEnabled || F1CalendarService.independentReminders(context)) {
             val cloud = CloudCalendarService(context, cacheOnly = true)
             val imported = ImportedCalendars.cacheOnly(context)
             val f1 = F1CalendarService.create(context)
             val agenda = TodayAgenda(context, schedule, cloud, imported, f1)
             val feed = Feed(schedule, agenda)
             val observe = feed.observe(calendar = true, ::changed)
-            cloud.loadReminderCache(range)
+            if (settings().calendarEnabled) cloud.loadReminderCache(range)
             f1.loadReminderCache(first.year..last.year)
             ColdFeed(feed, range, AutoCloseable {
                 observe.close()
@@ -645,18 +648,24 @@ internal class ReminderRuntime internal constructor(
             .setContentTitle(value.title).setContentText(value.timing(zone)).setContentIntent(action).setAutoCancel(true)
             .setSilent(silent)
             .setWhen(value.start.toEpochMilli()).setTimeoutAfter(3_600_000L)
-            .setExtras(android.os.Bundle().apply { putBoolean(ALL_DAY, value.allDay) })
+            .setExtras(android.os.Bundle().apply {
+                putBoolean(ALL_DAY, value.allDay)
+                putBoolean("f1_event", value.kind == ReminderKind.CALENDAR && value.target?.startsWith("[\"FORMULA_1\",") == true)
+            })
             .build()
         notices.notify(value.id, 0, notification)
         return true
     }
 
     private fun cancelDisabled(settings: ReminderSettings) {
+        val independentF1 = F1CalendarService.independentReminders(context)
         notices.activeNotifications.forEach {
             val cancel = when (it.notification.channelId) {
                 channel(ReminderKind.COURSE) -> !settings.enabled || settings.courseLead == null
                 channel(ReminderKind.CALENDAR) -> !settings.enabled ||
-                    (if (it.notification.extras.getBoolean(ALL_DAY)) settings.allDay == null else settings.calendarLead == null)
+                    (if (it.notification.extras.getBoolean(ALL_DAY)) settings.allDay == null
+                    else settings.calendarLead == null &&
+                        !(it.notification.extras.getBoolean("f1_event") && independentF1))
                 channel(ReminderKind.TODO) -> !settings.enabled || !settings.todo.enabled
                 channel(ReminderKind.HOMEWORK) -> !settings.enabled || !settings.homework.enabled
                 channel(ReminderKind.EXAM) -> !settings.enabled || !settings.exam.enabled

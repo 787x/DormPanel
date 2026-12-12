@@ -283,6 +283,61 @@ class SettingsPhoneEntryAndroidTest {
         }
     }
 
+    @Test fun f1CenterPreferencesUseReviewedQrSubmissionAndConfigurationBackup() {
+        org.junit.Assume.assumeTrue(context.packageName.endsWith(".f1center"))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var portal: SettingsPortal
+            lateinit var f1: com.dormpanel.app.f1.F1CalendarService
+            lateinit var before: com.dormpanel.app.f1.F1Settings
+            scenario.onActivity {
+                val model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                f1 = model.f1Calendar
+                before = f1.settings
+                assertTrue(f1.repository.updateSettings(before.copy(center = before.center.copy(spoilers = false))))
+                portal = SettingsPortal(it, model.dataSource, model.webDav.settings, model.webDav,
+                    localAddress = { "127.0.0.1" }, f1Calendar = f1)
+                portal.showCalendar(java.time.LocalDate.now())
+            }
+            val url = qrUrl()
+            try {
+                val client = SourcePortal(url)
+                assertTrue(request(url).contains("id=\"f1_center_save\""))
+                val record = client.read().getJSONObject("f1")
+                val result = client.submit("f1_center", record.getJSONObject("center"),
+                    "f1_drivers" to "norris", "f1_teams" to "mclaren", "f1_favorites" to "chinese",
+                    "f1_time" to "UTC", "f1_policy" to "LOW", "f1_target" to "QUALIFYING", "f1_spoilers" to true,
+                    "f1_remind_mode" to "DISABLED", "f1_remind_types" to "RACE", "f1_remind_lead" to 30)
+                val id = client.id(result)
+                assertEquals("pending", result.getJSONObject("calendarOperation").getString("state"))
+                assertFalse(client.read().getJSONObject("f1").getJSONObject("center").getBoolean("spoilers"))
+                client.click("确认")
+                client.expect(id, "success")
+                val saved = client.read().getJSONObject("f1")
+                assertEquals(before.enabled, saved.getBoolean("enabled"))
+                assertTrue(saved.getJSONObject("center").getBoolean("spoilers"))
+                assertEquals("norris", saved.getJSONObject("center").getJSONArray("drivers").getString(0))
+                assertEquals("DISABLED", saved.getJSONObject("center").getJSONObject("reminders").getString("mode"))
+
+                val export = operationId()
+                val revision = jsonReply(url, "_action=status").getJSONObject("calendarOperation").getInt("revision")
+                assertTrue(request(url, "_action=transfer_submit&kind=config_export&_operation=$export&_revision=$revision")
+                    .contains("pending"))
+                client.click("确认")
+                assertEquals("success", awaitReceipt(url, "transfer_status", "receipt", export).getString("state"))
+                val backup = org.json.JSONObject(request(url + "config-download/$export").substringAfter("\r\n\r\n"))
+                    .getJSONObject("sections").getJSONObject("f1")
+                assertTrue(backup.getJSONObject("f1Center").getBoolean("spoilers"))
+                assertFalse(backup.getJSONObject("f1Center").has("revealed"))
+                assertEquals(before.enabled, backup.getJSONObject("f1Display").getBoolean("enabled"))
+            } finally {
+                scenario.onActivity {
+                    portal.close()
+                    f1.repository.updateSettings(before)
+                }
+            }
+        }
+    }
+
     @Test fun configurationBackupAndCourseUploadRequireReviewAndUseFormalSaves() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var portal: SettingsPortal

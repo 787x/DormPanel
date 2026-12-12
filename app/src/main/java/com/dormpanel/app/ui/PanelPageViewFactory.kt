@@ -1,6 +1,9 @@
 package com.dormpanel.app.ui
 
 import android.view.LayoutInflater
+import com.dormpanel.app.f1.F1CenterView
+import com.dormpanel.app.f1.F1Destination
+import com.dormpanel.app.f1.F1Section
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -70,13 +73,19 @@ internal class PanelPageViewFactory(
     internal var openWeather: (com.dormpanel.app.weather.WeatherCenterSelection) -> Unit = {}
     internal var weatherSelection = com.dormpanel.app.weather.WeatherCenterSelection(legacy = true)
     internal var backFromWeather: () -> Unit = {}
+    internal var openF1: (F1Destination) -> Unit = {}
+    internal var f1Selection = F1Destination()
 
     fun create(page: PanelPage, parent: ViewGroup, backToControlCenter: Boolean): View {
         if (page == PanelPage.AI_CENTER) return createAgentCenter()
+        if (page == PanelPage.F1_CENTER) return F1CenterView(inflater.context, appearance,
+            checkNotNull(f1Calendar).repository, f1Selection, onReturnHome, openReminders)
         if (page == PanelPage.WEATHER) return com.dormpanel.app.weather.WeatherCenterView(inflater.context, backend, appearance,
             weatherSelection, backFromWeather, openPortal = openPortal, closePortal = closePortal)
         if (page == PanelPage.CALENDAR) return com.dormpanel.app.schedule.SchedulePageView(inflater.context, schedule, scheduleSession, appearance, onReturnHome, importTimetable, receiveTimetable, manageTimetables, scheduleViewport, sharedSchedule, cloudCalendar, f1Calendar, importedCalendars, calendarFiles,
-            portal?.let { it::showCalendar }, backToControlCenter)
+            portal?.let { it::showCalendar }, backToControlCenter).apply {
+                openF1Race = { gp -> openF1(F1Destination(F1Section.SCHEDULE, gp.season, gp.id)) }
+            }
         if (page == PanelPage.APPS) return com.dormpanel.app.apps.AppsPageView(inflater.context, apps, apps.icons, appearance, onReturnHome, installApk)
         if (page == PanelPage.HOME_CONTROL) return com.dormpanel.app.home.HomeControlView(inflater.context, backend, appearance, onPageGestureClaimed, openPortal, closePortal, onReturnHome, backToControlCenter)
         if (page == PanelPage.CONTROL_CENTER) return ControlCenterView(
@@ -102,12 +111,14 @@ internal class PanelPageViewFactory(
             openPageLayout = openPageLayout,
             openAgentCenter = openAgentCenter,
             openWeatherCenter = { openWeather(com.dormpanel.app.weather.WeatherCenterSelection()) },
+            openF1Center = f1Calendar?.let { { openF1(F1Destination()) } },
         )
         if (page == PanelPage.HOME) {
             return (inflater.inflate(R.layout.view_home_page, parent, false) as DashboardPageView).apply {
                 agentSettings = configureAgentCard
                 onDashboardEditing = agentDashboardEditing
                 setWeatherNavigation { openWeather(com.dormpanel.app.weather.WeatherCenterSelection.fromCard(it)) }
+                f1Calendar?.repository?.let { bindF1(it, openF1) }
                 bind(dashboardStateHolder, cardRegistry, onPageGestureClaimed, catalog, appearance, backend, cloudCalendar)
                 today?.let { bindToday(it, openToday) }
             }
@@ -147,7 +158,7 @@ internal class PanelPageViewFactory(
             R.string.home_control_description,
             R.string.home_control_return_hint,
         )
-        PanelPage.HOME, PanelPage.WEATHER, PanelPage.AI_CENTER -> error("Page uses its dedicated layout")
+        PanelPage.HOME, PanelPage.WEATHER, PanelPage.AI_CENTER, PanelPage.F1_CENTER -> error("Page uses its dedicated layout")
     }
 
     private data class PageContent(

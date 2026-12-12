@@ -1,0 +1,10 @@
+
+name                                                       tests failures errors
+----                                                       ----- -------- ------
+com.dormpanel.app.dashboard.card.DashboardCardRegistryTest 1     0        0
+com.dormpanel.app.dashboard.DashboardBackupTest            10    0        0
+com.dormpanel.app.f1.F1CenterDataTest                      5     0        0
+com.dormpanel.app.f1.F1ScheduleTest                        12    0        0
+com.dormpanel.app.navigation.NavigationRouterTest          7     0        0
+com.dormpanel.app.schedule.F1CalendarAgendaTest            4     0        0
+com.dormpanel.app.today.TodayRulesAndReminderTest          13    0        0

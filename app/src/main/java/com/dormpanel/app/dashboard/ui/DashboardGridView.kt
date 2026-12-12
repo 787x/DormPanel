@@ -25,6 +25,9 @@ import com.dormpanel.app.dashboard.model.PlacedCard
 import kotlin.math.roundToInt
 import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.today.*
+import com.dormpanel.app.f1.F1CardView
+import com.dormpanel.app.f1.F1CardType
+import com.dormpanel.app.f1.F1Destination
 import com.dormpanel.app.appearance.AppearanceAware
 import com.dormpanel.app.appearance.AppearanceState
 import com.dormpanel.app.appearance.PanelPalette
@@ -51,6 +54,8 @@ class DashboardGridView @JvmOverloads constructor(
     private lateinit var stateHolder: DashboardStateHolder
     private lateinit var registry: DashboardCardRegistry
     private var onWeatherAction: (com.dormpanel.app.dashboard.card.WeatherCardNavigation) -> Unit = {}
+    internal var openF1: (F1Destination) -> Unit = {}
+    internal var configureF1: (String) -> Unit = {}
     private var onConfigureRule: (String) -> Unit = {}
     private var onConfigureCard: (String) -> Unit = {}
     private var onEnterEditMode: () -> Unit = {}
@@ -75,7 +80,13 @@ class DashboardGridView @JvmOverloads constructor(
     }
 
     private fun updateTodayActivity() {
-        today?.setActive(this, pageActive && isAttachedToWindow && windowVisibility == VISIBLE, editMode)
+        val active = pageActive && isAttachedToWindow && windowVisibility == VISIBLE
+        today?.setActive(this, active, editMode)
+        entries.values.forEach { updateF1(it, active) }
+    }
+
+    private fun updateF1(entry: CardEntry, active: Boolean = pageActive && isAttachedToWindow && windowVisibility == VISIBLE) {
+        (entry.content as? F1CardView)?.setDemand(active && !editMode && entry.container.visibility == VISIBLE)
     }
 
     override fun onAttachedToWindow() {
@@ -104,6 +115,7 @@ class DashboardGridView @JvmOverloads constructor(
             val entry = entries[card.id] ?: return@forEach
             val result = controller.result(card)
             entry.container.visibility = if (!editMode && result == Match.NO) INVISIBLE else VISIBLE
+            updateF1(entry)
             entry.configureRule?.contentDescription = if (card.visibilityRuleJson == null) "显示条件 · 始终显示"
                 else "显示条件 · ${result.label}"
             if (entry.content is TodayCardView && entry.container.visibility == VISIBLE) {
@@ -208,6 +220,7 @@ class DashboardGridView @JvmOverloads constructor(
             }
             provider.bind(entry.content, card, cardInteractions())
             applyAppearanceTree(entry.content, appearance)
+            updateF1(entry)
             val maximumSize = CardSize(
                 definition.columns - card.column,
                 definition.rows - card.row,
@@ -263,13 +276,15 @@ class DashboardGridView @JvmOverloads constructor(
             },
         )
         val haCard = HaCardKind.forType(card.providerType) != null
-        val hasSettings = switchCard || haCard || card.providerType in setOf("calendar", TodayCardProvider.TYPE, com.dormpanel.app.agent.AI_CARD)
+        val f1Card = F1CardType.fromType(card.providerType) != null
+        val hasSettings = switchCard || haCard || f1Card || card.providerType in setOf("calendar", TodayCardProvider.TYPE, com.dormpanel.app.agent.AI_CARD)
         if (hasSettings) {
             val configure = editButton("⚙", TextView(context)).apply {
                 contentDescription = when {
                     switchCard -> context.getString(R.string.switch_configure)
                     haCard -> context.getString(R.string.ha_card_configure)
                     card.providerType == com.dormpanel.app.agent.AI_CARD -> "配置 AI 卡片"
+                    f1Card -> "配置 F1 卡片"
                     card.providerType == "calendar" -> "配置卡片显示的日历"
                     else -> "配置概览分区与来源"
                 }
@@ -503,7 +518,10 @@ class DashboardGridView @JvmOverloads constructor(
         navigateWeather = onWeatherAction,
         onGestureClaimed = onGestureClaimed,
         isResizePreview = resizePreview,
-    )
+    ).apply {
+        navigateF1 = openF1
+        configureF1Card = configureF1
+    }
 
     private fun <T : TextView> editButton(label: String, view: T): T = view.apply {
         text = label

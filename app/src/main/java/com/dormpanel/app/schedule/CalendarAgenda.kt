@@ -67,7 +67,8 @@ internal sealed class CalendarAgendaItem(val start: Instant, val end: Instant?) 
         override val description get() = event.event.description
     }
 
-    class Formula1(val event: F1Event, zone: ZoneId) : CalendarAgendaItem(event.session.sortTime(zone), null) {
+    class Formula1(val event: F1Event, zone: ZoneId, val independentLead: Int? = null) :
+        CalendarAgendaItem(event.session.sortTime(zone), null) {
         override val title get() = event.title
         override val source = "F1"
         override val hasStartTime get() = event.session.start != null

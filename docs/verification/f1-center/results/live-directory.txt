@@ -1,0 +1,6 @@
+
+com.dormpanel.app.f1.F1LiveApiAndroidTest:.
+
+Time: 11.719
+
+OK (1 test)

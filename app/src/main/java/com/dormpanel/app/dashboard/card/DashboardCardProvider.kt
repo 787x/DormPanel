@@ -38,6 +38,20 @@ class CardInteractionScope(
         }
     }
 
+    internal var navigateF1: (com.dormpanel.app.f1.F1Destination) -> Unit = {}
+    internal var configureF1Card: (String) -> Unit = {}
+
+    internal fun openF1(action: com.dormpanel.app.f1.F1Destination) {
+        if (enabled) {
+            claimGesture()
+            navigateF1(action)
+        }
+    }
+
+    internal fun configureF1(id: String) {
+        if (enabled) configureF1Card(id)
+    }
+
     /** Marks controls such as sliders as owning their stream from ACTION_DOWN. */
     fun claimFromDown(view: View) {
         view.setTag(R.id.tag_claims_page_gesture, if (enabled) true else null)

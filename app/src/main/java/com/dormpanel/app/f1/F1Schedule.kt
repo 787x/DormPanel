@@ -33,6 +33,14 @@ internal data class F1GrandPrix(
     val location: String,
     val sessions: List<F1Session>,
     val provisional: Boolean = false,
+    val round: Int? = null,
+    val circuitId: String? = null,
+    val city: String? = null,
+    val country: String? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val sprintWeekend: Boolean = sessions.any { it.type == F1SessionType.SPRINT },
+    val weekendStart: LocalDate = sessions.minOf { it.date },
 ) {
     val race get() = sessions.first { it.type == F1SessionType.RACE }
     val label get() = chineseNames[id]?.let { "${it}大奖赛" } ?: name
@@ -55,16 +63,37 @@ internal data class F1GrandPrix(
 
 internal enum class F1Feed(val label: String) {
     JOLPICA("Jolpica F1"),
-    CALENDAR_F1("CalendarF1 · 分站日期"),
+    CALENDAR_F1("CalendarF1 · 分站赛程"),
 }
 
-internal data class F1Season(val feed: F1Feed, val updatedAt: Instant, val rounds: List<F1GrandPrix>)
+internal data class F1Season(
+    val feed: F1Feed, val updatedAt: Instant, val rounds: List<F1GrandPrix>,
+    val cancelled: Set<String> = emptySet(),
+)
+
+internal enum class F1ReminderMode(val label: String) {
+    CALENDAR("沿用日历提醒"), ENABLED("独立赛事提醒"), DISABLED("关闭赛事提醒"),
+}
+
+internal data class F1ReminderOptions(
+    val mode: F1ReminderMode = F1ReminderMode.CALENDAR,
+    val types: Set<F1SessionType> = setOf(F1SessionType.RACE),
+    val lead: Int = 15,
+) {
+    init { require(lead in leads) }
+
+    val active get() = mode == F1ReminderMode.ENABLED && types.isNotEmpty()
+
+    companion object { val leads = listOf(0, 5, 15, 30, 60) }
+}
 
 internal data class F1Settings(
     val enabled: Boolean = false,
     val types: Set<F1SessionType> = F1SessionType.defaults,
     // Absent = all rounds. An empty set is an explicit custom selection.
     val selections: Map<Int, Set<String>> = emptyMap(),
+    val center: F1Preferences = F1Preferences(),
+    val reminders: F1ReminderOptions = F1ReminderOptions(),
 ) {
     fun events(season: F1Season): List<F1Event> {
         if (!enabled) return emptyList()

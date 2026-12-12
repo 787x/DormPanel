@@ -153,6 +153,50 @@ class F1ScheduleTest {
         assertFalse(nextDates.rounds.any { it.id == "round-24" })
     }
 
+    @Test fun calendarF1RecognizesKnownAncillaryEntriesWithoutTreatingThemAsRounds() {
+        val extras = """
+            BEGIN:VEVENT
+            UID:preseason@calendarf1.com
+            SUMMARY:F1 2026: Pre-season testing
+            DESCRIPTION:Pre-season testing ahead of the 2026 F1 season (4 days).
+            DTSTART;VALUE=DATE:20260224
+            DTEND;VALUE=DATE:20260228
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:promotion@calendarf1.com
+            SUMMARY:The 2026 F1 season starts on Friday - get the CalendarF1 app
+            DTSTART;VALUE=DATE:20260306
+            DTEND;VALUE=DATE:20260307
+            END:VEVENT
+        """.trimIndent()
+        val feed = ics(cancel = 24).replace("END:VCALENDAR", "$extras\nEND:VCALENDAR")
+            .replace("SUMMARY:F1 2026: Round 1 GP", "SUMMARY:F1 2026: Round 1 GP (Sprint)")
+        val calendar = parseCalendarF1(2026, feed)
+        assertEquals(23, calendar.rounds.size)
+        assertEquals(setOf("round-24"), calendar.cancelled)
+        assertEquals(1, calendar.rounds.count { it.sprintWeekend })
+        assertTrue(calendar.rounds.all { it.round == null && it.circuitId == null && it.race.start == null })
+        assertThrows(IllegalArgumentException::class.java) {
+            parseCalendarF1(2026, feed.replace("Pre-season testing", "Unverified extra event"))
+        }
+    }
+
+    @Test fun calendarF1AcceptsExplicitUtcRaceTimesAlongsideDateOnlyWeekends() {
+        val text = ics(cancel = 24)
+        val mixed = text.replaceFirst("DTSTART;VALUE=DATE:20260306", "DTSTART:20260308T140000Z")
+            .replaceFirst("DTEND;VALUE=DATE:20260309", "DTEND:20260308T160000Z")
+        val calendar = parseCalendarF1(2026, mixed)
+        val timed = calendar.rounds.single { it.id == "round-1" }
+        assertEquals(Instant.parse("2026-03-08T14:00:00Z"), timed.race.start)
+        assertEquals(LocalDate.parse("2026-03-08"), timed.weekendStart)
+        assertNull(calendar.rounds.single { it.id == "round-2" }.race.start)
+        assertTrue(calendar.rounds.all { it.round == null })
+        assertEquals(setOf("round-24"), parseCalendarF1Cancellations(2026, mixed))
+        assertThrows(IllegalArgumentException::class.java) {
+            parseCalendarF1(2026, mixed.replaceFirst("20260308T140000Z", "20260308T140000"))
+        }
+    }
+
     @Test fun timedCalendarRecognizesPublishedCancellationStatus() {
         val timed = ics(cancel = 24)
             .replace("DTSTART;VALUE=DATE:20260306", "DTSTART:20260306T140000Z")
@@ -216,20 +260,26 @@ class F1ScheduleTest {
         assertEquals(0, invalidWrites)
         MockWebServer().use { server ->
             val client = OkHttpClient.Builder().callTimeout(350, TimeUnit.MILLISECONDS).retryOnConnectionFailure(false).build()
-            val api = F1HttpApi(client, server.url("/ergast/f1").toString(), server.url("/").toString())
+            var clock = NOW
+            val api = F1HttpApi(client, server.url("/ergast/f1").toString(), server.url("/").toString(), now = { clock })
             server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "1800"))
             server.enqueue(MockResponse().setResponseCode(503))
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-            val causes = List(3) {
-                runCatching {
-                    refreshF1Season(2026, previous, api, { NOW }) { _, _ -> throw AssertionError("HTTP error overwrite") }
-                }.exceptionOrNull()
-            }
-            assertEquals(429, (causes[0] as F1HttpException).status)
-            assertEquals(Duration.ofMinutes(30), f1RetryDelay(1, causes[0] as F1HttpException))
-            assertEquals(503, (causes[1] as F1HttpException).status)
-            assertTrue(causes[2] is java.io.InterruptedIOException)
-            assertEquals(Duration.ofMinutes(30), f1RetryDelay(2, causes[2] as java.io.InterruptedIOException))
+            fun failed() = runCatching {
+                refreshF1Season(2026, previous, api, { NOW }) { _, _ -> throw AssertionError("HTTP error overwrite") }
+            }.exceptionOrNull()
+            val throttled = failed() as F1HttpException
+            assertEquals(429, throttled.status)
+            assertEquals(Duration.ofMinutes(30), f1RetryDelay(1, throttled))
+            assertEquals(429, (failed() as F1HttpException).status)
+            assertEquals(1, server.requestCount)
+            assertTrue(server.takeRequest().getHeader("User-Agent")!!.startsWith("DormPanel/"))
+            clock = NOW.plusSeconds(1800)
+            assertEquals(503, (failed() as F1HttpException).status)
+            clock = clock.plusSeconds(900)
+            val timeout = failed()
+            assertTrue(timeout is java.io.InterruptedIOException)
+            assertEquals(Duration.ofMinutes(30), f1RetryDelay(2, timeout as java.io.InterruptedIOException))
         }
     }
 
