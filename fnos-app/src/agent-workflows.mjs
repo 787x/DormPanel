@@ -7,6 +7,7 @@ import { IPC_PRINCIPAL } from './agent-hub.mjs';
 
 const id = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const uuid7Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const workflowArchiveBytes = 64 * 1024;
 const workflowHistoryAge = 30 * 86_400_000;
 const creationWindow = 3 * 86_400_000;
 const terminal = new Set(['failed', 'cancelled', 'unknown']);
@@ -39,7 +40,7 @@ export class AgentWorkflows {
     const rows = Object.values(this.hub.state.workflows ?? {});
     const history = Object.values(this.hub.state.workflowArchive ?? {}).filter(flow => flow.owner === owner);
     return { items:rows.filter(flow => flow.owner === owner).map(publicWorkflow),
-      capacity:{ active:rows.length, limit:32, archived:history.length, archiveLimit:this.historyLimit,
+      capacity:{ active:rows.length, limit:32, archived:history.length, archiveLimit:this.historyLimit, archiveBytesPerFlow:workflowArchiveBytes,
         archivePressure:Object.keys(this.hub.state.workflowArchive ?? {}).length >= this.historyLimit } };
   }
 
@@ -211,7 +212,9 @@ export class AgentWorkflows {
           delete step.summary;
         }
         const { steps, ...index } = archived;
-        index.archiveDigest = createHash('sha256').update(JSON.stringify(archived)).digest('hex');
+        const encoded = JSON.stringify(archived);
+        ensure(Buffer.byteLength(encoded) <= workflowArchiveBytes, '工作流归档超过单文件预算，原记录已保留');
+        index.archiveDigest = createHash('sha256').update(encoded).digest('hex');
         if (park) index.protectedOperations = steps.filter(row => row.state === 'unknown')
           .map(row => row.operationId).filter(Boolean);
         const rows = { ...state.workflows };

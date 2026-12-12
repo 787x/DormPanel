@@ -22,6 +22,7 @@ const resourceRoutes = new Map([
 const observation = new Set(['snapshot', 'history', 'statistics']);
 const windowMs = 3 * 24 * 60 * 60_000;
 const importantActions = new Set(['interrupt', 'cancel', 'decide', 'answer']);
+const archiveBucketBytes = 16 * 1024;
 const normalJournalLimit = 15_360;
 const journalLimit = 16_384;
 const issuedAt = id => Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16);
@@ -161,7 +162,7 @@ export class AgentHub {
   status(owner) {
     const operations = Object.values(this.state.operations);
     return { version: 1, principal:digest(JSON.stringify(['web', owner])), enabled: this.state.enabled, capacity:{ operations:operations.length, ordinaryLimit:normalJournalLimit,
-      limit:journalLimit, archiveBuckets:4096, archiveBucketLimit:this.archiveBucketLimit, unknown:operations.filter(row => !row.settled).length,
+      limit:journalLimit, archiveBuckets:4096, archiveBucketLimit:this.archiveBucketLimit, archiveBucketBytes, unknown:operations.filter(row => !row.settled).length,
       closedBefore:this.state.commandClosedBefore ?? 0 }, lan: Boolean(this.mobileListener), hosts: Object.values(this.state.hosts).map(host => ({
       id: host.id, label: host.label, url: host.url, enabled: host.enabled, pin: host.pin,
       controlPaired: !!own(host.grants, owner), controlBinding:this.binding(owner, host.id), ipcObserve: host.ipcObserve === true,
@@ -456,12 +457,14 @@ export class AgentHub {
     for (const [name, rows] of buckets) {
       const archive = { ...await this.store.read(name), ...rows };
       let remaining = Object.keys(archive).length;
+      let bytes = Buffer.byteLength(JSON.stringify(archive));
       const removable = Object.keys(archive).filter(id => operationId.test(id) &&
         issuedAt(id) <= closedBefore && !inUse.has(id) &&
         (archive[id].settled || archive[id].phase === 'reserved')).sort();
       for (const id of removable) {
-        if (remaining <= this.archiveBucketLimit &&
+        if (remaining <= this.archiveBucketLimit && bytes <= archiveBucketBytes &&
           Date.now() - issuedAt(id) <= 30 * 86_400_000) break;
+        bytes -= Buffer.byteLength(JSON.stringify({ [id]:archive[id] })) - (remaining === 1 ? 2 : 1);
         delete archive[id];
         remaining--;
       }
