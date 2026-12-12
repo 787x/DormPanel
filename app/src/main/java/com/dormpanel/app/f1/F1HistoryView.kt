@@ -35,12 +35,13 @@ private fun F1CenterView.seasonHistory(sections: LinearLayout) = with(ui) {
     }
     within(sections, scroll(list), .28f)
     val detail = panel("$year 赛季")
-    if (year >= calendar.currentYear) detail.addView(text("查看最新已发布的积分榜与赛绩。年度冠军按历史赛季最后一站快照展示。", 14f, true))
+    if (year >= calendar.currentYear) detail.addView(text("查看最新已发布的积分榜与赛绩。", 14f, true))
     f1BoardKinds.forEach { kind ->
-        val state = data(F1Query(kind, year))
+        val query = F1Query(kind, year)
+        val state = data(query)
         val top = state.rows.firstOrNull { it.data.f1Int("position") == 1 }
-        val final = year < calendar.currentYear && state.lastRoundMatches(calendar.season(year))
-        detail.addView(heading("${kind.resultLabel}${if (final) "年度冠军" else "积分榜首"}", 19f))
+        val champion = repository.seasonChampion(query, state) { data(it) }
+        detail.addView(heading("${kind.resultLabel} · ${boardLeaderLabel(state, champion != null)}", 19f))
         if (top != null) detail.addView(text("${top.name()}   ${top.points()?.toPlainString() ?: "—"} 分", 24f))
         detail.addView(text(boardStatus(year, state), 14f, true, 2))
         detail.addView(button("完整${kind.resultLabel}积分榜") { go(F1Destination(F1Section.STANDINGS, year, kind = kind)) })
@@ -258,6 +259,10 @@ internal fun F1CenterView.settings(body: LinearLayout) = with(ui) {
         }
         repository.recentRounds(season, F1Kind.RESULTS, 1).firstOrNull { it.season == season }
             ?.query(F1Kind.RESULTS)?.let { right.addView(text("最近正赛 · ${status(data(it, waiting = true))}", 13f, true)) }
+    }
+    if (repository.scoringLedgerCorrupt) {
+        right.addView(heading("F1 计分记录损坏", 17f))
+        right.addView(text("防剧透开启时，部分积分榜会保持隐藏。可清理赛事数据缓存，再重新加载。关注、揭晓及其他设置会保留。", 14f, true))
     }
     right.addView(button("清理赛事数据缓存") {
         track(AlertDialog.Builder(context).setTitle("清理 F1 成绩和资料缓存？")

@@ -52,6 +52,7 @@ internal fun F1Snapshot.contentFingerprint(): String {
 
 internal fun F1Row.scoringEntry(): Pair<String, String> {
     val id = listOf(driverId(), teamId()).joinToString("/")
-    val score = listOf(points()?.stripTrailingZeros(), data.f1Int("position"), data.f1Text("positionText"))
+    val classification = data.f1Text("positionText")?.let { it.toIntOrNull()?.toString() ?: it }
+    val score = listOf(points()?.stripTrailingZeros(), data.f1Int("position"), classification)
     return id to score.toString()
 }

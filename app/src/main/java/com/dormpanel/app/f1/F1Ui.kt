@@ -170,3 +170,7 @@ private fun F1ScoringState.label(): String = when (execution) {
     F1ScoringExecution.COMPLETE -> "已完成检查 · ${compactLabel()}"
     F1ScoringExecution.FAILED -> "榜单检查失败 · ${compactLabel()}"
 }
+
+internal fun boardLeaderLabel(state: F1DataState, champion: Boolean): String =
+    if (champion) "年度冠军"
+    else state.snapshot?.lastRound?.let { "截至 R$it 的积分榜首" } ?: "赛季积分榜首"

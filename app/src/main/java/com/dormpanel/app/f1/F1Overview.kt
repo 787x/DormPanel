@@ -69,8 +69,12 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
             setOf(F1Availability.EMPTY, F1Availability.WAITING) && roundList.none { it.race.day(deviceZone) < today }) previousSeason else year
         val state = if (boardYear == year) currentData else data(F1Query(kind, boardYear))
         val panel = panel("$boardYear ${kind.resultLabel}积分榜")
-        if (past && state.lastRoundMatches(calendar.season(boardYear)) && state.rows.isNotEmpty()) {
-            panel.addView(text("冠军 · ${state.rows.firstOrNull { it.data.f1Int("position") == 1 }?.name() ?: "—"}", 15f))
+        if (boardYear < calendar.currentYear) {
+            val leader = state.rows.firstOrNull { it.data.f1Int("position") == 1 }
+            if (leader != null) {
+                val champion = repository.seasonChampion(F1Query(kind, boardYear), state) { data(it) }
+                panel.addView(text("${boardLeaderLabel(state, champion != null)} · ${leader.name()}", 15f))
+            }
         }
         panel.addView(text(boardStatus(boardYear, state), 13f, true, 2))
         summaryRows(panel, state, 5, showStatus = false)
@@ -125,11 +129,6 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
     }
     body.addView(scroll(overview), LinearLayout.LayoutParams(-1, -1))
 }
-
-internal fun F1DataState.lastRoundMatches(season: F1Season?) =
-    !safeHistory && scoring?.confirmation != F1ScoringConfirmation.UNCONFIRMED &&
-        snapshot?.lastRound != null && season?.boardScope(snapshot.lastRound) != null &&
-        snapshot.lastRound == season.rounds.mapNotNull(F1GrandPrix::round).maxOrNull()
 
 internal fun F1CenterView.summaryRows(panel: LinearLayout, state: F1DataState, count: Int, showStatus: Boolean = true) = with(ui) {
     if (showStatus && state.availability != F1Availability.READY) panel.addView(text(status(state), 13f, true, 2))

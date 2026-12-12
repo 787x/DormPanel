@@ -31,6 +31,8 @@ internal data class F1DataState(
     fun rowsAtRound(round: Int) = rows.takeIf { snapshot?.lastRound == round && !safeHistory }.orEmpty()
 }
 
+internal data class F1BoardProof(val round: Int, val scoringScope: Set<String>)
+
 internal data class F1Diagnostics(
     val lastSuccess: Instant? = null, val lastError: String? = null, val retryAt: Instant? = null,
     val cacheBytes: Long? = null,
@@ -67,6 +69,7 @@ internal class F1Repository(
         private set
     val preferences get() = calendar.settings.center
     val online get() = network.state() != F1NetworkState.OFFLINE
+    val scoringLedgerCorrupt get() = disk.scoringCorrupt
 
     private class Entry {
         val observers = mutableSetOf<() -> Unit>()
@@ -89,7 +92,7 @@ internal class F1Repository(
         var candidate: ShrinkCandidate? = null
         var confirmationAt: Instant? = null
         var checkingRevision: Long? = null
-        var reviewedScope: Set<String>? = null
+        var reviewedProof: F1BoardProof? = null
     }
 
     init {
@@ -149,7 +152,7 @@ internal class F1Repository(
         if (!preferences.spoilers || query.kind !in f1BoardKinds || query.filters.isNotEmpty()) return null
         val season = query.season?.let(calendar::season) ?: return null
         val through = query.round ?: entries[query]?.snapshot?.lastRound ?: return null
-        val witnesses = boardEvidence(query).associateWith { entries[it]?.takeIf { data -> data.failure == null }?.snapshot }
+        val witnesses = boardWitnesses(query)
         return season.rounds.mapNotNull(F1GrandPrix::round).sortedDescending()
             .filter { it <= through && it != query.round }
             .map { query.copy(round = it) }
@@ -171,6 +174,43 @@ internal class F1Repository(
             if (missing || season.rounds.any(F1GrandPrix::formatNeedsEvidence)) {
                 F1Query(F1Kind.SPRINT, year).takeIf(F1Query::supported)?.let(::add)
             }
+        }
+    }
+
+    fun boardRevalidation(query: F1Query): F1BoardProof? {
+        if (!preferences.spoilers || query.kind !in f1BoardKinds || query.filters.isNotEmpty()) return null
+        val snapshot = entries[query]?.snapshot
+        val round = snapshot?.lastRound ?: query.round ?: return null
+        val year = query.season ?: return null
+        val season = calendar.season(year) ?: return null
+        if (year >= F1Kind.SPRINT.earliest && scoringLedgerCorrupt) return null
+        val scope = scoringScope(season, round, boardWitnesses(query)) ?: return null
+        return F1BoardProof(round, scope).takeIf {
+            snapshot?.scoringScope != scope && scope.all { it.isScoringEvidence() || it in preferences.revealed }
+        }
+    }
+
+    private fun boardWitnesses(query: F1Query) =
+        boardEvidence(query).associateWith { entries[it]?.takeIf { data -> data.failure == null }?.snapshot }
+
+    fun seasonChampion(query: F1Query, board: F1DataState, raceState: (F1Query) -> F1DataState): F1Row? {
+        val year = query.season ?: return null
+        if (year >= calendar.currentYear || query.kind !in f1BoardKinds || query.round != null ||
+            query.filters.isNotEmpty() || board.safeHistory || scoringLedgerCorrupt) return null
+        val snapshot = board.snapshot ?: return null
+        if (!boardPermitted(query, snapshot)) return null
+        val season = calendar.season(year) ?: return null
+        val finale = season.championshipFinale(year, snapshot.lastRound) ?: return null
+        val leader = snapshot.rows.singleOrNull { it.data.f1Int("position") == 1 && it.points() != null } ?: return null
+        if (snapshot.rows.any { it.season != year || it.round != finale.round || it.points() == null }) return null
+        // The standings endpoint does not say which corrections it incorporates.
+        if (disk.scoring.observations.values.any { it.year == year && it.corrected }) return null
+        val result = finale.query(F1Kind.RESULTS)?.let(raceState)?.snapshot ?: return null
+        val identity = result.raceIdentities.singleOrNull() ?: return null
+        return leader.takeIf {
+            identity.year == year && identity.round == finale.round && identity.id == finale.id &&
+                identity.circuit == finale.circuitId && finale.pastPlan(F1Kind.RESULTS, now()) &&
+                result.rows.any { it.data.f1Int("position") == 1 && it.points() != null }
         }
     }
 
@@ -356,16 +396,9 @@ internal class F1Repository(
             val expires = entry.snapshot?.takeIf { it.matchesSchedule(query, calendar.scheduleEvidence) }
                 ?.let { expiresAt(query, it) } ?: now
             val auto = preferences.refresh != F1RefreshMode.MANUAL
-            if (query.kind in f1BoardKinds) {
-                val season = query.season?.let(calendar::season)
-                val current = entry.snapshot
-                val witnesses = boardEvidence(query).associateWith { entries[it]?.takeIf { data -> data.failure == null }?.snapshot }
-                val scope = scoringScope(season, current?.lastRound, witnesses)
-                if (preferences.spoilers && current != null && scope != null && current.scoringScope != scope &&
-                    entry.reviewedScope != scope && scope.all { it.isScoringEvidence() || it in preferences.revealed }) {
-                    entry.reviewedScope = scope
-                    entry.refresh = true
-                }
+            if (auto && entry.snapshot != null) boardRevalidation(query)?.takeIf { it != entry.reviewedProof }?.let {
+                entry.reviewedProof = it
+                entry.refresh = true
             }
             val scoringAt = disk.scoring.check(query)?.takeIf { it.attempts < F1_SCORING_ATTEMPTS }?.nextAt
             val scheduled = listOfNotNull(scoringAt, entry.confirmationAt).minOrNull()
@@ -405,7 +438,7 @@ internal class F1Repository(
         val previous = entry.snapshot
         val suspicion = entry.candidate
         val evidence = calendar.scheduleEvidence
-        val witnesses = boardEvidence(query).associateWith { entries[it]?.takeIf { data -> data.failure == null }?.snapshot }
+        val witnesses = boardWitnesses(query)
         val sprintEvidence = disk.scoring.sprints
         val check = if (!loadOnly) disk.scoring.check(query)?.takeIf { it.attempts < F1_SCORING_ATTEMPTS } else null
         entry.checkingRevision = check?.revision
@@ -446,8 +479,7 @@ internal class F1Repository(
                 val validated = if (query.kind in f1BoardKinds) {
                     val oldScope = scoringScope(evidence[query.season], next.lastRound, witnesses, sprintEvidence)
                     val scope = scoringScope(schedule[query.season], next.lastRound, witnesses)
-                    if (oldScope != null && oldScope != scope) throw F1InvalidResponse("F1 standings schedule changed during fetch")
-                    next.copy(scoringScope = oldScope)
+                    next.copy(scoringScope = oldScope?.takeIf { it == scope })
                 } else next
                 disk.write(query, validated, permit, startedAtVersion, check?.revision, calendar.currentYear) {
                     val current = calendar.scheduleEvidence
@@ -601,6 +633,7 @@ internal class F1Repository(
             it.force = false
             it.candidate = null
             it.confirmationAt = null
+            it.reviewedProof = null
             it.job?.cancel(true)
             it.job = null
         }
@@ -744,6 +777,7 @@ private class F1SnapshotCache(private val directory: File) {
     }
 
     fun info(): Pair<Instant?, Long> = synchronized(lock) {
+        loadScoring()
         val success = runCatching { Instant.parse(AtomicFile(latest()).readFully().toString(Charsets.UTF_8)) }.getOrNull()
         success to (records().sumOf(File::length) + ledger().baseFile.length()).also { bytes = it }
     }
@@ -751,14 +785,17 @@ private class F1SnapshotCache(private val directory: File) {
     fun clear(): Boolean = synchronized(lock) {
         AtomicFile(latest()).delete()
         records().forEach { AtomicFile(it).delete() }
-        if (records().isEmpty()) {
-            ledger().delete()
+        val snapshotsCleared = records().isEmpty()
+        val file = ledger()
+        if (snapshotsCleared) file.delete()
+        val cleared = snapshotsCleared && !file.baseFile.exists()
+        if (cleared) {
             scoring = F1ScoringLedger()
             scoringCorrupt = false
             scoringLoaded = true
         }
-        bytes = records().sumOf(File::length) + ledger().baseFile.length()
-        records().isEmpty()
+        bytes = records().sumOf(File::length) + file.baseFile.length()
+        cleared
     }
 
     private fun latest() = File(directory, "last-success")

@@ -15,7 +15,7 @@ internal data class F1ScoringState(
 
 internal data class F1ScoringObservation(
     val key: String, val year: Int, val round: Int, val at: Instant, val revision: Long,
-    val scores: Map<String, String>, val full: Boolean,
+    val scores: Map<String, String>, val full: Boolean, val corrected: Boolean = false,
 )
 
 internal data class F1ScoringCheck(
@@ -52,26 +52,32 @@ internal data class F1ScoringLedger(
             if (query.season == null) return@forEach
             val previous = next[key]
             val full = query.filters.isEmpty()
-            if (previous != null && (snapshot.at < previous.at || previous.revision > startedAtVersion)) return@forEach
+            if (previous != null && (snapshot.at < previous.at || previous.full && !full)) return@forEach
             val scores = rows.map(F1Row::scoringEntry).groupBy({ it.first }, { it.second })
                 .mapValues { (_, values) -> values.sorted().joinToString() }
-            val merged = if (full) scores else {
-                val compatible = if (previous?.full == true) scores.filterKeys { it in previous.scores } else scores
-                previous?.scores.orEmpty() + compatible
+            if (previous != null && previous.revision > startedAtVersion) {
+                val conflicts = previous.scores.any { (id, score) ->
+                    val incoming = scores[id]
+                    if (full) incoming != score else incoming != null && incoming != score
+                }
+                if (conflicts || previous.full) return@forEach
             }
-            val changed = previous == null || scores.any { (id, value) ->
+            // A filtered response can extend a partial publication. Once the full
+            // classification is known, only another full response can change it.
+            val merged = if (full) scores else previous?.scores.orEmpty() + scores
+            val corrected = previous != null && (merged.any { (id, value) ->
                 previous.scores[id]?.let { it != value } == true
-            } || full && (previous.scores.keys.any { it !in scores } ||
-                previous.full && previous.scores.keys != scores.keys)
-            if (previous != null && !changed && merged == previous.scores && (!full || previous.full) &&
-                previous.round == round) return@forEach
+            } || full && previous.scores.keys.any { it !in scores })
+            val changed = previous == null || previous.scores != merged || previous.round != round
+            if (!changed && (!full || previous?.full == true)) return@forEach
             val record = F1ScoringObservation(key, year, round, snapshot.at,
-                if (changed) ++version else checkNotNull(previous).revision, merged, full || previous?.full == true)
+                if (changed) ++version else checkNotNull(previous).revision, merged, full || previous?.full == true,
+                corrected || previous?.corrected == true)
             next[key] = record
         }
         return copy(sequence = version,
             observations = next.values.sortedWith(compareByDescending<F1ScoringObservation> { it.year in currentYear - 1..currentYear }
-                .thenByDescending { it.at }).take(256).associateBy { it.key },
+                .thenByDescending { it.corrected }.thenByDescending { it.at }).take(256).associateBy { it.key },
             sprints = sprintKeys.sortedDescending().take(1024).toSet())
     }
 
@@ -90,6 +96,7 @@ internal data class F1ScoringLedger(
         .put("observations", JSONArray(observations.values.map {
             JSONObject().put("key", it.key).put("year", it.year).put("round", it.round).put("at", it.at.toString())
                 .put("revision", it.revision).put("full", it.full).put("scores", JSONObject(it.scores))
+                .put("corrected", it.corrected)
         })).put("checks", JSONArray(checks.map { (path, check) ->
             JSONObject().put("path", path).put("revision", check.revision).put("attempts", check.attempts)
                 .put("next", check.nextAt.toString()).put("success", check.lastSuccess)
@@ -107,7 +114,7 @@ internal data class F1ScoringLedger(
                 require(scores.length() in 1..150)
                 key to F1ScoringObservation(key, row.getInt("year"), row.getInt("round"),
                     Instant.parse(row.getString("at")), revision,
-                    scores.keys().asSequence().associateWith(scores::getString), row.getBoolean("full"))
+                    scores.keys().asSequence().associateWith(scores::getString), row.getBoolean("full"), row.optBoolean("corrected"))
             }
             val checks = json.getJSONArray("checks").objects(256).associate { row ->
                 row.getString("path") to F1ScoringCheck(row.getLong("revision"),

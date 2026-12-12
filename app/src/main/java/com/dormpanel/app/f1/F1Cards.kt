@@ -297,9 +297,9 @@ internal class F1CardView(
                         val board = state(F1Query(F1Kind.DRIVERS_TABLE, season))
                         val first = board.rows.firstOrNull { it.data.f1Int("position") == 1 }
                         if (first != null) {
-                            val champion = season < calendar.currentYear && board.lastRoundMatches(calendar.season(season))
+                            val champion = repository.seasonChampion(F1Query(F1Kind.DRIVERS_TABLE, season), board) { state(it) }
                             addView(text(boardStatus(season, board, compact = true), 13f, true, 2))
-                            addView(text("$season ${if (champion) "年度冠军" else "积分榜首"} · ${first.name()}  ${first.points() ?: "—"} 分",
+                            addView(text("$season ${boardLeaderLabel(board, champion != null)} · ${first.name()}  ${first.points() ?: "—"} 分",
                                 15f, lines = 1))
                         }
                     }

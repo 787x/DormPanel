@@ -116,11 +116,63 @@ class F1CenterDataTest {
         assertEquals(newRace, newRace.finish(board, check.revision, at, success = false, currentYear = 2025))
         val revision = checkNotNull(newRace.check(board)).revision
         val filtered = result.copy(filters = mapOf(F1Filter.DRIVER to "norris"))
-        val correction = newRace.observe(filtered, F1Snapshot(at.plusSeconds(1), listOf(row("norris", "23", 1, 4))), revision, 2025)
+        val partial = newRace.observe(filtered, F1Snapshot(at.plusSeconds(1), listOf(row("norris", "23", 1, 4))), revision, 2025)
+        assertEquals(newRace, partial)
+        val correction = partial.observe(result, F1Snapshot(at.plusSeconds(1), listOf(row("norris", "23", 1, 4), second)),
+            revision, 2025)
+        assertTrue(correction.sequence > revision)
         val fullKey = checkNotNull(first.publicationKey(F1Kind.RESULTS))
         assertEquals(2, correction.observations.getValue(fullKey).scores.size)
         assertEquals(correction, correction.observe(result, F1Snapshot(at.plusSeconds(2), listOf(first, second)), revision, 2025))
         assertEquals(0, correction.check(board)?.attempts)
+    }
+
+    @Test fun scoringVersionsAdvanceWithCoverageAndRecoverOnlyOutstandingChecks() {
+        val race = F1Query(F1Kind.SPRINT, 2025, 2)
+        val board = F1Query(F1Kind.DRIVERS_TABLE, 2025)
+        val teamBoard = F1Query(F1Kind.TEAMS_TABLE, 2025)
+        fun row(id: String, points: String, position: String) =
+            F1Row(2025, 2, "Chinese Grand Prix", "shanghai", null, JSONObject()
+                .put("position", position).put("positionText", position).put("points", points)
+                .put("Driver", JSONObject().put("driverId", id)))
+        fun driver(id: String) = race.copy(filters = mapOf(F1Filter.DRIVER to id))
+        fun F1ScoringLedger.observe(query: F1Query, vararg rows: F1Row) =
+            observe(query, F1Snapshot(at, rows.toList()), sequence, 2025)
+        val a = row("norris", "8", "1")
+        val b = row("leclerc", "7", "2")
+        val c = row("russell", "6", "3")
+        val v1 = F1ScoringLedger().observe(driver("norris"), a)
+        val done = listOf(board, teamBoard).fold(v1) { ledger, q ->
+            (1..F1_SCORING_ATTEMPTS).fold(ledger) { result, _ ->
+                result.finish(q, 1, at, success = true, currentYear = 2025)
+            }
+        }
+        val v2 = done.observe(driver("leclerc"), F1Snapshot(at, listOf(b)), 0, 2025)
+        assertEquals(2L, v2.sequence)
+        assertEquals(0, v2.check(board)?.attempts)
+        assertEquals(v2, v2.observe(driver("leclerc"), b))
+        val v3 = v2.observe(race, F1Snapshot(at, listOf(a, b, c)), 1, 2025)
+        val observations = v3.observations.values.single()
+        assertEquals(3L, v3.sequence)
+        assertTrue(observations.full)
+        assertFalse(observations.corrected)
+        assertEquals(0, v3.check(teamBoard)?.attempts)
+        assertEquals(v3, v3.finish(board, 2, at, success = true, currentYear = 2025))
+        assertEquals(v3, v3.observe(race, c, row("norris", "8.0", "01"), b))
+        assertEquals(v3, v3.observe(driver("norris"), a))
+        assertEquals(v3, v3.observe(driver("norris"), F1Snapshot(at, listOf(row("norris", "4", "1"))), 2, 2025))
+        assertEquals(v3, v3.observe(driver("norris"), row("norris", "4", "1")))
+        val upgradeOnly = v2.observe(race, a, b)
+        assertTrue(upgradeOnly.observations.values.single().full)
+        assertEquals(v2.sequence, upgradeOnly.sequence)
+        val corrected = v3.observe(race, a, b)
+        assertEquals(4L, corrected.sequence)
+        assertTrue(corrected.observations.values.single().corrected)
+        val recovered = F1ScoringLedger.decode(v3.finish(board, 3, at, success = true, currentYear = 2025).encode())
+        assertEquals(1, recovered.check(board)?.attempts)
+        assertEquals(0, recovered.check(teamBoard)?.attempts)
+        assertEquals(3L, recovered.check(teamBoard)?.revision)
+        assertEquals(corrected, F1ScoringLedger.decode(corrected.encode()))
     }
 
     @Test fun pinnedRaceDoesNotFollowSameNameAcrossYearsAndProjectionSeparatesNextVenue() {

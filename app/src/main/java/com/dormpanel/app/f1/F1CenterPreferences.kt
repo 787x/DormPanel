@@ -77,6 +77,15 @@ internal fun F1Season.boardScope(through: Int, sprintEvidence: Set<String> = emp
     }
 }
 
+internal fun F1Season.championshipFinale(year: Int, through: Int?): F1GrandPrix? {
+    // A disputed or incomplete schedule cannot establish the final scoring round.
+    if (feed != F1Feed.JOLPICA || through == null || cancelled.isNotEmpty() || cancelledRounds.isNotEmpty()) return null
+    if (rounds.any { it.season != year || it.circuitId == null || it.provisional } ||
+        rounds.map(F1GrandPrix::id).distinct().size != rounds.size ||
+        rounds.mapNotNull(F1GrandPrix::round).sorted() != (1..through).toList()) return null
+    return rounds.singleOrNull { it.round == through }
+}
+
 internal fun F1GrandPrix.formatNeedsEvidence() = season >= F1Kind.SPRINT.earliest && !hasSprint() &&
     sessions.none { it.type == F1SessionType.FP3 }
 

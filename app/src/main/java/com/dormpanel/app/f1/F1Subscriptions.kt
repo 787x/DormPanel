@@ -27,7 +27,8 @@ internal class F1Subscriptions(private val repository: F1Repository, private val
     }
 
     private class Refresh {
-        val seenQueries = mutableSetOf<F1Query>()
+        val submitted = mutableMapOf<F1Query, MutableSet<F1BoardProof?>>()
+        var queryCount = 0
         val seenYears = mutableSetOf<Int>()
         val pendingQueries = mutableSetOf<F1Query>()
         val pendingYears = mutableSetOf<Int>()
@@ -76,9 +77,15 @@ internal class F1Subscriptions(private val repository: F1Repository, private val
 
     private fun advance() {
         val request = session ?: return
-        val newQueries = queries.keys.filter { it.supported && request.seenQueries.add(it) }.toSet()
+        val newQueries = queries.keys.filter { query ->
+            if (!query.supported || query in request.pendingQueries) return@filter false
+            val proofs = request.submitted.getOrPut(query, ::mutableSetOf)
+            val proof = repository.boardRevalidation(query)
+            (proof != null || proofs.isEmpty()) && proofs.add(proof)
+        }.toSet()
         val newYears = years.keys.filter { repository.calendar.canRefresh(it) && request.seenYears.add(it) }.toSet()
-        if (request.seenQueries.size + request.seenYears.size > 96) {
+        request.queryCount += newQueries.size
+        if (request.queryCount + request.seenYears.size > 96) {
             endRefresh("已达到本次刷新查询上限")
             return
         }

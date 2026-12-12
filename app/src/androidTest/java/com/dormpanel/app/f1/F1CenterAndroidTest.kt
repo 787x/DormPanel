@@ -457,6 +457,246 @@ class F1CenterAndroidTest {
         } finally { main { completedWatch.close(); completedLease.close(); complete.close() } }
     }
 
+    @Test fun completeSprintReopensCompletedChecksForPartialPublicationAcrossRestart() = isolated { context ->
+        val year = LocalDate.now().year
+        val fixture = F1Fixture(year).apply { servedThrough = 2 }
+        val sprint = F1Query(F1Kind.SPRINT, year, 2)
+        val partial = sprint.copy(filters = mapOf(F1Filter.DRIVER to "norris"))
+        val board = F1Query(F1Kind.DRIVERS_TABLE, year)
+        val teams = F1Query(F1Kind.TEAMS_TABLE, year)
+        fun reopen() = F1CalendarService(context, fixture, F1TestNetwork(), fixture::now)
+        val service = reopen()
+        val repo = main { service.repository }
+        val leases = main {
+            service.start()
+            repo.update(F1Preferences(refresh = F1RefreshMode.MANUAL))
+            listOf(service.observeSeason(year)) + listOf(board, teams, sprint, partial).map { repo.watch(it) {} }
+        }
+        try {
+            main { service.refresh(year) }
+            await("current schedule") { service.season(year) != null }
+            main { repo.refresh(setOf(partial), emptySet()) }
+            await("filtered Sprint contains one driver") { repo.state(partial).rows.size == 1 }
+            repeat(2) { index ->
+                main { repo.refresh(setOf(board, teams), emptySet()) }
+                await("manual attempt ${index + 1} for the partial version") {
+                    fixture.hits[board] == index + 1 && fixture.hits[teams] == index + 1 &&
+                        repo.refreshStatus(board) == F1RefreshStatus.SUCCESS && repo.refreshStatus(teams) == F1RefreshStatus.SUCCESS
+                }
+            }
+            assertEquals(F1ScoringExecution.COMPLETE, main { repo.state(board).scoring?.execution })
+            main { repo.refresh(setOf(sprint), emptySet()) }
+            await("newly known scorers invalidate the completed attempt for both boards") {
+                repo.state(sprint).rows.size == F1Fixture.drivers.size &&
+                    repo.state(board).scoring?.remaining == 2 && repo.state(teams).scoring?.remaining == 2
+            }
+            main { repo.refresh(setOf(board, teams), emptySet()) }
+            await("one full-version attempt per board") {
+                repo.state(board).scoring?.remaining == 1 && repo.state(teams).scoring?.remaining == 1
+            }
+            main { repo.refresh(setOf(sprint), emptySet()) }
+            await("duplicate complete response") { fixture.hits[sprint] == 2 && repo.refreshStatus(sprint) == F1RefreshStatus.SUCCESS }
+            assertEquals(1, main { repo.state(board).scoring?.remaining })
+        } finally { main { leases.forEach(AutoCloseable::close); service.close() } }
+
+        fixture.clock = fixture.now().plusSeconds(900)
+        val restored = reopen()
+        val restoredRepo = main { restored.repository }
+        val restoredLeases = main {
+            restored.start()
+            listOf(restored.observeSeason(year), restoredRepo.watch(board) {}, restoredRepo.watch(teams) {})
+        }
+        try {
+            await("full version and remaining attempt recover without re-reading Sprint or starting in manual mode") {
+                restoredRepo.state(board).scoring?.remaining == 1 && restoredRepo.state(teams).scoring?.remaining == 1
+            }
+            assertEquals(3, fixture.hits[board])
+            assertEquals(3, fixture.hits[teams])
+            main { restoredRepo.update(restoredRepo.preferences.copy(refresh = F1RefreshMode.AUTO)) }
+            await("only the outstanding check runs for each board") {
+                fixture.hits[board] == 4 && fixture.hits[teams] == 4 &&
+                    restoredRepo.state(board).scoring?.execution == F1ScoringExecution.COMPLETE &&
+                    restoredRepo.state(teams).scoring?.execution == F1ScoringExecution.COMPLETE
+            }
+        } finally { main { restoredLeases.forEach(AutoCloseable::close); restored.close() } }
+    }
+
+    @Test fun manualSessionRechecksBoardAfterLateEvidenceAndKeepsOtherOwner() = isolated { context ->
+        val current = LocalDate.now().year
+        val year = current - 1
+        val fixture = F1Fixture(current).apply { unknownSprintFormat = true }
+        val service = F1CalendarService(context, fixture, F1TestNetwork(), fixture::now)
+        val repository = main { service.repository }
+        val initial = main { service.start(); service.observeSeason(year) }
+        val board = F1Query(F1Kind.DRIVERS_TABLE, year, 2)
+        val evidence = F1Query(F1Kind.SPRINT, year)
+        val releaseEvidence = CountDownLatch(1)
+        val revalidationStarted = CountDownLatch(1)
+        val releaseRevalidation = CountDownLatch(1)
+        lateinit var first: F1Subscriptions
+        lateinit var second: F1Subscriptions
+        val sessions = mutableListOf<F1Subscriptions>()
+        val unrelated = board.copy(round = 3)
+        fixture.transform = { query, response ->
+            if (query == evidence) releaseEvidence.await(18, TimeUnit.SECONDS)
+            if (query == board && fixture.hits[board] == 2) {
+                revalidationStarted.countDown()
+                releaseRevalidation.await(18, TimeUnit.SECONDS)
+            }
+            response
+        }
+        try {
+            await("historical schedule loaded") { service.season(year) != null }
+            main {
+                val (gp1, gp2) = service.season(year)!!.rounds
+                repository.update(F1Preferences(spoilers = true, refresh = F1RefreshMode.MANUAL, revealed = setOf(
+                    gp1.publicationKey(F1Kind.RESULTS), gp2.publicationKey(F1Kind.RESULTS), gp2.publicationKey(F1Kind.SPRINT))))
+                val wanted = repository.boardEvidence(board) + board
+                first = F1Subscriptions(repository) { first.bind(setOf(year), wanted, board) }
+                second = F1Subscriptions(repository) { second.bind(setOf(year), wanted, board) }
+                sessions += listOf(first, second)
+                first.activate()
+                second.activate()
+                first.bind(setOf(year), wanted, board)
+                second.bind(setOf(year), wanted, board)
+                assertTrue(first.refresh())
+                assertTrue(second.refresh())
+            }
+            await("first board response stays hidden while evidence is pending") {
+                repository.refreshStatus(board) == F1RefreshStatus.SUCCESS &&
+                    repository.state(board).availability == F1Availability.HIDDEN &&
+                    second.refreshSummary()?.contains("部分已取得") == true
+            }
+            main {
+                assertTrue(repository.state(board).rows.isEmpty())
+                first.bind(setOf(year), setOf(unrelated), unrelated)
+                first.release()
+                service.budget.hold(fixture.now().plusSeconds(120))
+            }
+            releaseEvidence.countDown()
+            await("board revalidation waits for shared backoff") {
+                second.refreshSummary()?.contains("等待退避结束") == true &&
+                    repository.state(board).availability == F1Availability.HIDDEN
+            }
+            assertEquals(1, fixture.hits[board])
+            assertNull(fixture.hits[unrelated])
+            main { fixture.clock = fixture.now().plusSeconds(120); repository.reevaluate() }
+            assertTrue(revalidationStarted.await(7, TimeUnit.SECONDS))
+            main {
+                assertTrue(repository.state(board).rows.isEmpty())
+                assertNotEquals("当前内容已完成刷新", second.refreshSummary())
+            }
+            releaseRevalidation.countDown()
+            await("remaining owner finishes one revalidation and displays the verified board") {
+                repository.state(board).rowsAtRound(2).isNotEmpty() && second.refreshSummary() == "当前内容已完成刷新"
+            }
+            main {
+                repeat(3) { second.bind(setOf(year), repository.boardEvidence(board) + board, board) }
+            }
+            assertEquals(2, fixture.hits[board])
+            assertEquals(1, fixture.hits[evidence])
+
+            val otherYear = year - 1
+            val unverifiable = board.copy(season = otherYear)
+            fixture.missingSprint = true
+            main {
+                second.release()
+                val localKeys = repository.preferences.revealed.map { it.replaceFirst("$year/", "$otherYear/") }.toSet()
+                repository.update(repository.preferences.copy(revealed = repository.preferences.revealed + localKeys))
+                second = F1Subscriptions(repository) {
+                    second.bind(setOf(otherYear), repository.boardEvidence(unverifiable) + unverifiable, unverifiable)
+                }
+                sessions += second
+                second.activate()
+                second.bind(setOf(otherYear), setOf(unverifiable), unverifiable)
+                assertTrue(second.refresh())
+            }
+            await("missing Sprint remains protected and operation terminates") {
+                repository.state(unverifiable).availability == F1Availability.HIDDEN &&
+                    fixture.hits[evidence.copy(season = otherYear)] == 1 &&
+                    second.refreshSummary() == "当前内容已完成刷新"
+            }
+            assertEquals(1, fixture.hits[unverifiable])
+        } finally {
+            releaseEvidence.countDown()
+            releaseRevalidation.countDown()
+            main {
+                sessions.forEach(F1Subscriptions::release)
+                initial.close()
+                service.close()
+            }
+        }
+    }
+
+    @Test fun historicalFinalitySurvivesScoreDiscoveryAndRestartButWithholdsKnownCorrection() = isolated { context ->
+        val current = LocalDate.now().year
+        val year = current - 1
+        val fixture = F1Fixture(current)
+        val board = F1Query(F1Kind.DRIVERS_TABLE, year)
+        val teamBoard = F1Query(F1Kind.TEAMS_TABLE, year)
+        val race = F1Query(F1Kind.RESULTS, year, 4)
+        val earlier = board.copy(round = 3)
+        fun reopen() = F1CalendarService(context, fixture, F1TestNetwork(), fixture::now)
+        val first = reopen()
+        val repo = main { first.repository }
+        val leases = main {
+            first.start()
+            repo.update(F1Preferences(refresh = F1RefreshMode.MANUAL))
+            listOf(first.observeSeason(year)) + listOf(board, teamBoard, earlier).map { repo.watch(it) {} }
+        }
+        try {
+            main { repo.refresh(setOf(board, teamBoard, earlier), setOf(year)) }
+            await("final standings and schedule") {
+                repo.state(board).rows.isNotEmpty() && repo.state(teamBoard).rows.isNotEmpty() &&
+                    repo.state(earlier).rows.isNotEmpty() && first.season(year) != null
+            }
+            val published = F1DataState(F1Availability.READY, fetchF1Snapshot(race, fixture, fixture::now) { true })
+            main {
+                assertNull(repo.state(board).scoring)
+                assertNull(repo.seasonChampion(board, repo.state(board), repo::state))
+                assertEquals("norris", repo.seasonChampion(board, repo.state(board)) { published }?.objectId())
+                assertEquals("mclaren", repo.seasonChampion(teamBoard, repo.state(teamBoard)) { published }?.objectId())
+                assertNull(repo.seasonChampion(board, repo.state(earlier)) { published })
+                assertNull(repo.seasonChampion(board, repo.state(board).copy(safeHistory = true)) { published })
+            }
+            val raceLease = main { repo.watch(race, {}).also { repo.refresh(setOf(race), emptySet()) } }
+            try {
+                await("browsing finale creates a ledger without changing finality") {
+                    repo.state(board).scoring?.confirmation == F1ScoringConfirmation.UNCONFIRMED &&
+                        repo.seasonChampion(board, repo.state(board), repo::state)?.objectId() == "norris"
+                }
+            } finally { main { raceLease.close() } }
+        } finally { main { leases.forEach(AutoCloseable::close); first.close() } }
+
+        val reopened = reopen()
+        val restored = main { reopened.repository }
+        val restoredLeases = main {
+            reopened.start()
+            listOf(reopened.observeSeason(year), restored.watch(board) {}, restored.watch(race) {})
+        }
+        try {
+            await("same finality after both disk snapshots and scoring ledger are restored") {
+                restored.state(board).scoring != null &&
+                    restored.seasonChampion(board, restored.state(board), restored::state)?.objectId() == "norris"
+            }
+            main {
+                fixture.pointsCorrection = -3
+                restored.refresh(setOf(race), emptySet())
+            }
+            await("known correction withholds finality") {
+                restored.state(race).rows.any { it.points()?.toInt() == 22 } &&
+                    restored.seasonChampion(board, restored.state(board), restored::state) == null
+            }
+            main { restored.refresh(setOf(board), emptySet()) }
+            await("fresh board response alone does not resolve known correction") {
+                restored.refreshStatus(board) == F1RefreshStatus.SUCCESS &&
+                    restored.seasonChampion(board, restored.state(board), restored::state) == null
+            }
+            main { restored.update(restored.preferences.copy(spoilers = true)) }
+            assertTrue(main { restored.state(board).rows.isEmpty() })
+        } finally { main { restoredLeases.forEach(AutoCloseable::close); reopened.close() } }
+    }
+
     @Test fun safePriorBoardSurvivesHiddenSprintWeekendAndClearingDiscardsLateResponse() = isolated { context ->
         val year = LocalDate.now().year
         val fixture = F1Fixture(year).apply {
@@ -652,6 +892,75 @@ class F1CenterAndroidTest {
         }
     }
 
+    @Test fun settingsDiagnoseCorruptLedgerAndClearItWithoutChangingSpoilerPreferences() = isolated { context ->
+        assumeTrue("Use the dedicated F1 test APK", instrumentation.targetContext.packageName.endsWith(".f1center"))
+        val year = LocalDate.now().year
+        val fixture = F1Fixture(year)
+        val board = F1Query(F1Kind.DRIVERS_TABLE, year)
+        val race = F1Query(F1Kind.RESULTS, year, 1)
+        val saved = F1Preferences(spoilers = true, refresh = F1RefreshMode.MANUAL, drivers = setOf("norris"),
+            revealed = setOf("$year/japanese/suzuka/RESULTS"), protectFrom = fixture.now())
+        val initial = F1CalendarService(context, fixture, F1TestNetwork(), fixture::now)
+        val repo = main { initial.repository }
+        val leases = mutableListOf(main { initial.start(); initial.observeSeason(year) })
+        try {
+            await("baseline schedule") { initial.season(year) != null }
+            main { leases += repo.watch(board) {} }
+            await("baseline board cache") { repo.state(board).snapshot?.scoringScope != null }
+            main {
+                repo.update(saved)
+                assertTrue(repo.state(board).rows.isNotEmpty())
+            }
+        } finally { main { leases.forEach(AutoCloseable::close); initial.close() } }
+        val ledger = File(context.filesDir, "f1-center/scoring-ledger")
+        ledger.writeText("{invalid ledger")
+        F1CalendarService.overrideFactory = { F1CalendarService(context, fixture, F1TestNetwork(), fixture::now) }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var model: DashboardViewModel
+                lateinit var root: ViewGroup
+                scenario.onActivity {
+                    model = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    root = it.findViewById(R.id.page_container)
+                }
+                await("dashboard available") { model.stateHolder.editVersion != null }
+                setupCards(scenario, model, listOf(F1CardType.LINK))
+                main { assertTrue(root.findViewWithTag<View>("card-f1_link").performClick()) }
+                val center = main { root.getChildAt(root.childCount - 1) as F1CenterView }
+                main { center.go(F1Destination(F1Section.SETTINGS)) }
+                awaitText(center, "F1 计分记录损坏")
+                awaitText(center, "可清理赛事数据缓存")
+                capture("review-131-round3-01-corrupt-ledger")
+                main {
+                    assertEquals(saved, center.prefs)
+                    center.go(F1Destination(F1Section.STANDINGS, year))
+                }
+                awaitText(center, "防剧透 · 内容已隐藏")
+                main {
+                    assertTrue(center.repository.state(board).rows.isEmpty())
+                    assertTrue(center.repository.online)
+                    center.go(F1Destination(F1Section.SETTINGS))
+                }
+                click(center, "清理赛事数据缓存")
+                onView(withText("清理")).perform(tap())
+                await("cleared cache and diagnostic without preference changes") {
+                    !center.repository.scoringLedgerCorrupt && texts(center).none { it.contains("计分记录损坏") } &&
+                        center.prefs == saved
+                }
+                main { center.go(F1Destination(F1Section.RESULTS, year, "japanese", F1Kind.RESULTS)) }
+                click(center, "刷新")
+                awaitText(center, "Finished")
+                assertTrue(F1ScoringLedger.decode(ledger.readText()).observations.isNotEmpty())
+                main {
+                    assertTrue(center.repository.state(race).rows.isNotEmpty())
+                    center.go(F1Destination(F1Section.SETTINGS))
+                    assertFalse(texts(center).any { it.contains("计分记录损坏") })
+                    assertEquals(saved, center.prefs)
+                }
+            }
+        } finally { F1CalendarService.overrideFactory = null }
+    }
+
     @Test fun rendersCenterAndEveryCardSizeAtX08eResolution() = isolated { context ->
         assumeTrue("Use the dedicated F1 test APK", instrumentation.targetContext.packageName.endsWith(".f1center"))
         val year = LocalDate.now().year
@@ -720,7 +1029,13 @@ class F1CenterAndroidTest {
                 main { center.go(F1Destination(F1Section.HISTORY, year - 1)) }
                 awaitText(center, "历史赛季")
                 awaitText(center, "Lando Norris")
-                capture("10-history")
+                awaitText(center, "车手 · 年度冠军")
+                awaitText(center, "车队 · 年度冠军")
+                capture("review-131-round3-02-season-champions")
+                main { center.go(F1Destination(F1Section.OVERVIEW, year - 1)) }
+                awaitText(center, "年度冠军 · Lando Norris")
+                main { center.go(F1Destination(F1Section.HISTORY, year - 1)) }
+                awaitText(center, "车手 · 年度冠军")
                 main {
                     model.appearance.setTheme(ThemeMode.LIGHT)
                     center.go(F1Destination(F1Section.OVERVIEW, year))
