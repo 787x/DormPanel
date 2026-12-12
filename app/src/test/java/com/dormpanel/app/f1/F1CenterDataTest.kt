@@ -49,7 +49,7 @@ class F1CenterDataTest {
     }
 
     @Test fun spoilerAuthorizationIsPerSessionAndRequiresProvenStandingScope() {
-        val a = gp("australian", 1)
+        val a = gp("australian", 1).let { it.copy(sessions = it.sessions + it.race.copy(type = F1SessionType.FP3)) }
         val b = gp("chinese", 3).copy(sprintWeekend = true)
         val calendar = F1Season(F1Feed.JOLPICA, at, listOf(a, b), setOf("cancelled"), mapOf(2 to "cancelled"))
         val data = F1Snapshot(at, listOf(F1Row(2025, 3, b.name, "shanghai", null, JSONObject())))
@@ -70,6 +70,57 @@ class F1CenterDataTest {
         assertFalse(revealed.gate(board, data) { calendar })
         assertFalse(revealed.gate(board, data.copy(scoringScope = scope)) { calendar.copy(cancelledRounds = emptyMap()) })
         assertTrue(decodeF1Settings("""{"center":{"spoilers":true,"revealed":["2025/chinese"]}}""").center.revealed.isEmpty())
+    }
+
+    @Test fun legacyAbsenceOfSprintCannotAuthorizeUnknownWeekendAndPositiveEvidenceInvalidatesCachedProof() {
+        val unknown = gp("chinese", 1)
+        val normal = unknown.copy(sessions = unknown.sessions + unknown.race.copy(type = F1SessionType.FP3))
+        val season = F1Season(F1Feed.JOLPICA, at, listOf(unknown))
+        val reliableNormal = season.copy(rounds = listOf(normal))
+        val board = F1Query(F1Kind.DRIVERS_TABLE, 2025)
+        val row = F1Row(2025, 1, null, null, null, JSONObject())
+        val race = unknown.publicationKey(F1Kind.RESULTS)
+        val sprint = unknown.publicationKey(F1Kind.SPRINT)
+        val prefs = F1Preferences(spoilers = true, revealed = setOf(race))
+        val legacy = F1Snapshot(at, listOf(row), setOf(race, unknown.formatEvidenceKey()))
+        assertFalse(prefs.gate(board, legacy) { season })
+        val ordinary = legacy.copy(scoringScope = reliableNormal.boardScope(1))
+        assertTrue(prefs.gate(board, ordinary) { reliableNormal })
+        assertFalse(prefs.gate(board, ordinary, setOf(sprint)) { reliableNormal })
+        val revised = ordinary.copy(scoringScope = season.boardScope(1, setOf(sprint)))
+        assertFalse(prefs.gate(board, revised, setOf(sprint)) { season })
+        assertTrue(prefs.copy(revealed = setOf(sprint, race)).gate(board, revised, setOf(sprint)) { season })
+        assertNull(season.copy(rounds = listOf(unknown.copy(round = 2))).boardScope(2))
+    }
+
+    @Test fun scoringLedgerPersistsAttemptsAndRejectsOldChecksAndStaleFilteredResults() {
+        val result = F1Query(F1Kind.RESULTS, 2025, 2)
+        val sprint = result.copy(kind = F1Kind.SPRINT)
+        val board = F1Query(F1Kind.DRIVERS_TABLE, 2025)
+        fun row(id: String, points: String, rank: Int, number: Int) =
+            F1Row(2025, 2, "Chinese Grand Prix", "shanghai", null, JSONObject()
+                .put("position", rank).put("points", points).put("number", number)
+                .put("Driver", JSONObject().put("driverId", id)))
+        val first = row("norris", "25", 1, 4)
+        val second = row("leclerc", "18", 2, 16)
+        val firstVersion = F1ScoringLedger().observe(sprint, F1Snapshot(at, listOf(first, second)), 0, 2025)
+        val check = checkNotNull(firstVersion.check(board))
+        val firstAttempt = firstVersion.finish(board, check.revision, at, success = true, currentYear = 2025)
+        assertEquals(firstAttempt, F1ScoringLedger.decode(firstAttempt.encode()))
+        assertEquals(1, firstAttempt.check(board)?.attempts)
+        assertNull(firstAttempt.check(board.copy(round = 1)))
+        assertEquals(firstAttempt, firstAttempt.observe(sprint,
+            F1Snapshot(at.plusSeconds(20), listOf(row("leclerc", "18.0", 2, 41), first)), firstAttempt.sequence, 2025))
+        val newRace = firstAttempt.observe(result, F1Snapshot(at, listOf(first, second)), firstAttempt.sequence, 2025)
+        assertEquals(0, newRace.check(board)?.attempts)
+        assertEquals(newRace, newRace.finish(board, check.revision, at, success = false, currentYear = 2025))
+        val revision = checkNotNull(newRace.check(board)).revision
+        val filtered = result.copy(filters = mapOf(F1Filter.DRIVER to "norris"))
+        val correction = newRace.observe(filtered, F1Snapshot(at.plusSeconds(1), listOf(row("norris", "23", 1, 4))), revision, 2025)
+        val fullKey = checkNotNull(first.publicationKey(F1Kind.RESULTS))
+        assertEquals(2, correction.observations.getValue(fullKey).scores.size)
+        assertEquals(correction, correction.observe(result, F1Snapshot(at.plusSeconds(2), listOf(first, second)), revision, 2025))
+        assertEquals(0, correction.check(board)?.attempts)
     }
 
     @Test fun pinnedRaceDoesNotFollowSameNameAcrossYearsAndProjectionSeparatesNextVenue() {

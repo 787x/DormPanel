@@ -157,7 +157,6 @@ internal class F1CenterView(
     internal fun render() {
         removeCallbacks(timeTick)
         val scrolling = findScrolls(body)
-        navigation()
         body.removeAllViews()
         queries.clear()
         years.clear()
@@ -174,7 +173,10 @@ internal class F1CenterView(
                 settings(body)
             }
         }
-        subscriptions.bind(years, queries)
+        subscriptions.bind(years, queries, listOf(selection, year, boardRound, trend,
+            scheduleFilter, scheduleSprintOnly, spoilerReviewYear, showRefreshStatus,
+            historyMode, historyCircuit, historyComparison, chartDrivers, removePitLaps, directorySearch, favoritesOnly, prefs.spoilers))
+        navigation()
         if (scrolling.any { it > 0 }) findScrollViews(body).zip(scrolling).forEach { (scroll, position) ->
             scroll.post { scroll.scrollTo(0, position) }
         }
@@ -208,7 +210,10 @@ internal class F1CenterView(
             showRefreshStatus = false
             spoilerReviewYear = null
         }
-        if (next != selection) refreshFeedback = ""
+        if (next != selection) {
+            subscriptions.endRefresh()
+            refreshFeedback = ""
+        }
         selection = next
         body.removeAllViews()
         render()
@@ -222,8 +227,7 @@ internal class F1CenterView(
         val fallback = repository.fallbackBoard(query) ?: return current
         queries += fallback
         val safe = repository.state(fallback)
-        return if (safe.rows.isEmpty()) current else safe.copy(
-            availability = F1Availability.SAFE_HISTORY, refresh = current.refresh)
+        return if (safe.rows.isEmpty()) current else safe.copy(safeHistory = true)
     }
 
     internal fun careerData(query: F1Query): F1DataState {
@@ -241,7 +245,7 @@ internal class F1CenterView(
     }
 
     internal fun requestRefresh() {
-        refreshFeedback = if (subscriptions.refresh()) "已提交刷新" else "没有可刷新的数据"
+        refreshFeedback = if (subscriptions.refresh()) "" else "没有可刷新的数据"
     }
 
     internal fun choose(title: String, options: List<String>, action: (Int) -> Unit) {

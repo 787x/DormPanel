@@ -84,6 +84,7 @@ private fun F1CenterView.profileData(profile: LinearLayout, id: String, driver: 
     profile.addView(heading("$year 赛季", 19f))
     profile.addView(text(if (standing == null) "积分榜 · ${status(state)}" else
         "P${standing.rankText()}   ${standing.points() ?: "—"} 分   ${standing.data.f1Text("wins") ?: "—"} 胜 · ${standing.teamName()}", 18f))
+    if (standing != null) profile.addView(text(boardStatus(year, state), 13f, true, 2))
     if (driver && standing != null) {
         val top = state.rows.firstOrNull { it.data.f1Int("position") == 1 }?.points()
         standing.points()?.let { points -> top?.let { profile.addView(text("距榜首 ${it - points} 分", 14f, true)) } }

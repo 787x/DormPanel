@@ -104,13 +104,23 @@ internal class F1Ui(val context: Context, var palette: PanelPalette) {
 
     fun status(state: F1DataState) = buildString {
         append(state.availability.label)
-        if (state.availability == F1Availability.SAFE_HISTORY) state.snapshot?.lastRound?.let { append(" · 截至 R$it") }
         state.refresh?.let { append(" · ").append(it.label) }
-        if (state.scoringPending) append(" · 计分范围待上游确认")
+        state.scoring?.let { append(" · ").append(it.label()) }
         state.snapshot?.let { append(" · ").append(it.at.atZone(ZoneId.systemDefault()).format(updateTime)) }
         state.retryAt?.takeIf { it != java.time.Instant.MAX }?.let {
             append(" · ").append(it.atZone(ZoneId.systemDefault()).format(updateTime)).append(" 后重试")
         }
+    }
+
+    fun boardStatus(year: Int, state: F1DataState, compact: Boolean = false): String {
+        if (state.rows.isEmpty()) return status(state)
+        return listOfNotNull(
+            year.toString(), state.snapshot?.lastRound?.let { "R$it 后" } ?: "截止轮次未知",
+            "防剧透".takeIf { state.safeHistory },
+            state.availability.label.takeUnless { state.availability == F1Availability.READY },
+            "缓存过期".takeIf { state.stale && state.availability != F1Availability.STALE },
+            state.scoring?.let { if (compact) it.compactLabel() else it.label() },
+        ).joinToString(" · ")
     }
 
     private companion object {
@@ -146,4 +156,17 @@ internal fun f1TeamColor(id: String?, year: Int?, palette: PanelPalette): Int {
     } else null
     return if (hue == null) palette.secondary else Color.HSVToColor(floatArrayOf(hue, .76f,
         if (Color.luminance(palette.background) < .35f) .96f else .55f))
+}
+
+private fun F1ScoringState.compactLabel() =
+    if (confirmation == F1ScoringConfirmation.CONFIRMED) "计分已确认" else "计分未确认"
+
+private fun F1ScoringState.label(): String = when (execution) {
+    F1ScoringExecution.MANUAL -> "等待手动检查 · ${compactLabel()}"
+    F1ScoringExecution.QUEUED -> "待查榜单 · ${compactLabel()}"
+    F1ScoringExecution.RUNNING -> "正在检查榜单 · ${compactLabel()}"
+    F1ScoringExecution.RESPONSE -> "已取得榜单 · ${compactLabel()}"
+    F1ScoringExecution.BACKOFF -> "榜单检查退避 · ${compactLabel()}"
+    F1ScoringExecution.COMPLETE -> "已完成检查 · ${compactLabel()}"
+    F1ScoringExecution.FAILED -> "榜单检查失败 · ${compactLabel()}"
 }

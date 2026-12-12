@@ -221,10 +221,13 @@ internal class F1CardView(
         val weekendNow = projection.weekend
         val next = projection.next
         val featured = projection.featured
-        val visible = if (type != F1CardType.OVERVIEW || target == F1Target.FIXED) next
+        val explicitTarget = target != F1Target.ANY || config.target != null
+        val crossEvent = type == F1CardType.OVERVIEW && explicitTarget && next != null && next.gp != featured
+        val visible = if (type != F1CardType.OVERVIEW) next
+            else if (explicitTarget) next
             else next?.takeIf { it.gp == featured } ?: projection.planned
         val bindingProblem = config.bindingProblem(calendar.season(year))
-        if (!flat) addView(text(type.nameForDisplay, 13f, true, 1).apply {
+        if (!flat) addView(text(if (crossEvent) "F1 · 下一目标" else type.nameForDisplay, 13f, true, 1).apply {
             setTextColor(red)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
@@ -232,12 +235,13 @@ internal class F1CardView(
         when (type) {
             F1CardType.COUNTDOWN, F1CardType.OVERVIEW -> {
                 val gp = visible?.gp
-                destination = F1Destination(if (type == F1CardType.OVERVIEW && config.event == null) F1Section.OVERVIEW else F1Section.SCHEDULE,
+                destination = F1Destination(if (type == F1CardType.OVERVIEW && config.event == null && !crossEvent) F1Section.OVERVIEW else F1Section.SCHEDULE,
                     gp?.season ?: year, gp?.id ?: config.event)
                 if (visible == null) {
                     addView(heading(when {
                         bindingProblem != null -> bindingProblem
                         target == F1Target.CALENDAR -> "没有已选的未来场次"
+                        explicitTarget && target != F1Target.FIXED -> scheduleStatus(year, "暂无${target.label.removePrefix("下一场")}安排")
                         else -> scheduleStatus(year, "没有可用的下一场次")
                     }, if (flat) 17f else 22f))
                 } else {
@@ -250,10 +254,13 @@ internal class F1CardView(
                         line.addView(text("  $label", 16f, lines = 1), LayoutParams(0, -2, 1f))
                         addView(line)
                     } else {
-                        addView(heading(label, if (flat) 13f else if (small) 18f else 22f))
+                        addView(heading(if (crossEvent) visible.gp.label else label,
+                            if (flat) 13f else if (small) 18f else 22f).apply { if (crossEvent) maxLines = 1 })
                         addView(number(remain, if (flat) 25f else if (small) 31f else 39f).apply { setTextColor(red) })
                     }
-                    addView(text(visible.time(prefs.time) + if (gp?.provisional == true) " · 日期暂定" else "", 13f, true, 1))
+                    val timing = if (crossEvent) "${visible.session.type.shortLabel} · " else ""
+                    addView(text(timing + visible.time(prefs.time) +
+                        if (gp?.provisional == true) " · 日期暂定" else "", 13f, true, 1))
                     boundary = start?.toEpochMilli()?.minus(now.toEpochMilli())?.takeIf { it > 0 }
                     val queryKind = when (visible.session.type) {
                         F1SessionType.RACE -> F1Kind.RESULTS
@@ -267,16 +274,17 @@ internal class F1CardView(
                     }
                 }
                 if (type == F1CardType.OVERVIEW) {
+                    if (crossEvent && featured != null) addView(text("本周末 · ${featured.label}", 13f, true, 1))
                     if (featured != null && card.size.rowSpan >= 3) {
                         addView(text(listOfNotNull(featured.round?.let { "R$it/${calendar.season(featured.season)?.rounds?.size ?: "—"}" },
                             featured.circuit, featured.location).joinToString(" · "), 13f, true, 1))
                         if (card.size.rowSpan == 4) addView(text("${featured.weekendStart} 至 ${featured.race.date}", 13f, true, 1))
                         weekend(featured, next?.takeIf { it.gp == featured }?.session, if (card.size.rowSpan == 4) 4 else 2)
-                        if (next != null && next.gp != featured) addView(text(
+                        if (!crossEvent && next != null && next.gp != featured) addView(text(
                             "下一目标 · ${next.gp.label} · ${next.session.type.shortLabel} · ${f1Countdown(next.session.start, now)}",
                             13f, true, 1))
                     }
-                    val recent = if (config.event == null) latestResults(year, if (weekendNow == null) F1Kind.RESULTS else null) else null
+                    val recent = if (config.event == null && !(crossEvent && card.size.rowSpan == 2)) latestResults(year, if (weekendNow == null) F1Kind.RESULTS else null) else null
                     if (recent != null) {
                         val (race, result, _) = recent
                         val winner = result.rows.firstOrNull { it.data.f1Int("position") == 1 }
@@ -290,6 +298,7 @@ internal class F1CardView(
                         val first = board.rows.firstOrNull { it.data.f1Int("position") == 1 }
                         if (first != null) {
                             val champion = season < calendar.currentYear && board.lastRoundMatches(calendar.season(season))
+                            addView(text(boardStatus(season, board, compact = true), 13f, true, 2))
                             addView(text("$season ${if (champion) "年度冠军" else "积分榜首"} · ${first.name()}  ${first.points() ?: "—"} 分",
                                 15f, lines = 1))
                         }
@@ -338,7 +347,7 @@ internal class F1CardView(
         val fallback = repository.fallbackBoard(query) ?: return state
         queries += fallback
         val safe = repository.state(fallback)
-        return if (safe.rows.isEmpty()) state else safe.copy(availability = F1Availability.SAFE_HISTORY)
+        return if (safe.rows.isEmpty()) state else safe.copy(safeHistory = true)
     }
 
     private fun weekend(gp: F1GrandPrix, next: F1Session?, count: Int) = with(ui) {
@@ -365,14 +374,14 @@ internal class F1CardView(
     private fun renderBoard(year: Int) = with(ui) {
         val state = state(F1Query(type.board, year))
         destination = F1Destination(F1Section.STANDINGS, year, kind = type.board)
-        if (state.availability != F1Availability.READY || state.rows.isEmpty() || state.scoringPending) addView(text(status(state), 13f, true, 2))
+        addView(text(boardStatus(year, state, compact = true), 13f, true, 2))
         val rows = state.rows.sortedBy { it.data.f1Int("position") ?: Int.MAX_VALUE }
         val top = rows.firstOrNull()?.points()
         val priorRound = state.snapshot?.lastRound?.let { last ->
             calendar.season(year)?.rounds?.mapNotNull(F1GrandPrix::round)?.lastOrNull { it < last }
         }
         val detail = card.size.columnSpan >= 3 && card.size.rowSpan >= 3
-        val previous = if (detail && priorRound != null) state(F1Query(type.board, year, priorRound), allowBoardFallback = false).rows.associateBy(F1Row::objectId) else emptyMap()
+        val previous = if (detail && priorRound != null) state(F1Query(type.board, year, priorRound), allowBoardFallback = false).rowsAtRound(priorRound).associateBy(F1Row::objectId) else emptyMap()
         rows.take(if (card.size.rowSpan >= 3) capacity.coerceAtMost(7) else 3).forEachIndexed { index, item ->
             val values = listOf(item.rankText(), item.name(small), item.points()?.toPlainString() ?: "—")
             val weights = listOf(.15f, .61f, .24f)
@@ -465,11 +474,11 @@ internal class F1CardView(
         val label = person?.name(small) ?: profile?.let { if (driver) it.driverLabel(small) else it.f1Text("name") } ?: id
         addView(heading(label, if (small) 20f else 24f))
         if (person == null) {
-            addView(text(if (board.availability == F1Availability.READY) "$year 赛季积分榜无此绑定" else status(board), 14f, true, 2))
+            addView(text(if (board.rows.isNotEmpty()) "${boardStatus(year, board, compact = true)} · 无此绑定" else status(board), 14f, true, 2))
             addView(text("长按可重新选择", 12f, true, 1))
             return@with
         }
-        if (board.availability != F1Availability.READY) addView(text(status(board), 12f, true, 1))
+        addView(text(boardStatus(year, board, compact = true), 13f, true, 2))
         addView(number("P${person.rankText()}   ${person.points() ?: "—"}分", if (small) 25f else 33f))
         val highest = board.rows.firstOrNull { it.data.f1Int("position") == 1 }?.points()
         val gap = person.points()?.let { highest?.minus(it) }
@@ -481,7 +490,7 @@ internal class F1CardView(
         val latest = recent?.round?.let { state(F1Query(F1Kind.RESULTS, year, it, mapOf(filter to id))) }
         val record = latest?.rows.orEmpty().sortedBy { it.data.f1Int("position") }
         if (record.isNotEmpty()) addView(text(record.take(2).joinToString(" · ") {
-            if (driver) listOfNotNull(it.data.f1Text("number")?.let { n -> "#$n" }, "上站 P${it.rankText()}").joinToString("  ")
+            if (driver) listOfNotNull(it.data.f1Text("number")?.let { n -> "#$n" }, "R${it.round ?: "—"} 正赛 P${it.rankText()}").joinToString("  ")
             else "${it.name(true)} P${it.rankText()}"
         }, 14f, lines = 1))
         if (card.size.rowSpan >= 3 || card.size.columnSpan >= 4) {

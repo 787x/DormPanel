@@ -109,7 +109,7 @@ internal val F1Kind.resultLabel: String get() = when (this) {
 
 internal val f1ResultKinds = listOf(F1Kind.RESULTS, F1Kind.QUALIFYING, F1Kind.SPRINT)
 internal val f1BoardKinds = listOf(F1Kind.DRIVERS_TABLE, F1Kind.TEAMS_TABLE)
-internal fun F1GrandPrix.hasSprint() = sprintWeekend
+internal fun F1GrandPrix.hasSprint() = sprintWeekend || sessions.any { it.type == F1SessionType.SPRINT || it.type == F1SessionType.SPRINT_QUALIFYING }
 
 internal fun JSONObject.driverLabel(short: Boolean = false): String =
     (if (short) f1Text("code") else null)

@@ -13,7 +13,7 @@ internal fun F1CenterView.results(body: LinearLayout) = with(ui) {
     header.addView(text(gp?.let { "  ${it.race.date} · ${it.circuit}" } ?: "  ${scheduleState(year)}", 14f, true))
     body.addView(header)
     if (gp == null) return@with
-    val modes = f1ResultKinds.filter { it != F1Kind.SPRINT || gp.hasSprint() || year in 2021..2023 } +
+    val modes = f1ResultKinds.filter { it != F1Kind.SPRINT || gp.hasSprint() || gp.formatNeedsEvidence() || year in 2021..2023 } +
         listOf(F1Kind.LAPS, F1Kind.PIT).filter { year >= it.earliest }
     val kind = selection.kind?.takeIf { it in modes } ?: F1Kind.RESULTS
     val tabs = row()

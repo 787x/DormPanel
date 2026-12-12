@@ -42,7 +42,7 @@ private fun F1CenterView.seasonHistory(sections: LinearLayout) = with(ui) {
         val final = year < calendar.currentYear && state.lastRoundMatches(calendar.season(year))
         detail.addView(heading("${kind.resultLabel}${if (final) "年度冠军" else "积分榜首"}", 19f))
         if (top != null) detail.addView(text("${top.name()}   ${top.points()?.toPlainString() ?: "—"} 分", 24f))
-        else detail.addView(text(status(state), 15f, true))
+        detail.addView(text(boardStatus(year, state), 14f, true, 2))
         detail.addView(button("完整${kind.resultLabel}积分榜") { go(F1Destination(F1Section.STANDINGS, year, kind = kind)) })
     }
     detail.addView(button("全年赛历与分站成绩") { go(F1Destination(F1Section.SCHEDULE, year)) })
@@ -189,14 +189,13 @@ internal fun F1CenterView.settings(body: LinearLayout) = with(ui) {
     }, LinearLayout.LayoutParams(-1, -2))
     left.addView(text("仅手动模式适用于 F1 中心和卡片。已启用的日历与提醒继续维护赛程。", 14f, true))
     left.addView(button("防剧透 · ${if (prefs.spoilers) "已开启" else "已关闭"}", prefs.spoilers) {
-        choose("选择防剧透保护范围", listOf("从当前赛事开始", "保护全部未确认场次", "关闭防剧透")) {
-            val currentYear = calendar.currentYear
-            val rounds = calendar.season(currentYear)?.rounds.orEmpty()
-            val weekend = f1RaceProjection(rounds, now, F1Target.ANY, calendar.settings).weekend
-            val start = weekend?.weekendStart?.atStartOfDay(deviceZone)?.toInstant() ?: now
-            repository.update(prefs.copy(spoilers = it != 2, protectFrom = start.takeIf { _ -> it == 0 }))
-            spoilerReviewYear = currentYear.takeIf { _ -> it == 0 }
-            render()
+        choose("选择防剧透保护范围", listOf("从当前赛事开始 · 复核此前成绩", "保护全部未确认场次", "关闭防剧透")) {
+            if (it == 0) configureSpoilerStart()
+            else {
+                repository.update(prefs.copy(spoilers = it == 1,
+                    protectFrom = if (it == 1) null else prefs.protectFrom))
+                render()
+            }
         }
     }, LinearLayout.LayoutParams(-1, -2))
     if (prefs.spoilers) addSpoilerControls(left)
@@ -273,11 +272,38 @@ internal fun F1CenterView.settings(body: LinearLayout) = with(ui) {
     body.addView(frame, LinearLayout.LayoutParams(-1, -1))
 }
 
+private fun F1CenterView.configureSpoilerStart() {
+    val currentYear = calendar.currentYear
+    val schedule = calendar.season(currentYear)
+    val projection = f1RaceProjection(schedule?.rounds.orEmpty(), now, F1Target.ANY, calendar.settings)
+    val weekend = projection.weekend?.takeIf { schedule?.feed == F1Feed.JOLPICA && !it.provisional }
+    if (weekend == null) {
+        track(AlertDialog.Builder(context).setTitle("当前比赛周末尚无法确定")
+            .setMessage("可先保护全部未确认场次。赛程更新并进入比赛周末后，可重新选择起点及复核此前成绩。")
+            .setPositiveButton("保护全部未确认场次") { _, _ ->
+                repository.update(prefs.copy(spoilers = true, protectFrom = null))
+                render()
+            }.setNegativeButton("返回", null).show())
+        return
+    }
+    val start = weekend.weekendStart.atStartOfDay(deviceZone).toInstant()
+    track(AlertDialog.Builder(context).setTitle("从 ${weekend.label} 开始保护")
+        .setMessage("${weekend.weekendStart} 起的场次逐场保护。此前成绩仍需明确确认。接下来可检查本赛季已发布的场次，勾选已经观看的场次。")
+        .setPositiveButton("保存并检查历史场次") { _, _ ->
+            if (repository.update(prefs.copy(spoilers = true, protectFrom = start))) {
+                spoilerReviewYear = currentYear
+                render()
+                requestRefresh()
+                render()
+            }
+        }.setNegativeButton("取消", null).show())
+}
+
 private fun F1CenterView.addSpoilerControls(panel: LinearLayout) = with(ui) {
     val cutoff = prefs.protectFrom
     val scope = cutoff?.atZone(deviceZone)?.toLocalDate()?.let { "从 $it 开始保护" } ?: "保护全部未确认场次"
     panel.addView(text("$scope · 已揭晓 ${prefs.revealed.size} 场", 14f))
-    if (cutoff != null) panel.addView(text("当前周末的已发布和未来场次均受保护。可批量确认之前已观看的场次。", 13f, true))
+    if (cutoff != null) panel.addView(text("起点之前的成绩仍需确认。当前周末的场次逐场揭晓，未来场次在发布前受保护。", 13f, true))
     panel.addView(button("检查赛季或批量确认历史成绩 ▾") {
         val options = (1950..calendar.currentYear).reversed().toList()
         choose("选择要检查的历史场次", options.map(Int::toString)) {
@@ -310,7 +336,7 @@ private fun F1CenterView.addSpoilerControls(panel: LinearLayout) = with(ui) {
     })
     if (eligible.isNotEmpty()) panel.addView(button("批量确认已观看 · ${eligible.size} 场") {
         val options = eligible.map { (gp, kind) -> gp.publicationKey(kind) to "${gp.label} · ${kind.resultLabel}" }
-        multiSelect("确认已观看的场次", options, options.mapTo(mutableSetOf()) { it.first }, options.size) { selected ->
+        multiSelect("勾选已观看的场次 · $year", options, emptySet(), options.size) { selected ->
             if (!repository.revealPublished(year, selected, cutoff)) refreshFeedback = "未记录揭晓，请核对成绩发布状态"
             render()
         }

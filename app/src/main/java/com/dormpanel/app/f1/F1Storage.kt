@@ -16,6 +16,13 @@ internal class F1Storage(context: Context) {
         decodeF1Settings(prefs.getString("settings", null) ?: "{}")
     }.getOrDefault(F1Settings())
 
+    fun retryAt(): Instant = runCatching { prefs.getString("jolpica_retry_at", null)?.let(Instant::parse) ?: Instant.MIN }
+        .getOrDefault(Instant.MIN)
+
+    fun saveRetryAt(until: Instant) {
+        prefs.edit().putString("jolpica_retry_at", until.toString()).apply()
+    }
+
     fun save(settings: F1Settings): Boolean {
         val previous = prefs.getString("settings", null)
         if (!prefs.edit().putString("settings", encodeF1Settings(settings)).commit()) {

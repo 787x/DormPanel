@@ -72,7 +72,8 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
         if (past && state.lastRoundMatches(calendar.season(boardYear)) && state.rows.isNotEmpty()) {
             panel.addView(text("冠军 · ${state.rows.firstOrNull { it.data.f1Int("position") == 1 }?.name() ?: "—"}", 15f))
         }
-        summaryRows(panel, state, 5)
+        panel.addView(text(boardStatus(boardYear, state), 13f, true, 2))
+        summaryRows(panel, state, 5, showStatus = false)
         panel.setOnClickListener { go(F1Destination(F1Section.STANDINGS, boardYear, kind = kind)) }
         within(lower, panel)
     }
@@ -92,11 +93,21 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
     } else result.addView(text("暂无已关联分站的成绩", 15f, true))
     within(lower, result)
     overview.addView(lower, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-    val followed = f1BoardKinds.flatMap { kind -> data(F1Query(kind, year)).rows.filter { it.isFollowed(prefs) } }
     if (prefs.drivers.isNotEmpty() || prefs.teams.isNotEmpty()) {
         val favorites = panel("关注")
-        favorites.addView(text(followed.take(6).joinToString("    ") { "${it.name(true)} · P${it.rankText()} · ${it.points() ?: "—"} 分" }
-            .ifEmpty { "暂无可展示的关注对象积分" }, 15f))
+        val boards = row()
+        f1BoardKinds.forEach { kind ->
+            val ids = if (kind == F1Kind.DRIVERS_TABLE) prefs.drivers else prefs.teams
+            if (ids.isEmpty()) return@forEach
+            val state = data(F1Query(kind, year))
+            val section = column()
+            section.addView(text("${kind.resultLabel} · ${boardStatus(year, state)}", 13f, true, 2))
+            section.addView(text(state.rows.filter { it.isFollowed(prefs) }.take(3).joinToString("    ") {
+                "${it.name(true)} · P${it.rankText()} · ${it.points() ?: "—"} 分"
+            }.ifEmpty { "暂无可展示的关注对象积分" }, 15f))
+            within(boards, section)
+        }
+        favorites.addView(boards)
         favorites.setOnClickListener { go(F1Destination(F1Section.PEOPLE, year)) }
         overview.addView(favorites, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     }
@@ -116,10 +127,12 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
 }
 
 internal fun F1DataState.lastRoundMatches(season: F1Season?) =
-    snapshot?.lastRound != null && snapshot.lastRound == season?.rounds?.mapNotNull(F1GrandPrix::round)?.maxOrNull()
+    !safeHistory && scoring?.confirmation != F1ScoringConfirmation.UNCONFIRMED &&
+        snapshot?.lastRound != null && season?.boardScope(snapshot.lastRound) != null &&
+        snapshot.lastRound == season.rounds.mapNotNull(F1GrandPrix::round).maxOrNull()
 
-internal fun F1CenterView.summaryRows(panel: LinearLayout, state: F1DataState, count: Int) = with(ui) {
-    if (state.availability != F1Availability.READY || state.scoringPending) panel.addView(text(status(state), 13f, true, 2))
+internal fun F1CenterView.summaryRows(panel: LinearLayout, state: F1DataState, count: Int, showStatus: Boolean = true) = with(ui) {
+    if (showStatus && state.availability != F1Availability.READY) panel.addView(text(status(state), 13f, true, 2))
     state.rows.sortedBy { it.data.f1Int("position") ?: Int.MAX_VALUE }.take(count).forEach {
         val row = tableRow(listOf(it.rankText(), it.name(), it.points()?.toPlainString() ?: it.time().orEmpty()),
             listOf(.17f, .58f, .25f), highlighted = it.isFollowed(prefs))

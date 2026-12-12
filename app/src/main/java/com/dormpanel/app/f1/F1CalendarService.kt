@@ -31,6 +31,12 @@ class F1CalendarService internal constructor(
     }
 
     private val storage = F1Storage(context.applicationContext)
+    private val persistBudget = budget.observe { storage.saveRetryAt(budget.retryAt) }
+
+    init {
+        // Restore the shared hold before either the schedule worker or the Center can fetch.
+        budget.hold(storage.retryAt())
+    }
     private val repositoryDelegate = lazy {
         F1Repository(context.applicationContext, this, api as? F1PageSource ?: F1HttpApi(), network, clock)
     }
@@ -74,7 +80,8 @@ class F1CalendarService internal constructor(
     private val loads = mutableSetOf<Int>()
     private val loaded = mutableSetOf<Int>()
     private val checking = mutableSetOf<Int>()
-    private val manual = mutableSetOf<Int>()
+    private val manualOwners = mutableMapOf<Int, MutableSet<Any>>()
+    private val manual get() = manualOwners.keys
     private val manualOutcome = mutableMapOf<Int, F1RefreshStatus>()
     private var budgetObserver: AutoCloseable? = null
     @Volatile internal var scheduleEvidence: Map<Int, F1Season> = emptyMap()
@@ -89,6 +96,7 @@ class F1CalendarService internal constructor(
     @Volatile private var closed = false
     @Volatile private var requestScope: Any? = null
     @Volatile private var requestYears = emptySet<Int>()
+    @Volatile private var fetchYears = emptySet<Int>()
     private var stopObservingNetwork: (() -> Unit)? = null
     private var networkState = F1NetworkState.OFFLINE
     private var recovery = 0L
@@ -125,6 +133,7 @@ class F1CalendarService internal constructor(
         started = false
         requestScope = null
         requestYears = emptySet()
+        fetchYears = emptySet()
         main.removeCallbacks(wakeup)
         observeNetwork(false)
         nextWakeup = null
@@ -137,6 +146,7 @@ class F1CalendarService internal constructor(
     internal fun close() {
         stop()
         closed = true
+        persistBudget.close()
         worker.shutdownNow()
         if (repositoryDelegate.isInitialized()) repository.close()
     }
@@ -173,13 +183,22 @@ class F1CalendarService internal constructor(
     internal fun canRefresh(year: Int) = started && !closed && year in 1950..2200 &&
         (year in requestYears || settings.enabled && year in currentYear - 1..currentYear + 1)
 
-    internal fun refresh(year: Int): Boolean {
+    internal fun refresh(year: Int, owner: Any = this): Boolean {
         if (!canRefresh(year)) return false
         manualOutcome.remove(year)
-        manual.add(year)
+        manualOwners.getOrPut(year, ::mutableSetOf).add(owner)
         refreshDue()
         notifyStatus()
         return true
+    }
+
+    internal fun cancelRefresh(year: Int, owner: Any) {
+        val owners = manualOwners[year] ?: return
+        if (!owners.remove(owner) || owners.isNotEmpty()) return
+        manual.remove(year)
+        manualOutcome[year] = F1RefreshStatus.CANCELLED
+        refreshDue()
+        notifyStatus()
     }
 
     internal fun refreshStatus(year: Int): F1RefreshStatus? = when {
@@ -200,6 +219,7 @@ class F1CalendarService internal constructor(
         if (!active) {
             requestScope = null
             requestYears = emptySet()
+            fetchYears = emptySet()
             val abandoned = manual.toSet()
             manual.clear()
             manualOutcome.clear()
@@ -221,6 +241,7 @@ class F1CalendarService internal constructor(
         abandoned.forEach { manualOutcome[it] = F1RefreshStatus.CANCELLED }
         if (abandoned.isNotEmpty()) notifyStatus()
         val wanted = calendarYears + (if (centerAuto) centerSeasons.keys else emptySet()) + manual
+        fetchYears = wanted
         (calendarYears + centerSeasons.keys + manual + listOfNotNull((year - 1).takeIf { settings.enabled })).forEach(::load)
         // Historical page navigation cannot grow the resident calendar history without bound.
         val keep = wanted + centerSeasons.keys + (year - 1..year + 1)
@@ -278,18 +299,18 @@ class F1CalendarService internal constructor(
         checking.add(year)
         notifyStatus()
         worker.execute {
-            val result = if (requestScope !== scope || year !in requestYears) null else runCatching {
+            val result = if (requestScope !== scope || year !in fetchYears) null else runCatching {
                 if (network.state() == F1NetworkState.OFFLINE) throw F1Offline()
                 budget.requireAvailable(clock())
                 var payload: F1Payload? = null
                 refreshF1Season(year, previous, api, clock) { incoming, _ -> payload = incoming }.also {
-                    if (!closed && requestScope === scope && year in requestYears) storage.write(year, checkNotNull(payload), it.updatedAt, it.cancelled, it.cancelledRounds)
+                    if (!closed && requestScope === scope && year in fetchYears) storage.write(year, checkNotNull(payload), it.updatedAt, it.cancelled, it.cancelledRounds)
                 }
             }.onFailure { budget.observeFailure(it, clock()) }
             main.post {
                 if (closed) return@post
                 checking.remove(year)
-                result?.takeIf { requestScope === scope && year in requestYears }?.onSuccess {
+                result?.takeIf { requestScope === scope && year in fetchYears }?.onSuccess {
                     seasons[year] = it
                     attempts.remove(year)
                     if (manual.remove(year)) manualOutcome[year] = F1RefreshStatus.SUCCESS

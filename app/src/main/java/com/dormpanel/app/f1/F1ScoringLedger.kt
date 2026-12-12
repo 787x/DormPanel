@@ -1,0 +1,130 @@
+package com.dormpanel.app.f1
+
+import java.time.Duration
+import java.time.Instant
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal const val F1_SCORING_ATTEMPTS = 2
+internal enum class F1ScoringExecution { QUEUED, MANUAL, RUNNING, RESPONSE, BACKOFF, COMPLETE, FAILED }
+internal enum class F1ScoringConfirmation { UNCONFIRMED, CONFIRMED }
+
+internal data class F1ScoringState(
+    val execution: F1ScoringExecution, val confirmation: F1ScoringConfirmation, val remaining: Int,
+)
+
+internal data class F1ScoringObservation(
+    val key: String, val year: Int, val round: Int, val at: Instant, val revision: Long,
+    val scores: Map<String, String>, val full: Boolean,
+)
+
+internal data class F1ScoringCheck(
+    val revision: Long, val attempts: Int = 0, val nextAt: Instant = Instant.MIN, val lastSuccess: Boolean = false,
+)
+
+/** Persist only validated scoring versions and the attempts made against each version. */
+internal data class F1ScoringLedger(
+    val sequence: Long = 0,
+    val observations: Map<String, F1ScoringObservation> = emptyMap(),
+    val checks: Map<String, F1ScoringCheck> = emptyMap(),
+    val sprints: Set<String> = emptySet(),
+) {
+    fun check(query: F1Query): F1ScoringCheck? {
+        if (query.kind !in f1BoardKinds || query.filters.isNotEmpty()) return null
+        val revision = observations.values.asSequence()
+            .filter { it.year == query.season && (query.round == null || it.round <= query.round) }
+            .maxOfOrNull(F1ScoringObservation::revision) ?: return null
+        return checks[query.path]?.takeIf { it.revision == revision } ?: F1ScoringCheck(revision)
+    }
+
+    fun observe(query: F1Query, snapshot: F1Snapshot, startedAtVersion: Long, currentYear: Int): F1ScoringLedger {
+        if (query.kind != F1Kind.RESULTS && query.kind != F1Kind.SPRINT || snapshot.rows.isEmpty()) return this
+        val next = observations.toMutableMap()
+        var version = sequence
+        val sprintKeys = sprints.toMutableSet()
+        snapshot.rows.groupBy { it.publicationKey(query.kind) }.forEach { (key, rows) ->
+            if (key == null) return@forEach
+            val year = rows.first().season ?: return@forEach
+            val round = rows.first().round ?: return@forEach
+            if (query.kind == F1Kind.SPRINT) sprintKeys += key
+            // Career/circuit scans supply presence evidence. Avoid fanning out live
+            // standings checks across every historical season visited by those scans.
+            if (query.season == null) return@forEach
+            val previous = next[key]
+            val full = query.filters.isEmpty()
+            if (previous != null && (snapshot.at < previous.at || previous.revision > startedAtVersion)) return@forEach
+            val scores = rows.map(F1Row::scoringEntry).groupBy({ it.first }, { it.second })
+                .mapValues { (_, values) -> values.sorted().joinToString() }
+            val merged = if (full) scores else {
+                val compatible = if (previous?.full == true) scores.filterKeys { it in previous.scores } else scores
+                previous?.scores.orEmpty() + compatible
+            }
+            val changed = previous == null || scores.any { (id, value) ->
+                previous.scores[id]?.let { it != value } == true
+            } || full && (previous.scores.keys.any { it !in scores } ||
+                previous.full && previous.scores.keys != scores.keys)
+            if (previous != null && !changed && merged == previous.scores && (!full || previous.full) &&
+                previous.round == round) return@forEach
+            val record = F1ScoringObservation(key, year, round, snapshot.at,
+                if (changed) ++version else checkNotNull(previous).revision, merged, full || previous?.full == true)
+            next[key] = record
+        }
+        return copy(sequence = version,
+            observations = next.values.sortedWith(compareByDescending<F1ScoringObservation> { it.year in currentYear - 1..currentYear }
+                .thenByDescending { it.at }).take(256).associateBy { it.key },
+            sprints = sprintKeys.sortedDescending().take(1024).toSet())
+    }
+
+    fun finish(query: F1Query, revision: Long, at: Instant, success: Boolean, currentYear: Int): F1ScoringLedger {
+        val check = check(query)?.takeIf { it.revision == revision && it.attempts < F1_SCORING_ATTEMPTS } ?: return this
+        val next = LinkedHashMap(checks)
+        next.remove(query.path)
+        next[query.path] = check.copy(attempts = check.attempts + 1, nextAt = at.plus(Duration.ofMinutes(15)),
+            lastSuccess = success)
+        val oldestHistoryFirst = next.entries.sortedBy { it.key.substringBefore('/').toIntOrNull() in currentYear - 1..currentYear }
+        return copy(checks = oldestHistoryFirst.takeLast(256).associate { it.toPair() })
+    }
+
+    fun encode(): String = JSONObject().put("version", 1).put("sequence", sequence)
+        .put("sprints", JSONArray(sprints.toList()))
+        .put("observations", JSONArray(observations.values.map {
+            JSONObject().put("key", it.key).put("year", it.year).put("round", it.round).put("at", it.at.toString())
+                .put("revision", it.revision).put("full", it.full).put("scores", JSONObject(it.scores))
+        })).put("checks", JSONArray(checks.map { (path, check) ->
+            JSONObject().put("path", path).put("revision", check.revision).put("attempts", check.attempts)
+                .put("next", check.nextAt.toString()).put("success", check.lastSuccess)
+        })).toString()
+
+    companion object {
+        fun decode(encoded: String): F1ScoringLedger {
+            val json = JSONObject(encoded)
+            require(json.getInt("version") == 1)
+            val sequence = json.getLong("sequence").also { require(it >= 0) }
+            val observations = json.getJSONArray("observations").objects(256).associate { row ->
+                val key = row.getString("key").also { require(publicationPattern.matches(it)) }
+                val revision = row.getLong("revision").also { require(it in 1..sequence) }
+                val scores = row.getJSONObject("scores")
+                require(scores.length() in 1..150)
+                key to F1ScoringObservation(key, row.getInt("year"), row.getInt("round"),
+                    Instant.parse(row.getString("at")), revision,
+                    scores.keys().asSequence().associateWith(scores::getString), row.getBoolean("full"))
+            }
+            val checks = json.getJSONArray("checks").objects(256).associate { row ->
+                row.getString("path") to F1ScoringCheck(row.getLong("revision"),
+                    row.getInt("attempts").also { require(it in 1..F1_SCORING_ATTEMPTS) },
+                    Instant.parse(row.getString("next")), row.getBoolean("success"))
+            }
+            val sprintArray = json.getJSONArray("sprints")
+            require(sprintArray.length() <= 1024)
+            val sprints = (0 until sprintArray.length()).map { sprintArray.getString(it) }.toSet()
+            require(sprints.all { publicationPattern.matches(it) && it.endsWith("/SPRINT") })
+            return F1ScoringLedger(sequence, observations, checks, sprints)
+        }
+
+        private val publicationPattern = Regex("[0-9]{4}/[a-z0-9-]{1,140}/[A-Za-z0-9_-]{1,80}/(RESULTS|SPRINT)")
+        private fun JSONArray.objects(max: Int): List<JSONObject> {
+            require(length() <= max)
+            return (0 until length()).map(::getJSONObject)
+        }
+    }
+}

@@ -19,14 +19,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal enum class F1Availability(val label: String) {
     IDLE("尚未加载"), LOADING("正在加载"), READY("已更新"), STALE("缓存已过期"), OFFLINE("离线"),
     WAITING("等待成绩发布"), EMPTY("暂无数据"), UNSUPPORTED("无历史覆盖"), FAILED("获取失败"),
-    SAFE_HISTORY("仅显示安全历史榜单"), THROTTLED("请求退避中"), HIDDEN("防剧透 · 内容已隐藏"),
+    THROTTLED("请求退避中"), HIDDEN("防剧透 · 内容已隐藏"),
 }
 
 internal data class F1DataState(
     val availability: F1Availability, val snapshot: F1Snapshot? = null, val retryAt: Instant? = null,
-    val canReveal: Boolean = false, val refresh: F1RefreshStatus? = null, val scoringPending: Boolean = false,
+    val canReveal: Boolean = false, val refresh: F1RefreshStatus? = null, val scoring: F1ScoringState? = null,
+    val safeHistory: Boolean = false, val stale: Boolean = false,
 ) {
     val rows get() = snapshot?.rows.orEmpty()
+    fun rowsAtRound(round: Int) = rows.takeIf { snapshot?.lastRound == round && !safeHistory }.orEmpty()
 }
 
 internal data class F1Diagnostics(
@@ -61,10 +63,6 @@ internal class F1Repository(
             main.post(tick)
         }
     }
-    private data class Publication(val scores: Map<String, String>, val full: Boolean)
-    private val publications = LinkedHashMap<String, Publication>()
-    private val publicationChanges = mutableMapOf<Pair<Int, Int>, Long>()
-    private var change = 0L
     var diagnostics = F1Diagnostics()
         private set
     val preferences get() = calendar.settings.center
@@ -85,13 +83,12 @@ internal class F1Repository(
         var recovered = false
         var permit = AtomicBoolean(false)
         var manualOutcome: F1RefreshStatus? = null
-        var manualRequest = false
+        val manualOwners = mutableSetOf<Any>()
+        val manualRequest get() = manualOwners.isNotEmpty()
+        var manualOnlyJob = false
         var candidate: ShrinkCandidate? = null
         var confirmationAt: Instant? = null
-        var scoringRevision = 0L
-        var scoringChecks = 0
-        var scoringAt: Instant? = null
-        var scoringPending = false
+        var checkingRevision: Long? = null
         var reviewedScope: Set<String>? = null
     }
 
@@ -135,15 +132,15 @@ internal class F1Repository(
             val matching = snapshot.raceIdentities.mapNotNull { it.publicationKey(kind) }.toSet()
             schedule.rounds.filter { gp ->
                 gp.circuitId != null && gp.publicationKey(kind) in matching && gp.pastPlan(kind, now()) &&
-                    (before == null || gp.race.day(java.time.ZoneId.systemDefault()) <
-                        before.atZone(java.time.ZoneId.systemDefault()).toLocalDate())
+                    (before == null || gp.race.sortTime(java.time.ZoneOffset.UTC) < before)
             }.map { it to kind }
         }
     }
 
     fun revealPublished(year: Int, selection: Set<String>, before: Instant?): Boolean {
         if (!preferences.spoilers) return false
-        val eligible = publishedSessions(year, before).mapTo(mutableSetOf()) { (gp, kind) -> gp.publicationKey(kind) }
+        val cutoff = listOfNotNull(before, preferences.protectFrom).minOrNull()
+        val eligible = publishedSessions(year, cutoff).mapTo(mutableSetOf()) { (gp, kind) -> gp.publicationKey(kind) }
         if (selection.isEmpty() || !eligible.containsAll(selection)) return false
         return update(preferences.copy(revealed = preferences.revealed + selection))
     }
@@ -158,7 +155,7 @@ internal class F1Repository(
             .map { query.copy(round = it) }
             .firstOrNull { candidate ->
                 val verified = entries[candidate]?.snapshot
-                (verified != null && preferences.gate(candidate, verified, calendar::season)) ||
+                (verified != null && boardPermitted(candidate, verified)) ||
                     scoringScope(season, candidate.round, witnesses)
                         ?.all { it.isScoringEvidence() || it in preferences.revealed } == true
             }
@@ -178,10 +175,10 @@ internal class F1Repository(
     }
 
     private fun scoringScope(
-        season: F1Season?, round: Int?, witnesses: Map<F1Query, F1Snapshot?>,
+        season: F1Season?, round: Int?, witnesses: Map<F1Query, F1Snapshot?>, positive: Set<String> = disk.scoring.sprints,
     ): Set<String>? {
-        if (season == null || round == null) return null
-        val scope = season.boardScope(round)?.toMutableSet() ?: return null
+        if (season == null || round == null || cancellationConflict(season, round)) return null
+        val scope = season.boardScope(round, positive) ?: return null
         for (marker in scope.filter { it.startsWith("cancelled/") }) {
             val parts = marker.split('/')
             val missingRound = parts[1].toInt()
@@ -191,14 +188,32 @@ internal class F1Repository(
                 }
             }) return null
         }
-        val sprintWitness = witnesses.entries.firstOrNull { it.key.kind == F1Kind.SPRINT }?.value
-        season.rounds.filter { it.formatEvidenceKey() in scope }.forEach { gp ->
-            val witness = sprintWitness ?: return null
-            val sprint = gp.publicationKey(F1Kind.SPRINT)
-            if (witness.rows.any { it.publicationKey(F1Kind.SPRINT) == sprint }) scope += sprint
-            else if (gp.race.day(java.time.ZoneOffset.UTC) >= witness.at.atZone(java.time.ZoneOffset.UTC).toLocalDate()) return null
-        }
+        // Sprint results can establish presence. Empty or incomplete season coverage
+        // cannot establish the absence of a Sprint at a weekend with unknown format.
+        if (season.rounds.any { gp ->
+            gp.formatEvidenceKey() in scope && gp.publicationKey(F1Kind.SPRINT) !in positive
+        }) return null
         return scope
+    }
+
+    private fun boardPermitted(query: F1Query, snapshot: F1Snapshot): Boolean {
+        if (!preferences.gate(query, snapshot, disk.scoring.sprints, calendar::season)) return false
+        if (!preferences.spoilers || query.kind !in f1BoardKinds) return true
+        val year = query.season ?: return false
+        val season = calendar.season(year) ?: return false
+        val through = snapshot.lastRound ?: return false
+        if (year >= F1Kind.SPRINT.earliest && disk.scoringCorrupt) return false
+        return !cancellationConflict(season, through)
+    }
+
+    private fun cancellationConflict(season: F1Season, through: Int): Boolean {
+        if (season.cancelledRounds.isEmpty()) return false
+        val year = season.rounds.firstOrNull()?.season ?: return false
+        return disk.scoring.observations.values.any { observation ->
+            observation.year == year && season.cancelledRounds.any { (round, id) ->
+                round <= through && (observation.round == round || observation.key.split('/')[1] == id)
+            }
+        }
     }
 
     fun careerState(query: F1Query): F1DataState {
@@ -222,8 +237,9 @@ internal class F1Repository(
                 entry.permit.set(false)
                 entry.job?.cancel(true)
                 entry.job = null
+                entry.checkingRevision = null
                 entry.force = false
-                entry.manualRequest = false
+                entry.manualOwners.clear()
                 entry.manualOutcome = null
                 entry.refresh = false
             }
@@ -239,7 +255,7 @@ internal class F1Repository(
         val retry = maxOf(entry?.retry ?: Instant.MIN, calendar.budget.retryAt).takeIf { it > now() }
         val progress = refreshStatus(entry, retry)
         if (raw != null && snapshot == null) return F1DataState(F1Availability.FAILED, refresh = progress)
-        if (snapshot?.rows?.isNotEmpty() == true && !preferences.gate(query, snapshot, calendar::season)) {
+        if (snapshot?.rows?.isNotEmpty() == true && !boardPermitted(query, snapshot)) {
             val gp = query.round?.let { round -> query.season?.let(calendar::season)?.rounds?.singleOrNull { it.round == round } }
             val reveal = gp != null && query.kind in f1ResultKinds && publicationAvailable(gp, query.kind, entry)
             return F1DataState(F1Availability.HIDDEN, canReveal = reveal, refresh = progress)
@@ -256,7 +272,8 @@ internal class F1Repository(
             snapshot.rows.isEmpty() -> F1Availability.EMPTY
             else -> F1Availability.READY
         }
-        return F1DataState(availability, snapshot, retry, refresh = progress, scoringPending = entry?.scoringPending == true)
+        return F1DataState(availability, snapshot, retry, refresh = progress, scoring = scoringState(query, entry),
+            stale = snapshot != null && (entry.failure != null || expiresAt(query, snapshot) <= now()))
     }
 
     internal fun refreshStatus(query: F1Query): F1RefreshStatus? {
@@ -273,13 +290,34 @@ internal class F1Repository(
             entry?.manualRequest == true -> F1RefreshStatus.QUEUED
             else -> entry?.manualOutcome
         }
-    fun refresh(queries: Set<F1Query>, years: Set<Int>) {
-        years.forEach(calendar::refresh)
+    fun refresh(queries: Set<F1Query>, years: Set<Int>, owner: Any = this) {
+        years.forEach { calendar.refresh(it, owner) }
         queries.forEach { query -> entries[query]?.takeIf { query.supported && it.observers.isNotEmpty() }?.let { entry ->
-            entry.manualRequest = true
+            entry.manualOwners += owner
             entry.manualOutcome = null
             if (entry.job == null || !entry.loaded) entry.force = true
         } }
+        due()
+    }
+
+    fun cancelRefresh(owner: Any, queries: Set<F1Query>, years: Set<Int>) {
+        if (queries.isEmpty() && years.isEmpty()) return
+        years.forEach { calendar.cancelRefresh(it, owner) }
+        queries.forEach { query ->
+            val entry = entries[query] ?: return@forEach
+            if (entry.manualOwners.remove(owner) && !entry.manualRequest) {
+                entry.force = false
+                entry.manualOutcome = F1RefreshStatus.CANCELLED
+                if (entry.manualOnlyJob && preferences.refresh == F1RefreshMode.MANUAL && entry.job != null) {
+                    entry.generation++
+                    entry.permit.set(false)
+                    entry.job?.cancel(true)
+                    entry.job = null
+                    entry.checkingRevision = null
+                }
+                entry.observers.toList().forEach { it() }
+            }
+        }
         due()
     }
 
@@ -319,7 +357,6 @@ internal class F1Repository(
                 ?.let { expiresAt(query, it) } ?: now
             val auto = preferences.refresh != F1RefreshMode.MANUAL
             if (query.kind in f1BoardKinds) {
-                prepareScoringCheck(query, entry, now)
                 val season = query.season?.let(calendar::season)
                 val current = entry.snapshot
                 val witnesses = boardEvidence(query).associateWith { entries[it]?.takeIf { data -> data.failure == null }?.snapshot }
@@ -330,7 +367,8 @@ internal class F1Repository(
                     entry.refresh = true
                 }
             }
-            val scheduled = listOfNotNull(entry.scoringAt, entry.confirmationAt).minOrNull()
+            val scoringAt = disk.scoring.check(query)?.takeIf { it.attempts < F1_SCORING_ATTEMPTS }?.nextAt
+            val scheduled = listOfNotNull(scoringAt, entry.confirmationAt).minOrNull()
             val target = maxOf(blocked, if (entry.force || entry.refresh) now else minOf(expires, scheduled ?: expires))
             if (loadOnly || online && (auto || entry.force) && target <= now) {
                 start(query, entry, loadOnly)
@@ -368,7 +406,10 @@ internal class F1Repository(
         val suspicion = entry.candidate
         val evidence = calendar.scheduleEvidence
         val witnesses = boardEvidence(query).associateWith { entries[it]?.takeIf { data -> data.failure == null }?.snapshot }
-        val scoringRevision = entry.scoringRevision
+        val sprintEvidence = disk.scoring.sprints
+        val check = if (!loadOnly) disk.scoring.check(query)?.takeIf { it.attempts < F1_SCORING_ATTEMPTS } else null
+        entry.checkingRevision = check?.revision
+        entry.manualOnlyJob = !loadOnly && preferences.refresh == F1RefreshMode.MANUAL
         if (!loadOnly) {
             entry.force = false
             entry.refresh = false
@@ -379,6 +420,7 @@ internal class F1Repository(
                 if (loadOnly) return@runCatching disk.read(query)
                 if (!online) throw IOException("F1 offline")
                 calendar.budget.requireAvailable(now())
+                val startedAtVersion = disk.scoring.sequence
                 val next = fetchF1Snapshot(query, source, now) { permit.get() && !Thread.currentThread().isInterrupted }
                 val schedule = calendar.scheduleEvidence
                 if (!next.matchesSchedule(query, schedule) ||
@@ -402,12 +444,12 @@ internal class F1Repository(
                     }
                 }
                 val validated = if (query.kind in f1BoardKinds) {
-                    val oldScope = scoringScope(evidence[query.season], next.lastRound, witnesses)
+                    val oldScope = scoringScope(evidence[query.season], next.lastRound, witnesses, sprintEvidence)
                     val scope = scoringScope(schedule[query.season], next.lastRound, witnesses)
                     if (oldScope != null && oldScope != scope) throw F1InvalidResponse("F1 standings schedule changed during fetch")
                     next.copy(scoringScope = oldScope)
                 } else next
-                disk.write(query, validated, permit) {
+                disk.write(query, validated, permit, startedAtVersion, check?.revision, calendar.currentYear) {
                     val current = calendar.scheduleEvidence
                     validated.matchesSchedule(query, current) &&
                         (validated.scoringScope == null ||
@@ -415,10 +457,15 @@ internal class F1Repository(
                 }
                 validated
             }.onFailure { calendar.budget.observeFailure(it, now()) }
+            if (check != null && result.isFailure && online &&
+                (result.exceptionOrNull() as? F1HttpException)?.holdRetry != true) {
+                disk.failScoringCheck(query, check.revision, now(), permit, calendar.currentYear)
+            }
             val bytes = disk.bytes
             main.post {
                 if (closed || entry.generation != generation) return@post
                 entry.job = null
+                entry.checkingRevision = null
                 entry.loaded = true
                 diagnostics = diagnostics.copy(cacheBytes = bytes)
                 result.onSuccess { snapshot ->
@@ -427,12 +474,8 @@ internal class F1Repository(
                     entry.failure = null
                     entry.candidate = null
                     if (!loadOnly && entry.manualRequest) {
-                        entry.manualRequest = false
+                        entry.manualOwners.clear()
                         entry.manualOutcome = F1RefreshStatus.SUCCESS
-                    }
-                    if (!loadOnly && scoringRevision == entry.scoringRevision && entry.scoringAt != null) {
-                        entry.scoringChecks++
-                        entry.scoringAt = if (entry.scoringChecks < 2) now().plus(correctionDelay) else null
                     }
                     entry.retry = null
                     entry.failures = 0
@@ -443,7 +486,6 @@ internal class F1Repository(
                         diagnostics = diagnostics.copy(lastSuccess = last,
                             lastError = if (loadOnly) diagnostics.lastError else null)
                     }
-                    if (safe != null) detectPublicationChanges(query, safe, fromCache = loadOnly)
                 }.onFailure { error ->
                     val cause = error as? Exception ?: throw error
                     val retry = runCatching {
@@ -462,13 +504,9 @@ internal class F1Repository(
                         if (error is F1HttpException && error.holdRetry || !online) {
                             entry.force = true
                         } else {
-                            entry.manualRequest = false
+                            entry.manualOwners.clear()
                             entry.manualOutcome = F1RefreshStatus.FAILED
                         }
-                    }
-                    if (entry.scoringAt != null && !(error is F1HttpException && error.holdRetry)) {
-                        entry.scoringChecks++
-                        entry.scoringAt = if (entry.scoringChecks < 2) retry else null
                     }
                     entry.failure = when {
                         error is F1HttpException && error.holdRetry -> F1Availability.THROTTLED
@@ -481,46 +519,29 @@ internal class F1Repository(
                         entry.failure?.label, retryAt = retry.takeIf { entry.failure == F1Availability.THROTTLED })
                 }
                 due()
-                entry.observers.toList().forEach { it() }
+                val observers = if (query.kind in setOf(F1Kind.RESULTS, F1Kind.SPRINT))
+                    entries.filterKeys { it == query || it.kind in f1BoardKinds && (query.season == null || it.season == query.season) }
+                        .values.flatMap { it.observers }.toSet() else entry.observers.toSet()
+                observers.forEach { it() }
             }
         }
+        entry.observers.toList().forEach { it() }
     }
 
-    private fun detectPublicationChanges(query: F1Query, snapshot: F1Snapshot, fromCache: Boolean) {
-        if (query.kind !in setOf(F1Kind.RESULTS, F1Kind.SPRINT)) return
-        val year = calendar.currentYear
-        publications.keys.removeAll { !it.startsWith("$year/") }
-        publicationChanges.keys.removeAll { it.first != year }
-        snapshot.rows.filter { it.season == year }.groupBy { it.publicationKey(query.kind) }
-            .forEach { (key, rows) ->
-                if (key == null) return@forEach
-                val scores = rows.associate(F1Row::scoringEntry)
-                val previous = publications[key]
-                val full = query.filters.isEmpty()
-                if (fromCache) {
-                    // A later load of an older filtered cache cannot undo live observations.
-                    if (previous == null) publications[key] = Publication(scores, full)
-                    return@forEach
-                }
-                val changed = previous == null || scores.any { (id, score) ->
-                    previous.scores[id]?.let { it != score } == true
-                } || full && (previous.scores.keys.any { it !in scores } || previous.full && previous.scores.keys != scores.keys)
-                publications[key] = Publication(if (full) scores else previous?.scores.orEmpty() + scores,
-                    full || previous?.full == true)
-                val round = rows.first().round
-                if (changed && round != null) publicationChanges[year to round] = ++change
-            }
-    }
-
-    private fun prepareScoringCheck(query: F1Query, entry: Entry, now: Instant) {
-        val revision = publicationChanges.filterKeys { (year, round) ->
-            year == query.season && (query.round == null || round <= query.round)
-        }.values.maxOrNull() ?: return
-        if (revision == entry.scoringRevision) return
-        entry.scoringRevision = revision
-        entry.scoringChecks = 0
-        entry.scoringAt = now
-        entry.scoringPending = true
+    private fun scoringState(query: F1Query, entry: Entry?): F1ScoringState? {
+        val check = disk.scoring.check(query) ?: return null
+        val execution = when {
+            entry?.checkingRevision == check.revision -> F1ScoringExecution.RUNNING
+            check.attempts >= F1_SCORING_ATTEMPTS ->
+                if (check.lastSuccess) F1ScoringExecution.COMPLETE else F1ScoringExecution.FAILED
+            entry?.failure == F1Availability.THROTTLED || calendar.budget.retryAt > now() -> F1ScoringExecution.BACKOFF
+            entry?.failure != null || (check.attempts > 0 && !check.lastSuccess) -> F1ScoringExecution.FAILED
+            check.attempts > 0 -> F1ScoringExecution.RESPONSE
+            preferences.refresh == F1RefreshMode.MANUAL && entry?.manualRequest != true -> F1ScoringExecution.MANUAL
+            else -> F1ScoringExecution.QUEUED
+        }
+        return F1ScoringState(execution, F1ScoringConfirmation.UNCONFIRMED,
+            remaining = F1_SCORING_ATTEMPTS - check.attempts)
     }
 
     private fun expiresAt(query: F1Query, snapshot: F1Snapshot): Instant {
@@ -576,7 +597,7 @@ internal class F1Repository(
             it.generation++
             it.permit.set(false)
             if (it.manualRequest) it.manualOutcome = F1RefreshStatus.CANCELLED
-            it.manualRequest = false
+            it.manualOwners.clear()
             it.force = false
             it.candidate = null
             it.confirmationAt = null
@@ -612,14 +633,63 @@ private class F1SnapshotCache(private val directory: File) {
     @Volatile var bytes: Long? = null
         private set
 
+    @Volatile var scoring = F1ScoringLedger()
+        private set
+    @Volatile var scoringCorrupt = false
+        private set
+    private var scoringLoaded = false
+
+    private fun loadScoring() {
+        if (scoringLoaded) return
+        val file = ledger()
+        scoring = try {
+            require(file.baseFile.length() <= maxFile)
+            F1ScoringLedger.decode(file.readFully().toString(Charsets.UTF_8))
+        } catch (error: Exception) {
+            scoringCorrupt = error !is java.io.FileNotFoundException || file.baseFile.exists()
+            F1ScoringLedger()
+        }
+        scoringLoaded = true
+    }
+
+    private fun saveScoring(next: F1ScoringLedger) {
+        if (next == scoring || scoringCorrupt) return
+        val file = ledger()
+        val data = next.encode().toByteArray(Charsets.UTF_8)
+        check(data.size <= maxFile)
+        val stream = file.startWrite()
+        try {
+            stream.write(data)
+            file.finishWrite(stream)
+        } catch (error: Exception) {
+            file.failWrite(stream)
+            throw error
+        }
+        scoring = next
+    }
+
+    fun failScoringCheck(query: F1Query, revision: Long, at: Instant, permit: AtomicBoolean, currentYear: Int) = synchronized(lock) {
+        if (permit.get()) finishScoringCheck(query, revision, at, success = false, currentYear)
+    }
+
+    private fun finishScoringCheck(query: F1Query, revision: Long, at: Instant, success: Boolean, currentYear: Int) {
+        val next = scoring.finish(query, revision, at, success, currentYear)
+        // A storage error can require replay after restart. Bound the current process
+        // even when the attempt counter cannot reach disk.
+        runCatching { saveScoring(next) }.onFailure { scoring = next }
+    }
+
+    private fun ledger() = AtomicFile(File(directory, "scoring-ledger"))
+
     private fun file(query: F1Query): File {
         val hash = MessageDigest.getInstance("SHA-256").digest(query.path.toByteArray(Charsets.UTF_8))
         return File(directory, hash.joinToString("") { "%02x".format(it) } + ".json")
     }
 
     fun read(query: F1Query): F1Snapshot? = synchronized(lock) {
+        loadScoring()
         val base = file(query)
-        bytes = records().sumOf(File::length)
+        bytes = records().sumOf(File::length) + ledger().baseFile.length()
         runCatching {
             require(base.length() <= maxFile)
             decodeF1Snapshot(AtomicFile(base).readFully().toString(Charsets.UTF_8), query).also {
@@ -628,7 +698,10 @@ private class F1SnapshotCache(private val directory: File) {
         }.getOrNull()
     }
 
-    fun write(query: F1Query, snapshot: F1Snapshot, permit: AtomicBoolean, valid: () -> Boolean) = synchronized(lock) {
+    fun write(
+        query: F1Query, snapshot: F1Snapshot, permit: AtomicBoolean, startedAtVersion: Long,
+        checkedRevision: Long?, currentYear: Int, valid: () -> Boolean,
+    ) = synchronized(lock) {
         if (!permit.get() || Thread.currentThread().isInterrupted) throw InterruptedException()
         val data = snapshot.encode().toByteArray(Charsets.UTF_8)
         check(data.size <= maxFile)
@@ -639,12 +712,16 @@ private class F1SnapshotCache(private val directory: File) {
             stream.write(data)
             if (!valid()) throw F1InvalidResponse("F1 schedule changed before cache commit")
             if (!permit.compareAndSet(true, false) || Thread.currentThread().isInterrupted) throw InterruptedException()
+            // Persist the validated scoring version before publishing a result snapshot.
+            // A crash between the two writes can leave an extra check, never a lost check.
+            saveScoring(scoring.observe(query, snapshot, startedAtVersion, currentYear))
             file.finishWrite(stream)
         } catch (error: Exception) {
             file.failWrite(stream)
             throw error
         }
-        var size = 0L
+        if (checkedRevision != null) finishScoringCheck(query, checkedRevision, snapshot.at, success = true, currentYear)
+        var size = ledger().baseFile.length()
         records().sortedByDescending(File::lastModified).forEachIndexed { index, old ->
             if (index >= 100 || size + old.length() > 16L * 1024 * 1024) AtomicFile(old).delete()
             else size += old.length()
@@ -668,13 +745,19 @@ private class F1SnapshotCache(private val directory: File) {
 
     fun info(): Pair<Instant?, Long> = synchronized(lock) {
         val success = runCatching { Instant.parse(AtomicFile(latest()).readFully().toString(Charsets.UTF_8)) }.getOrNull()
-        success to records().sumOf(File::length).also { bytes = it }
+        success to (records().sumOf(File::length) + ledger().baseFile.length()).also { bytes = it }
     }
 
     fun clear(): Boolean = synchronized(lock) {
         AtomicFile(latest()).delete()
         records().forEach { AtomicFile(it).delete() }
-        bytes = records().sumOf(File::length)
+        if (records().isEmpty()) {
+            ledger().delete()
+            scoring = F1ScoringLedger()
+            scoringCorrupt = false
+            scoringLoaded = true
+        }
+        bytes = records().sumOf(File::length) + ledger().baseFile.length()
         records().isEmpty()
     }
 

@@ -20,14 +20,14 @@ internal fun F1CenterView.standings(body: LinearLayout) = with(ui) {
     val state = data(F1Query(kind, year, boardRound))
     val actual = state.snapshot?.lastRound
     val rows = state.rows.sortedBy { it.data.f1Int("position") ?: Int.MAX_VALUE }
-    body.addView(text(listOfNotNull(actual?.let { "R$it 后" }, status(state)).joinToString(" · "), 13f, true))
+    body.addView(text(boardStatus(year, state), 13f, true))
     if (state.availability == F1Availability.HIDDEN) {
         body.addView(text("榜单可能含未确认的计分场次，或缺少可核对的赛程范围。", 16f))
         body.addView(button("管理防剧透范围") { go(F1Destination(F1Section.SETTINGS, year)); spoilerReviewYear = year; render() })
     }
     if (rows.isEmpty()) return@with
     val priorRound = rounds.mapNotNull(F1GrandPrix::round).lastOrNull { actual != null && it < actual }
-    val previous = priorRound?.let { data(F1Query(kind, year, it), allowBoardFallback = false).rows }.orEmpty()
+    val previous = priorRound?.let { data(F1Query(kind, year, it), allowBoardFallback = false).rowsAtRound(it) }.orEmpty()
         .associateBy(F1Row::objectId)
     val lastRace = actual?.let { data(F1Query(F1Kind.RESULTS, year, it)).rows }.orEmpty()
         .groupBy { if (kind == F1Kind.DRIVERS_TABLE) it.driverId() else it.teamId() }
@@ -41,7 +41,7 @@ internal fun F1CenterView.standings(body: LinearLayout) = with(ui) {
     })
     if (compare != null) {
         val trendRounds = rounds.filter { actual != null && checkNotNull(it.round) <= actual }.takeLast(30)
-        val history = trendRounds.associate { gp -> checkNotNull(gp.round) to data(F1Query(kind, year, gp.round), allowBoardFallback = false).rows }
+        val history = trendRounds.associate { gp -> checkNotNull(gp.round) to data(F1Query(kind, year, gp.round), allowBoardFallback = false).rowsAtRound(checkNotNull(gp.round)) }
         val graph = compare.mapIndexed { index, id ->
             val label = rows.firstOrNull { it.objectId() == id }?.name(true) ?: id
             val points = history.mapNotNull { (round, values) -> values.firstOrNull { it.objectId() == id }?.points()

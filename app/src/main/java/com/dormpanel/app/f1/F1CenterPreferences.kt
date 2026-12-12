@@ -19,19 +19,15 @@ internal data class F1Preferences(
     val target: F1Target = F1Target.ANY, val spoilers: Boolean = false, val revealed: Set<String> = emptySet(),
     val protectFrom: java.time.Instant? = null,
 ) {
-    fun gate(query: F1Query, snapshot: F1Snapshot?, seasons: (Int) -> F1Season?): Boolean {
+    fun gate(query: F1Query, snapshot: F1Snapshot?, sprintEvidence: Set<String> = emptySet(), seasons: (Int) -> F1Season?): Boolean {
         if (!spoilers || !query.containsResults) return true
         if (snapshot == null || snapshot.rows.isEmpty()) return false
         if (query.kind in f1BoardKinds) {
             val season = query.season?.let(seasons) ?: return false
             val through = snapshot.lastRound ?: return false
-            val scope = season.boardScope(through) ?: return false
+            val scope = season.boardScope(through, sprintEvidence) ?: return false
             val proof = snapshot.scoringScope ?: return false
-            val potentialSprints = season.rounds.filter { it.formatNeedsEvidence() }.mapTo(mutableSetOf()) {
-                it.publicationKey(F1Kind.SPRINT)
-            }
-            return proof.containsAll(scope) && (proof - scope).all { it in potentialSprints } &&
-                proof.all { it.isScoringEvidence() || it in revealed }
+            return proof == scope && scope.all { it.isScoringEvidence() || it in revealed }
         }
         val kind = query.kind.publicationKind ?: return false
         return snapshot.raceIdentities.all { it.publicationKey(kind) in revealed }
@@ -60,7 +56,7 @@ internal fun F1Row.publicationKey(kind: F1Kind): String? {
     return "$year/$event/$circuit/${kind.name}"
 }
 
-internal fun F1Season.boardScope(through: Int): Set<String>? {
+internal fun F1Season.boardScope(through: Int, sprintEvidence: Set<String> = emptySet()): Set<String>? {
     if (feed != F1Feed.JOLPICA) return null
     val included = rounds.filter { it.round?.let { n -> n <= through } == true }
     if (included.none { it.round == through }) return null
@@ -75,13 +71,13 @@ internal fun F1Season.boardScope(through: Int): Set<String>? {
     return included.flatMapTo(cancelled) { gp ->
         listOf(gp.publicationKey(F1Kind.RESULTS)) +
             listOfNotNull(
-                gp.publicationKey(F1Kind.SPRINT).takeIf { gp.hasSprint() },
+                gp.publicationKey(F1Kind.SPRINT).takeIf { gp.hasSprint() || gp.formatNeedsEvidence() || it in sprintEvidence },
                 gp.formatEvidenceKey().takeIf { gp.formatNeedsEvidence() },
             )
     }
 }
 
-internal fun F1GrandPrix.formatNeedsEvidence() = season >= F1Kind.SPRINT.earliest && !sprintWeekend &&
+internal fun F1GrandPrix.formatNeedsEvidence() = season >= F1Kind.SPRINT.earliest && !hasSprint() &&
     sessions.none { it.type == F1SessionType.FP3 }
 
 internal fun F1GrandPrix.formatEvidenceKey() = "format/" + publicationKey(F1Kind.SPRINT)
