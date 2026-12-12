@@ -96,7 +96,16 @@ class ControlCenterView internal constructor(
     private val systemBrightness = slider(context.getString(R.string.control_center_system_brightness)).apply { min = 1 }
     private val automatic = toggle(context.getString(R.string.control_center_auto)).apply { contentDescription = context.getString(R.string.control_center_auto_description) }
     private val followSystem = toggle(context.getString(R.string.control_center_follow))
-    private val allowSystem = action(context.getString(R.string.control_center_grant), context.getString(R.string.control_center_grant_description), ::requestBrightnessAccess)
+    private val allowSystem = action(
+        context.getString(R.string.control_center_grant),
+        context.getString(R.string.control_center_grant_description),
+        ::requestBrightnessAccess,
+    ).apply {
+        minimumHeight = dp(48)
+        minHeight = dp(48)
+        minimumWidth = dp(96)
+        minWidth = dp(96)
+    }
     private val permissionStatus = secondaryLabel().apply { visibility = GONE }
     private val volumeLabel = label(size = 18f)
     private val muteUnavailable = secondaryLabel(context.getString(R.string.control_center_mute_unavailable))
@@ -309,6 +318,7 @@ class ControlCenterView internal constructor(
         val title = label(context.getString(R.string.control_center_title), 28f, heading = true)
         val home = action(context.getString(R.string.control_center_home), context.getString(R.string.control_center_home_description), onReturnHome)
         val headerActions = listOfNotNull(
+            action("AI 智能体中心") { openAgentCenter() },
             openLayoutBackup?.let { action("桌面备份与恢复", click = it) },
             diagnosticSnapshot?.let { action("设备诊断", click = ::openDiagnostics) },
             openPortal?.let { action("扫码配置", click = it) }, home,
@@ -329,9 +339,8 @@ class ControlCenterView internal constructor(
         columns.addView(right, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
 
         left.heading(context.getString(R.string.control_center_display))
-        left.addView(row(systemLabel, automatic))
+        left.addView(row(systemLabel, allowSystem, automatic))
         left.addView(systemBrightness)
-        left.addView(allowSystem, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         left.addView(permissionStatus)
         left.addView(row(brightnessLabel, followSystem))
         left.addView(brightness)
@@ -350,11 +359,11 @@ class ControlCenterView internal constructor(
                 minWidth = dp(96)
             }))
 
-        right.addView(action("AI 智能体中心") { openAgentCenter() })
-        right.heading(context.getString(R.string.control_center_appearance))
-        right.addView(row(label(context.getString(R.string.control_center_theme), 18f), modes))
-        right.addView(opacityLabel)
-        right.addView(opacity)
+        left.heading(context.getString(R.string.control_center_appearance))
+        left.addView(row(label(context.getString(R.string.control_center_theme), 18f), modes))
+        left.addView(opacityLabel)
+        left.addView(opacity)
+
         if (backend != null) {
             right.heading("天气",
                 action("天气中心") { openWeatherCenter?.invoke() },
@@ -373,16 +382,19 @@ class ControlCenterView internal constructor(
             updateWebDavStatus()
         }
         openReminders?.let { right.heading("提醒", *listOfNotNull(action("设置提醒", click = it), reminderRecords).toTypedArray()) }
-        right.heading(context.getString(R.string.system_section))
-        right.addView(startAfterBoot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        right.addView(action(context.getString(R.string.open_miui_home)) {
+        val miuiHome = action(context.getString(R.string.open_miui_home)) {
             if (!SystemHomeNavigator(context).openHome()) {
                 homeStatus.setText(R.string.open_miui_home_failed)
                 homeStatus.visibility = VISIBLE
             } else {
                 homeStatus.visibility = GONE
             }
-        }.apply { id = R.id.open_miui_home }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }.apply { id = R.id.open_miui_home }
+        right.heading(context.getString(R.string.system_section))
+        val bootToggle = LinearLayout(context).apply {
+            addView(startAfterBoot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        right.addView(row(bootToggle, miuiHome))
         right.addView(homeStatus)
         addView(returnSwipeArea)
         brightness.onUserProgress { device.setBrightness(it.coerceAtLeast(1)) }

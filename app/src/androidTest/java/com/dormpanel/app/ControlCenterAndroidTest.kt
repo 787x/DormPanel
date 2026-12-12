@@ -22,6 +22,8 @@ import androidx.test.espresso.action.ViewActions.swipeDown
 import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.hasSibling
+import androidx.test.espresso.matcher.ViewMatchers.isCompletelyDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isEnabled
 import androidx.test.espresso.matcher.ViewMatchers.isNotEnabled
@@ -69,11 +71,15 @@ class ControlCenterAndroidTest {
                 onView(withText(R.string.control_center_not_configured)).check(matches(isDisplayed()))
                 onView(withText(R.string.control_center_mute_unavailable)).check(matches(isDisplayed()))
                 onView(withText(R.string.control_center_mute)).check(matches(not(isDisplayed())))
-                onView(withContentDescription(R.string.control_center_grant_description)).check(matches(isDisplayed()))
+                onView(withContentDescription(R.string.control_center_grant_description))
+                    .check(matches(isCompletelyDisplayed()))
+                    .check(matches(hasSibling(withContentDescription(R.string.control_center_auto_description))))
                 onView(withContentDescription(R.string.control_center_system_brightness)).check(matches(isNotEnabled()))
+                onView(withContentDescription(R.string.card_opacity)).check(matches(isCompletelyDisplayed()))
                 checkInlineAction(withText("Home Assistant"), withContentDescription(R.string.ha_settings))
                 checkHeadingAction("WebDAV", "WebDAV 连接设置")
                 checkInlineAction(withText(R.string.control_center_awake), withText(R.string.control_center_blackout))
+                checkInlineAction(withId(R.id.start_after_boot), withId(R.id.open_miui_home))
 
                 onView(withContentDescription(R.string.ha_settings)).perform(click())
                 onView(withText("Home Assistant base URL")).inRoot(isDialog()).check(matches(isDisplayed()))
@@ -126,9 +132,9 @@ class ControlCenterAndroidTest {
                 // Start in the column gutter, away from sliders.
                 val drag = GeneralSwipeAction(Swipe.FAST,
                     { view -> point(view, .50f, .88f) }, { view -> point(view, .50f, .15f) }, Press.FINGER)
-                repeat(3) { scroll.perform(drag) }
+                scroll.perform(drag).check { view, _ -> assertTrue(view.scrollY > 0) }
                 onView(withText(R.string.control_center_title)).check(matches(isDisplayed()))
-                onView(withId(R.id.open_miui_home)).check(matches(isDisplayed()))
+                onView(withId(R.id.start_after_boot)).perform(scrollTo()).check(matches(isDisplayed()))
                 scenario.onActivity {
                     val viewport = it.findViewById<ScrollView>(R.id.control_center_scroll)
                     assertTrue(viewport.scrollY > 0)
@@ -141,7 +147,7 @@ class ControlCenterAndroidTest {
                 onView(withText(R.string.return_home_up_here)).perform(swipeUpFrom(.50f, .50f))
                 onView(withText(R.string.control_center_title)).check(doesNotExist())
 
-                for ((x, y) in listOf(.25f to .88f, .75f to .47f)) {
+                for ((x, y) in listOf(.25f to .70f, .75f to .47f)) {
                     openControlCenter()
                     scenario.recreate()
                     scenario.onActivity {
