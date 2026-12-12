@@ -27,7 +27,7 @@ internal class F1Subscriptions(private val repository: F1Repository, private val
     }
 
     private class Refresh {
-        val submitted = mutableMapOf<F1Query, MutableSet<F1BoardProof?>>()
+        val submitted = mutableMapOf<F1Query, MutableSet<F1RefreshEvidence?>>()
         var queryCount = 0
         val seenYears = mutableSetOf<Int>()
         val pendingQueries = mutableSetOf<F1Query>()
@@ -50,17 +50,18 @@ internal class F1Subscriptions(private val repository: F1Repository, private val
         }
         // Acquire first so changing year does not transiently deactivate the calendar service.
         wantedYears.forEach { year -> years.getOrPut(year) { repository.calendar.observeSeason(year) } }
-        wantedQueries.forEach { query -> queries.getOrPut(query) { repository.watch(query, invalidate) } }
+        val requiredQueries = wantedQueries + repository.validationQueries(wantedQueries, queries.keys)
+        requiredQueries.forEach { query -> queries.getOrPut(query) { repository.watch(query, invalidate) } }
         session?.let { request ->
             collectResponses(request)
-            val removedQueries = request.pendingQueries - wantedQueries
+            val removedQueries = request.pendingQueries - requiredQueries
             val removedYears = request.pendingYears - wantedYears
             repository.cancelRefresh(request, removedQueries, removedYears)
             request.pendingQueries.removeAll(removedQueries)
             request.pendingYears.removeAll(removedYears)
         }
         (years.keys - wantedYears).forEach { years.remove(it)?.close() }
-        (queries.keys - wantedQueries).forEach { queries.remove(it)?.close() }
+        (queries.keys - requiredQueries).forEach { queries.remove(it)?.close() }
         advance()
     }
 
@@ -80,7 +81,7 @@ internal class F1Subscriptions(private val repository: F1Repository, private val
         val newQueries = queries.keys.filter { query ->
             if (!query.supported || query in request.pendingQueries) return@filter false
             val proofs = request.submitted.getOrPut(query, ::mutableSetOf)
-            val proof = repository.boardRevalidation(query)
+            val proof = repository.refreshEvidence(query)
             (proof != null || proofs.isEmpty()) && proofs.add(proof)
         }.toSet()
         val newYears = years.keys.filter { repository.calendar.canRefresh(it) && request.seenYears.add(it) }.toSet()

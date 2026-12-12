@@ -72,7 +72,7 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
         if (boardYear < calendar.currentYear) {
             val leader = state.rows.firstOrNull { it.data.f1Int("position") == 1 }
             if (leader != null) {
-                val champion = repository.seasonChampion(F1Query(kind, boardYear), state) { data(it) }
+                val champion = repository.seasonChampion(F1Query(kind, boardYear), state) { data(it, allowBoardFallback = false) }
                 panel.addView(text("${boardLeaderLabel(state, champion != null)} · ${leader.name()}", 15f))
             }
         }

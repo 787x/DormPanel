@@ -106,6 +106,7 @@ internal class F1Ui(val context: Context, var palette: PanelPalette) {
         append(state.availability.label)
         state.refresh?.let { append(" · ").append(it.label) }
         state.scoring?.let { append(" · ").append(it.label()) }
+        if (state.scoringConflict) append(" · 计分差异未确认")
         state.snapshot?.let { append(" · ").append(it.at.atZone(ZoneId.systemDefault()).format(updateTime)) }
         state.retryAt?.takeIf { it != java.time.Instant.MAX }?.let {
             append(" · ").append(it.atZone(ZoneId.systemDefault()).format(updateTime)).append(" 后重试")
@@ -119,7 +120,8 @@ internal class F1Ui(val context: Context, var palette: PanelPalette) {
             "防剧透".takeIf { state.safeHistory },
             state.availability.label.takeUnless { state.availability == F1Availability.READY },
             "缓存过期".takeIf { state.stale && state.availability != F1Availability.STALE },
-            state.scoring?.let { if (compact) it.compactLabel() else it.label() },
+            "计分差异未确认".takeIf { state.scoringConflict }
+                ?: state.scoring?.let { if (compact) it.compactLabel() else it.label() },
         ).joinToString(" · ")
     }
 

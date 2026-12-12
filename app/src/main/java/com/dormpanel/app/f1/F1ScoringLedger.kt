@@ -1,5 +1,6 @@
 package com.dormpanel.app.f1
 
+import java.security.MessageDigest
 import java.time.Duration
 import java.time.Instant
 import org.json.JSONArray
@@ -22,12 +23,20 @@ internal data class F1ScoringCheck(
     val revision: Long, val attempts: Int = 0, val nextAt: Instant = Instant.MIN, val lastSuccess: Boolean = false,
 )
 
+internal data class F1ScoringConflict(
+    val generation: Long, val claims: Map<String, String>, val seen: Set<String>,
+    val attempts: Int = 0, val compared: Boolean = false, val nextAt: Instant = Instant.MIN,
+) {
+    val pending get() = !compared && attempts < F1_SCORING_ATTEMPTS
+}
+
 /** Persist only validated scoring versions and the attempts made against each version. */
 internal data class F1ScoringLedger(
     val sequence: Long = 0,
     val observations: Map<String, F1ScoringObservation> = emptyMap(),
     val checks: Map<String, F1ScoringCheck> = emptyMap(),
     val sprints: Set<String> = emptySet(),
+    val conflicts: Map<String, F1ScoringConflict> = emptyMap(),
 ) {
     fun check(query: F1Query): F1ScoringCheck? {
         if (query.kind !in f1BoardKinds || query.filters.isNotEmpty()) return null
@@ -37,24 +46,52 @@ internal data class F1ScoringLedger(
         return checks[query.path]?.takeIf { it.revision == revision } ?: F1ScoringCheck(revision)
     }
 
-    fun observe(query: F1Query, snapshot: F1Snapshot, startedAtVersion: Long, currentYear: Int): F1ScoringLedger {
+    fun observe(
+        query: F1Query, snapshot: F1Snapshot, startedAtVersion: Long, currentYear: Int,
+        acceptsFiltered: (String) -> Boolean = { true },
+    ): F1ScoringLedger {
         if (query.kind != F1Kind.RESULTS && query.kind != F1Kind.SPRINT || snapshot.rows.isEmpty()) return this
         val next = observations.toMutableMap()
         var version = sequence
         val sprintKeys = sprints.toMutableSet()
+        val disputes = conflicts.toMutableMap()
         snapshot.rows.groupBy { it.publicationKey(query.kind) }.forEach { (key, rows) ->
             if (key == null) return@forEach
             val year = rows.first().season ?: return@forEach
             val round = rows.first().round ?: return@forEach
             if (query.kind == F1Kind.SPRINT) sprintKeys += key
-            // Career/circuit scans supply presence evidence. Avoid fanning out live
-            // standings checks across every historical season visited by those scans.
-            if (query.season == null) return@forEach
             val previous = next[key]
             val full = query.filters.isEmpty()
-            if (previous != null && (snapshot.at < previous.at || previous.full && !full)) return@forEach
-            val scores = rows.map(F1Row::scoringEntry).groupBy({ it.first }, { it.second })
+            val filteredAgainstFull = previous?.full == true && !full
+            // Cross-season scans can flag disagreement with a known baseline
+            // without inventing score versions for every event they visit.
+            if (query.season == null && !filteredAgainstFull) return@forEach
+            if (previous != null && snapshot.at < previous.at) return@forEach
+            val scoreRows = if (filteredAgainstFull) rows.filter {
+                it.points() != null && it.data.f1Int("position") != null && it.data.f1Text("positionText") != null
+            } else rows
+            val scores = scoreRows.map(F1Row::scoringEntry).groupBy({ it.first }, { it.second })
                 .mapValues { (_, values) -> values.sorted().joinToString() }
+            val dispute = disputes[key]
+            if (previous?.full == true && !full) {
+                if (!acceptsFiltered(key) || previous.round != round || previous.revision > startedAtVersion ||
+                    query.filters.keys.any { it != F1Filter.DRIVER && it != F1Filter.TEAM && it != F1Filter.CIRCUIT }) return@forEach
+                val reported = scores.filter { (id, score) ->
+                    previous.scores[id] != score && (!id.endsWith("/null") || id in previous.scores)
+                }
+                val previousClaims = dispute?.claims.orEmpty()
+                val additions = if (dispute != null && dispute.generation > startedAtVersion)
+                    reported.filterKeys { it !in previousClaims } else reported
+                val seen = dispute?.seen.orEmpty()
+                val fresh = additions.toSortedMap().map { (id, score) -> Triple(id, score, conflictFingerprint(id, score)) }
+                    .filter { (_, _, fingerprint) -> fingerprint !in seen }.take(64 - seen.size)
+                if (fresh.isNotEmpty()) {
+                    disputes[key] = F1ScoringConflict(++version, previousClaims + fresh.associate { it.first to it.second },
+                        seen + fresh.map { it.third })
+                }
+                return@forEach
+            }
+            if (full && dispute != null && dispute.generation > startedAtVersion) return@forEach
             if (previous != null && previous.revision > startedAtVersion) {
                 val conflicts = previous.scores.any { (id, score) ->
                     val incoming = scores[id]
@@ -68,6 +105,11 @@ internal data class F1ScoringLedger(
             val corrected = previous != null && (merged.any { (id, value) ->
                 previous.scores[id]?.let { it != value } == true
             } || full && previous.scores.keys.any { it !in scores })
+            if (full && dispute != null) {
+                val unresolved = dispute.claims.filter { (id, score) -> scores[id] != score }
+                if (unresolved.isEmpty()) disputes.remove(key)
+                else disputes[key] = dispute.copy(claims = unresolved, compared = true)
+            }
             val changed = previous == null || previous.scores != merged || previous.round != round
             if (!changed && (!full || previous?.full == true)) return@forEach
             val record = F1ScoringObservation(key, year, round, snapshot.at,
@@ -75,10 +117,16 @@ internal data class F1ScoringLedger(
                 corrected || previous?.corrected == true)
             next[key] = record
         }
-        return copy(sequence = version,
-            observations = next.values.sortedWith(compareByDescending<F1ScoringObservation> { it.year in currentYear - 1..currentYear }
-                .thenByDescending { it.corrected }.thenByDescending { it.at }).take(256).associateBy { it.key },
-            sprints = sprintKeys.sortedDescending().take(1024).toSet())
+        val kept = next.values.sortedWith(compareByDescending<F1ScoringObservation> { it.year in currentYear - 1..currentYear }
+            .thenByDescending { it.key in disputes }.thenByDescending { it.corrected }.thenByDescending { it.at })
+            .take(256).associateBy { it.key }
+        return copy(sequence = version, observations = kept, sprints = sprintKeys.sortedDescending().take(1024).toSet(),
+            conflicts = disputes.filterKeys { it in kept })
+    }
+
+    fun failedValidation(key: String, startedAtVersion: Long, nextAt: Instant): F1ScoringLedger {
+        val dispute = conflicts[key]?.takeIf { it.pending && it.generation <= startedAtVersion } ?: return this
+        return copy(conflicts = conflicts + (key to dispute.copy(attempts = dispute.attempts + 1, nextAt = nextAt)))
     }
 
     fun finish(query: F1Query, revision: Long, at: Instant, success: Boolean, currentYear: Int): F1ScoringLedger {
@@ -100,6 +148,10 @@ internal data class F1ScoringLedger(
         })).put("checks", JSONArray(checks.map { (path, check) ->
             JSONObject().put("path", path).put("revision", check.revision).put("attempts", check.attempts)
                 .put("next", check.nextAt.toString()).put("success", check.lastSuccess)
+        })).put("conflicts", JSONArray(conflicts.map { (key, conflict) ->
+            JSONObject().put("key", key).put("generation", conflict.generation).put("claims", JSONObject(conflict.claims))
+                .put("seen", JSONArray(conflict.seen.toList()))
+                .put("attempts", conflict.attempts).put("compared", conflict.compared).put("next", conflict.nextAt.toString())
         })).toString()
 
     companion object {
@@ -125,8 +177,24 @@ internal data class F1ScoringLedger(
             require(sprintArray.length() <= 1024)
             val sprints = (0 until sprintArray.length()).map { sprintArray.getString(it) }.toSet()
             require(sprints.all { publicationPattern.matches(it) && it.endsWith("/SPRINT") })
-            return F1ScoringLedger(sequence, observations, checks, sprints)
+            val conflictRows = if (json.has("conflicts")) json.getJSONArray("conflicts").objects(256) else emptyList()
+            val conflicts = conflictRows.associate { row ->
+                val key = row.getString("key").also { require(observations[it]?.full == true) }
+                val claims = row.getJSONObject("claims").also { require(it.length() in 1..64) }
+                val fingerprints = row.getJSONArray("seen").also { require(it.length() in 1..64) }
+                val seen = (0 until fingerprints.length()).map { fingerprints.getString(it) }.toSet()
+                require(seen.all { it.matches(Regex("[a-f0-9]{64}")) })
+                key to F1ScoringConflict(row.getLong("generation").also { require(it in 1..sequence) },
+                    claims.keys().asSequence().associateWith(claims::getString), seen,
+                    row.getInt("attempts").also { require(it in 0..F1_SCORING_ATTEMPTS) },
+                    row.getBoolean("compared"), Instant.parse(row.getString("next")))
+            }
+            return F1ScoringLedger(sequence, observations, checks, sprints, conflicts)
         }
+
+        private fun conflictFingerprint(id: String, score: String): String =
+            MessageDigest.getInstance("SHA-256").digest((id + '\u0000' + score).toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
 
         private val publicationPattern = Regex("[0-9]{4}/[a-z0-9-]{1,140}/[A-Za-z0-9_-]{1,80}/(RESULTS|SPRINT)")
         private fun JSONArray.objects(max: Int): List<JSONObject> {

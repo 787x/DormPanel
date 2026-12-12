@@ -40,7 +40,7 @@ private fun F1CenterView.seasonHistory(sections: LinearLayout) = with(ui) {
         val query = F1Query(kind, year)
         val state = data(query)
         val top = state.rows.firstOrNull { it.data.f1Int("position") == 1 }
-        val champion = repository.seasonChampion(query, state) { data(it) }
+        val champion = repository.seasonChampion(query, state) { data(it, allowBoardFallback = false) }
         detail.addView(heading("${kind.resultLabel} · ${boardLeaderLabel(state, champion != null)}", 19f))
         if (top != null) detail.addView(text("${top.name()}   ${top.points()?.toPlainString() ?: "—"} 分", 24f))
         detail.addView(text(boardStatus(year, state), 14f, true, 2))
