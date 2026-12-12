@@ -34,7 +34,12 @@ internal class WeatherServices(
     apiFactory: ((OkHttpClient, () -> Instant) -> QWeatherApi)? = null,
     publicLocationUrl: okhttp3.HttpUrl = PublicWeatherLocations.LIST_URL,
 ) : AutoCloseable {
-    val places = WeatherPlaceStore(context)
+    companion object {
+        /** Isolated repository for Activity instrumentation, before any weather consumers attach. */
+        internal var repositoryOverride: ((HaScheduler) -> WeatherRepository)? = null
+    }
+
+    val places get() = repository.places
     val budget = QWeatherBudget(context.getSharedPreferences("weather_budget", Context.MODE_PRIVATE), now)
     val credentialStatus: String get() {
         if (settings.config == null) return settings.problem
@@ -62,7 +67,7 @@ internal class WeatherServices(
     }), { settings.config }, { settings.problem }, budget, scheduler::execute)
     private val publicLocations = PublicWeatherLocations(http, publicLocationUrl)
     private val home = HaWeatherProvider(ha, serverId, accountId)
-    val repository = WeatherRepository(places, { if (it is WeatherSourceRef.HomeAssistant) home else qw },
+    val repository = repositoryOverride?.invoke(scheduler) ?: WeatherRepository(WeatherPlaceStore(context), { if (it is WeatherSourceRef.HomeAssistant) home else qw },
         DiskWeatherCache(File(context.noBackupFilesDir, "weather-v1"), worker, scheduler::execute), scheduler, now)
     private val diagnostics = linkedSetOf<() -> Unit>()
 

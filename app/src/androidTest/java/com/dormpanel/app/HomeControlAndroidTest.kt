@@ -57,7 +57,7 @@ class HomeControlAndroidTest {
     @Test fun areasActionsDetailsGesturesAppearanceAndSessionSelection() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             navigate(true)
-            onView(withText("Home Control")).check(matches(isDisplayed()))
+            onView(withText(R.string.home_control_title)).check(matches(isDisplayed()))
             choose("Study")
             screenshot("pr5-study.png")
             onView(withText("Study · Desk")).check(matches(isDisplayed()))
@@ -70,7 +70,7 @@ class HomeControlAndroidTest {
             scenario.onActivity { assertEquals(1, model(it).dataSource.state.lights.getValue("desk").brightness); assertTrue(model(it).dataSource.state.lights.getValue("desk").isOn) }
             onView(withContentDescription("Light color temperature")).perform(swipe(.8f,.5f,.2f,.5f))
             choose("Done")
-            onView(withText("Home Control")).check(matches(isDisplayed()))
+            onView(withText(R.string.home_control_title)).check(matches(isDisplayed()))
             choose("Run")
             navigate(false)
             onView(withId(R.id.dashboard_edit)).check(matches(isDisplayed()))
@@ -86,7 +86,7 @@ class HomeControlAndroidTest {
             onView(withText("23.6 °C")).check(matches(isDisplayed()))
             choose("All")
             onView(isAssignableFrom(RecyclerView::class.java)).perform(ViewActions.swipeUp())
-            onView(withText("Home Control")).check(matches(isDisplayed()))
+            onView(withText(R.string.home_control_title)).check(matches(isDisplayed()))
             scenario.onActivity { activity ->
                 val list = descendants(activity.findViewById(R.id.page_container)).filterIsInstance<RecyclerView>().single()
                 assertTrue((list.layoutManager as androidx.recyclerview.widget.LinearLayoutManager).findFirstVisibleItemPosition() > 0)

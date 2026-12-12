@@ -12,8 +12,6 @@
     <string name="apps_open">Open</string>
     <string name="apps_launch_failed">App unavailable. Please try again later.</string>
     <string name="app_name">DormPanel</string>
-    <string name="home_apps_hint">↑  Apps</string>
-    <string name="home_control_center_hint">↓  Control Center</string>
     <string name="dashboard_loading">Loading dashboard…</string>
     <string name="dashboard_storage_error">Dashboard storage is unavailable; changes may not survive a restart.</string>
     <string name="dashboard_add_card">Add Card</string>
@@ -107,8 +105,6 @@
     <string name="picker_empty">No cards available</string>
     <string name="picker_add_description">Add %1$s</string>
     <string name="edit_icon">✎</string>
-    <string name="home_calendar_edge">Calendar</string>
-    <string name="home_control_edge">Home Control</string>
     <string name="value_with_unit">%1$d%2$s</string>
     <string name="ha_status">HA · %1$s %2$s</string>
     <string name="ha_settings">Home Assistant settings</string>
@@ -129,7 +125,6 @@
     <string name="home_activate">Activate</string>
     <string name="home_run">Run</string>
     <string name="home_settings">HA settings</string>
-    <string name="home_swipe_hint">Swipe on the header to return Home · Back also returns Home</string>
     <string name="home_demo">Demo home</string>
     <string name="home_configure">Connect Home Assistant in HA settings to see your home.</string>
     <string name="home_stale">Offline or reconnecting · Last known values · Controls disabled</string>

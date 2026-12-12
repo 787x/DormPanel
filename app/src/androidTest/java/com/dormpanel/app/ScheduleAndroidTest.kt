@@ -718,7 +718,7 @@ class ScheduleAndroidTest {
             controller.loopMainThreadUntilIdle()
         }
     }
-    @Test fun pr64ActualPageSwipesNeverTriggerGlobalNavigationAndHomeStillWorks() {
+    @Test fun pr64TimetableBodySwipesStayWithTheTimetableAndHomeButtonStillWorks() {
         val context=instrumentation.targetContext
         val prefs=X08eSchedulePreferences(context)
         val saved=prefs.read()

@@ -19,6 +19,7 @@ import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.dashboard.card.*
 import com.dormpanel.app.dashboard.model.*
 import com.dormpanel.app.navigation.PanelPage
+import com.dormpanel.app.navigation.PageVisit
 import org.junit.*
 import org.junit.Assert.*
 import java.time.*
@@ -52,7 +53,8 @@ class CourseCardReviewAndroidTest {
     private fun page(s: ActivityScenario<MainActivity>): PanelPage {
         var page=PanelPage.HOME
         s.onActivity {
-            page=MainActivity::class.java.getDeclaredField("currentPage").apply { isAccessible=true }.get(it) as PanelPage
+            val visit = MainActivity::class.java.getDeclaredField("currentVisit").apply { isAccessible = true }.get(it) as PageVisit
+            page = visit.page
             val root=it.findViewById<ViewGroup>(R.id.page_container)
             val visible=root.getChildAt(root.childCount-1)
             val expected=when(page) {

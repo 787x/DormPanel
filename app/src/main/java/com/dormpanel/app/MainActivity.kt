@@ -31,7 +31,12 @@ import kotlinx.coroutines.launch
 import androidx.appcompat.app.AppCompatActivity
 import com.dormpanel.app.dashboard.DashboardViewModel
 import com.dormpanel.app.agent.*
+import com.dormpanel.app.navigation.HorizontalPageLayout
+import com.dormpanel.app.navigation.HorizontalPagePosition
 import com.dormpanel.app.navigation.NavigationRouter
+import com.dormpanel.app.navigation.PageLayoutStore
+import com.dormpanel.app.navigation.PageVisit
+import com.dormpanel.app.ui.PageLayoutDialog
 import com.dormpanel.app.navigation.PanelPage
 import com.dormpanel.app.navigation.SwipeDirection
 import com.dormpanel.app.navigation.SwipeGestureDetector
@@ -48,7 +53,10 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     private val reminderPermission = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {
         dashboardViewModel.reminders.changed()
     }
-    private val router = NavigationRouter.default()
+    private val pageLayoutStore by lazy { PageLayoutStore(this) }
+    private var pageLayout = HorizontalPageLayout()
+    private var router = NavigationRouter.default()
+    private var pageLayoutDialog: androidx.appcompat.app.AlertDialog? = null
     private val dashboardViewModel: DashboardViewModel by viewModels()
     private val backupUi: com.dormpanel.app.dashboard.DashboardBackupUi by lazy {
         com.dormpanel.app.dashboard.DashboardBackupUi(this, dashboardViewModel.layoutBackup,
@@ -113,10 +121,11 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     private var reminderNavigation: AutoCloseable? = null
     private var reminderDialog: androidx.appcompat.app.AlertDialog? = null
     private lateinit var reminderCard: ReminderCard
-    private var reminderTouch = false
-    private var currentPage = PanelPage.HOME
-    private var agentReturn = PanelPage.HOME
-    private var agentTouch = false
+    private var currentVisit = PageVisit(PanelPage.HOME)
+    private val currentPage get() = currentVisit.page
+    private var observingPageSwipe = false
+    private var swallowingTouch = false
+    private var detectedSwipe: SwipeDirection? = null
     private var editingDashboard = false
     private var todoAgentDialog: android.app.AlertDialog? = null
     private lateinit var agentIsland: AgentIsland
@@ -137,13 +146,14 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         }
     }
 
-    override fun openAgent(ref: AgentTaskRef?) {
+    override fun openAgent(ref: AgentTaskRef?) = openAgent(ref, null)
+
+    private fun openAgent(ref: AgentTaskRef?, position: HorizontalPagePosition?) {
         if (transitionInProgress) return
         if (currentPage != PanelPage.AI_CENTER) {
-            agentReturn = currentPage
             dashboardViewModel.agentCenter.selected = ref
             if (ref != null) dashboardViewModel.agentCenter.tab = 0
-            showPage(PanelPage.AI_CENTER, direction = null, animate = false)
+            showPage(PageVisit(PanelPage.AI_CENTER, position, currentVisit), position?.enterGesture, animate = position != null)
         } else (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.open(ref)
     }
 
@@ -169,7 +179,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     }
 
     private fun returnFromAgent() {
-        showPage(agentReturn, direction = null, animate = false)
+        if (currentPage == PanelPage.AI_CENTER) returnToSource()
     }
 
     private fun openAgentIntent(intent: Intent) {
@@ -194,11 +204,10 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
                 if (request != null) openAgentRequest(target.task, request) else openAgent(target.task)
             } else {
                 if (currentPage != PanelPage.AI_CENTER) {
-                    agentReturn = currentPage
                     state.selected = null
                     state.tab = 4
                     state.notificationHost = target.endpoint to target.host
-                    showPage(PanelPage.AI_CENTER, direction = null, animate = false)
+                    showPage(PageVisit(PanelPage.AI_CENTER, returnTo = currentVisit), direction = null, animate = false)
                 } else {
                     (pageContainer.getChildAt(pageContainer.childCount - 1) as? AgentCenterView)?.openHost(target.endpoint, target.host)
                 }
@@ -216,7 +225,6 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         }
     }
 
-    private var weatherReturnPage = PanelPage.HOME
     private var weatherReturnView: View? = null
     private var transitionInProgress = false
     private var activePageInteraction: PageInteraction? = null
@@ -242,6 +250,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         dashboardViewModel.reminders.setBlackout(state.blackout)
         updateAgentVisibility()
         if (state.blackout) {
+            cancelPageSwipe()
             reminderCard.hide()
             closeReminderDialog()
         }
@@ -277,6 +286,8 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         pageContainer = findViewById(R.id.page_container)
+        pageLayout = pageLayoutStore.read()
+        router = NavigationRouter.default(pageLayout)
         reminderCard = ReminderCard(findViewById(R.id.reminder_layer), dashboardViewModel.appearance,
             viewEvents = { events ->
                 if (events.size == 1) {
@@ -289,8 +300,6 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         agentIsland = AgentIsland(findViewById(R.id.agent_layer), dashboardViewModel.agent, ::openAgent,
             { editingDashboard }, reminderCard::contains, ::openAgentRequest)
         agentIsland.wasExpanded = savedInstanceState?.getBoolean("agent_expanded") == true
-        agentReturn = PanelPage.entries.firstOrNull { it != PanelPage.AI_CENTER && it.name == savedInstanceState?.getString("agent_return") }
-            ?: PanelPage.HOME
         agentIsland.appearance(dashboardViewModel.appearance.state)
         blackoutView = findViewById<View>(R.id.blackout_surface).apply {
             setOnClickListener { dashboardViewModel.deviceControls.exitBlackout() }
@@ -380,17 +389,18 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
                 count.takeIf { reminders.journalWarning() == null }
             },
             observeReminderRecords = dashboardViewModel.reminders::observeRecords,
-            openCalendarSettings = { showPage(PanelPage.CALENDAR, null, false) },
-            onReturnHome = ::returnHome,
-            onPageGestureClaimed = {
-                swipeGestureDetector.cancel()
-            },
+            openCalendarSettings = { openFromControlCenter(PanelPage.CALENDAR) },
+            openHomeControl = { openFromControlCenter(PanelPage.HOME_CONTROL) },
+            openPageLayout = ::openPageLayout,
+            onReturnHome = ::returnToSource,
+            onPageGestureClaimed = ::cancelPageSwipe,
         )
-        pageViewFactory.openWeather = ::openWeatherCenter
+        pageViewFactory.openWeather = { openWeatherCenter(it) }
         pageViewFactory.backFromWeather = ::returnFromWeather
-        swipeGestureDetector = SwipeGestureDetector(this, ::navigate)
+        swipeGestureDetector = SwipeGestureDetector(this) { detectedSwipe = it }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (transitionInProgress) return
                 if (activePageInteraction?.handleBack() == true) return
                 if (currentPage == PanelPage.AI_CENTER) { returnFromAgent(); return }
                 if (currentPage == router.initialPage) {
@@ -398,18 +408,13 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
                     return
                 }
 
-                returnHome()
+                returnToSource()
             }
         })
-        currentPage = savedInstanceState
-            ?.getString(STATE_CURRENT_PAGE)
-            ?.let { savedName -> PanelPage.entries.firstOrNull { it.name == savedName } }
-            ?: router.initialPage
-        weatherReturnPage = PanelPage.entries.firstOrNull { it.name == savedInstanceState?.getString("weather_return_page") && it != PanelPage.WEATHER }
-            ?: router.initialPage
+        val restoredVisit = PageVisit.restore(savedInstanceState?.getBundle(STATE_PAGE_VISIT)) ?: PageVisit(router.initialPage)
         pageViewFactory.weatherSelection = WeatherCenterSelection.restore(savedInstanceState?.getBundle("weather_selection"),
             dashboardViewModel.dataSource.weatherRepository.places)
-        showPage(currentPage, direction = null, animate = false)
+        showPage(restoredVisit, direction = null, animate = false)
         if (savedInstanceState == null) {
             openReminderIntent(intent)
             openAgentIntent(intent)
@@ -424,22 +429,46 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         enterImmersiveMode()
     }
 
+    private fun cancelPageSwipe() {
+        if (observingPageSwipe) swipeGestureDetector.cancel()
+        observingPageSwipe = false
+        detectedSwipe = null
+    }
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (dashboardViewModel.deviceControls.state.blackout) return super.dispatchTouchEvent(event)
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            reminderTouch = reminderCard.contains(event.rawX, event.rawY)
-            agentTouch = agentIsland.contains(event.rawX, event.rawY)
-            if (reminderTouch || agentTouch) swipeGestureDetector.cancel()
+        val action = event.actionMasked
+        val down = action == MotionEvent.ACTION_DOWN
+        if (down) {
+            cancelPageSwipe()
+            swallowingTouch = transitionInProgress || dashboardViewModel.deviceControls.state.blackout
+            if (swallowingTouch) {
+                if (dashboardViewModel.deviceControls.state.blackout) super.dispatchTouchEvent(event)
+                return true
+            }
         }
-        if (reminderTouch || agentTouch) return super.dispatchTouchEvent(event)
-        if (!topEdgeSwipeGate.shouldObserve(event.actionMasked, event.rawY)) {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) swipeGestureDetector.cancel()
+        if (swallowingTouch) return true
+        if (dashboardViewModel.deviceControls.state.blackout) {
+            cancelPageSwipe()
             return super.dispatchTouchEvent(event)
         }
-        if (activePageInteraction?.shouldObservePageSwipe(event) != false) {
-            swipeGestureDetector.onTouchEvent(event)
-        } else if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            swipeGestureDetector.cancel()
+        val belowSystemEdge = topEdgeSwipeGate.shouldObserve(action, event.rawY)
+        if (down) {
+            observingPageSwipe = belowSystemEdge &&
+                !reminderCard.contains(event.rawX, event.rawY) && !agentIsland.contains(event.rawX, event.rawY) &&
+                activePageInteraction?.shouldObservePageSwipe(event) != false
+        } else if (observingPageSwipe && (event.pointerCount > 1 || !belowSystemEdge ||
+                activePageInteraction?.shouldObservePageSwipe(event) == false)) {
+            cancelPageSwipe()
+        }
+        if (observingPageSwipe) swipeGestureDetector.onTouchEvent(event)
+        val swipe = detectedSwipe
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) cancelPageSwipe()
+        if (swipe != null && swipeDestination(swipe) != null) {
+            // A navigation fling owns this UP. Cancel the child stream before swapping views.
+            val cancel = MotionEvent.obtain(event).apply { this.action = MotionEvent.ACTION_CANCEL }
+            try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+            navigate(swipe)
+            return true
         }
         return super.dispatchTouchEvent(event)
     }
@@ -485,19 +514,17 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("agent_expanded", agentIsland.wasExpanded)
         outState.putString("pending_agent_notification", dashboardViewModel.agentCenter.notificationTarget?.uri()?.toString())
-        outState.putString("agent_return", agentReturn.name)
         outState.putBoolean("calendar_replacing", calendarReplacing)
-        outState.putString(STATE_CURRENT_PAGE, currentPage.name)
-        if (currentPage == PanelPage.WEATHER) {
-            outState.putString("weather_return_page", weatherReturnPage.name)
-            (activePageInteraction as? WeatherCenterView)?.selection?.let {
-                outState.putBundle("weather_selection", it.save(dashboardViewModel.dataSource.weatherRepository.places))
-            }
+        outState.putBundle(STATE_PAGE_VISIT, currentVisit.save())
+        if (currentVisit.includes(PanelPage.WEATHER)) {
+            val selection = (activePageInteraction as? WeatherCenterView)?.selection ?: pageViewFactory.weatherSelection
+            outState.putBundle("weather_selection", selection.save(dashboardViewModel.dataSource.weatherRepository.places))
         }
         super.onSaveInstanceState(outState)
     }
 
     override fun onDestroy() {
+        pageLayoutDialog?.dismiss()
         closeReminderDialog()
         reminderNavigation?.close()
         if (::calendarFiles.isInitialized) calendarFiles.close()
@@ -512,30 +539,63 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         super.onDestroy()
     }
 
-    private fun openWeatherCenter(selection: WeatherCenterSelection) {
-        if (transitionInProgress || currentPage == PanelPage.WEATHER) return
-        weatherReturnPage = currentPage
+    private fun openPageLayout() {
+        if (currentPage != PanelPage.CONTROL_CENTER || transitionInProgress || pageLayoutDialog?.isShowing == true) return
+        pageLayoutDialog = PageLayoutDialog(this, PanelPalette.forMode(dashboardViewModel.appearance.state.themeMode), pageLayout) { draft ->
+            if (!pageLayoutStore.save(draft)) return@PageLayoutDialog false
+            pageLayout = draft
+            router = NavigationRouter.default(pageLayout)
+            true
+        }.show().also { dialog -> dialog.setOnDismissListener { pageLayoutDialog = null } }
+    }
+
+    private fun openFromControlCenter(page: PanelPage) {
+        if (currentPage != PanelPage.CONTROL_CENTER || transitionInProgress) return
+        showPage(PageVisit(page, returnTo = currentVisit), direction = null, animate = false)
+    }
+
+    private fun openWeatherCenter(selection: WeatherCenterSelection, position: HorizontalPagePosition? = null) {
+        if (transitionInProgress || currentVisit.includes(PanelPage.WEATHER)) return
         weatherReturnView = pageContainer.getChildAt(0)
         pageViewFactory.weatherSelection = selection
-        showPage(PanelPage.WEATHER, direction = null, animate = false)
+        showPage(PageVisit(PanelPage.WEATHER, position, currentVisit), position?.enterGesture, animate = position != null)
     }
 
     private fun returnFromWeather() {
-        if (currentPage != PanelPage.WEATHER) return
-        val restored = weatherReturnView
-        weatherReturnView = null
-        showPage(weatherReturnPage, direction = null, animate = false, restored = restored)
+        if (currentPage == PanelPage.WEATHER) returnToSource()
+    }
+
+    private fun swipeDestination(direction: SwipeDirection): PanelPage? {
+        if (transitionInProgress) return null
+        if (currentPage in HorizontalPageLayout.choices) {
+            return PanelPage.HOME.takeIf { currentVisit.horizontalReturn == direction }
+        }
+        return router.destination(currentPage, direction)
     }
 
     private fun navigate(direction: SwipeDirection) {
-        if (transitionInProgress) return
-        val destination = router.destination(currentPage, direction) ?: return
-        showPage(destination, direction, animate = true)
+        val destination = swipeDestination(direction) ?: return
+        if (destination == PanelPage.HOME) {
+            returnToSource()
+            return
+        }
+        val position = HorizontalPagePosition.entries.find { it.enterGesture == direction }
+        when (destination) {
+            PanelPage.WEATHER -> openWeatherCenter(WeatherCenterSelection(), position)
+            PanelPage.AI_CENTER -> openAgent(null, position)
+            else -> showPage(PageVisit(destination, position), direction, animate = true)
+        }
     }
 
-    private fun returnHome() {
+    private fun returnToSource() {
         if (transitionInProgress || currentPage == router.initialPage) return
-        showPage(router.initialPage, router.direction(currentPage, router.initialPage), animate = true)
+        val source = currentVisit.returnTo ?: PageVisit(router.initialPage)
+        val direction = currentVisit.horizontalReturn ?: when (currentPage) {
+            PanelPage.CONTROL_CENTER, PanelPage.APPS -> router.direction(currentPage, source.page)
+            else -> null
+        }
+        val restored = weatherReturnView.takeIf { currentPage == PanelPage.WEATHER }
+        showPage(source, direction, animate = direction != null, restored = restored)
     }
 
     fun openScheduleDate(date: java.time.LocalDate) {
@@ -734,19 +794,43 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         (activePageInteraction as? SchedulePageView)?.openAcademics(dataset)
     }
 
-    private fun showPage(page: PanelPage, direction: SwipeDirection?, animate: Boolean, restored: View? = null) {
-        if (currentPage == PanelPage.WEATHER && page != PanelPage.WEATHER) weatherReturnView = null
+    private fun showPage(page: PanelPage, direction: SwipeDirection?, animate: Boolean) =
+        showPage(PageVisit(page), direction, animate)
+
+    private fun showPage(visit: PageVisit, direction: SwipeDirection?, animate: Boolean, restored: View? = null) {
+        cancelPageSwipe()
+        if (transitionInProgress) {
+            // An external deep link can supersede an animation. Keep only its current destination.
+            while (pageContainer.childCount > 1) {
+                val outgoing = pageContainer.getChildAt(0)
+                outgoing.animate().cancel()
+                pageContainer.removeView(outgoing)
+            }
+            pageContainer.getChildAt(0).apply { animate().cancel(); alpha = 1f; translationX = 0f; translationY = 0f }
+            transitionInProgress = false
+        }
+        val page = visit.page
+        if (!visit.includes(PanelPage.WEATHER)) weatherReturnView = null
         val previousView = pageContainer.getChildAt(pageContainer.childCount - 1)
         (previousView as? DashboardPageView)?.setTodayActive(false)
         (previousView as? AgentCenterView)?.active(false)
+        (previousView as? WeatherCenterView)?.let {
+            pageViewFactory.weatherSelection = it.selection
+            it.setActive(false)
+        }
         if (page != PanelPage.HOME) editingDashboard = false
-        val nextView = restored ?: pageViewFactory.create(page, pageContainer)
+        val nextView = restored ?: pageViewFactory.create(page, pageContainer, visit.returnTo?.page == PanelPage.CONTROL_CENTER)
+        nextView.alpha = 1f
+        nextView.translationX = 0f
+        nextView.translationY = 0f
+        activePageInteraction = nextView as? PageInteraction
+        activePageInteraction?.setHorizontalReturn(visit.horizontalReturn)
+        (nextView as? DashboardPageView)?.setPageLayout(pageLayout)
         applyPageAppearance(nextView, dashboardViewModel.appearance.state)
         (nextView as? WeatherCenterView)?.setActive(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
             blackoutView.visibility != View.VISIBLE)
-        activePageInteraction = nextView as? PageInteraction
         (nextView as? DashboardPageView)?.setTodayActive(resumed && blackoutView.visibility != View.VISIBLE)
-        currentPage = page
+        currentVisit = visit
 
         if (!animate || previousView == null || direction == null) {
             pageContainer.removeAllViews()
@@ -799,7 +883,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     }
 
     private companion object {
-        const val STATE_CURRENT_PAGE = "current_page"
+        const val STATE_PAGE_VISIT = "page_visit"
         const val TRANSITION_DURATION_MS = 160L
     }
 }

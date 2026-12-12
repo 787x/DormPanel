@@ -1,6 +1,8 @@
 package com.dormpanel.app.dashboard.ui
 
 import android.content.Context
+import com.dormpanel.app.navigation.HorizontalPageLayout
+import com.dormpanel.app.ui.pageName
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
@@ -83,7 +85,7 @@ class DashboardPageView @JvmOverloads constructor(
     private lateinit var doneButton: Button
     private lateinit var editButton: Button
     private lateinit var message: TextView
-    private var navigationHints = emptyList<View>()
+    private var horizontalLayout = HorizontalPageLayout()
     private var onGestureClaimed: () -> Unit = {}
     internal var onDashboardEditing: (Boolean) -> Unit = {}
     internal var agentSettings: ((String, (String) -> Boolean) -> Unit)? = null
@@ -101,12 +103,25 @@ class DashboardPageView @JvmOverloads constructor(
         doneButton = findViewById(R.id.dashboard_done)
         editButton = findViewById(R.id.dashboard_edit)
         message = findViewById(R.id.dashboard_message)
-        navigationHints = listOf(
-            findViewById(R.id.apps_hint),
-            findViewById(R.id.calendar_hint),
-            findViewById(R.id.home_control_hint),
-            findViewById(R.id.control_center_hint),
-        )
+        updateNavigationHints()
+    }
+
+    internal fun setPageLayout(layout: HorizontalPageLayout) {
+        horizontalLayout = layout
+        updateNavigationHints()
+    }
+
+    private fun updateNavigationHints() {
+        findViewById<View>(R.id.page_top_hint).visibility = if (editing) GONE else VISIBLE
+        findViewById<View>(R.id.page_bottom_hint).visibility = if (editing) GONE else VISIBLE
+        findViewById<TextView>(R.id.page_left_hint).apply {
+            text = horizontalLayout.leftPage?.let { context.getString(it.pageName()) }
+            visibility = if (editing || text.isNullOrEmpty()) GONE else VISIBLE
+        }
+        findViewById<TextView>(R.id.page_right_hint).apply {
+            text = horizontalLayout.rightPage?.let { context.getString(it.pageName()) }
+            visibility = if (editing || text.isNullOrEmpty()) GONE else VISIBLE
+        }
     }
 
     fun bind(
@@ -258,7 +273,7 @@ class DashboardPageView @JvmOverloads constructor(
         onDashboardEditing(true)
         editToolbar.visibility = VISIBLE
         editButton.visibility = GONE
-        navigationHints.forEach { it.visibility = GONE }
+        updateNavigationHints()
         gridView.setEditMode(true)
     }
 
@@ -269,7 +284,7 @@ class DashboardPageView @JvmOverloads constructor(
         onDashboardEditing(false)
         editToolbar.visibility = GONE
         editButton.visibility = VISIBLE
-        navigationHints.forEach { it.visibility = VISIBLE }
+        updateNavigationHints()
         gridView.setEditMode(false)
         gestureClaimed = false
     }

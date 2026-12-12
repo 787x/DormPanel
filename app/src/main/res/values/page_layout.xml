@@ -1,0 +1,19 @@
+<resources>
+    <string name="page_layout">Page Layout</string>
+    <string name="page_layout_left">Left page</string>
+    <string name="page_layout_right">Right page</string>
+    <string name="page_layout_fixed">Fixed</string>
+    <string name="page_layout_disabled">Disabled</string>
+    <string name="page_layout_swap">Swap sides</string>
+    <string name="page_layout_reset">Restore defaults</string>
+    <string name="page_layout_save">Save</string>
+    <string name="page_layout_save_error">Couldn’t save the page layout. Try again.</string>
+    <string name="page_home">Home</string>
+    <string name="page_weather">Weather Center</string>
+    <string name="page_ai">AI Agent Center</string>
+    <string name="page_back_to_controls">Control Center</string>
+    <string name="page_return_swipe_left">← Swipe left here to return Home</string>
+    <string name="page_return_swipe_right">Swipe right here to return Home →</string>
+    <string name="page_return_swipe_down">↓ Swipe down here to return Home</string>
+    <string name="page_layout_calendar">Calendar &amp; Timetable</string>
+</resources>

@@ -70,15 +70,12 @@ class ControlCenterView internal constructor(
     private val openLayoutBackup: (() -> Unit)? = null,
     private val openCalendarSettings: (() -> Unit)? = null,
     private val diagnosticSnapshot: (() -> DiagnosticSnapshot)? = null,
+    private val openHomeControl: (() -> Unit)? = null,
+    private val openPageLayout: (() -> Unit)? = null,
+    private val openAgentCenter: (() -> Unit)? = null,
+    private val openWeatherCenter: (() -> Unit)? = null,
 ) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val openPortal: (() -> Unit)? = showPortal?.let { show -> { show(::updateWebDavStatus) } }
-    private var openWeatherCenter: (() -> Unit)? = null
-
-    private var openAgentCenter: () -> Unit = {}
-    internal fun setAgentCenterAction(open: () -> Unit) { openAgentCenter = open }
-
-    internal fun setWeatherCenterAction(open: () -> Unit) { openWeatherCenter = open }
-
     private val density = resources.displayMetrics.density
     private fun dp(value: Int) = (value * density).roundToInt()
     private val secondaryLabels = mutableListOf<TextView>()
@@ -318,7 +315,7 @@ class ControlCenterView internal constructor(
         val title = label(context.getString(R.string.control_center_title), 28f, heading = true)
         val home = action(context.getString(R.string.control_center_home), context.getString(R.string.control_center_home_description), onReturnHome)
         val headerActions = listOfNotNull(
-            action("AI 智能体中心") { openAgentCenter() },
+            openPageLayout?.let { action(context.getString(R.string.page_layout), click = it).apply { id = R.id.open_page_layout } },
             openLayoutBackup?.let { action("桌面备份与恢复", click = it) },
             diagnosticSnapshot?.let { action("设备诊断", click = ::openDiagnostics) },
             openPortal?.let { action("扫码配置", click = it) }, home,
@@ -331,12 +328,29 @@ class ControlCenterView internal constructor(
             orientation = HORIZONTAL
             setPadding(0, 0, 0, dp(12))
         }
+        val pageEntries = listOfNotNull(
+            openCalendarSettings?.let { action(context.getString(R.string.page_layout_calendar), click = it).apply { id = R.id.open_calendar_page } },
+            openHomeControl?.let { action(context.getString(R.string.home_control_title), click = it).apply { id = R.id.open_home_control_page } },
+            openWeatherCenter?.let { action(context.getString(R.string.page_weather), click = it).apply { id = R.id.open_weather_page } },
+            openAgentCenter?.let { action(context.getString(R.string.page_ai), click = it).apply { id = R.id.open_agent_page } },
+        )
         contentScroll.addView(columns, android.widget.FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(contentScroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         val left = column()
         val right = column()
         columns.addView(left, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(24) })
         columns.addView(right, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        pageEntries.chunked(2).forEach { entries ->
+            right.addView(LinearLayout(context).apply {
+                entries.forEachIndexed { index, entry ->
+                    entry.minimumWidth = 0
+                    entry.minWidth = 0
+                    addView(entry, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (index > 0) marginStart = dp(8)
+                    })
+                }
+            })
+        }
 
         left.heading(context.getString(R.string.control_center_display))
         left.addView(row(systemLabel, allowSystem, automatic))
@@ -366,7 +380,6 @@ class ControlCenterView internal constructor(
 
         if (backend != null) {
             right.heading("天气",
-                action("天气中心") { openWeatherCenter?.invoke() },
                 action("设置", "天气服务与地点") {
                     com.dormpanel.app.weather.WeatherSettingsDialog(context, backend.weatherServices, openPortal = openPortal).show()
                 },
@@ -487,7 +500,7 @@ class ControlCenterView internal constructor(
                 put(module, get(module).orEmpty() + (label to open))
             }
             if (backend != null) {
-                link(DiagnosticModule.AGENT, "打开 AI 智能体中心", openAgentCenter)
+                openAgentCenter?.let { link(DiagnosticModule.AGENT, "打开 AI 智能体中心", it) }
             link(DiagnosticModule.HA, "Home Assistant 设置") {
                     com.dormpanel.app.ha.HaSettingsDialog(context, backend, openPortal).show()
                 }

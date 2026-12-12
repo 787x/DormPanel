@@ -120,19 +120,19 @@ class AgentCenterBridgeTest {
             withContextUi {
                 model.agent.configure { it.copy(island = IslandMode.OFF, popup = true, islandSeconds = 1) }
             }
-            val panelPage = com.dormpanel.app.navigation.PanelPage::class.java
-            val show = MainActivity::class.java.getDeclaredMethod("showPage", panelPage,
-                com.dormpanel.app.navigation.SwipeDirection::class.java, Boolean::class.javaPrimitiveType, View::class.java)
+            // Keep page setup independent of the popup currently occupying the touch surface.
+            val show = MainActivity::class.java.getDeclaredMethod("showPage", com.dormpanel.app.navigation.PanelPage::class.java,
+                com.dormpanel.app.navigation.SwipeDirection::class.java, Boolean::class.javaPrimitiveType)
                 .apply { isAccessible = true }
             for (page in com.dormpanel.app.navigation.PanelPage.entries) {
-                scenario.onActivity { show.invoke(it, page, null, false, null) }
+                scenario.onActivity { show.invoke(it, page, null, false) }
                 // Clear any previous page's already-visible event and wait for the next actual draw.
                 val previous = model.agent.delivery.value
                 await(30_000) {
                     model.agent.delivery.value?.let { it != previous && model.agent.isVisualPresented(it) } == true
                 }
             }
-            scenario.onActivity { show.invoke(it, com.dormpanel.app.navigation.PanelPage.HOME, null, false, null) }
+            scenario.onActivity { show.invoke(it, com.dormpanel.app.navigation.PanelPage.HOME, null, false) }
             fun assertOverlayHidden() = scenario.onActivity {
                 assertEquals(View.GONE, it.findViewById<View>(com.dormpanel.app.R.id.agent_layer).visibility)
             }

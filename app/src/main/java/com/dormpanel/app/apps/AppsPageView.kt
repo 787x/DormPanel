@@ -10,6 +10,8 @@ import androidx.recyclerview.widget.RecyclerView
 import com.dormpanel.app.R
 import com.dormpanel.app.appearance.*
 import com.dormpanel.app.ui.PageInteraction
+import com.dormpanel.app.ui.PageReturnHeader
+import com.dormpanel.app.navigation.SwipeDirection
 
 @SuppressLint("ViewConstructor")
 class AppsPageView(context: Context, private val source: InstalledAppSource,
@@ -18,6 +20,7 @@ class AppsPageView(context: Context, private val source: InstalledAppSource,
 ) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val heading = TextView(context).apply { setText(R.string.apps_title); textSize = 30f }
     private val hint = TextView(context).apply { setText(R.string.apps_navigation); textSize = 18f }
+    private val returnHeader = PageReturnHeader(context, heading).apply { setDirection(SwipeDirection.DOWN) }
     private val home = Button(context).apply {
         id = R.id.apps_home; setText(R.string.apps_home); textSize = 22f; isAllCaps = false
         setOnClickListener { onReturnHome() }
@@ -29,7 +32,7 @@ class AppsPageView(context: Context, private val source: InstalledAppSource,
     private val header = LinearLayout(context).apply {
         id = R.id.apps_header; orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         setPadding(24.dp, 0, 24.dp, 0)
-        addView(LinearLayout(context).apply { orientation = VERTICAL; addView(heading); addView(hint) }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(LinearLayout(context).apply { orientation = VERTICAL; addView(returnHeader); addView(hint) }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         addView(install, LayoutParams(170.dp, 56.dp))
         addView(home, LayoutParams(176.dp, 56.dp))
     }
@@ -51,10 +54,11 @@ class AppsPageView(context: Context, private val source: InstalledAppSource,
     }
     override fun onAttachedToWindow() { super.onAttachedToWindow(); source.addListener(listener) }
     override fun onDetachedFromWindow() { source.removeListener(listener); dialog?.dismiss(); super.onDetachedFromWindow() }
-    override fun shouldObservePageSwipe(event: MotionEvent): Boolean = false
+    override fun shouldObservePageSwipe(event: MotionEvent): Boolean = returnHeader.accepts(event)
     override fun applyAppearance(state: AppearanceState) {
         val palette = PanelPalette.forMode(state.themeMode)
         setBackgroundColor(palette.background); heading.setTextColor(palette.text); hint.setTextColor(palette.secondary); adapter.notifyDataSetChanged()
+        returnHeader.style(palette)
         home.setTextColor(palette.accent)
         home.backgroundTintList = android.content.res.ColorStateList.valueOf(palette.surface)
         install.setTextColor(palette.accent)

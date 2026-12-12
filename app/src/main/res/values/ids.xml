@@ -8,4 +8,15 @@
     <item name="tag_claims_page_gesture" type="id" />
     <item name="control_center_scroll" type="id" />
     <item name="reminder_card" type="id" />
+    <item name="page_return_header" type="id" />
+    <item name="open_page_layout" type="id" />
+    <item name="page_layout_left" type="id" />
+    <item name="page_layout_right" type="id" />
+    <item name="page_layout_swap" type="id" />
+    <item name="page_layout_reset" type="id" />
+    <item name="page_layout_error" type="id" />
+    <item name="open_calendar_page" type="id" />
+    <item name="open_home_control_page" type="id" />
+    <item name="open_weather_page" type="id" />
+    <item name="open_agent_page" type="id" />
 </resources>

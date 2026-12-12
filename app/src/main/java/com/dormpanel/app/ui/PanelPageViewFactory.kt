@@ -52,6 +52,8 @@ internal class PanelPageViewFactory(
     private val management: com.dormpanel.app.lan.ManagementPortal? = null,
     private val createAgentCenter: () -> View,
     private val openAgentCenter: () -> Unit,
+    private val openHomeControl: () -> Unit,
+    private val openPageLayout: () -> Unit,
     private val configureAgentCard: (String, (String) -> Boolean) -> Unit,
     private val agentDashboardEditing: (Boolean) -> Unit,
     private val incomingFiles: (() -> com.dormpanel.app.lan.IncomingManagementFiles)? = null,
@@ -69,14 +71,14 @@ internal class PanelPageViewFactory(
     internal var weatherSelection = com.dormpanel.app.weather.WeatherCenterSelection(legacy = true)
     internal var backFromWeather: () -> Unit = {}
 
-    fun create(page: PanelPage, parent: ViewGroup): View {
+    fun create(page: PanelPage, parent: ViewGroup, backToControlCenter: Boolean): View {
         if (page == PanelPage.AI_CENTER) return createAgentCenter()
         if (page == PanelPage.WEATHER) return com.dormpanel.app.weather.WeatherCenterView(inflater.context, backend, appearance,
             weatherSelection, backFromWeather, openPortal = openPortal, closePortal = closePortal)
         if (page == PanelPage.CALENDAR) return com.dormpanel.app.schedule.SchedulePageView(inflater.context, schedule, scheduleSession, appearance, onReturnHome, importTimetable, receiveTimetable, manageTimetables, scheduleViewport, sharedSchedule, cloudCalendar, f1Calendar, importedCalendars, calendarFiles,
-            portal?.let { it::showCalendar })
+            portal?.let { it::showCalendar }, backToControlCenter)
         if (page == PanelPage.APPS) return com.dormpanel.app.apps.AppsPageView(inflater.context, apps, apps.icons, appearance, onReturnHome, installApk)
-        if (page == PanelPage.HOME_CONTROL) return com.dormpanel.app.home.HomeControlView(inflater.context, backend, appearance, onPageGestureClaimed, openPortal, closePortal)
+        if (page == PanelPage.HOME_CONTROL) return com.dormpanel.app.home.HomeControlView(inflater.context, backend, appearance, onPageGestureClaimed, openPortal, closePortal, onReturnHome, backToControlCenter)
         if (page == PanelPage.CONTROL_CENTER) return ControlCenterView(
             context = inflater.context,
             appearance = appearance,
@@ -96,10 +98,11 @@ internal class PanelPageViewFactory(
             diagnosticSnapshot = diagnostics?.let { source -> { source.snapshot(portal?.isActive() == true, refresh = true) } },
             closePortal = closePortal,
             onReturnHome = onReturnHome,
-        ).apply {
-            setAgentCenterAction(openAgentCenter)
-            setWeatherCenterAction { openWeather(com.dormpanel.app.weather.WeatherCenterSelection()) }
-        }
+            openHomeControl = openHomeControl,
+            openPageLayout = openPageLayout,
+            openAgentCenter = openAgentCenter,
+            openWeatherCenter = { openWeather(com.dormpanel.app.weather.WeatherCenterSelection()) },
+        )
         if (page == PanelPage.HOME) {
             return (inflater.inflate(R.layout.view_home_page, parent, false) as DashboardPageView).apply {
                 agentSettings = configureAgentCard

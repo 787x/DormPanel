@@ -8,7 +8,7 @@ data class NavigationRoute(
 
 /**
  * Resolves page-to-page navigation without coupling gesture handling to page rendering.
- * A future settings layer can provide a different route collection without changing the UI.
+ * The configured slots define the adjacency of the home page.
  */
 class NavigationRouter(
     val initialPage: PanelPage,
@@ -25,18 +25,20 @@ class NavigationRouter(
         }?.direction
 
     companion object {
-        fun default(): NavigationRouter = NavigationRouter(
+        fun default(layout: HorizontalPageLayout = HorizontalPageLayout()): NavigationRouter = NavigationRouter(
             initialPage = PanelPage.HOME,
             routes = listOf(
                 NavigationRoute(PanelPage.HOME, SwipeDirection.UP, PanelPage.APPS),
                 NavigationRoute(PanelPage.HOME, SwipeDirection.DOWN, PanelPage.CONTROL_CENTER),
-                NavigationRoute(PanelPage.HOME, SwipeDirection.LEFT, PanelPage.CALENDAR),
-                NavigationRoute(PanelPage.HOME, SwipeDirection.RIGHT, PanelPage.HOME_CONTROL),
                 NavigationRoute(PanelPage.APPS, SwipeDirection.DOWN, PanelPage.HOME),
                 NavigationRoute(PanelPage.CONTROL_CENTER, SwipeDirection.UP, PanelPage.HOME),
-                NavigationRoute(PanelPage.CALENDAR, SwipeDirection.RIGHT, PanelPage.HOME),
-                NavigationRoute(PanelPage.HOME_CONTROL, SwipeDirection.LEFT, PanelPage.HOME),
-            ),
+            ) + HorizontalPagePosition.entries.flatMap { position ->
+                val page = layout[position] ?: return@flatMap emptyList()
+                listOf(
+                    NavigationRoute(PanelPage.HOME, position.enterGesture, page),
+                    NavigationRoute(page, position.enterGesture.opposite(), PanelPage.HOME),
+                )
+            },
         )
     }
 }

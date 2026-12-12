@@ -20,6 +20,8 @@ import com.dormpanel.app.dashboard.card.LightQuickControls
 import com.dormpanel.app.data.Availability
 import com.dormpanel.app.ha.*
 import com.dormpanel.app.ui.PageInteraction
+import com.dormpanel.app.ui.PageReturnHeader
+import com.dormpanel.app.navigation.SwipeDirection
 import kotlin.math.abs
 
 /** Domain presentation is independent of area navigation and device grouping. */
@@ -58,9 +60,12 @@ private data class HomeRow(val key: String, val title: String = "", val entity: 
 class HomeControlView(context: Context, private val backend: DashboardBackend,
     private val appearance: AppearanceController, private val claimGesture: () -> Unit,
     private val openPortal: (() -> Unit)? = null, private val closePortal: () -> Unit = {},
+    onBack: () -> Unit = {}, backToControlCenter: Boolean = false,
 ) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val areaList = LinearLayout(context).apply { orientation = VERTICAL }
     private val title = TextView(context).apply { textSize = 28f }
+    private val returnHeader = PageReturnHeader(context, title)
+    private var returnDirection: SwipeDirection? = null
     private val status = TextView(context).apply { textSize = 17f }
     private val list = RecyclerView(context).apply { layoutManager = LinearLayoutManager(context); itemAnimator = null }
     private val rows = HomeAdapter()
@@ -84,13 +89,16 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
         val content = LinearLayout(context).apply { orientation = VERTICAL; setPadding(dp(24), 0, 0, 0) }
         addView(content, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         val heading = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-        heading.addView(title, LayoutParams(0, dp(56), 1f))
+        heading.addView(returnHeader, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        heading.addView(Button(context).apply {
+            setText(if (backToControlCenter) R.string.page_back_to_controls else R.string.control_center_home)
+            setOnClickListener { onBack() }
+        })
         heading.addView(Button(context).apply { setText(R.string.home_settings); setOnClickListener { HaSettingsDialog(context, backend, openPortal).show() } })
         content.addView(heading)
         content.addView(status, LayoutParams(LayoutParams.MATCH_PARENT, dp(42)))
         list.adapter = rows
         content.addView(list, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        content.addView(TextView(context).apply { setText(R.string.home_swipe_hint); textSize = 14f; setPadding(0, dp(8), 0, 0) })
     }
     override fun onAttachedToWindow() { super.onAttachedToWindow(); backend.addHomeListener(listener); backend.ha.addStatusListener(statusListener) }
     override fun onDetachedFromWindow() { closePortal(); backend.removeHomeListener(listener); backend.ha.removeStatusListener(statusListener); dialog?.dismiss(); deviceDetails?.dismiss(); super.onDetachedFromWindow() }
@@ -146,6 +154,7 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
         theme = state
         setBackgroundColor(PanelPalette.forMode(state.themeMode).background)
         for (i in 0 until childCount) applyAppearanceTree(getChildAt(i), state)
+        returnHeader.style(PanelPalette.forMode(state.themeMode))
         styleAreas()
         rows.notifyItemRangeChanged(0, rows.itemCount, "appearance")
     }
@@ -158,7 +167,13 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
         if (view is Button) return true
         return view is ViewGroup && (0 until view.childCount).any { hitsControl(view.getChildAt(it), event) }
     }
+    override fun setHorizontalReturn(direction: SwipeDirection?) {
+        returnDirection = direction
+        returnHeader.setDirection(direction)
+    }
+
     override fun shouldObservePageSwipe(event: MotionEvent): Boolean {
+        if (returnDirection == null) return false
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             downX = event.x; downY = event.y; ownsTouch = hitsControl(this, event)
             downInList = contains(list, event) || contains(areaList, event)
