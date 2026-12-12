@@ -65,7 +65,10 @@ async function remember(kind, host, payload, scope, todo = null) {
     if (previousForm && (previousForm.hash !== hash || previousForm.kind !== kind ||
       previousForm.binding !== binding || previousForm.host !== host))
       throw new Error('当前表单已有待核对操作。请恢复原参数，或先核对回执。');
-    const existing = rows.find(row => matches(row) && !row.confirmed && !row.detached);
+    const existing = previousForm ? rows.find(row => row.principal === principal && row.id === previousForm.id) :
+      rows.find(row => matches(row) && !row.detached && (!row.confirmed || todo && row.todo));
+    if (previousForm && (!existing || existing.detached))
+      throw new Error('当前表单的原操作已结束本机恢复，请重新打开目标并确认');
     if (existing) {
       if (existing.stopped) throw new Error('相同参数的原操作已停止本机重试，请先核对或解除重试关联');
       if (JSON.stringify(existing.todo ?? null) !== JSON.stringify(todo))

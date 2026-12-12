@@ -164,12 +164,15 @@ test('AI 智能体正式导航、观察撤权与原操作恢复', { skip:!fixtur
     const list = randomUUID(), task = randomUUID();
     assert.equal((await business.edit('todo.createList', { id:list, name:'Agent Todo fixture' })).status, 200);
     assert.equal((await business.edit('todo.createTask', { id:task, listId:list, text:'恢复原 Todo 业务测试' })).status, 200);
-    await page.goto('https://127.0.0.1:' + proxy.address().port + PREFIX + '/');
-    await page.getByRole('button', { name:'Todo', exact:true }).click();
-    await page.getByRole('button', { name:'关联 AI 任务', exact:true }).click();
-    await expect(page.getByRole('heading', { name:'Todo · AI 任务' })).toBeVisible();
-    await page.getByRole('button', { name:'选择任务 · Windows · 开发主机' }).click();
-    await page.getByRole('button', { name:'新建任务' }).first().click();
+    const openTodoCreate = async () => {
+      await page.goto(base);
+      await page.getByRole('button', { name:'Todo', exact:true }).click();
+      await page.getByRole('button', { name:'关联 AI 任务', exact:true }).click();
+      await expect(page.getByRole('heading', { name:'Todo · AI 任务' })).toBeVisible();
+      await page.getByRole('button', { name:'选择任务 · Windows · 开发主机' }).click();
+      await page.getByRole('button', { name:'新建任务' }).first().click();
+    };
+    await openTodoCreate();
     committed = null;
     dropMode = 'command';
     await page.getByRole('button', { name:'确认', exact:true }).click();
@@ -182,6 +185,9 @@ test('AI 智能体正式导航、观察撤权与原操作恢复', { skip:!fixtur
       await page.getByRole('button', { name:'恢复原 Todo 关联', exact:true }).click();
     };
     await recoverTodo();
+    await openTodoCreate();
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect(page.getByRole('dialog')).toContainText(target);
     committed = null;
     dropMode = 'saveSharedTodo';
     await page.getByRole('button', { name:'确认', exact:true }).click();
