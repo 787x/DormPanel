@@ -32,16 +32,6 @@ X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不
 
 ## 功能介绍
 
-### AI 智能体
-
-X08E 在灵动岛和桌面卡片显示任务进度与等待提醒。Phone 可用系统通知和 AI 桌面小组件查看任务。两端的智能体中心支持查看会话，并按项目授权提交任务、远程审批和关联 Todo。
-
-- **电脑直连**。在 Windows、macOS 或 Linux 运行 [Agent Bridge](https://github.com/787x/DormPanel/releases/tag/bridge-v0.1.0)，在 X08E 的「AI 智能体」或 Phone 的「管理 → AI 智能体」核对证书并配对。仅观察模式即可查看活动、历史与提醒。
-- **可选 fnOS 集中管理**。在 fnOS 管理页启用 Agent Hub，添加多台 Bridge，为每个控制主体单独配对。管理员可管理队列、审批和跨主机工作流，也可以通过独立 HTTPS/WSS 监听向 Android 设备提供连接。
-- **可选 Home Assistant**。在现有 DormPanel 集成中配对只读来源，使用有限状态实体和脱敏事件触发确定性的自动化。
-
-搭建、授权、跨端协作和升级见 [AI 智能体多端使用指南](docs/agent-ecosystem-guide.md)。上方版本表记录公开版本，实测平台与候选包状态见 [候选验收记录](docs/agent-ecosystem-candidate.md)。
-
 ### 1. X08E：可自由布置的桌面卡片
 
 首页采用适合 8 英寸横屏的逻辑网格，支持：
@@ -197,6 +187,16 @@ Phone 可在课表的「管理」中创建和编辑 Todo 清单、任务与纯�
 课表小部件使用应用内课表和课程颜色。实际桌面尺寸、滚动与调整手柄由 Android Launcher 决定，不同 ROM 的表现可能不同。
 
 Phone 还提供**可选的课程常驻通知**：显示当前或下一节课程、课前/课中倒计时，并允许主动跟踪一节正在进行的课程。默认关闭，需在应用中开启并授予相应通知权限。Android 16+ 的 Live Updates 为实验性尝试，是否显示由系统决定，**不等于已经支持小米超级岛**。详见 [课程通知说明](docs/phone-course-notifications.md)。
+
+### 9. AI 智能体
+
+X08E 在灵动岛和桌面卡片显示任务进度与等待提醒。Phone 可用系统通知和 AI 桌面小组件查看任务。两端的智能体中心支持查看会话，并按项目授权提交任务、远程审批和关联 Todo。
+
+- **电脑直连**。在 Windows、macOS 或 Linux 运行 [Agent Bridge](https://github.com/787x/DormPanel/releases/tag/bridge-v0.1.0)，在 X08E 的「AI 智能体」或 Phone 的「管理 → AI 智能体」核对证书并配对。仅观察模式即可查看活动、历史与提醒。
+- **可选 fnOS 集中管理**。在 fnOS 管理页启用 Agent Hub，添加多台 Bridge，为每个控制主体单独配对。管理员可管理队列、审批和跨主机工作流，也可以通过独立 HTTPS/WSS 监听向 Android 设备提供连接。
+- **可选 Home Assistant**。在现有 DormPanel 集成中配对只读来源，使用有限状态实体和脱敏事件触发确定性的自动化。
+
+搭建、授权、跨端协作和升级见 [AI 智能体多端使用指南](docs/agent-ecosystem-guide.md)。上方版本表记录公开版本，实测平台与候选包状态见 [候选验收记录](docs/agent-ecosystem-candidate.md)。
 
 ## 课程表与多端同步
 
