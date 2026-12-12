@@ -243,6 +243,9 @@ export async function createApp({
             if (rawInput.mode === 'workflowGet') { send(200, await workflows.get(user, rawInput.workflow)); return; }
             if (rawInput.mode === 'workflowCreate') { send(200, await workflows.create(user, rawInput)); return; }
             if (rawInput.mode === 'workflowCompact') { send(200, await workflows.compact()); return; }
+            if (rawInput.mode === 'workflowReconcileParked') {
+              send(200, await workflows.reconcileParked(user, rawInput.workflow, rawInput.index, rawInput.operationId)); return;
+            }
             if (rawInput.mode === 'workflowModify') { send(200, await workflows.modify(user, rawInput)); return; }
             if (['sharedTodo','saveSharedTodo','listTodoReferences','clearTodoReference'].includes(rawInput.mode)) {
               send(200, await webTodo(hub, user, rawInput, link => verifyTodo(link, rawInput.context))); return;
@@ -255,7 +258,7 @@ export async function createApp({
               send(200, { version:1, enabled:hub.state.enabled, hosts:hub.state.enabled ?
                 hub.status(user).hosts.map(host => {
                   const cached = hub.observed.get(host.id);
-                  return { id:host.id, enabled:host.enabled, current:cached?.current === true,
+                  return { id:host.id, enabled:host.enabled, status:host.observationState, current:cached?.current === true,
                     time:cached?.time ?? null, snapshot:cached?.snapshot ?? null };
                 }) : [] });
               return;
@@ -735,6 +738,7 @@ export async function createApp({
         "/productivity.js": ["productivity.js", "text/javascript; charset=utf-8"],
         "/app.js": ["app.js", "text/javascript; charset=utf-8"],
         "/agent-hub.html": ["agent-hub.html", "text/html; charset=utf-8"],
+        "/agent-receipts.js": ["agent-receipts.js", "text/javascript; charset=utf-8"],
         "/agent-hub.js": ["agent-hub.js", "text/javascript; charset=utf-8"],
         "/feedback.js": ["feedback.js", "text/javascript; charset=utf-8"],
         "/sync-status.js": ["sync-status.js", "text/javascript; charset=utf-8"],

@@ -41,9 +41,7 @@ async function until(check, timeout = 12_000) {
   throw new Error('Condition not observed', { cause:problem });
 }
 
-test('Bridge target restrictions and Hub route with independent principals, durable receipts and a real two-host DAG', {
-  skip: !(lan && python), timeout:115_000,
-}, async t => {
+async function bridgeFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'dormpanel-hub-'));
   const servers = [];
   t.after(async () => {
@@ -73,8 +71,15 @@ test('Bridge target restrictions and Hub route with independent principals, dura
       return health.status === 200 && { id:health.body.hostId, url, cert, pin };
     });
     const execute = (...fields) => execFileSync(python, [...args, ...fields], { env, cwd:bridge, encoding:'utf8' }).trim();
-    return { ...host, dir, label, serve, rotate:() => execute('--rotate-cert'), issue:() => execute('--issue'), grant:client => execute('--grant', client) };
+    return { ...host, dir, label, serve, rotate:() => execute('--rotate-cert'), issue:() => execute('--issue'), grant:client => execute('--grant', client), revoke:client => execute('--revoke-client', client), emit:kind => execute('--emit', kind), closeUnknown:(owner, op) => execute('--close-unknown', owner, op) };
   }
+  return { root, host };
+}
+
+test('Bridge target restrictions and Hub route with independent principals, durable receipts and a real two-host DAG', {
+  skip: !(lan && python), timeout:115_000,
+}, async t => {
+  const { root, host } = await bridgeFixture(t);
   const port = Number(process.env.BRIDGE_TEST_PORT ?? 27715);
   const [left, right] = await Promise.all([host('left', port), host('right', port + 1)]);
   assert.notEqual(left.id, right.id);
@@ -510,4 +515,183 @@ test('Bridge target restrictions and Hub route with independent principals, dura
   assert.equal((await hub.call('1', viewReceipt)).body.detail, 'hub_receipt_history_unavailable');
   assert.equal((await hub.command('1', left.id, command)).status, 410);
   await assert.rejects(workflows.create('1', creation), /接收窗口/);
+});
+
+test('real interrupt, expiry and parked workflow evidence protect the original routes', {
+  skip:!(lan && python), timeout:75_000,
+}, async t => {
+  const { root, host } = await bridgeFixture(t);
+  const bridge = await host('lifecycle', Number(process.env.BRIDGE_TEST_PORT ?? 27715) + 10);
+  const data = join(root, 'lifecycle-hub');
+  let hub = await AgentHub.open(data);
+  await hub.admin('1', { mode:'configure', enabled:true });
+  await hub.admin('1', { ...bridge, mode:'add', host:bridge.id, code:bridge.issue() });
+  await hub.admin('1', { mode:'bind', host:bridge.id, code:bridge.issue() });
+  bridge.grant(hub.grant(hub.state.hosts[bridge.id], '1').clientId);
+  const row = { workspace:'fixture', provider:'codex', prompt:'Fixture lifecycle' };
+  const send = command => hub.command('1', bridge.id, { operationId:makeUuid7(), ...command });
+  const read = (view, id) => hub.call('1', { host:bridge.id, view, id });
+  const run = async (title, workspace = row.workspace) => {
+    const reply = await send({ ...row, workspace, action:'create', title });
+    assert.equal(reply.body.state, 'received', JSON.stringify(reply));
+    return reply.body.target;
+  };
+  const pending = [];
+  for (const outcome of ['unknown','observed']) {
+    const task = await run('Interrupt ' + outcome, outcome === 'unknown' ? 'fixture' : 'fixture-observed');
+    await until(async () => (await read('task', task)).body.state === 'running');
+    const result = await send({ action:'interrupt', task });
+    assert.equal(result.body.state, 'accepted', JSON.stringify(result));
+    assert.equal(hub.state.operations[result.body.operationId].settled, false);
+    pending.push({ task, outcome, id:result.body.operationId });
+  }
+  // Emulate an upgraded v2 entry with the old incorrect settled flag.
+  const legacy = hub.state.operations[pending[0].id];
+  await hub.persist({ ...hub.state, operations:{ ...hub.state.operations,
+    [pending[0].id]:{ ...legacy, settled:true, receiptOutcome:undefined, receiptUpdated:undefined } } });
+  const expiryTask = await run('Expiry fixture node', 'fixture-expiry');
+  const request = await until(async () => (await read('task', expiryTask)).body.requests?.[0]);
+  const outdated = { action:'decide', task:expiryTask, request:request.id, fingerprint:request.fingerprint, approve:false };
+  const expiry = await send(outdated);
+  const expiryId = expiry.body.operationId;
+  const expired = await until(async () => {
+    const result = await read('receipt', expiryId);
+    return result.body.state === 'expired' && result;
+  });
+  assert.equal(hub.state.operations[expiryId].settled, true);
+  assert.equal((await send({ ...outdated, operationId:expiryId })).body.state, 'expired');
+  assert.notEqual((await send(outdated)).status, 200);
+
+  let workflows = new AgentWorkflows(hub);
+  const input = { title:'Parked lifecycle', operationId:makeUuid7(), steps:[
+    { ...row, workspace:'fixture-park', host:bridge.id, title:'Parked pending', after:[] },
+    { ...row, host:bridge.id, title:'Must stay cancelled', after:[0] },
+  ] };
+  const flow = await workflows.create('1', input);
+  await workflows.tick();
+  const unknown = (await workflows.get('1', flow.id)).steps[0];
+  assert.equal(unknown.state, 'unknown');
+  await workflows.modify('1', { workflow:flow.id, action:'cancel' });
+  await workflows.modify('1', { workflow:flow.id, action:'park' });
+  const known = await workflows.reconcileParked('1', flow.id, 0, unknown.operationId);
+  assert.equal(known.steps[0].state, 'unknown');
+  assert.ok(known.steps[0].taskId);
+  assert.deepEqual(hub.state.workflowArchive[flow.id].protectedOperations, [unknown.operationId]);
+  await assert.rejects(workflows.reconcileParked('2', flow.id, 0, unknown.operationId));
+  await writeFile(join(bridge.dir, 'release-' + known.steps[0].taskId), '');
+  await until(async () => (await read('task', known.steps[0].taskId)).body.state === 'succeeded');
+  const persistIndex = hub.persist.bind(hub);
+  hub.persist = async value => {
+    if (value.workflowArchive?.[flow.id]?.unresolved === false) throw new Error('archive index write interrupted');
+    return persistIndex(value);
+  };
+  await assert.rejects(workflows.reconcileParked('1', flow.id, 0, unknown.operationId), /index write interrupted/);
+  hub = await AgentHub.open(data);
+  workflows = new AgentWorkflows(hub);
+  assert.equal((await workflows.get('1', flow.id)).steps[0].state, 'unknown');
+  const finished = await workflows.reconcileParked('1', flow.id, 0, unknown.operationId);
+  assert.equal(finished.steps[0].state, 'complete');
+  assert.equal(finished.steps[1].state, 'cancelled');
+  assert.equal(hub.state.workflowArchive[flow.id].protectedOperations, undefined);
+  await workflows.tick();
+  assert.equal((await read('queue')).body.items.some(task => task.title === 'Must stay cancelled'), false);
+
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 35 * 86_400_000;
+    await hub.admin('1', { mode:'compactJournal' });
+    await workflows.compact();
+  } finally { Date.now = now; }
+  assert.equal(await workflows.get('1', flow.id), null);
+  await assert.rejects(workflows.create('1', input), /接收窗口/);
+  assert.equal(hub.state.operations[expiryId], undefined);
+  for (const { task, id } of pending) {
+    assert.ok(await hub.operation(id));
+    assert.equal((await read('receipt', id)).body.state, 'accepted');
+    await writeFile(join(bridge.dir, 'release-' + task), '');
+  }
+  for (const { id, outcome } of pending) {
+    const result = await until(async () => {
+      const receipt = await read('receipt', id);
+      return receipt.body.state === outcome && receipt;
+    });
+    assert.equal(result.body.operationId, id);
+    assert.equal(hub.state.operations[id].settled, outcome === 'observed');
+  }
+  hub = await AgentHub.open(data);
+  assert.equal(hub.state.operations[pending[0].id].receiptState, 'unknown');
+  bridge.closeUnknown(hub.grant(hub.state.hosts[bridge.id], '1').clientId, pending[0].id);
+  const closedReceipt = await read('receipt', pending[0].id);
+  assert.equal(closedReceipt.body.reason, 'operator_closed_unknown');
+  assert.equal(hub.state.operations[pending[0].id].receiptOutcome, 'operatorClosed');
+  assert.equal(hub.state.operations[pending[0].id].settled, false);
+  hub.archiveBucketLimit = 0;
+  try {
+    Date.now = () => now() + 35 * 86_400_000;
+    await hub.admin('1', { mode:'compactJournal' });
+  } finally { Date.now = now; }
+  assert.ok(await hub.operation(pending[0].id));
+  assert.equal(await hub.operation(pending[1].id), undefined);
+  assert.equal((await read('receipt', pending[1].id)).body.detail, 'hub_receipt_history_unavailable');
+});
+
+test('real observation revocation suppresses cached authority even when invalidation cannot be persisted', {
+  skip:!(lan && python), timeout:70_000,
+}, async t => {
+  const { root, host } = await bridgeFixture(t);
+  const port = Number(process.env.BRIDGE_TEST_PORT ?? 27715) + 11;
+  let bridge = await host('observation', port);
+  const data = join(root, 'observation-hub');
+  let hub = await AgentHub.open(data);
+  await hub.admin('1', { mode:'configure', enabled:true });
+  await hub.admin('1', { ...bridge, mode:'add', host:bridge.id, code:bridge.issue() });
+  await hub.admin('1', { mode:'bind', host:bridge.id, code:bridge.issue() });
+  bridge.grant(hub.grant(hub.state.hosts[bridge.id], '1').clientId);
+  const originalBinding = hub.binding('1', bridge.id);
+  let observation = new HubObservation(hub);
+  observation.start();
+  t.after(() => observation.stop());
+  bridge.emit('start');
+  await until(() => hub.observed.get(bridge.id)?.snapshot?.tasks.length);
+  const cache = 'state-' + Buffer.from(bridge.id).toString('base64url') + '.json';
+  await until(async () => (await hub.store.read(cache))?.snapshot);
+  const stopped = once(bridge.serve, 'exit');
+  bridge.serve.kill();
+  await stopped;
+  await until(() => hub.observed.get(bridge.id)?.status === 'offline');
+  assert.ok(hub.observed.get(bridge.id).snapshot.tasks.length);
+  bridge = await host('observation', port);
+  await until(() => hub.observed.get(bridge.id)?.current);
+
+  const oldGrant = hub.state.hosts[bridge.id].observe;
+  const write = hub.store.save.bind(hub.store);
+  hub.store.save = async (name, value) => {
+    if (value.hosts?.[bridge.id]?.observationRevoked || name === cache) throw new Error('invalidation storage unavailable');
+    await write(name, value);
+  };
+  const route = new URL('/v1/events', bridge.url);
+  route.protocol = 'wss:';
+  const snapshot = (await upstream(bridge, 'snapshot', { grant:oldGrant })).body;
+  route.search = new URLSearchParams({ epoch:snapshot.epoch, cursor:snapshot.cursor });
+  const stream = new WebSocket(route, { ca:bridge.cert, headers:{ Authorization:'Bearer ' + oldGrant.token } });
+  await once(stream, 'message');
+  const closed = once(stream, 'close');
+  bridge.revoke(oldGrant.clientId);
+  assert.equal((await closed)[0], 4401);
+  assert.equal((await upstream(bridge, 'snapshot', { grant:oldGrant })).status, 401);
+  await until(() => hub.observed.get(bridge.id)?.status === 'authorization_revoked');
+  assert.equal(hub.observed.get(bridge.id).snapshot, undefined);
+  assert.ok((await hub.store.read(cache)).snapshot);
+  observation.stop();
+  hub = await AgentHub.open(data);
+  observation = new HubObservation(hub);
+  observation.start();
+  assert.equal(hub.observed.get(bridge.id)?.snapshot, undefined);
+  await until(() => hub.observed.get(bridge.id)?.status === 'authorization_revoked');
+  assert.equal(hub.observed.get(bridge.id).snapshot, undefined);
+  await hub.admin('1', { mode:'rebindObservation', host:bridge.id, code:bridge.issue() });
+  await until(() => hub.observed.get(bridge.id)?.current);
+  assert.notEqual(hub.state.hosts[bridge.id].observe.clientId, oldGrant.clientId);
+  assert.equal(hub.binding('1', bridge.id), originalBinding);
+  assert.equal((await hub.call('1', { host:bridge.id, view:'control' })).status, 200);
 });

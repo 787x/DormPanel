@@ -1,3 +1,5 @@
+import { isNewReceipt, receiptEvidence, receiptLabel } from './agent-receipts.js';
+
 const byId = id => document.getElementById(id);
 const content = byId('hub-content');
 const dialog = byId('hub-dialog');
@@ -5,9 +7,13 @@ const feedback = byId('hub-feedback');
 let csrf, state, selected, page = 0;
 const snapshots = new Map();
 let refreshView, privileged, approval, timer, refreshing = false, lifetime = 0;
+let observationTicket = 0, observationDetail;
+const observationStates = new Map();
 const pendingForm = new Map();
 const indexKey = 'dormpanel.agent.operations.v1';
-const operationIndex = () => JSON.parse(localStorage.getItem(indexKey) ?? '[]');
+const operationIndex = () => JSON.parse(localStorage.getItem(indexKey) ?? '[]').map(row => ({
+  ...row, ...(row.kind === 'command' && row.confirmed && !row.receiptOutcome && { confirmed:false }),
+}));
 
 function authority(hosts) {
   return Object.freeze({ principal:state.principal, page, bindings:Object.freeze(
@@ -25,6 +31,23 @@ function requireAuthority(scope, ticket = dialog.formTicket) {
     throw new Error('原确认授权已失效。请保留需要的输入，重新打开目标并确认。');
 }
 
+function editIndex(change) {
+  if (!navigator.locks) throw new Error('当前浏览器无法安全协调多个页面的操作记录');
+  return navigator.locks.request(indexKey, () => {
+    const rows = operationIndex();
+    const result = change(rows);
+    localStorage.setItem(indexKey, JSON.stringify(rows));
+    return result;
+  });
+}
+
+function updateOperation(id, change, principal = state.principal) {
+  return editIndex(rows => {
+    const row = rows.find(row => row.id === id && row.principal === principal);
+    if (row) change(row);
+  });
+}
+
 async function remember(kind, host, payload, scope, todo = null) {
   const ticket = dialog.formTicket;
   requireAuthority(scope, ticket);
@@ -33,33 +56,55 @@ async function remember(kind, host, payload, scope, todo = null) {
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
     n => n.toString(16).padStart(2, '0')).join('');
-  requireAuthority(scope, ticket);
-  const rows = operationIndex();
-  const previousForm = pendingForm.get(dialog.formTicket);
-  if (dialog.open && previousForm && (previousForm.hash !== hash || previousForm.kind !== kind ||
-    previousForm.binding !== binding || previousForm.host !== host))
-    throw new Error('当前表单已有待核对操作。请恢复原参数，或先核对回执。');
-  const existing = rows.find(row => !row.confirmed && row.kind === kind && row.host === host && row.hash === hash && row.principal === principal);
-  if (existing) {
-    if (JSON.stringify(existing.todo ?? null) !== JSON.stringify(todo))
-      throw new Error('待核对操作使用了不同的 Todo 意图，请从恢复原操作入口核对');
-    if (existing.binding !== binding) throw new Error('原操作授权已变化，只能按原操作身份核对');
-    if (dialog.open) pendingForm.set(dialog.formTicket, existing);
-    return existing;
-  }
-  const id = uuid7();
-  const outstanding = rows.filter(row => !row.confirmed || row.todo);
-  if (outstanding.length >= 128) throw new Error('请先核对浏览器中的原操作');
-  const entry = { id, kind, host, hash, principal, binding, ...(todo && { todo }) };
-  localStorage.setItem(indexKey, JSON.stringify([...rows.filter(row => row.confirmed && !row.todo).slice(-32),
-    ...outstanding, entry]));
-  if (dialog.open) pendingForm.set(dialog.formTicket, entry);
-  return entry;
+  const matches = row => row.kind === kind && row.host === host && row.hash === hash && row.principal === principal;
+  const detached = operationIndex().filter(row => matches(row) && row.detached && !row.confirmed);
+  const confirmedNew = detached.length > 0 && window.confirm('相同参数的原操作可能已经执行。是否明确提交为一次新的独立操作？');
+  return editIndex(rows => {
+    requireAuthority(scope, ticket);
+    const previousForm = pendingForm.get(ticket);
+    if (previousForm && (previousForm.hash !== hash || previousForm.kind !== kind ||
+      previousForm.binding !== binding || previousForm.host !== host))
+      throw new Error('当前表单已有待核对操作。请恢复原参数，或先核对回执。');
+    const existing = rows.find(row => matches(row) && !row.confirmed && !row.detached);
+    if (existing) {
+      if (existing.stopped) throw new Error('相同参数的原操作已停止本机重试，请先核对或解除重试关联');
+      if (JSON.stringify(existing.todo ?? null) !== JSON.stringify(todo))
+        throw new Error('待核对操作使用了不同的 Todo 意图，请从恢复原操作入口核对');
+      if (existing.binding !== binding) throw new Error('原操作授权已变化，只能按原操作身份核对');
+      pendingForm.set(ticket, existing);
+      return existing;
+    }
+    if (rows.some(row => matches(row) && !row.confirmed && row.detached &&
+      (!confirmedNew || !detached.some(prior => prior.id === row.id))))
+      throw new Error('请重新确认是否发起新的独立操作');
+    if (rows.filter(row => !row.stopped && (!row.confirmed || row.todo)).length >= 128)
+      throw new Error('请先核对浏览器中的原操作');
+    const completed = rows.filter(row => row.confirmed && !row.todo).slice(0, -32);
+    for (const row of completed) rows.splice(rows.indexOf(row), 1);
+    const entry = { id:uuid7(), kind, host, hash, principal, binding, ...(todo && { todo }) };
+    rows.push(entry);
+    pendingForm.set(ticket, entry);
+    return entry;
+  });
 }
 
 function confirmOperation(id) {
-  localStorage.setItem(indexKey, JSON.stringify(operationIndex().map(row =>
-    row.id === id ? { ...row, confirmed:true } : row)));
+  return updateOperation(id, row => { row.confirmed = true; });
+}
+
+function saveReceipt(id, receipt, principal = state.principal) {
+  if (receipt.operationId !== id) return;
+  const evidence = receiptEvidence(receipt.action, receipt);
+  if (!evidence) return;
+  return updateOperation(id, row => {
+    row.action ??= receipt.action;
+    if (row.action !== receipt.action || !isNewReceipt(row, evidence)) return;
+    row.receiptState = evidence.state;
+    row.receiptOutcome = evidence.outcome;
+    row.receiptReason = evidence.reason;
+    row.receiptUpdated = evidence.updated;
+    row.confirmed = evidence.settled && evidence.state !== 'notAccepted';
+  }, principal);
 }
 
 function invalidate() {
@@ -70,13 +115,27 @@ function invalidate() {
   approval = null;
 }
 
+const observationLabel = status => ({
+  authorization_revoked:'观察授权已失效，请重新配对', tls_error:'无法核验观察 TLS 身份',
+  protocol_error:'观察协议无法同步', offline:'主机离线', connecting:'等待主机同步', disabled:'停用',
+})[status] ?? '等待主机同步';
+
 async function observe() {
+  const ticket = ++observationTicket;
+  const generation = page;
   const aggregate = await call({ mode:'aggregate' });
+  if (ticket !== observationTicket || page !== generation) return;
   snapshots.clear();
+  observationStates.clear();
   for (const host of aggregate.hosts) {
+    observationStates.set(host.id, host.status);
     if (host.snapshot) snapshots.set(host.id, { ...host.snapshot, cached:!host.current, time:host.time });
+    if (host.status === 'authorization_revoked' && observationDetail?.host === host.id) {
+      observationDetail.clear();
+      observationDetail = null;
+    }
     const indicator = [...byId('hub-hosts').querySelectorAll('[data-source]')].find(node => node.dataset.source === host.id);
-    if (indicator) indicator.textContent = !host.enabled ? '停用' : !host.snapshot ? '等待主机同步' :
+    if (indicator) indicator.textContent = !host.snapshot ? observationLabel(host.status) :
       host.current ? '活动 ' + host.snapshot.tasks.filter(task => task.observation === 'ACTIVE').length :
         '离线缓存 · ' + new Date(host.time).toLocaleString();
   }
@@ -88,6 +147,15 @@ async function refresh() {
   const generation = page;
   try {
     const status = await call({ mode:'status' });
+    for (const host of status.hosts) if (host.observationState === 'authorization_revoked') {
+      if (observationStates.get(host.id) !== host.observationState) ++observationTicket;
+      snapshots.delete(host.id);
+      observationStates.set(host.id, host.observationState);
+      if (observationDetail?.host === host.id) {
+        observationDetail.clear();
+        observationDetail = null;
+      }
+    }
     if (generation !== page || document.hidden) return;
     const previous = state.hosts.find(host => host.id === selected);
     const next = status.hosts.find(host => host.id === selected);
@@ -155,7 +223,15 @@ async function call(input, signal = AbortSignal.timeout(15_000)) {
     body: JSON.stringify(input),
   });
   const result = await response.json();
-  if ([401,403].includes(response.status)) {
+  if (result.detail === 'observation_authorization_revoked') {
+    ++observationTicket;
+    snapshots.delete(input.host);
+    observationStates.set(input.host, 'authorization_revoked');
+    if (observationDetail?.host === input.host) {
+      observationDetail.clear();
+      observationDetail = null;
+    }
+  } else if ([401,403].includes(response.status) && !(input.view === 'receipt' && result.detail)) {
     ++page;
     invalidate();
     content.replaceChildren();
@@ -164,7 +240,8 @@ async function call(input, signal = AbortSignal.timeout(15_000)) {
   if (!response.ok) {
     const detail = result.error || result.detail || 'Bridge 返回 ' + response.status;
     const suffix = result.admission === 'notAccepted' ? ' · 本次派送未接收，请核对原操作' : '';
-    throw new Error(detail + suffix);
+    throw Object.assign(new Error(detail + suffix), { detail:result.detail, status:response.status,
+      notAccepted:result.admission === 'notAccepted' ? result.operationId : null });
   }
   return result;
 }
@@ -232,7 +309,7 @@ async function updateStatus() {
     const summary = snapshots.get(host.id);
     const label = state.enabled && host.enabled
       ? summary ? summary.cached ? `上次同步 ${new Date(summary.time).toLocaleString()}` :
-        `活动 ${summary.tasks.filter(task => task.observation === 'ACTIVE').length}` : '暂未连接'
+        `活动 ${summary.tasks.filter(task => task.observation === 'ACTIVE').length}` : observationLabel(host.observationState)
       : '停用';
     const card = element('div');
     card.className = 'panel';
@@ -262,35 +339,66 @@ async function command(host, payload, scope, todo = null) {
   requireAuthority(scope, ticket);
   try {
     const receipt = await call({ mode:'command', host, binding, command:{ ...payload, operationId } });
-    if (receipt.operationId === operationId && ['accepted','received','rejected','observed','failed'].includes(receipt.state)) confirmOperation(operationId);
-    feedback.textContent = [receipt.state, operationId, receipt.reason].filter(Boolean).join(' · ');
+    await saveReceipt(operationId, receipt, scope.principal);
+    feedback.textContent = [receiptLabel(receiptEvidence(receipt.action, receipt)), operationId, receipt.reason].filter(Boolean).join(' · ');
     return { ...receipt, operationId };
   } catch (error) {
-    throw new Error(error.message + ' · ' + operationId + '。可核对原操作，或保留原参数重新提交。');
+    if (error.notAccepted === operationId && error.status !== 410)
+      await saveReceipt(operationId, { operationId, action:payload.action, state:'notAccepted' }, scope.principal);
+    throw new Error((recoveryError(error.detail) ?? error.message) + ' · ' + operationId + '。请核对原操作。');
   }
 }
+
+const recoveryError = detail => ({
+  operation_window_closed:'Bridge 接收窗口已关闭，原操作效果未知',
+  hub_window_closed:'Hub 接收窗口已关闭，原操作效果未知',
+  hub_receipt_history_unavailable:'完整回执已回收，原操作效果未知',
+})[detail];
 
 async function showRecovery() {
   invalidate();
   refreshView = null;
   selected = null;
-  ++page;
+  const generation = ++page;
   content.replaceChildren(element('h2', '核对浏览器中的原操作'));
   for (const row of operationIndex().filter(row => row.principal === state.principal).reverse()) {
     content.append(button((row.kind === 'workflow' ? '工作流 · ' : '控制 · ') + row.id, async () => {
-      const evidence = await call(row.kind === 'workflow' ? { mode:'workflowCreation', operationId:row.id } :
-        { mode:'read', host:row.host, view:'receipt', id:row.id });
-      if (evidence.found || evidence.operationId === row.id && ['received','accepted','rejected','observed','failed'].includes(evidence.state)) {
-        confirmOperation(row.id);
+      let evidence;
+      let issue;
+      try {
+        evidence = await call(row.kind === 'workflow' ? { mode:'workflowCreation', operationId:row.id } :
+          { mode:'read', host:row.host, view:'receipt', id:row.id, binding:row.binding });
+        if (evidence.found) await updateOperation(row.id, item => { item.confirmed = true; }, row.principal);
+        else if (evidence.historyUnavailable) issue = '完整工作流历史已回收';
+        else await saveReceipt(row.id, evidence, row.principal);
+      } catch (error) {
+        issue = recoveryError(error.detail) ?? error.message;
       }
+      if (generation !== page || row.principal !== state.principal) return;
+      const entry = operationIndex().find(item => item.principal === row.principal && item.id === row.id) ?? row;
       const fields = form('原操作核对', []);
-      fields.append(element('pre', JSON.stringify(evidence, null, 2)));
-      if (row.todo) {
-        if (evidence.target && evidence.action === 'create' && ['received','accepted'].includes(evidence.state))
-          fields.append(button('恢复原 Todo 关联', () => confirmTodoIntent(row, evidence.target)));
-        fields.append(button('放弃 Todo 关联恢复', () => {
-          clearTodoIntent(row.id);
+      const authorized = row.kind === 'command' ? state.hosts.some(host => host.id === row.host && host.controlBinding === row.binding) :
+        Object.entries(JSON.parse(row.binding)).every(([id, binding]) => state.hosts.some(host => host.id === id && host.controlBinding === binding));
+      fields.append(element('p', row.id), element('p', authorized ? '原授权仍匹配' : '原授权已失效'),
+        element('p', issue ?? (evidence?.found ? '工作流已找到' : receiptLabel(receiptEvidence(evidence?.action, evidence)))));
+      if (evidence) fields.append(element('pre', JSON.stringify(evidence, null, 2)));
+      if (!entry.confirmed && !entry.stopped) fields.append(button('停止本机重试', async () => {
+        await updateOperation(row.id, item => { item.stopped = true; }, row.principal);
+        dialog.close();
+        await showRecovery();
+      }));
+      if (entry.stopped && !entry.detached && !entry.confirmed) fields.append(button('解除本地重试关联', () =>
+        form('解除本地重试关联', [], async () => {
+          await updateOperation(row.id, item => { if (item.stopped) item.detached = true; }, row.principal);
+          await showRecovery();
+        }).append(element('p', '保留原身份和指纹。远端仍可能已有结果，再次提交相同参数需要另行确认。'))));
+      if (entry.todo) {
+        if (evidence?.target && evidence.action === 'create' && ['received','accepted'].includes(evidence.state))
+          fields.append(button('恢复原 Todo 关联', () => confirmTodoIntent(entry, evidence.target)));
+        fields.append(button('放弃 Todo 关联恢复', async () => {
+          await clearTodoIntent(row.id);
           dialog.close();
+          await showRecovery();
         }));
       }
     }));
@@ -306,11 +414,7 @@ function todoFromUrl() {
 }
 
 function clearTodoIntent(id) {
-  localStorage.setItem(indexKey, JSON.stringify(operationIndex().map(row => {
-    if (row.id !== id) return row;
-    const { todo, ...rest } = row;
-    return rest;
-  })));
+  return updateOperation(id, row => { delete row.todo; });
 }
 
 async function confirmTodoIntent(row, target) {
@@ -331,7 +435,7 @@ async function confirmTodoIntent(row, target) {
       catalogVersion:version.catalogVersion } };
     requireAuthority(scope, ticket);
     await associateTodo(todo, row.host, target, scope, false, 0);
-    clearTodoIntent(row.id);
+    await clearTodoIntent(row.id);
   }, scope).append(element('p', 'Todo ' + row.todo.link.task + ' · Agent 任务 ' + target));
 }
 
@@ -411,16 +515,18 @@ async function showHost(id, todo = null) {
   let view = 0;
   const show = node => { if (page === current && !document.hidden) result.replaceChildren(node); };
   const selectView = draw => {
+    observationDetail = null;
     invalidate();
     const version = ++view;
     refreshView = draw && (() => draw(node => { if (view === version) show(node); }));
     return refreshView?.();
   };
   const live = paint => {
+    observationDetail = { host:id, clear:() => paint(element('p', observationLabel('authorization_revoked'))) };
     const snapshot = snapshots.get(id);
     const list = taskList(snapshot?.tasks ?? [], false);
     list.prepend(element('p', snapshot?.cached ? '离线缓存 · ' + new Date(snapshot.time).toLocaleString() :
-      snapshot ? '同步于 ' + new Date(snapshot.time).toLocaleTimeString() : '等待主机同步'));
+      snapshot ? '同步于 ' + new Date(snapshot.time).toLocaleTimeString() : observationLabel(observationStates.get(id))));
     paint(list);
   };
   const json = value => element('pre', JSON.stringify(value, null, 2));
@@ -430,6 +536,9 @@ async function showHost(id, todo = null) {
       { label:'显示名称', name:'label', value:host.label }, { label:'HTTPS 地址', name:'url', value:host.url },
       { label:'SHA-256 指纹', name:'pin', value:host.pin }, { label:'公开证书（PEM）', name:'cert', text:true },
     ], data => manage('updateHost', data))),
+    button('重新配对观察身份', () => form('重新配对观察身份', [
+      { label:'Bridge 新签发的仅观察配对码', name:'code', secret:true },
+    ], data => manage('rebindObservation', data))),
     button('移除主机', () => form('移除 ' + host.label, [], () => manage('remove'))),
   );
   if (!host.enabled) return;
@@ -459,10 +568,19 @@ async function showHost(id, todo = null) {
   actions.append(
     button('实时任务', () => selectView(live)),
     button('历史任务', async () => { selectView(null); await history(); }),
-    button('今日统计', async () => { selectView(null); show(json((await read('statistics', { zone:Intl.DateTimeFormat().resolvedOptions().timeZone })).total)); }),
+    button('今日统计', async () => {
+      selectView(null);
+      const detail = { host:id, clear:() => result.replaceChildren(element('p', observationLabel('authorization_revoked'))) };
+      observationDetail = detail;
+      const data = await read('statistics', { zone:Intl.DateTimeFormat().resolvedOptions().timeZone });
+      if (observationDetail === detail && observationStates.get(id) !== 'authorization_revoked') show(json(data.total));
+    }),
   );
   async function history(before) {
+    const detail = { host:id, clear:() => result.replaceChildren(element('p', observationLabel('authorization_revoked'))) };
+    observationDetail = detail;
     const data = await read('history', before ? { before } : {});
+    if (observationDetail !== detail || observationStates.get(id) === 'authorization_revoked') return;
     const list = taskList(data.items, false);
     if (data.next) list.append(button('下一页', () => history(data.next)));
     show(list);
@@ -852,6 +970,11 @@ async function showWorkflows(archived = false, before = undefined, current = und
       const host = state.hosts.find(row => row.id === step.host);
       card.append(element('h4', `${step.title} · ${host?.label ?? step.host}`),
         element('p', [step.state, step.reason, step.taskId, step.operationId].filter(Boolean).join(' · ')));
+      if (archived && flow.unresolved && step.state === 'unknown' && step.operationId)
+        card.append(button('核对停放步骤', async () => {
+          await call({ mode:'workflowReconcileParked', workflow:flow.id, index, operationId:step.operationId });
+          await showWorkflows(true, before);
+        }));
       if (archived && step.operationId) card.append(button('核对步骤回执', async () => {
         const evidence = await call({ mode:'read', host:step.host, view:'receipt', id:step.operationId });
         form('步骤原回执', []).append(element('pre', JSON.stringify(evidence, null, 2)));
@@ -916,7 +1039,7 @@ async function newWorkflow() {
     const { id:operationId } = await remember('workflow', null, { title, steps }, selectedScope);
     requireAuthority(selectedScope, ticket);
     await call({ mode:'workflowCreate', operationId, title, steps, bindings });
-    confirmOperation(operationId);
+    await confirmOperation(operationId);
     await showWorkflows();
   };
   form('新建跨主机工作流', [{ label:'工作流名称', name:'title' }], data => { title = data.title; stage(); });

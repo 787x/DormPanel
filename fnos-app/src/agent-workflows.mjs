@@ -10,6 +10,7 @@ const uuid7Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 const workflowArchiveBytes = 64 * 1024;
 const workflowHistoryAge = 30 * 86_400_000;
 const creationWindow = 3 * 86_400_000;
+const idPattern = value => typeof value === 'string' && id.test(value);
 const terminal = new Set(['failed', 'cancelled', 'unknown']);
 const text = (value, limit) => typeof value === 'string' && value.trim().length > 0 &&
   Buffer.byteLength(value) <= limit && !value.includes('\0');
@@ -56,16 +57,88 @@ export class AgentWorkflows {
     return result;
   }
 
-  async details(flow) {
-    if (flow.retired) return { id:flow.id, historyUnavailable:true };
-    if (flow.steps) return publicWorkflow(flow);
-    const loaded = await this.hub.store.read('workflow-' + flow.id + '.json');
+  archiveFile(id, slot = 0) {
+    return 'workflow-' + id + (slot === 1 ? '.next.json' : '.json');
+  }
+
+  async loadArchive(flow) {
+    if (flow.steps) return structuredClone(flow);
+    const loaded = await this.hub.store.read(this.archiveFile(flow.id, flow.archiveSlot));
     ensure(loaded?.id === flow.id && loaded.owner === flow.owner &&
       loaded.creationId === flow.creationId && loaded.fingerprint === flow.fingerprint &&
       Array.isArray(loaded.steps) && loaded.steps.length <= 8 &&
       (!flow.archiveDigest || flow.archiveDigest === createHash('sha256').update(JSON.stringify(loaded)).digest('hex')),
     '归档记录无法核验');
-    return publicWorkflow(loaded);
+    return loaded;
+  }
+
+  async details(flow) {
+    if (flow.retired) return { id:flow.id, historyUnavailable:true };
+    return publicWorkflow(await this.loadArchive(flow));
+  }
+
+  async writeArchive(flow, slot) {
+    const { steps, ...index } = flow;
+    const encoded = JSON.stringify(flow);
+    ensure(Buffer.byteLength(encoded) <= workflowArchiveBytes, '工作流归档超过单文件预算，原记录已保留');
+    index.archiveSlot = slot;
+    index.archiveDigest = createHash('sha256').update(encoded).digest('hex');
+    if (flow.unresolved) index.protectedOperations = steps.filter(row => row.state === 'unknown')
+      .map(row => row.operationId).filter(Boolean);
+    await this.hub.store.save(this.archiveFile(flow.id, slot), flow);
+    return index;
+  }
+
+  async unlinkArchive(id, slot) {
+    await unlink(join(this.hub.store.dir, this.archiveFile(id, slot))).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
+
+  async reconcileParked(owner, id, position, operationId) {
+    ensure(workflowIdentity.test(id ?? '') && Number.isInteger(position) &&
+      uuid7Pattern.test(operationId ?? ''), '待核对步骤身份无效');
+    const index = this.hub.state.workflowArchive?.[id];
+    ensure(index?.owner === owner && index.unresolved && !index.retired, '待核对归档不可用');
+    const flow = await this.loadArchive(index);
+    const step = flow.steps[position];
+    ensure(step?.state === 'unknown' && step.operationId === operationId, '原步骤身份已变化');
+    const binding = () => {
+      const current = this.hub.binding(owner, step.host);
+      ensure(current && (!step.binding || step.binding === current) &&
+        this.hub.grant(this.hub.state.hosts[step.host], owner)?.clientId === step.clientId, '原步骤授权已变化');
+      return current;
+    };
+    const route = binding();
+    const read = (view, target) => this.hub.call(owner, { host:step.host, view, id:target, binding:route });
+    const receipt = await read('receipt', operationId);
+    const received = receipt.status === 200 && receipt.body.operationId === operationId &&
+      receipt.body.action === 'create' && ['received','accepted'].includes(receipt.body.state) &&
+      idPattern(receipt.body.target);
+    const target = step.taskId ?? (received ? receipt.body.target : null);
+    ensure(!step.taskId || !received || step.taskId === receipt.body.target, '原任务身份与回执冲突');
+    const task = target ? await read('task', target) : null;
+    const outcome = task?.status === 200 && task.body.id === target ? task.body.state : null;
+    const resolved = ['succeeded','failed','cancelled'].includes(outcome);
+    const rejected = !target && receipt.status === 200 && receipt.body.operationId === operationId &&
+      receipt.body.action === 'create' && ['rejected','failed','expired'].includes(receipt.body.state);
+    if (target) step.taskId = target;
+    if (resolved || rejected) step.state = resolved ? outcome === 'succeeded' ? 'complete' : outcome : 'failed';
+    step.reason = resolved ? task.body.reason ?? null : rejected ? receipt.body.reason ?? receipt.body.state :
+      receipt.body?.reason === 'operator_closed_unknown' ? 'operator_closed_unknown' :
+      target ? 'task_result_unverified' : receipt.body?.detail ?? 'bridge_outcome_unknown';
+    flow.unresolved = flow.steps.some(row => row.state === 'unknown');
+    return this.hub.change(async () => {
+      ensure(this.hub.state.workflowArchive?.[id] === index && binding() === route, '归档或原步骤授权已变化');
+      const oldSlot = index.archiveSlot ?? 0;
+      const next = await this.writeArchive(flow, 1 - oldSlot);
+      binding();
+      const state = this.hub.state;
+      await this.hub.persist({ ...state, workflowArchive:{ ...state.workflowArchive, [id]:next } });
+      // The committed index always selects a complete file, including across write failures.
+      await this.unlinkArchive(id, oldSlot).catch(() => {});
+      return publicWorkflow(flow);
+    });
   }
 
   lookup(owner, creationId) {
@@ -171,9 +244,8 @@ export class AgentWorkflows {
     let unlinkFailures = 0;
     for (const id of candidates) {
       try {
-        await unlink(join(this.hub.store.dir, 'workflow-' + id + '.json')).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
-        });
+        await this.unlinkArchive(id, 0);
+        await this.unlinkArchive(id, 1);
         delete rows[id];
       } catch {
         unlinkFailures++; // The retained marker makes a failed unlink retryable.
@@ -211,15 +283,9 @@ export class AgentWorkflows {
           delete step.prompt;
           delete step.summary;
         }
-        const { steps, ...index } = archived;
-        const encoded = JSON.stringify(archived);
-        ensure(Buffer.byteLength(encoded) <= workflowArchiveBytes, '工作流归档超过单文件预算，原记录已保留');
-        index.archiveDigest = createHash('sha256').update(encoded).digest('hex');
-        if (park) index.protectedOperations = steps.filter(row => row.state === 'unknown')
-          .map(row => row.operationId).filter(Boolean);
         const rows = { ...state.workflows };
         delete rows[flow.id];
-        await this.hub.store.save('workflow-' + flow.id + '.json', archived);
+        const index = await this.writeArchive(archived, 0);
         await this.hub.persist({ ...state, workflows:rows, workflowArchive:{ ...state.workflowArchive, [flow.id]:index } });
         return publicWorkflow(archived);
       }

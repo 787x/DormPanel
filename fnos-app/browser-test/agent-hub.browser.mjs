@@ -13,7 +13,7 @@ import { PREFIX } from '../src/server.mjs';
 import { productivityFixture } from '../test-fixtures/productivity-fixture.mjs';
 
 const fixture = process.env.DORMPANEL_BRIDGE_UI_FIXTURE;
-test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, timeout:130_000 }, async t => {
+test('AI 智能体正式导航、观察撤权与原操作恢复', { skip:!fixture, timeout:150_000 }, async t => {
   const business = await productivityFixture(t);
   const { app, web:socket } = business;
   const [cert, key, pairing] = await Promise.all(['tls.pem','tls.key','browser-pair.json']
@@ -55,10 +55,12 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     await browser.close();
     await new Promise(resolve => proxy.close(resolve));
   });
-  const page = await browser.newPage({ viewport:{ width:1280, height:800 } });
+  const context = await browser.newContext({ viewport:{ width:1280, height:800 } });
+  const page = await context.newPage();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('https://127.0.0.1:' + proxy.address().port + PREFIX + '/');
+  const base = 'https://127.0.0.1:' + proxy.address().port + PREFIX + '/';
+  await page.goto(base);
   await page.getByRole('link', { name:'AI 智能体' }).click();
   await expect(page.getByRole('heading', { name:'Agent Hub 已关闭' })).toBeVisible();
   await page.getByRole('button', { name:'启用 Agent Hub' }).click();
@@ -74,8 +76,11 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
   const python = process.env.BRIDGE_TEST_PYTHON;
   if (python) {
     const bridge = fileURLToPath(new URL('../../agent-bridge/', import.meta.url));
-    const { url } = JSON.parse(pairing);
+    const { url, hostId } = JSON.parse(pairing);
     const address = new URL(url);
+    const bridgeCommand = (...args) => execFileSync(python, [join(bridge, 'tests/hub_host.py'),
+      fixture, address.hostname, address.port, ...args], { cwd:bridge, env:{ ...process.env, PYTHONPATH:bridge },
+      encoding:'utf8' }).trim();
     const emit = kind => execFileSync(python, [join(bridge, 'tests/hub_host.py'), fixture,
       address.hostname, address.port, '--emit', kind], { cwd:bridge, env:{ ...process.env, PYTHONPATH:bridge } });
     await expect(page.getByText('同步于', { exact:false })).toBeVisible({ timeout:25_000 });
@@ -86,11 +91,17 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     await expect(page.locator('#hub-content')).toContainText('WAITING_USER', { timeout:25_000 });
     await expect(page.getByLabel('显示名称')).toHaveValue('尚未提交的草稿');
     await page.getByRole('button', { name:'关闭', exact:true }).click();
+    const observer = app.hub.state.hosts[hostId].observe.clientId;
+    bridgeCommand('--revoke-client', observer);
+    await expect(page.locator('#hub-hosts')).toContainText('观察授权已失效，请重新配对', { timeout:25_000 });
+    await expect(page.locator('#hub-content')).not.toContainText('WAITING_USER');
+    await page.getByRole('button', { name:'重新配对观察身份' }).click();
+    await page.getByLabel('Bridge 新签发的仅观察配对码').fill(bridgeCommand('--issue'));
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect(page.locator('#hub-content')).toContainText('WAITING_USER', { timeout:25_000 });
+    assert.notEqual(app.hub.state.hosts[hostId].observe.clientId, observer);
     emit('finish');
     await expect(page.locator('#hub-hosts')).toContainText('活动 0', { timeout:25_000 });
-    const bridgeCommand = (...args) => execFileSync(python, [join(bridge, 'tests/hub_host.py'),
-      fixture, address.hostname, address.port, ...args], { cwd:bridge, env:{ ...process.env, PYTHONPATH:bridge },
-      encoding:'utf8' }).trim();
     await page.getByRole('button', { name:'绑定个人控制配对' }).click();
     await page.getByLabel('Bridge 新签发的配对码').fill(bridgeCommand('--issue'));
     await page.getByRole('button', { name:'确认', exact:true }).click();
@@ -128,7 +139,6 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     await expect(page.getByRole('dialog')).not.toBeVisible({ timeout:20_000 });
     await expect(page.getByText('Fixture private permission')).toHaveCount(0);
 
-    const { hostId } = JSON.parse(pairing);
     const a = app.hub.grant(app.hub.state.hosts[hostId], '1000');
     bridgeCommand('--grant', a.clientId);
     const openProjects = async () => {
@@ -137,7 +147,7 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     };
     await page.reload();
     await openProjects();
-    await page.getByRole('button', { name:'新建任务' }).click();
+    await page.getByRole('button', { name:'新建任务' }).first().click();
     await page.getByLabel('标题', { exact:true }).fill('Old authority fixture');
     await page.getByLabel('指令', { exact:true }).fill('Should never be sent');
     await app.hub.admin('1000', { mode:'bind', host:hostId, code:bridgeCommand('--issue') });
@@ -158,7 +168,7 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     await page.getByRole('button', { name:'关联 AI 任务', exact:true }).click();
     await expect(page.getByRole('heading', { name:'Todo · AI 任务' })).toBeVisible();
     await page.getByRole('button', { name:'选择任务 · Windows · 开发主机' }).click();
-    await page.getByRole('button', { name:'新建任务' }).click();
+    await page.getByRole('button', { name:'新建任务' }).first().click();
     committed = null;
     dropMode = 'command';
     await page.getByRole('button', { name:'确认', exact:true }).click();
@@ -182,6 +192,71 @@ test('AI 智能体正式导航、HTTPS 管理及观察配对', { skip:!fixture, 
     assert.deepEqual(published.body.items.filter(row => row.title === '恢复原 Todo 业务测试').map(row => row.id), [target]);
     assert.equal((await business.read('todo.task', { id:task })).data.task.text, '恢复原 Todo 业务测试');
 
+    await page.goto(base);
+    await page.getByRole('link', { name:'AI 智能体' }).click();
+    const recoveryIndex = current => current.evaluate(() => JSON.parse(localStorage.getItem('dormpanel.agent.operations.v1')));
+    const reserveTask = async title => {
+      await openProjects();
+      await page.getByRole('button', { name:'新建任务' }).last().click();
+      await page.getByLabel('标题', { exact:true }).fill(title);
+      await page.getByLabel('指令', { exact:true }).fill('Deterministic receipt fixture');
+    };
+    await reserveTask('Expiry fixture browser');
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await page.getByRole('button', { name:'托管队列' }).click();
+    await page.getByRole('button', { name:'Expiry fixture browser · waiting', exact:true }).click({ timeout:20_000 });
+    await page.getByRole('button', { name:'核对权限请求' }).click();
+    committed = null;
+    dropMode = 'command';
+    await page.getByRole('button', { name:'拒绝本次' }).click();
+    await expect.poll(() => committed?.operationId).toBeTruthy();
+    const expiry = committed.operationId;
+    await page.reload();
+    await page.getByRole('button', { name:'恢复原操作' }).click();
+    await page.getByRole('button', { name:'控制 · ' + expiry, exact:true }).click();
+    await expect(page.getByRole('dialog')).toContainText('原请求已过期');
+    assert.equal((await recoveryIndex(page)).find(row => row.id === expiry).confirmed, true);
+    await page.getByRole('button', { name:'关闭', exact:true }).click();
+
+    const lostTitle = 'Browser detached operation';
+    await reserveTask(lostTitle);
+    committed = null;
+    dropMode = 'command';
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect.poll(() => committed?.target).toBeTruthy();
+    const lost = committed.operationId;
+    await app.hub.admin('1000', { mode:'bind', host:hostId, code:bridgeCommand('--issue') });
+    bridgeCommand('--grant', app.hub.grant(app.hub.state.hosts[hostId], '1000').clientId);
+    const other = await page.context().newPage();
+    await other.goto(base);
+    await other.getByRole('link', { name:'AI 智能体' }).click();
+    const openRecovery = async (tab, id) => {
+      await tab.getByRole('button', { name:'恢复原操作' }).click();
+      await tab.getByRole('button', { name:'控制 · ' + id, exact:true }).click();
+    };
+    await openRecovery(other, lost);
+    await expect(other.getByRole('dialog')).toContainText('原授权已失效');
+    await other.getByRole('button', { name:'停止本机重试' }).click();
+    await other.getByRole('button', { name:'控制 · ' + lost, exact:true }).click();
+    await other.getByRole('button', { name:'解除本地重试关联' }).click();
+    await other.getByRole('button', { name:'确认', exact:true }).click();
+    await expect.poll(async () => (await recoveryIndex(page)).find(row => row.id === lost)?.detached).toBe(true);
+    await other.close();
+    await page.reload();
+    await reserveTask(lostTitle);
+    const refused = new Promise(resolve => page.once('dialog', async dialog => {
+      await dialog.dismiss();
+      resolve(dialog.message());
+    }));
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    assert.match(await refused, /原操作可能已经执行/);
+    assert.equal((await recoveryIndex(page)).filter(row => row.id === lost).length, 1);
+    assert.ok((await app.hub.call('1000', { host:hostId, view:'queue' })).body.items.every(row => row.title !== lostTitle));
+    await page.getByRole('button', { name:'关闭', exact:true }).click();
+    await reserveTask('Browser independent operation');
+    await page.getByRole('button', { name:'确认', exact:true }).click();
+    await expect.poll(async () => (await app.hub.call('1000', { host:hostId, view:'queue' })).body.items
+      .filter(row => row.title === 'Browser independent operation').length).toBe(1);
   }
   assert.deepEqual(errors, []);
   if (process.env.DORMPANEL_HUB_SCREENSHOT) await page.screenshot({ path:process.env.DORMPANEL_HUB_SCREENSHOT });

@@ -1,3 +1,4 @@
+import { isNewReceipt, receiptCanArchive, receiptEvidence } from '../web/agent-receipts.js';
 import { readdir } from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { request } from 'node:https';
@@ -107,6 +108,11 @@ function canonical(value) {
   return value;
 }
 
+export function sameObservation(left, right) {
+  return left.id === right.id && left.url === right.url && left.pin === right.pin &&
+    left.observe?.clientId === right.observe?.clientId;
+}
+
 async function verifyBridge(host) {
   const hostname = new URL(host.url).hostname;
   ensure(new X509Certificate(host.cert).checkIP(hostname) === hostname, '证书 IP SAN 不匹配');
@@ -162,9 +168,11 @@ export class AgentHub {
   status(owner) {
     const operations = Object.values(this.state.operations);
     return { version: 1, principal:digest(JSON.stringify(['web', owner])), enabled: this.state.enabled, capacity:{ operations:operations.length, ordinaryLimit:normalJournalLimit,
-      limit:journalLimit, archiveBuckets:4096, archiveBucketLimit:this.archiveBucketLimit, archiveBucketBytes, unknown:operations.filter(row => !row.settled).length,
+      limit:journalLimit, archiveBuckets:4096, archiveBucketLimit:this.archiveBucketLimit, archiveBucketBytes, unknown:operations.filter(row => !receiptCanArchive(row)).length,
       closedBefore:this.state.commandClosedBefore ?? 0 }, lan: Boolean(this.mobileListener), hosts: Object.values(this.state.hosts).map(host => ({
       id: host.id, label: host.label, url: host.url, enabled: host.enabled, pin: host.pin,
+      observationState:host.enabled && this.state.enabled ?
+        this.observed.get(host.id)?.status ?? (host.observationRevoked === host.observe.clientId ? 'authorization_revoked' : 'connecting') : 'disabled',
       controlPaired: !!own(host.grants, owner), controlBinding:this.binding(owner, host.id), ipcObserve: host.ipcObserve === true,
       ipcControlPaired: !!own(host.grants, IPC_PRINCIPAL), lastSynchronizedAt: this.observed.get(host.id)?.time ?? null,
       mobileClients: Object.values(this.state.mobile ?? {}).filter(row => row.hostId === host.id)
@@ -215,6 +223,17 @@ export class AgentHub {
           ensure(verified.status === 200 && verified.body.hostId === host.id && verified.body.version === 1,
             '原观察身份无法通过新连接核验');
           state.hosts[host.id] = candidate;
+          break;
+        }
+        case 'rebindObservation': {
+          ensure(host?.enabled, '观察主机不可用');
+          const grant = await pair(host, input.code, 'fnOS-observer');
+          ensure(grant.scopes.length === 1 && grant.scopes[0] === 'observe', '聚合配对需要仅观察配对码');
+          const verified = await upstream(host, 'snapshot', { grant });
+          ensure(verified.status === 200 && verified.body.hostId === host.id && verified.body.version === 1,
+            '无法核验新观察身份');
+          host.observe = grant;
+          delete host.observationRevoked;
           break;
         }
         case 'bind':
@@ -352,13 +371,22 @@ export class AgentHub {
   async recordReceipt(owner, host, grant, id, result, fingerprint, binding, fromPost = false) {
     const { status, body } = result;
     if (body?.operationId !== id) return;
-    const state = status === 200 && ['received','accepted','rejected','observed','failed','archived',
-      'dispatching','unknown'].includes(body.state) ? body.state :
-      fromPost && status >= 400 && status < 600 && status !== 410 &&
-      body.admission === 'notAccepted' ? 'notAccepted' : null;
-    if (!state) return;
-    const score = { notAccepted:0, dispatching:1, received:2, accepted:2, unknown:3,
-      rejected:4, observed:4, failed:4, archived:5 };
+    const rejected = fromPost && status >= 400 && status < 600 && status !== 410 && body.admission === 'notAccepted';
+    let evidence = receiptEvidence(body.action, status === 200 ? body : rejected ? { ...body, state:'notAccepted' } : null);
+    if (!evidence) return;
+    if (body.action === 'steer' && body.state === 'accepted' && !fromPost && identity.test(body.target ?? '')) {
+      // A successful end of the original run leaves a steer receipt accepted. Read the receipt
+      // again after checking the task, so a concurrent transition to unknown wins.
+      try {
+        const task = await upstream(host, 'control/tasks/' + encodeURIComponent(body.target), { grant });
+        if (task.status === 200 && task.body.id === body.target &&
+          ['succeeded','failed','cancelled'].includes(task.body.state)) {
+          const current = await upstream(host, 'control/receipts/' + id, { grant });
+          if (current.status === 200 && current.body.operationId === id && current.body.action === 'steer' &&
+            current.body.target === body.target) evidence = receiptEvidence('steer', { ...current.body, effectKnown:true }) ?? evidence;
+        }
+      } catch { /* Absence of task evidence keeps the route protected. */ }
+    }
     await this.change(async () => {
       if (!this.sameRoute(owner, host, grant) || binding !== undefined &&
         binding !== this.binding(owner, host.id)) return;
@@ -369,10 +397,9 @@ export class AgentHub {
       const row = hot ?? own(archive ?? {}, id);
       if (!row?.fingerprint || row.owner !== owner || row.hostId !== host.id ||
         row.clientId !== grant.clientId || row.fingerprint !== fingerprint ||
-        status === 200 && row.action && row.action !== body.action ||
-        (score[row.receiptState] ?? (row.settled ? score.received : -1)) >= score[state]) return;
-      const updated = { ...row, receiptState:state,
-        settled:!['dispatching','unknown'].includes(state) && body.reason !== 'operator_closed_unknown' };
+        status === 200 && row.action && row.action !== body.action || !isNewReceipt(row, evidence)) return;
+      const updated = { ...row, receiptState:evidence.state, receiptReason:evidence.reason,
+        receiptUpdated:evidence.updated, receiptOutcome:evidence.outcome, settled:evidence.settled };
       if (hot) {
         await this.persist({ ...this.state, operations:{ ...this.state.operations, [id]:updated } });
       } else {
@@ -387,6 +414,9 @@ export class AgentHub {
     ensure(host?.enabled, '主机不可用');
     ensure(owner !== IPC_PRINCIPAL || host.ipcObserve, '此主机未授权本机 CLI/MCP');
     const readOnly = observation.has(view);
+    if (readOnly && (host.observationRevoked === host.observe.clientId ||
+      this.observed.get(hostId)?.status === 'authorization_revoked'))
+      return { status:403, body:{ detail:'observation_authorization_revoked' } };
     const grant = readOnly ? host.observe : this.grant(host, owner);
     ensure(grant, '当前管理员需要独立配对');
     if (binding !== undefined) this.requireBindings(owner, { [hostId]:binding });
@@ -414,7 +444,18 @@ export class AgentHub {
     }
     ensure(this.sameRoute(owner, host, grant, readOnly), '连接或授权已变更');
     const result = await upstream(host, path, { grant, query });
-    if (receipt) await this.recordReceipt(owner, host, grant, id, result, receipt.fingerprint, binding);
+    if (readOnly) {
+      if ([401,403].includes(result.status)) this.rejectObservation?.(host);
+      if (this.observed.get(hostId)?.status === 'authorization_revoked')
+        return { status:403, body:{ detail:'observation_authorization_revoked' } };
+    }
+    if (receipt) {
+      await this.recordReceipt(owner, host, grant, id, result, receipt.fingerprint, binding);
+      if (result.status === 200 && result.body.action === 'steer' && result.body.state === 'accepted') {
+        const row = await this.operation(id);
+        if (row?.receiptOutcome === 'accepted' && row.receiptUpdated === result.body.updated) result.body.effectKnown = true;
+      }
+    }
     ensure(this.sameRoute(owner, host, grant, readOnly), '连接或授权已变更');
     if (binding !== undefined) this.requireBindings(owner, { [hostId]:binding });
     if (view === 'snapshot' && result.status === 200) {
@@ -441,7 +482,7 @@ export class AgentHub {
     }
     const buckets = new Map();
     for (const [id, row] of Object.entries(state.operations)) {
-      if (!row.settled && row.phase !== 'reserved' || inUse.has(id) || issuedAt(id) > closedBefore) continue;
+      if (!receiptCanArchive(row) || inUse.has(id) || issuedAt(id) > closedBefore) continue;
       const name = archiveName(id);
       if (!buckets.has(name)) buckets.set(name, {});
       buckets.get(name)[id] = row;
@@ -460,7 +501,7 @@ export class AgentHub {
       let bytes = Buffer.byteLength(JSON.stringify(archive));
       const removable = Object.keys(archive).filter(id => operationId.test(id) &&
         issuedAt(id) <= closedBefore && !inUse.has(id) &&
-        (archive[id].settled || archive[id].phase === 'reserved')).sort();
+        receiptCanArchive(archive[id])).sort();
       for (const id of removable) {
         if (remaining <= this.archiveBucketLimit && bytes <= archiveBucketBytes &&
           Date.now() - issuedAt(id) <= 30 * 86_400_000) break;

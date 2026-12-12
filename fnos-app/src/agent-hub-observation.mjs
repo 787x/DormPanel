@@ -1,5 +1,9 @@
 import WebSocket from 'ws';
-import { bridgeStream, upstream } from './agent-hub.mjs';
+import { bridgeStream, upstream, sameObservation } from './agent-hub.mjs';
+
+const denied = status => status === 401 || status === 403;
+class ObservationDenied extends Error {}
+class ObservationProtocol extends Error {}
 
 /** REST supplies projections; a distinct validated stream establishes each host's freshness. */
 export class HubObservation {
@@ -11,11 +15,16 @@ export class HubObservation {
 
   start() {
     this.hub.changed.add(this.changed);
+    this.hub.rejectObservation = host => {
+      const source = this.sources.get(host.id);
+      if (source && sameObservation(source.host, host)) this.reject(source);
+    };
     this.reconcile();
   }
 
   stop() {
     this.hub.changed.delete(this.changed);
+    delete this.hub.rejectObservation;
     for (const source of this.sources.values()) this.release(source);
     this.sources.clear();
   }
@@ -31,8 +40,7 @@ export class HubObservation {
   reconcile() {
     const hosts = this.hub.state.enabled ? Object.values(this.hub.state.hosts).filter(host => host.enabled) : [];
     for (const [id, source] of this.sources) {
-      if (!hosts.some(host => host.id === id && host.observe.clientId === source.host.observe.clientId &&
-        host.url === source.host.url && host.pin === source.host.pin)) {
+      if (!hosts.some(host => sameObservation(host, source.host))) {
         this.sources.delete(id);
         this.release(source);
       }
@@ -41,7 +49,8 @@ export class HubObservation {
       if (this.sources.has(host.id)) continue;
       const source = { host, delay:1_000, dead:false };
       this.sources.set(host.id, source);
-      void this.connect(source);
+      if (host.observationRevoked === host.observe.clientId) this.reject(source, false);
+      else void this.connect(source);
     }
   }
 
@@ -50,10 +59,36 @@ export class HubObservation {
     return 'state-' + Buffer.from(source.host.id).toString('base64url') + '.json';
   }
 
+  active(source) {
+    const host = this.hub.state.hosts[source.host.id];
+    return !source.dead && this.sources.get(source.host.id) === source &&
+      this.hub.state.enabled && host?.enabled && sameObservation(host, source.host);
+  }
+
+  reject(source, persist = true) {
+    if (!this.active(source) || source.rejected) return;
+    source.rejected = true;
+    clearTimeout(source.timer);
+    clearTimeout(source.refreshTimer);
+    source.socket?.terminate();
+    this.hub.observed.set(source.host.id, { status:'authorization_revoked', current:false });
+    if (persist) void this.hub.change(async () => {
+      if (!this.active(source)) return;
+      const state = this.hub.state;
+      const host = { ...state.hosts[source.host.id], observationRevoked:source.host.observe.clientId };
+      await this.hub.persist({ ...state, hosts:{ ...state.hosts, [host.id]:host } });
+      await this.hub.store.save(this.file(source), { hostId:host.id, clientId:host.observe.clientId, revoked:true });
+    }).catch(() => {
+      // Cold startup always requires fresh authorization before exposing projection content.
+    });
+  }
+
   async snapshot(source) {
     const { status, body } = await upstream(source.host, 'snapshot', { grant: source.host.observe });
+    if (denied(status)) throw new ObservationDenied();
+    if (status >= 500) throw new Error('Bridge snapshot temporarily unavailable');
     if (status !== 200 || body.version !== 1 || body.hostId !== source.host.id ||
-      !Number.isSafeInteger(body.cursor) || typeof body.epoch !== 'string') throw new Error('Invalid source snapshot');
+      !Number.isSafeInteger(body.cursor) || typeof body.epoch !== 'string') throw new ObservationProtocol('Invalid source snapshot');
     return body;
   }
 
@@ -67,25 +102,33 @@ export class HubObservation {
   }
 
   async connect(source) {
-    const schedule = () => {
-      if (source.dead) return;
+    if (!this.active(source) || source.rejected) return;
+    const attempt = Symbol();
+    source.attempt = attempt;
+    const active = () => this.active(source) && !source.rejected && source.attempt === attempt;
+    const schedule = status => {
+      if (!active()) return;
+      source.attempt = null;
       const previous = this.hub.observed.get(source.host.id);
-      if (previous) this.hub.observed.set(source.host.id, { ...previous, current:false });
+      this.hub.observed.set(source.host.id, status === 'offline' ? { ...previous, current:false, status } :
+        { current:false, status });
       clearTimeout(source.timer);
       clearTimeout(source.refreshTimer);
+      source.refreshTimer = null;
       source.timer = setTimeout(() => void this.connect(source), source.delay);
       source.timer.unref();
       source.delay = Math.min(source.delay * 2, 90_000);
     };
+    const failure = error => {
+      if (!active()) return;
+      if (error instanceof ObservationDenied) this.reject(source);
+      else schedule(error instanceof ObservationProtocol ? 'protocol_error' :
+        /^(?:ERR_TLS|CERT_|DEPTH_|SELF_SIGNED|UNABLE_TO_VERIFY)/.test(error?.code ?? '') ? 'tls_error' : 'offline');
+    };
     try {
-      if (!source.loaded) {
-        source.loaded = true;
-        const cache = await this.hub.store.read(this.file(source)).catch(() => null);
-        if (!source.dead && cache?.hostId === source.host.id && cache?.clientId === source.host.observe.clientId)
-          this.hub.observed.set(source.host.id, { ...cache, current:false });
-      }
+      // Do not publish a disk snapshot before this process has authenticated its authority.
       const snapshot = await this.snapshot(source);
-      if (source.dead) return;
+      if (!active()) return;
       const { epoch } = snapshot;
       let cursor = snapshot.cursor;
       let refreshing = false;
@@ -93,54 +136,71 @@ export class HubObservation {
       const socket = bridgeStream(source.host, source.host.observe, { epoch, cursor });
       source.socket = socket;
       const expire = () => {
+        if (!active()) return;
         clearTimeout(source.timer);
         source.timer = setTimeout(() => socket.terminate(), 50_000);
         source.timer.unref();
       };
       socket.on('open', expire);
-      socket.on('close', schedule);
-      socket.on('error', () => { if (socket.readyState < WebSocket.CLOSING) socket.terminate(); });
-      socket.on('unexpected-response', (_, response) => { response.resume(); socket.terminate(); });
+      socket.on('close', code => {
+        if (!active()) return;
+        if (code === 4401) this.reject(source);
+        else schedule('offline');
+      });
+      socket.on('error', error => { failure(error); if (socket.readyState < WebSocket.CLOSING) socket.terminate(); });
+      socket.on('unexpected-response', (_, response) => {
+        response.resume();
+        if (active() && denied(response.statusCode)) this.reject(source);
+        else schedule('offline');
+        socket.terminate();
+      });
       const queueRefresh = () => {
-        if (!synchronized || refreshing || source.refreshTimer) return;
+        if (!active() || !synchronized || refreshing || source.refreshTimer) return;
         source.refreshTimer = setTimeout(async () => {
           source.refreshTimer = null;
           refreshing = true;
           let retry = false;
           try {
             const body = await this.snapshot(source);
-            if (source.dead || socket.readyState !== WebSocket.OPEN || body.epoch !== epoch) return;
+            if (!active() || socket.readyState !== WebSocket.OPEN || body.epoch !== epoch) return;
             if (body.cursor !== cursor) {
               retry = true;
               return;
             }
-            const record = { time:Date.now(), hostId:source.host.id, clientId:source.host.observe.clientId,
+            const record = { status:'online', time:Date.now(), hostId:source.host.id, clientId:source.host.observe.clientId, url:source.host.url, pin:source.host.pin,
               snapshot:this.projection(body) };
             this.hub.observed.set(source.host.id, { ...record, current:true });
             if (source.persistedEpoch !== epoch || record.time - (source.persistedAt ?? 0) >=
                 (source.persistedCursor === cursor ? 120_000 : 10_000)) {
               const savedCursor = cursor;
               await this.hub.change(async () => {
-                if (!source.dead) await this.hub.store.save(this.file(source), record);
+                if (active() && socket.readyState === WebSocket.OPEN) await this.hub.store.save(this.file(source), record);
               });
               source.persistedCursor = savedCursor;
               source.persistedEpoch = epoch;
               source.persistedAt = record.time;
             }
             retry = cursor !== body.cursor;
-          } catch {
+          } catch (error) {
+            failure(error);
             socket.terminate();
           } finally {
             refreshing = false;
-            if (retry && !source.dead && socket.readyState === WebSocket.OPEN) queueRefresh();
+            if (retry && active() && socket.readyState === WebSocket.OPEN) queueRefresh();
           }
         }, 250);
         source.refreshTimer.unref();
       };
       socket.on('message', (frame, binary) => {
+        if (!active()) return;
         try {
           if (binary) throw new Error();
           const value = JSON.parse(frame);
+          if (value.type === 'reset') {
+            schedule('offline');
+            socket.terminate();
+            return;
+          }
           if (value.version !== 1 || value.hostId !== source.host.id || value.epoch !== epoch) throw new Error();
           expire();
           if (value.type !== 'ready') {
@@ -152,8 +212,8 @@ export class HubObservation {
             source.delay = 1_000;
           }
           queueRefresh();
-        } catch { socket.terminate(); }
+        } catch { schedule('protocol_error'); socket.terminate(); }
       });
-    } catch { schedule(); }
+    } catch (error) { failure(error); }
   }
 }

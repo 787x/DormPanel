@@ -110,6 +110,10 @@ Web 工作流创建单独接受 UUIDv7。Hub 以管理员主体和创建 UUIDv7 
 
 派送经过步骤预留、Hub 转发记录预留、可能已派送以及 Bridge 回执核对。只有 Bridge 可证明操作已接收。缺少回执时允许受授权用户核对原 UUIDv7；仍留在可派送状态时可以用原参数及原 Bridge 主体恢复该次派送。Bridge 确认的接收窗口关闭保留远端结果未知状态。Hub 本机容量回收边界返回独立的 `hub_window_closed`，无 `admission: notAccepted`，不能作为 Bridge 已拒绝原操作的证据。
 
+Hub 对 POST 和按原身份查询的 GET 使用同一套回执归约。`create/retry + received` 并带任务 ID 证明任务已受理。`interrupt + accepted` 保留原路由，后续可转为 `observed` 或 `unknown`。`steer + accepted` 表示 Provider 已接受指令，Hub 可按需核对原任务已正常终结以及原回执仍为 `accepted`。Git 工作区身份待核对时继续保护原路由。归约按 Bridge 允许的状态转换及同状态 `updated` 证据处理迟到响应。`settled` 表示日志可按保留规则整理，任务最终执行结果仍通过源任务核对。
+
+`expired` 是真实请求过期的权威回执，可以结束该请求的浏览器恢复记录。`archived / operator_closed_unknown` 表示管理员结束未知操作管理，原外部效果仍未知。`dispatching`、效果未确认的 `accepted`、`unknown` 和管理员关闭记录继续保留原路由。`operation_window_closed`、`hub_window_closed`、`hub_receipt_history_unavailable`、回执缺失及网络错误均保留结果不确定性。匹配的 `admission: notAccepted` 只证明该次接收失败。
+
 ### 关联授权与历史可用性
 
 Web 控制请求和工作流创建携带用户确认时的授权绑定。Hub 在读取项目、保存工作流和实际派送时使用相同绑定。fnOS IPC 的独立审批另外绑定源主机、Bridge 客户端、项目、工作区及任务身份。工作流本体接受 SHA-256 ID 和旧 UUID。创建 UUIDv7、fnOS 操作号以及步骤任务 ID 各自有独立语义。
