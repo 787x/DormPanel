@@ -20,10 +20,11 @@ DormPanel 是一个面向 **小米 Redmi 小爱触屏音箱 Pro 8（X08E）** �
 
 | 组件 | 当前公开版本 | 适合谁 | 是否必需 |
 | --- | --- | --- | --- |
-| [X08E 应用](https://github.com/787x/DormPanel/releases/tag/v0.2.1) | **0.2.1** | 在小爱触屏音箱 Pro 8 上使用桌面、天气、控制与课表 | 核心应用 |
-| [Phone 应用](https://github.com/787x/DormPanel/releases/tag/v0.1.13) | **0.1.13** | 在 Android 手机上查看、编辑课程、Todo 和备忘，以及添加桌面小部件 | 可选 |
-| [fnOS Schedule Manager](https://github.com/787x/DormPanel/releases/tag/fpk-v0.8.3) | **0.8.3 · Pre-release** | 在 NAS 浏览器中管理课程、Todo、备忘、工作区和备份 | 可选 |
-| [Home Assistant 集成](https://github.com/787x/DormPanel/releases/tag/ha-v0.1.3) | **0.1.3** | 在 HA 中控制 X08E 并发送课表或 APK | 可选 |
+| [X08E 应用](https://github.com/787x/DormPanel/releases/tag/v0.3.0) | **0.3.0** | 在小爱触屏音箱 Pro 8 上使用桌面、天气、控制与课表 | 核心应用 |
+| [Phone 应用](https://github.com/787x/DormPanel/releases/tag/v0.3.0) | **0.2.0** | 在 Android 手机上管理课表、效率工具和 AI 任务，使用系统提醒与桌面小组件 | 可选 |
+| [fnOS Schedule Manager](https://github.com/787x/DormPanel/releases/tag/fpk-v0.9.0) | **0.9.0 · Pre-release** | 在 NAS 浏览器中管理课程和共享效率工具，按需集中管理多台 Agent Bridge | 可选 |
+| [Home Assistant 集成](https://github.com/787x/DormPanel/releases/tag/ha-v0.2.0) | **0.2.0** | 在 HA 中控制 X08E、发送课表或 APK，并用 AI 状态和事件触发自动化 | 可选 |
+| [Agent Bridge](https://github.com/787x/DormPanel/releases/tag/bridge-v0.1.0) | **0.1.0 · Pre-release** | 在 Windows、Linux 或 macOS 上接入开发智能体，供各端安全配对 | 可选 |
 
 X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不需要 NAS 或 Home Assistant；两台 Android 设备通过 WebDAV 同步课表、Todo 和备忘也不要求安装 FPK。**
 
@@ -33,7 +34,9 @@ X08E 与 Phone 的版本号独立。**仅使用 X08E 的本地卡片和工具不
 
 ### AI 智能体
 
-- **电脑直连**。在 Windows、macOS 或 Linux 运行 Agent Bridge，在 X08E 的「AI 智能体」或 Phone 的「管理 → AI 智能体」核对证书并配对。仅观察模式即可查看活动、历史与提醒。
+X08E 在灵动岛和桌面卡片显示任务进度与等待提醒。Phone 可用系统通知和 AI 桌面小组件查看任务。两端的智能体中心支持查看会话，并按项目授权提交任务、远程审批和关联 Todo。
+
+- **电脑直连**。在 Windows、macOS 或 Linux 运行 [Agent Bridge](https://github.com/787x/DormPanel/releases/tag/bridge-v0.1.0)，在 X08E 的「AI 智能体」或 Phone 的「管理 → AI 智能体」核对证书并配对。仅观察模式即可查看活动、历史与提醒。
 - **可选 fnOS 集中管理**。在 fnOS 管理页启用 Agent Hub，添加多台 Bridge，为每个控制主体单独配对。管理员可管理队列、审批和跨主机工作流，也可以通过独立 HTTPS/WSS 监听向 Android 设备提供连接。
 - **可选 Home Assistant**。在现有 DormPanel 集成中配对只读来源，使用有限状态实体和脱敏事件触发确定性的自动化。
 
@@ -112,11 +115,12 @@ X08E 天气功能可以选择 **和风天气（QWeather）**或 **Home Assistant
 
 - **课程表中继**：从 HA 面板向已注册的 X08E 发送 ICS、支持的湖北大学 CSV/XLS，设备预览并本地确认后导入；
 - **APK 中继**：从 HA 面板发送 APK，经设备验证、DormPanel 确认和 Android 系统安装确认后安装；
+- **AI 自动化**：可以只读配对 Agent Bridge 或 fnOS Agent Hub，用 AI 状态实体和脱敏事件触发 HA 自动化。
 - **辅助实体联动**：可将亮度、音量、黑屏、主题、透明度、常亮、自启等选项绑定到已有 HA Helpers。
 
 一般的 HA 灯光/传感器控制不要求先安装此自定义集成；上述中继功能则需要它。更多信息见 [Home Assistant 接入](docs/PR4-home-assistant.md)、[完整家居控制](docs/PR5-home-control.md)及 [XLS 中继](docs/pr52-ha-xls.md)。
 
-HA 集成 0.1.3 支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overview` 卡片切换设备、直接操作 X08E 的 10 项原生设置，并查看设备的实际状态与文件传输记录。原生实体也可用于仪表盘和自动化，无需创建 Helper；已有 Helper 绑定可用于兼容旧版 HA 集成。安装、升级和操作步骤见 [DormPanel HA 管理指南](docs/ha-dormpanel-management.md)。
+HA 集成 0.2.0 支持从 HA 侧边栏和 Lovelace 的 `custom:dormpanel-overview` 卡片切换设备、直接操作 X08E 的 10 项原生设置，并查看设备的实际状态与文件传输记录。原生实体也可用于仪表盘和自动化，无需创建 Helper；已有 Helper 绑定可用于兼容旧版 HA 集成。安装、升级和操作步骤见 [DormPanel HA 管理指南](docs/ha-dormpanel-management.md)。
 
 ### 5. X08E 控制中心与系统共存
 
@@ -226,7 +230,7 @@ fnOS FPK ──┘  （可选：网页管理、备份、历史、CLI/MCP）
 
 ## fnOS：可选的 NAS 课程管理器
 
-[fnOS Schedule Manager 0.8.3](https://github.com/787x/DormPanel/releases/tag/fpk-v0.8.3) 提供适合浏览器的课程管理界面，并需要 fnOS 官方 **Node.js 22** 运行环境。
+[fnOS Schedule Manager 0.9.0](https://github.com/787x/DormPanel/releases/tag/fpk-v0.9.0) 提供适合浏览器的课程管理界面，并需要 fnOS 官方 **Node.js 22** 运行环境。可在管理页启用 Agent Hub，集中查看多台主机、处理审批，并编排跨主机工作流。
 
 主要支持：
 
@@ -240,22 +244,23 @@ fnOS FPK ──┘  （可选：网页管理、备份、历史、CLI/MCP）
 
 它是**可选的管理端**，不是必须部署的 Sync v3 中央服务器；没有 fnOS 也可以使用 WebDAV 共享课表。FPK 目前标记为 **Pre-release**。升级已安装 FPK 请使用 fnOS 官方应用中心的较高版本原位升级，不要通过可能先卸载旧包的命令强行安装。
 
-详见 [fnOS 课程管理](docs/pr71-course-management.md) 与 [fnOS 发布说明](docs/RELEASE-fpk-0.8.3.md)。
+详见 [fnOS 课程管理](docs/pr71-course-management.md) 与 [fnOS 发布说明](docs/RELEASE-fpk-0.9.0.md)。
 
 ## 快速开始
 
 ### 第一步：下载安装
 
-1. **X08E**：从 [X08E v0.2.1 Release](https://github.com/787x/DormPanel/releases/tag/v0.2.1) 下载 `DormPanel-X08E-0.2.1.apk`。
-2. **Phone**（可选）：从 [Android v0.1.13 Release](https://github.com/787x/DormPanel/releases/tag/v0.1.13) 下载 `DormPanel-Phone-0.1.13.apk`。
-3. **fnOS**（可选）：从 [fpk-v0.8.3](https://github.com/787x/DormPanel/releases/tag/fpk-v0.8.3) 下载 `dormpanel-schedule-manager-0.8.3.fpk`，通过官方应用中心安装。
-4. **HA 集成**（按需）：从 [ha-v0.1.3](https://github.com/787x/DormPanel/releases/tag/ha-v0.1.3) 获取 `DormPanel-HA-0.1.3.zip`，按 [安装说明](docs/RELEASE-ha-0.1.3.md) 复制代码后重启 HA。首次安装需添加 DormPanel 集成，升级保留已有配置。
+1. **X08E**：从 [Android v0.3.0 Release](https://github.com/787x/DormPanel/releases/tag/v0.3.0) 下载 `DormPanel-X08E-0.3.0.apk`。
+2. **Phone**（可选）：从 [同一 Android Release](https://github.com/787x/DormPanel/releases/tag/v0.3.0) 下载 `DormPanel-Phone-0.2.0.apk`。
+3. **fnOS**（可选）：从 [fpk-v0.9.0](https://github.com/787x/DormPanel/releases/tag/fpk-v0.9.0) 下载 `dormpanel-schedule-manager-0.9.0.fpk`，通过官方应用中心安装。
+4. **HA 集成**（按需）：从 [ha-v0.2.0](https://github.com/787x/DormPanel/releases/tag/ha-v0.2.0) 获取 `DormPanel-HA-0.2.0.zip`，按 [安装说明](docs/RELEASE-ha-0.2.0.md) 复制代码后重启 HA。首次安装需添加 DormPanel 集成，升级保留已有配置。
+5. **Agent Bridge**（按需）：从 [bridge-v0.1.0](https://github.com/787x/DormPanel/releases/tag/bridge-v0.1.0) 下载 Windows x64 便携包或 Linux/macOS 部署材料，按 [部署指南](docs/agent-bridge-guide.md) 启动后在客户端核对证书并配对。
 
 下载后请按 Release 内的 `SHA256SUMS.txt` 校验文件。Android APK 可以通过系统安装器安装，或在具备 ADB 的电脑上原位安装：
 
 ```bash
-adb install -r DormPanel-X08E-0.2.1.apk
-# Phone 使用：adb install -r DormPanel-Phone-0.1.13.apk
+adb install -r DormPanel-X08E-0.3.0.apk
+# Phone 使用：adb install -r DormPanel-Phone-0.2.0.apk
 ```
 
 **升级已有安装时不要卸载重装或清除应用数据**，尤其是使用了 WebDAV、HA 凭据及加密本地状态的设备。签名不一致时应停止安装，不能通过卸载旧版来绕过。
@@ -311,9 +316,10 @@ X08E 支持多主机 AI 监控、灵动岛、实时任务提醒、桌面卡片�
 
 ## 更多文档
 
-- [最新 X08E 发布说明](https://github.com/787x/DormPanel/releases/tag/v0.2.1)
-- [Home Assistant 0.1.3 发布说明](docs/RELEASE-ha-0.1.3.md)
-- [fnOS 0.8.3 发布说明](docs/RELEASE-fpk-0.8.3.md)
+- [最新 Android 发布说明](https://github.com/787x/DormPanel/releases/tag/v0.3.0)
+- [Home Assistant 0.2.0 发布说明](docs/RELEASE-ha-0.2.0.md)
+- [fnOS 0.9.0 发布说明](docs/RELEASE-fpk-0.9.0.md)
+- [Agent Bridge 0.1.0 发布说明](docs/RELEASE-bridge-0.1.0.md)
 - [X08E 天气功能与和风配置](docs/x08e-weather.md)
 - [X08E AirPlay 音频接收](docs/x08e-airplay.md)
 - [扫码配置 HA / WebDAV / 和风天气](docs/PR26-settings-phone-entry.md)

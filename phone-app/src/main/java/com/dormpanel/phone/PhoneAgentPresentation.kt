@@ -1,6 +1,5 @@
 package com.dormpanel.phone
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -136,7 +135,7 @@ internal class PhoneAgentPresentation(private val context: Context, private val 
             NotificationCompat.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_timetable)
                 .setContentTitle(title)
-                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setContentIntent(open(context, state.endpointId, alert.taskId))
                 .setOnlyAlertOnce(true).setAutoCancel(true).build())
         return true
