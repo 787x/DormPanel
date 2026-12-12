@@ -58,7 +58,7 @@ async function equalOriginal(f, before) {
 }
 linux('多工作区、候选/capture/attempt/abandoned、真实冲突、凭据证书和私有历史精确恢复', async t => {
   const f = await fixture(t), before = await original(f), created = await f.manager.create(f.location);
-  assert(created.verified); assert.equal(created.workspaceCount, 4); assert.equal(created.appVersion, '0.8.3');
+  assert(created.verified); assert.equal(created.workspaceCount, 4); assert.equal(created.appVersion, '0.9.0');
   assert(created.dependencies.some(d => d.included)); assert(created.dependencies.some(d => !d.included && d.type === 'webdav'));
   const newerLocal = await f.catalog.load(f.local.id);
   await newerLocal.edit(operation('备份后新增私有提交'));
@@ -70,7 +70,7 @@ linux('多工作区、候选/capture/attempt/abandoned、真实冲突、凭据�
   for (const secret of ['sensitive-password', 'legacy-secret', 'BEGIN CERTIFICATE', 'capture 之后']) assert(!bytes.includes(Buffer.from(secret)));
   const remoteBefore = [...f.rows].filter(([, rows]) => rows.size).map(([k, rows]) => [k, [...rows].map(([id, b]) => [id, hash(b).toString('hex')])]);
   await (await f.catalog.load(f.a.id)).edit(operation('备份后的编辑'));
-  const verified = await f.manager.verify({ ...f.location, name: created.name }, 'admin'); assert(verified.verified); assert.equal(verified.appVersion, '0.8.3');
+  const verified = await f.manager.verify({ ...f.location, name: created.name }, 'admin'); assert(verified.verified); assert.equal(verified.appVersion, '0.9.0');
   await f.manager.restore({ token: verified.token, confirm: '恢复应用数据' }, 'admin');
   await equalOriginal(f, before);
   assert.deepEqual(await readFile(retainedPath), retainedBytes);
