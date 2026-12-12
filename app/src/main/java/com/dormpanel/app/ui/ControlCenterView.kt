@@ -390,8 +390,11 @@ class ControlCenterView internal constructor(
                 homeStatus.visibility = GONE
             }
         }.apply { id = R.id.open_miui_home }
-        right.heading(context.getString(R.string.system_section), miuiHome)
-        right.addView(startAfterBoot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        right.heading(context.getString(R.string.system_section))
+        val bootToggle = LinearLayout(context).apply {
+            addView(startAfterBoot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        right.addView(row(bootToggle, miuiHome))
         right.addView(homeStatus)
         addView(returnSwipeArea)
         brightness.onUserProgress { device.setBrightness(it.coerceAtLeast(1)) }

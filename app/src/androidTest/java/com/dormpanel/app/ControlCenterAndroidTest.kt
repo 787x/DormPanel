@@ -79,7 +79,7 @@ class ControlCenterAndroidTest {
                 checkInlineAction(withText("Home Assistant"), withContentDescription(R.string.ha_settings))
                 checkHeadingAction("WebDAV", "WebDAV 连接设置")
                 checkInlineAction(withText(R.string.control_center_awake), withText(R.string.control_center_blackout))
-                checkInlineAction(withText(R.string.system_section), withId(R.id.open_miui_home))
+                checkInlineAction(withId(R.id.start_after_boot), withId(R.id.open_miui_home))
 
                 onView(withContentDescription(R.string.ha_settings)).perform(click())
                 onView(withText("Home Assistant base URL")).inRoot(isDialog()).check(matches(isDisplayed()))
