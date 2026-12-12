@@ -72,3 +72,14 @@
 - fnOS AgentService、实际 CLI/MCP stdio、Todo Writer 和效率 Web 回归 46 项通过、2 项依赖外部业务夹具而跳过。JavaScript 静态语法检查通过。官方 fnpack 构建通过，包内容校验覆盖 67 个源码文件及权限、依赖布局。现有依赖 `fast-xml-parser` 的 npm 审计报告仍有一项中等发现。
 - Agent Core JVM 14 项通过，含真实 Bridge 重启及 Android 对管理员关闭与接收窗口关闭的归约。Phone JVM 89 项通过。API 28 X08E 配置模拟器通过 2 项 Android AtomicFile 日志与归档保护测试。Phone 和 X08E 调试候选构建通过。
 - 本轮没有重装 NAS 候选或复跑物理设备。Edge 已验证跨标签页和跨浏览器进程的索引持久化，同时写入的故障组合及手动放弃 Todo 恢复未单独复跑。真实 Claude、macOS、正式 Android 签名升级、干净 Windows 安装及部分 X08E 厂商系统仍沿用前轮待验收范围。
+
+## PR #125 最终审查验收
+
+| 产物 | 构建源码 | SHA-256 |
+| --- | --- | --- |
+| fnOS FPK 0.8.3 | e83a4cdbd89b6d3b6fb03acb9bb896dbbd8b2b66 | 7afe1175af5228422000c3307a4485f83fc078b003acf937218d93b50f239cf8 |
+
+- Hub 专项 5 项通过。真实 Bridge 首次拒收中断请求，Provider 就绪后接收相同 UUIDv7、参数指纹及客户端身份的重试。故障注入覆盖回执落盘前的并发调用、重试落盘失败、迟到拒收、重试响应丢失、Hub 重开及闭窗后的归档压力。Provider 实际收到一次中断。原路由经 GET 恢复 `accepted`，取得 `observed` 后才回收。最新拒收可归档，旧格式拒收及存在此前未确认派送的记录继续保留。
+- 工作流、真实 CLI/MCP、过期回执、未知结果、管理员结束未知核对和观察撤权专项通过。fnOS 业务及效率 Web 回归 46 项通过，2 项依赖外部业务夹具而跳过。JavaScript 静态检查与官方 fnpack 构建通过，核对包内 67 个源码文件。构建时 npm 仍报告既有依赖的一项中等发现。
+- HTTPS Edge 实际入口回归通过，覆盖原操作核对、两个标签页的恢复索引、重启浏览器后的停止及解除保护、Todo 创建与关联响应丢失，以及观察撤权和重新配对。
+- Phone 和 X08E 继续使用第三轮记录的同一候选。本轮未重新安装 NAS 候选，也未重做 Android、HA 或桌面部署验收。真实 Claude、macOS、正式 Android 签名升级、干净 Windows 安装及部分 X08E 厂商环境仍按发布阶段验收。
