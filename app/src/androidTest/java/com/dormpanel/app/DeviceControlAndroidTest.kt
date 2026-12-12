@@ -178,7 +178,7 @@ class DeviceControlAndroidTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 onView(withId(R.id.page_container)).perform(swipeDown())
-                onView(withText(R.string.control_center_title)).check(matches(isDisplayed()))
+                onView(withId(R.id.control_center_scroll)).check(matches(isDisplayed()))
                 onView(withContentDescription(R.string.control_center_auto_description)).check(matches(isDisplayed()))
                 onView(withText(R.string.control_center_follow)).check(matches(isDisplayed()))
                 onView(withContentDescription(R.string.control_center_system_brightness)).check(matches(isDisplayed()))
@@ -192,9 +192,9 @@ class DeviceControlAndroidTest {
                             this[1] -= 160 * view.resources.displayMetrics.density
                         } }, Press.FINGER),
                 )
-                onView(withText(R.string.control_center_title)).check(matches(isDisplayed()))
+                onView(withId(R.id.control_center_scroll)).check(matches(isDisplayed()))
                 onView(withContentDescription(R.string.control_center_volume)).perform(swipeLeft())
-                onView(withText(R.string.control_center_title)).check(matches(isDisplayed()))
+                onView(withId(R.id.control_center_scroll)).check(matches(isDisplayed()))
                 scenario.onActivity {
                     audio.setStreamVolume(AudioManager.STREAM_MUSIC, 8, 0)
                 }

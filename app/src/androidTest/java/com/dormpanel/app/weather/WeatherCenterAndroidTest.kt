@@ -397,10 +397,10 @@ class WeatherCenterAndroidTest {
                 onView(withText("生活指数")).perform(scrollTo(), click())
                 onView(withText("建议穿长袖衬衫")).check(matches(isDisplayed()))
                 onView(withText("日月天文")).perform(scrollTo(), click())
-                onView(withText(containsString("上弦月"))).check(matches(isDisplayed()))
+                onView(withText(containsString("上弦月"))).perform(scrollTo()).check(matches(isDisplayed()))
                 onView(withText(containsString("日出  06:30"))).check(androidx.test.espresso.assertion.ViewAssertions.doesNotExist())
                 scenario.onActivity { checkNotNull(finishBeijingSun).invoke() }
-                onView(withText(containsString("日出  06:30"))).check(matches(isDisplayed()))
+                onView(withText(containsString("日出  06:30"))).perform(scrollTo()).check(matches(isDisplayed()))
                 onView(withText("生活指数")).perform(scrollTo(), click())
                 onView(withText("日月天文")).perform(scrollTo(), click())
                 onView(withText(containsString("上弦月"))).perform(scrollTo()).check(matches(isDisplayed()))
