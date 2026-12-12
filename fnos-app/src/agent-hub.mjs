@@ -368,13 +368,13 @@ export class AgentHub {
       (readOnly ? current.observe.clientId : this.grant(current, owner)?.clientId) === grant.clientId;
   }
 
-  async recordReceipt(owner, host, grant, id, result, fingerprint, binding, fromPost = false) {
+  async recordReceipt(owner, host, grant, id, result, fingerprint, binding, attempt) {
     const { status, body } = result;
     if (body?.operationId !== id) return;
-    const rejected = fromPost && status >= 400 && status < 600 && status !== 410 && body.admission === 'notAccepted';
+    const rejected = attempt && status >= 400 && status < 600 && status !== 410 && body.admission === 'notAccepted';
     let evidence = receiptEvidence(body.action, status === 200 ? body : rejected ? { ...body, state:'notAccepted' } : null);
-    if (!evidence) return;
-    if (body.action === 'steer' && body.state === 'accepted' && !fromPost && identity.test(body.target ?? '')) {
+    if (!evidence || evidence.state === 'notAccepted' && !rejected) return;
+    if (body.action === 'steer' && body.state === 'accepted' && !attempt && identity.test(body.target ?? '')) {
       // A successful end of the original run leaves a steer receipt accepted. Read the receipt
       // again after checking the task, so a concurrent transition to unknown wins.
       try {
@@ -397,9 +397,11 @@ export class AgentHub {
       const row = hot ?? own(archive ?? {}, id);
       if (!row?.fingerprint || row.owner !== owner || row.hostId !== host.id ||
         row.clientId !== grant.clientId || row.fingerprint !== fingerprint ||
+        rejected && row.dispatchAttempt !== attempt ||
         status === 200 && row.action && row.action !== body.action || !isNewReceipt(row, evidence)) return;
       const updated = { ...row, receiptState:evidence.state, receiptReason:evidence.reason,
-        receiptUpdated:evidence.updated, receiptOutcome:evidence.outcome, settled:evidence.settled };
+        receiptUpdated:evidence.updated, receiptOutcome:evidence.outcome, receiptAttempt:rejected ? attempt : null,
+        settled:rejected ? !row.priorDispatchUnconfirmed : evidence.settled };
       if (hot) {
         await this.persist({ ...this.state, operations:{ ...this.state.operations, [id]:updated } });
       } else {
@@ -570,27 +572,40 @@ export class AgentHub {
         [...this.dispatches.values()].filter(row => row.host.id === hostId).length < (critical ? 4 : 2),
       'Bridge 派送繁忙，稍后核对原操作');
       const pending = own(this.state.operations, id);
-      if (pending.phase === 'reserved') {
-        await this.persist({ ...this.state, operations:{ ...this.state.operations, [id]:{ ...pending, phase:'dispatching' } } });
+      const attempt = randomUUID();
+      const dispatched = { ...pending, phase:'dispatching', dispatchAttempt:attempt };
+      const previousRejection = pending.receiptState === 'notAccepted' || pending.receiptOutcome === 'notAccepted';
+      if (!pending.receiptState || previousRejection) {
+        // An earlier request without conclusive evidence may still reach Bridge after this attempt.
+        dispatched.priorDispatchUnconfirmed = pending.phase !== 'reserved' &&
+          !(previousRejection && receiptCanArchive(pending));
       }
+      if (previousRejection) Object.assign(dispatched, {
+        receiptState:null, receiptOutcome:null, receiptReason:null, receiptUpdated:null, receiptAttempt:null, settled:false,
+      });
+      await this.persist({ ...this.state, operations:{ ...this.state.operations, [id]:dispatched } });
       // Start the request under the serialization used for pause, cancellation and authorization.
       // Only its asynchronous network wait is outside the state queue.
       if (webBinding !== undefined || owner === IPC_PRINCIPAL)
         this.requireBindings(owner, { [hostId]:webBinding ?? step?.binding });
       if (step) ensure(this.workflowAuthorized(owner, this.state.workflows[step.flowId].steps), '原工作流授权已变化');
       const request = upstream(host, 'control/commands', { grant, payload }).catch(() =>
-        ({ status:502, body:{ operationId:id, detail:'bridge_outcome_unknown' } }));
-      const flight = { request, host, grant, fingerprint };
+        ({ status:502, body:{ operationId:id, detail:'bridge_outcome_unknown' } }))
+        .then(async result => {
+          await this.recordReceipt(owner, host, grant, id, result, fingerprint, webBinding ?? step?.binding, attempt);
+          return result;
+        }).finally(() => {
+          if (this.dispatches.get(id) === flight) this.dispatches.delete(id);
+        });
+      const flight = { request, host, grant };
       this.dispatches.set(id, flight);
       return flight;
     });
     if (relay.result) return relay.result;
-    if (relay.receipt) return this.call(owner, { host:hostId, view:'receipt', id:relay.receipt });
+    if (relay.receipt) return this.call(owner, { host:hostId, view:'receipt', id:relay.receipt, binding:webBinding ?? step?.binding });
 
     const id = payload.operationId;
     const result = await relay.request;
-    if (this.dispatches.get(id) === relay) this.dispatches.delete(id);
-    await this.recordReceipt(owner, relay.host, relay.grant, id, result, relay.fingerprint, webBinding ?? step?.binding, true);
     const latest = own(this.state.hosts, hostId);
     if (!this.state.enabled || !latest?.enabled || latest.url !== relay.host.url || latest.pin !== relay.host.pin ||
       this.grant(latest, owner)?.clientId !== relay.grant.clientId ||

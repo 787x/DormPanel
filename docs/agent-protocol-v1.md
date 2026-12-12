@@ -114,6 +114,8 @@ Hub 对 POST 和按原身份查询的 GET 使用同一套回执归约。`create/
 
 `expired` 是真实请求过期的权威回执，可以结束该请求的浏览器恢复记录。`archived / operator_closed_unknown` 表示管理员结束未知操作管理，原外部效果仍未知。`dispatching`、效果未确认的 `accepted`、`unknown` 和管理员关闭记录继续保留原路由。`operation_window_closed`、`hub_window_closed`、`hub_receipt_history_unavailable`、回执缺失及网络错误均保留结果不确定性。匹配的 `admission: notAccepted` 只证明该次接收失败。
 
+Hub 保留逻辑 `operationId` 和原授权、参数绑定，并在每次实际 POST 前持久化独立的派送尝试标识。重试前撤销旧拒收的归档资格。一次派送的并发调用共享上游请求及回执落盘，迟到的拒收只在对应尝试仍为最新时参与归约。Bridge 的真实接收及终结回执仍按逻辑操作归约。派送尝试标识只在 Hub 内部使用，客户端和 Bridge 公共协议无需传递。
+
 Android 仅在收到 Bridge 的 `410 operation_window_closed` 证据时确认本地重试窗口已关闭。管理员关闭未知操作时继续保留原日志和核对身份。
 
 ### 关联授权与历史可用性

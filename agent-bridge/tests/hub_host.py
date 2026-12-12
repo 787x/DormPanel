@@ -22,13 +22,22 @@ class FixtureProvider:
         self.root = root
 
     async def interrupt(self):
-        pass
+        if self.root.name == "retry-admission":
+            with (self.root / "provider-interrupts").open("a") as log:
+                log.write("interrupt\n")
 
     async def run(self, execution):
         execution.started("fixture-" + execution.job["id"], None)
         title = execution.job["title"] or ""
         if title.startswith("Interrupt ") or title == "Parked pending":
+            if title == "Interrupt retry admission":
+                for _ in range(900):
+                    if (self.root / "allow-interrupt").exists():
+                        break
+                    await asyncio.sleep(0.1)
             execution.handle = self
+            if title == "Interrupt retry admission":
+                (self.root / "interrupt-ready").touch()
             marker = self.root / ("release-" + execution.job["id"])
             for _ in range(900):
                 if marker.exists():
@@ -77,7 +86,25 @@ async def serve(root, host, port):
     async def lose_test_response(request, call_next):
         if request.method == "POST" and request.url.path == "/v1/control/commands":
             command = await request.json()
+            operation = command.get("operationId", "")
+            if root.name == "retry-admission" and command.get("action") == "interrupt":
+                with (root / "http-interrupts").open("a") as log:
+                    log.write(operation + "\n")
+                if (root / "hold-interrupt-response").exists():
+                    (root / "retry-arrived").touch()
+                    for _ in range(120):
+                        if (root / "allow-retry-dispatch").exists():
+                            break
+                        await asyncio.sleep(0.05)
             result = await call_next(request)
+            if root.name == "retry-admission" and command.get("action") == "interrupt" and result.status_code == 200:
+                if (root / "hold-interrupt-response").exists():
+                    (root / "retry-admitted").touch()
+                    for _ in range(120):
+                        if (root / "lose-retry-response").exists():
+                            break
+                        await asyncio.sleep(0.05)
+                    return JSONResponse({"detail": "fixture_hid_committed_response"}, status_code=503)
             title = command.get("title")
             if title == "Late authorization fixture" and result.status_code == 200:
                 (root / "late-receipt-ready").touch()

@@ -19,6 +19,7 @@ import { AgentWorkflows } from '../src/agent-workflows.mjs';
 import { HubObservation } from '../src/agent-hub-observation.mjs';
 import { AgentService } from '../src/agent-service.mjs';
 import { Store } from '../src/store.mjs';
+import { isNewReceipt, receiptCanArchive, receiptEvidence } from '../web/agent-receipts.js';
 
 const lan = process.env.BRIDGE_TEST_LAN;
 const python = process.env.BRIDGE_TEST_PYTHON;
@@ -75,6 +76,163 @@ async function bridgeFixture(t) {
   }
   return { root, host };
 }
+
+test('a refusal needs attempt evidence to archive and cannot supersede a Bridge receipt', () => {
+  const refusal = receiptEvidence('interrupt', { state:'notAccepted' });
+  assert.equal(refusal.settled, false);
+  assert.equal(isNewReceipt({ receiptState:'accepted' }, refusal), false);
+  const legacy = { phase:'dispatching', receiptState:'notAccepted', receiptOutcome:'notAccepted', settled:true };
+  assert.equal(receiptCanArchive(legacy), false);
+  const qualified = { ...legacy, dispatchAttempt:'latest', receiptAttempt:'latest' };
+  assert.equal(receiptCanArchive(qualified), true);
+  assert.equal(receiptCanArchive({ ...qualified, dispatchAttempt:'next' }), false);
+  assert.equal(receiptCanArchive({ ...qualified, priorDispatchUnconfirmed:true }), false);
+});
+
+test('real admission retry protects the original route before POST and across a lost response', {
+  skip:!(lan && python), timeout:65_000,
+}, async t => {
+  const { root, host } = await bridgeFixture(t);
+  const source = await host('retry-admission', Number(process.env.BRIDGE_TEST_PORT ?? 27715) + 12);
+  const data = join(root, 'retry-hub');
+  let hub = await AgentHub.open(data);
+  await hub.admin('1', { mode:'configure', enabled:true });
+  await hub.admin('1', { ...source, mode:'add', host:source.id, code:source.issue() });
+  await hub.admin('1', { mode:'bind', host:source.id, code:source.issue() });
+  const grant = hub.grant(hub.state.hosts[source.id], '1');
+  const binding = hub.binding('1', source.id);
+  source.grant(grant.clientId);
+  const send = payload => hub.command('1', source.id, payload, undefined, binding);
+  const read = (view, id) => hub.call('1', { host:source.id, view, id, binding });
+  const touch = name => writeFile(join(source.dir, name), '');
+  const waitFor = name => until(async () => (await readFile(join(source.dir, name))) !== null);
+  const sendCount = async id => (await readFile(join(source.dir, 'http-interrupts'), 'utf8'))
+    .split(/\r?\n/).filter(line => line === id).length;
+  const compact = async () => {
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 35 * 86_400_000;
+      hub.archiveBucketLimit = 0;
+      await hub.admin('1', { mode:'compactJournal' });
+    } finally { Date.now = now; }
+  };
+  const create = { operationId:makeUuid7(), action:'create', title:'Interrupt retry admission',
+    prompt:'Deterministic admission fixture', workspace:'fixture', provider:'codex' };
+  const created = (await send(create)).body;
+  assert.equal(created.state, 'received');
+  assert.equal((await send(create)).body.target, created.target);
+  assert.equal(hub.state.operations[create.operationId].receiptState, 'received');
+  assert.equal((await read('queue')).body.items.filter(task => task.title === create.title).length, 1);
+  await until(async () => (await read('task', created.target)).body.state === 'running');
+
+  const command = () => ({ operationId:makeUuid7(), action:'interrupt', task:created.target });
+  const refused = command(), legacy = command(), retry = command(), lostCheckpoint = command();
+  for (const input of [refused, refused, legacy]) assert.equal((await send(input)).body.admission, 'notAccepted');
+  const lastRefusal = hub.state.operations[refused.operationId];
+  assert.equal(lastRefusal.receiptAttempt, lastRefusal.dispatchAttempt);
+  assert.equal(receiptCanArchive(lastRefusal), true);
+  const oldRow = { ...hub.state.operations[legacy.operationId] };
+  delete oldRow.dispatchAttempt;
+  delete oldRow.receiptAttempt;
+  await hub.persist({ ...hub.state, operations:{ ...hub.state.operations, [legacy.operationId]:oldRow } });
+
+  const initialPersist = hub.persist.bind(hub);
+  hub.persist = async state => {
+    if (state.operations[lostCheckpoint.operationId]?.receiptState === 'notAccepted')
+      throw new Error('first refusal could not be saved');
+    return initialPersist(state);
+  };
+  try {
+    assert.equal((await send(lostCheckpoint)).body.admission, 'notAccepted');
+    assert.equal(hub.state.operations[lostCheckpoint.operationId].receiptState, undefined);
+  } finally { hub.persist = initialPersist; }
+  assert.equal((await send(lostCheckpoint)).body.admission, 'notAccepted');
+  const unconfirmed = hub.state.operations[lostCheckpoint.operationId];
+  assert.equal(unconfirmed.receiptAttempt, unconfirmed.dispatchAttempt);
+  assert.equal(unconfirmed.priorDispatchUnconfirmed, true);
+  assert.equal(receiptCanArchive(unconfirmed), false);
+
+  const checkpoint = Promise.withResolvers(), resume = Promise.withResolvers();
+  const record = AgentHub.prototype.recordReceipt;
+  hub.recordReceipt = async function (...args) {
+    if (args[3] === retry.operationId && args[4].body.admission === 'notAccepted') {
+      checkpoint.resolve(args);
+      await resume.promise;
+    }
+    return record.apply(this, args);
+  };
+  const first = send(retry);
+  const delayed = await checkpoint.promise;
+  try {
+    const joined = send(retry);
+    await hub.change(() => {});
+    assert.equal(await sendCount(retry.operationId), 1);
+    resume.resolve();
+    assert.deepEqual(await joined, await first);
+  } finally { resume.resolve(); }
+  const prior = hub.state.operations[retry.operationId];
+  assert.equal(prior.receiptState, 'notAccepted');
+  assert.equal(receiptCanArchive(prior), true);
+  hub.recordReceipt = record;
+
+  await touch('allow-interrupt');
+  await waitFor('interrupt-ready');
+  const persist = hub.persist.bind(hub);
+  hub.persist = async state => {
+    if (state.operations[retry.operationId].dispatchAttempt !== prior.dispatchAttempt)
+      throw new Error('retry intent write failed');
+    return persist(state);
+  };
+  try {
+    await assert.rejects(send(retry), /retry intent write failed/);
+    assert.equal(await sendCount(retry.operationId), 1);
+    assert.equal((await read('receipt', retry.operationId)).status, 404);
+  } finally { hub.persist = persist; }
+
+  await touch('hold-interrupt-response');
+  const retried = send(retry);
+  try {
+    await waitFor('retry-arrived');
+    const pending = (await hub.store.read('hub.json')).operations[retry.operationId];
+    assert.notEqual(pending.dispatchAttempt, prior.dispatchAttempt);
+    for (const key of ['owner','hostId','clientId','action','fingerprint']) assert.equal(pending[key], prior[key]);
+    assert.equal(pending.receiptState, null);
+    assert.equal(receiptCanArchive(pending), false);
+    await record.apply(hub, delayed);
+    assert.equal(hub.state.operations[retry.operationId].receiptState, null);
+    await compact();
+    assert.ok(hub.state.operations[retry.operationId]);
+    assert.ok(await hub.operation(legacy.operationId));
+    assert.ok(await hub.operation(lostCheckpoint.operationId));
+    assert.equal(await hub.operation(refused.operationId), undefined);
+    await touch('allow-retry-dispatch');
+    await waitFor('retry-admitted');
+  } finally {
+    await touch('allow-retry-dispatch');
+    await touch('lose-retry-response');
+  }
+  assert.equal((await retried).status, 503);
+  assert.equal(await sendCount(retry.operationId), 2);
+  hub = await AgentHub.open(data);
+  await compact();
+  assert.equal(hub.state.operations[retry.operationId].receiptState, null);
+  const accepted = await read('receipt', retry.operationId);
+  assert.equal(accepted.body.operationId, retry.operationId);
+  assert.equal(accepted.body.state, 'accepted');
+  await record.apply(hub, delayed);
+  assert.equal(hub.state.operations[retry.operationId].receiptState, 'accepted');
+  assert.equal(receiptCanArchive(hub.state.operations[retry.operationId]), false);
+  assert.equal(hub.grant(hub.state.hosts[source.id], '1').clientId, grant.clientId);
+  assert.equal((await send(retry)).body.state, 'accepted');
+  assert.equal(await sendCount(retry.operationId), 2);
+  assert.equal((await readFile(join(source.dir, 'provider-interrupts'), 'utf8')).trim(), 'interrupt');
+  await touch('release-' + created.target);
+  await until(async () => (await read('receipt', retry.operationId)).body.state === 'observed');
+  await compact();
+  assert.equal(await hub.operation(retry.operationId), undefined);
+  assert.equal((await send(retry)).body.detail, 'hub_window_closed');
+  assert.equal(await sendCount(retry.operationId), 2);
+});
 
 test('Bridge target restrictions and Hub route with independent principals, durable receipts and a real two-host DAG', {
   skip: !(lan && python), timeout:115_000,

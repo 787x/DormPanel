@@ -17,10 +17,13 @@ export function receiptEvidence(action, body) {
     reason === 'git_workspace_identity_unverified') outcome = 'unknown';
   if (reason === 'operator_closed_unknown') outcome = 'operatorClosed';
   return { state, reason, outcome, updated:Number.isSafeInteger(body.updated) && body.updated > 0 ? body.updated : null,
-    settled:!['dispatching','awaitingEffect','unknown','operatorClosed'].includes(outcome) };
+    settled:!['dispatching','awaitingEffect','unknown','operatorClosed','notAccepted'].includes(outcome) };
 }
 
 export function receiptCanArchive(row) {
+  if (row.receiptState === 'notAccepted' || row.receiptOutcome === 'notAccepted')
+    return row.settled === true && !row.priorDispatchUnconfirmed &&
+      Boolean(row.dispatchAttempt) && row.receiptAttempt === row.dispatchAttempt;
   if (row.phase === 'reserved') return true;
   if (row.receiptOutcome) return row.settled === true;
   if (!row.receiptState) return row.settled === true &&
