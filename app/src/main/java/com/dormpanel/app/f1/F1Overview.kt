@@ -13,13 +13,11 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
     }
     val upcoming = roundList + (if (current) calendar.season(year + 1)?.rounds.orEmpty() else emptyList())
     val target = prefs.target.takeUnless { it == F1Target.FIXED } ?: F1Target.ANY
-    val next = f1Next(upcoming, now, target, calendar.settings)
+    val projection = f1RaceProjection(upcoming, now, target, calendar.settings)
+    val next = projection.next
     val latestRace = repository.recentRounds(year, F1Kind.RESULTS, 2)
-    val ongoingWeekend = roundList.firstOrNull { gp ->
-        val first = gp.weekendStart
-        today >= first.minusDays(2) && today <= gp.race.day(deviceZone).plusDays(1)
-    }
-    val currentOrNext = ongoingWeekend ?: next?.gp ?: preferredRound()
+    val ongoingWeekend = projection.weekend
+    val currentOrNext = projection.featured ?: preferredRound()
     val progressCount = roundList.count { it.race.day(deviceZone) < today }
     val past = !current || roundList.isNotEmpty() && progressCount == roundList.size
     val overview = column()
@@ -32,11 +30,23 @@ internal fun F1CenterView.overview(body: LinearLayout) = with(ui) {
         hero.addView(text("${currentOrNext.weekendStart} 至 ${currentOrNext.race.date}", 14f, true))
         hero.setOnClickListener { go(F1Destination(F1Section.SCHEDULE, currentOrNext.season, currentOrNext.id)) }
     }
-    if (next != null) {
-        hero.addView(number(f1Countdown(next.session.start, now), 38f).apply { setTextColor(red) })
-        hero.addView(text("${next.session.type.shortLabel} · ${next.time(prefs.time)}", 16f))
+    val nextHere = next?.takeIf { it.gp == currentOrNext }
+    val planned = projection.planned
+    if (nextHere != null) {
+        hero.addView(number(f1Countdown(nextHere.session.start, now), 38f).apply { setTextColor(red) })
+        hero.addView(text("${nextHere.session.type.shortLabel} · ${nextHere.time(prefs.time)}", 16f))
+    } else if (planned != null) {
+        val kind = f1ResultKinds.single { it.resultSession == planned.session.type }
+        val state = planned.gp.query(kind)?.let { data(it, waiting = true) }
+        hero.addView(heading("${planned.session.type.shortLabel} · ${f1PlannedResult(state)}", 22f))
+        hero.addView(text(planned.time(prefs.time), 16f))
     } else {
         hero.addView(heading(if (current && past) "下一赛季赛程待公布" else scheduleState(year), 19f))
+    }
+    if (next != null && nextHere == null) {
+        hero.addView(button("下一目标 · ${next.gp.label} · ${next.session.type.shortLabel} · ${f1Countdown(next.session.start, now)}") {
+            go(F1Destination(F1Section.SCHEDULE, next.gp.season, next.gp.id))
+        })
     }
     if (roundList.isNotEmpty()) {
         hero.addView(text("$year 赛季 · $progressCount / ${roundList.size} 站已过计划日期", 13f, true))
@@ -109,7 +119,7 @@ internal fun F1DataState.lastRoundMatches(season: F1Season?) =
     snapshot?.lastRound != null && snapshot.lastRound == season?.rounds?.mapNotNull(F1GrandPrix::round)?.maxOrNull()
 
 internal fun F1CenterView.summaryRows(panel: LinearLayout, state: F1DataState, count: Int) = with(ui) {
-    if (state.availability != F1Availability.READY) panel.addView(text(status(state), 13f, true, 2))
+    if (state.availability != F1Availability.READY || state.scoringPending) panel.addView(text(status(state), 13f, true, 2))
     state.rows.sortedBy { it.data.f1Int("position") ?: Int.MAX_VALUE }.take(count).forEach {
         val row = tableRow(listOf(it.rankText(), it.name(), it.points()?.toPlainString() ?: it.time().orEmpty()),
             listOf(.17f, .58f, .25f), highlighted = it.isFollowed(prefs))
@@ -153,7 +163,7 @@ internal fun F1CenterView.schedule(body: LinearLayout) = with(ui) {
             else -> true
         }
     }
-    val picked = preferredRound()?.takeIf { it in rounds } ?: rounds.firstOrNull()
+    val picked = preferredRound()?.takeIf { it in rounds } ?: rounds.firstOrNull().takeIf { selection.event == null }
     val frame = row().apply { gravity = Gravity.TOP; setPadding(0, dp(8), 0, 0) }
     val list = panel("$year 分站 · ${rounds.size} 站")
     list.addView(text(state?.let(::status) ?: scheduleState(year), 13f, true))

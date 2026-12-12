@@ -35,7 +35,9 @@ internal fun interface F1Api {
 
 internal class F1SeasonUnavailable : IOException("No published season")
 
-internal class F1HttpException(val status: Int, val retryAfter: Duration?) : IOException("HTTP $status") {
+internal class F1HttpException(
+    val status: Int, val retryAfter: Duration?, val budgetBlocked: Boolean = false,
+) : IOException("HTTP $status") {
     val holdRetry get() = status == 429 || status == 503 || (retryAfter != null && retryAfter > Duration.ZERO)
 }
 

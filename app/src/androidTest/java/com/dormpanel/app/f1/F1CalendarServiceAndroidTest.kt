@@ -23,6 +23,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.time.Duration
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
@@ -223,18 +224,19 @@ class F1CalendarServiceAndroidTest {
                 service.start()
                 service.update(F1Settings(enabled = true))
             }
-            await { service.failed(year) && service.failed(year + 1) }
+            await { service.failed(year) && service.budget.retryAt > Instant.now() }
             onMain { network.change(F1NetworkState.OFFLINE) }
             instrumentation.waitForIdleSync()
             onMain { network.change(F1NetworkState.VALIDATED) }
             instrumentation.waitForIdleSync()
             onMain {
                 assertFalse(service.refreshAllowed(year))
-                service.refresh(year)
+                assertTrue(service.refresh(year))
+                assertEquals(F1RefreshStatus.BACKOFF, service.refreshStatus(year))
                 assertFalse(service.loading(year))
                 assertFalse(service.loading(year + 1))
             }
-            assertEquals(2, requests.get())
+            assertEquals(1, requests.get())
         } finally {
             onMain { service.close() }
         }

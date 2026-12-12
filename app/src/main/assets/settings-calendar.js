@@ -155,6 +155,7 @@ function showRounds() {
   });
   const draft = roundDraft();
   $("f1_status").textContent = [
+    saved.refreshStatus ?? "",
     saved.loading ? "正在加载或刷新" : "",
     saved.unavailable ? "数据源暂未发布赛程" : saved.failed ? "刷新失败" : "",
     saved.updated ? (saved.stale ? "正在使用可能过期的缓存" : "已有赛程缓存") + " · " + saved.updated : "暂无可用缓存",

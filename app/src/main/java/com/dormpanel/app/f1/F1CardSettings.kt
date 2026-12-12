@@ -27,6 +27,7 @@ internal fun showF1CardConfiguration(
     fun render(): Unit = with(ui) {
         fields.removeAllViews()
         val year = config.year ?: calendar.currentYear
+        if (config.needsBindingYear) fields.addView(text("旧配置缺少固定赛季，请选择原赛季后重新绑定。", 15f, true))
         val queries = linkedSetOf<F1Query>()
         if (type != F1CardType.LINK) fields.addView(button(config.year?.let { "$it 赛季 ▾" } ?: "跟随当前赛季 ▾") {
             val years = (1950..calendar.currentYear + 1).toList().asReversed()
@@ -46,11 +47,14 @@ internal fun showF1CardConfiguration(
         }
         if (config.target == F1Target.FIXED || type == F1CardType.WEEKEND) {
             val rounds = calendar.season(year)?.rounds.orEmpty()
-            val current = rounds.firstOrNull { it.id == config.event }
+            val current = rounds.firstOrNull { it.id == config.event && !config.needsBindingYear }
+            config.bindingProblem(calendar.season(year))?.let { fields.addView(text(it, 13f, true)) }
             fields.addView(button("分站 · ${current?.label ?: config.event ?: "跟随下一站"} ▾") {
                 pick("选择分站", listOf("跟随下一站") + rounds.map { it.label }) {
-                    config = config.copy(event = rounds.getOrNull(it - 1)?.id,
-                        target = if (it == 0 && config.target == F1Target.FIXED) F1Target.ANY else config.target)
+                    val gp = rounds.getOrNull(it - 1)
+                    config = if (gp == null) config.copy(event = null, year = null,
+                        target = if (config.target == F1Target.FIXED) F1Target.ANY else config.target)
+                    else config.bindEvent(gp)
                     render()
                 }
             })
@@ -107,7 +111,11 @@ internal fun showF1CardConfiguration(
                 config = config.copy(section = F1Section.entries[it]); render()
             }
         })
-        if (type != F1CardType.LINK) fields.addView(button("刷新可选数据") { subscription.refresh() })
+        if (type != F1CardType.LINK) fields.addView(button("刷新可选数据") {
+            subscription.refresh()
+            render()
+        })
+        subscription.refreshSummary()?.let { fields.addView(text(it, 13f, true)) }
         subscription.bind(setOf(year).takeUnless { type == F1CardType.LINK }.orEmpty(), queries)
     }
     subscription = F1Subscriptions(repository, ::render)
@@ -127,8 +135,10 @@ internal fun showF1CardConfiguration(
         }
     }
     confirm.setOnClickListener {
-        if (config.target == F1Target.FIXED && config.event == null) {
-            Toast.makeText(context, "请选择固定分站", Toast.LENGTH_SHORT).show()
+        val problem = config.bindingProblem(config.year?.let(calendar::season))
+        if (config.needsBindingYear || config.target == F1Target.FIXED && config.event == null ||
+            problem?.contains("请重选") == true) {
+            Toast.makeText(context, problem, Toast.LENGTH_SHORT).show()
         } else {
             confirm.isEnabled = false
             if (!save(config.json().toString(), ::complete)) complete(false)

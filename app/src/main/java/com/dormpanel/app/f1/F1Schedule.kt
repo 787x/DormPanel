@@ -69,6 +69,7 @@ internal enum class F1Feed(val label: String) {
 internal data class F1Season(
     val feed: F1Feed, val updatedAt: Instant, val rounds: List<F1GrandPrix>,
     val cancelled: Set<String> = emptySet(),
+    val cancelledRounds: Map<Int, String> = emptyMap(),
 )
 
 internal enum class F1ReminderMode(val label: String) {

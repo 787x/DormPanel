@@ -34,13 +34,20 @@ internal class F1Storage(context: Context) {
             val cancelled = record.optJSONArray("cancelled")?.let { array ->
                 List(array.length(), array::getString).toSet()
             } ?: if (payload.feed == F1Feed.CALENDAR_F1) parseCalendarF1(year, payload.body).cancelled else emptySet()
-            F1Season(payload.feed, Instant.parse(record.getString("updatedAt")), payload.parse(year), cancelled)
+            val known = record.optJSONObject("cancelledRounds")
+            val cancelledRounds = known?.keys()?.asSequence()?.mapNotNull { key ->
+                val id = known.getString(key)
+                key.toIntOrNull()?.takeIf { it in 1..100 && id in cancelled }?.let { it to id }
+            }?.toMap().orEmpty()
+            F1Season(payload.feed, Instant.parse(record.getString("updatedAt")), payload.parse(year), cancelled, cancelledRounds)
         }.getOrNull()
     }
 
-    fun write(year: Int, payload: F1Payload, updatedAt: Instant, cancelled: Set<String> = emptySet()) = synchronized(diskLock) {
+    fun write(year: Int, payload: F1Payload, updatedAt: Instant, cancelled: Set<String> = emptySet(),
+              cancelledRounds: Map<Int, String> = emptyMap()) = synchronized(diskLock) {
         val record = JSONObject().put("feed", payload.feed.name).put("body", payload.body)
-            .put("updatedAt", updatedAt.toString()).put("cancelled", JSONArray(cancelled.sorted())).toString().toByteArray(Charsets.UTF_8)
+            .put("updatedAt", updatedAt.toString()).put("cancelled", JSONArray(cancelled.sorted()))
+            .put("cancelledRounds", JSONObject(cancelledRounds.mapKeys { it.key.toString() })).toString().toByteArray(Charsets.UTF_8)
         val file = file(year)
         val stream = file.startWrite()
         try {
@@ -115,6 +122,7 @@ internal fun refreshF1Season(
     check(previous?.feed != F1Feed.JOLPICA || payload.feed == F1Feed.JOLPICA)
     val rounds = payload.parse(year)
     var cancellations = previous?.cancelled.orEmpty()
+    val cancelledRounds = previous?.cancelledRounds.orEmpty().toMutableMap()
     if (payload.feed == F1Feed.CALENDAR_F1) cancellations += parseCalendarF1(year, payload.body).cancelled
     if (previous != null) {
         val incoming = rounds.associateBy { it.id }
@@ -128,11 +136,15 @@ internal fun refreshF1Season(
             }
             require(cancelled.containsAll(missing)) { "Missing rounds without cancellation confirmation" }
             cancellations += cancelled
+            previous.rounds.filter { it.id in missing }.forEach { old ->
+                old.round?.let { cancelledRounds[it] = old.id }
+            }
         }
     }
     val updatedAt = now()
     save(payload, updatedAt)
-    return F1Season(payload.feed, updatedAt, rounds, cancellations - rounds.map(F1GrandPrix::id).toSet())
+    val remaining = cancellations - rounds.map(F1GrandPrix::id).toSet()
+    return F1Season(payload.feed, updatedAt, rounds, remaining, cancelledRounds.filterValues { it in remaining })
 }
 
 

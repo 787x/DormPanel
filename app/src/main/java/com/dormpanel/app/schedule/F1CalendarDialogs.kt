@@ -109,8 +109,8 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
             val picked = service.settings.selections[year]
             val loading = service.loading(year)
             options.isVisible = service.settings.enabled
-            refresh.isEnabled = service.refreshAllowed(year)
-            status.text = when {
+            refresh.isEnabled = service.canRefresh(year)
+            status.text = service.refreshStatus(year)?.label ?: when {
                 snapshot == null && loading -> "正在获取赛程，暂不可选择分站"
                 snapshot == null && service.unavailable(year) -> "数据源暂未公布该赛季赛程，暂不可选择分站"
                 snapshot == null && service.failed(year) -> "赛程获取失败，暂不可选择分站"

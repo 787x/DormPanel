@@ -48,23 +48,74 @@ class F1CenterDataTest {
         }
     }
 
-    @Test fun spoilerGateProtectsAggregatesAcrossCacheAndRoundChanges() {
+    @Test fun spoilerAuthorizationIsPerSessionAndRequiresProvenStandingScope() {
         val a = gp("australian", 1)
-        val b = gp("chinese", 2)
-        val season = F1Season(F1Feed.JOLPICA, at, listOf(a, b))
-        val snapshot = F1Snapshot(at, listOf(F1Row(2025, 2, b.name, "shanghai", null, JSONObject())))
-        val exact = F1Query(F1Kind.RESULTS, 2025, 2)
-        val aggregate = F1Query(F1Kind.DRIVERS_TABLE, 2025)
-        val prefs = F1Preferences(spoilers = true, revealed = setOf("2025/chinese"))
+        val b = gp("chinese", 3).copy(sprintWeekend = true)
+        val calendar = F1Season(F1Feed.JOLPICA, at, listOf(a, b), setOf("cancelled"), mapOf(2 to "cancelled"))
+        val data = F1Snapshot(at, listOf(F1Row(2025, 3, b.name, "shanghai", null, JSONObject())))
+        val board = F1Query(F1Kind.DRIVERS_TABLE, 2025, 3)
+        val scope = checkNotNull(calendar.boardScope(3))
+        val prefs = F1Preferences(spoilers = true, revealed = setOf(
+            a.publicationKey(F1Kind.RESULTS), b.publicationKey(F1Kind.QUALIFYING), b.publicationKey(F1Kind.SPRINT)))
         val restored = decodeF1Settings(encodeF1Settings(F1Settings(center = prefs))).center
         assertEquals(prefs, restored)
-        assertTrue(restored.gate(exact, snapshot, season))
-        assertFalse(restored.gate(aggregate, snapshot, season))
-        assertFalse(restored.gate(aggregate.copy(round = 2), snapshot, season))
-        assertFalse(restored.gate(F1Query(F1Kind.TEAMS_TABLE, 2025, 2), snapshot, season))
-        assertFalse(restored.gate(exact, snapshot, season.copy(rounds = listOf(a.copy(round = 2), b.copy(round = 1)))))
-        assertFalse(restored.gate(F1Query(F1Kind.RESULTS), snapshot, season))
-        assertTrue(restored.copy(revealed = prefs.revealed + "2025/australian").gate(aggregate, snapshot, season))
+        assertTrue(restored.gate(F1Query(F1Kind.QUALIFYING, 2025, 3), data) { calendar })
+        assertFalse(restored.gate(F1Query(F1Kind.RESULTS, 2025, 3), data) { calendar })
+        assertFalse(restored.gate(F1Query(F1Kind.LAPS, 2025, 3), data) { calendar })
+        assertFalse(restored.gate(board, data.copy(scoringScope = scope)) { calendar })
+        val revealed = restored.copy(revealed = restored.revealed + b.publicationKey(F1Kind.RESULTS))
+        assertTrue(revealed.gate(F1Query(F1Kind.PIT, 2025, 3), data) { calendar })
+        assertTrue(revealed.gate(board, data.copy(scoringScope = scope)) { calendar })
+        assertTrue(revealed.gate(F1Query(F1Kind.RESULTS, filters = mapOf(F1Filter.DRIVER to "norris")), data) { null })
+        assertFalse(revealed.gate(board, data) { calendar })
+        assertFalse(revealed.gate(board, data.copy(scoringScope = scope)) { calendar.copy(cancelledRounds = emptyMap()) })
+        assertTrue(decodeF1Settings("""{"center":{"spoilers":true,"revealed":["2025/chinese"]}}""").center.revealed.isEmpty())
+    }
+
+    @Test fun pinnedRaceDoesNotFollowSameNameAcrossYearsAndProjectionSeparatesNextVenue() {
+        val race = gp("chinese", 2)
+        val next = gp("japanese", 3).let { gp ->
+            gp.copy(sessions = listOf(gp.race.copy(date = LocalDate.parse("2025-04-06"),
+                start = Instant.parse("2025-04-06T09:00:00Z"))), weekendStart = LocalDate.parse("2025-04-06"))
+        }
+        val time = checkNotNull(race.race.start)
+        val before = f1RaceProjection(listOf(race, next), time.minusSeconds(1), F1Target.RACE, F1Settings())
+        val after = f1RaceProjection(listOf(race, next), time, F1Target.RACE, F1Settings())
+        assertEquals(race, before.next?.gp)
+        assertEquals(race, after.featured)
+        assertEquals(race, after.planned?.gp)
+        assertEquals(next, after.next?.gp)
+        val futureSprint = next.copy(sessions = next.sessions + next.race.copy(type = F1SessionType.SPRINT))
+        val selected = f1RaceProjection(listOf(race, futureSprint), time, F1Target.SPRINT, F1Settings())
+        assertEquals(race, selected.featured)
+        assertEquals(F1SessionType.SPRINT, selected.next?.session?.type)
+        val config = F1CardConfig(target = F1Target.FIXED).bindEvent(race)
+        assertEquals(2025, config.year)
+        assertNull(f1Next(listOf(race.copy(season = 2026)), time, F1Target.FIXED, F1Settings(),
+            F1EventKey(race), config.session))
+        assertTrue(F1CardConfig.read("""{"event":"chinese","target":"FIXED"}""").needsBindingYear)
+        val season = F1Season(F1Feed.JOLPICA, at, listOf(race))
+        val missingSprint = config.copy(session = F1SessionType.SPRINT)
+        assertEquals("固定场次待公布", missingSprint.bindingProblem(season))
+        val standard = race.copy(sessions = race.sessions + race.race.copy(type = F1SessionType.FP3))
+        assertTrue(missingSprint.bindingProblem(season.copy(rounds = listOf(standard)))!!.contains("请重选"))
+        assertEquals("固定分站已取消", config.bindingProblem(season.copy(rounds = emptyList(), cancelled = setOf(race.id))))
+    }
+
+    @Test fun coverageIgnoresRankCorrectionsButDetectsLostLapRecordsAndWrongCircuit() {
+        val race = gp("chinese", 2)
+        val schedule = mapOf(2025 to F1Season(F1Feed.JOLPICA, at, listOf(race)))
+        val first = F1Row(2025, 2, "Chinese Grand Prix", "shanghai", 1,
+            JSONObject().put("driverId", "norris").put("position", 1))
+        val second = first.copy(lap = 2)
+        val old = F1Snapshot(at, listOf(first, second))
+        assertTrue(old.matchesSchedule(query, schedule))
+        assertFalse(old.copy(rows = listOf(first.copy(circuitId = "suzuka"))).matchesSchedule(query, schedule))
+        assertTrue(old.copy(rows = listOf(first)).losesCoverage(query, old))
+        val corrected = first.copy(data = JSONObject().put("position", 4).put("driverId", "norris"))
+        assertFalse(old.copy(rows = listOf(corrected, second)).losesCoverage(query, old))
+        val reordered = first.copy(data = JSONObject().put("position", 1).put("driverId", "norris"))
+        assertEquals(old.contentFingerprint(), old.copy(rows = listOf(second, reordered)).contentFingerprint())
     }
 
     @Test fun countdownUsesSelectedSessionsAndNeverSynthesizesMidnight() {

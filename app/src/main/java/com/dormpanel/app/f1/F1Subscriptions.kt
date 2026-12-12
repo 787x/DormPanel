@@ -32,7 +32,19 @@ internal class F1Subscriptions(private val repository: F1Repository, private val
         wantedQueries.forEach { query -> queries.getOrPut(query) { repository.watch(query, invalidate) } }
     }
 
-    fun refresh() = repository.refresh(queries.keys, years.keys)
+    fun refresh(): Boolean {
+        if (queries.isEmpty() && years.isEmpty()) return false
+        repository.refresh(queries.keys.toSet(), years.keys.toSet())
+        return true
+    }
+
+    fun refreshSummary(): String? {
+        val status = (years.keys.mapNotNull(repository.calendar::refreshStatus) +
+            queries.keys.mapNotNull(repository::refreshStatus)).toSet()
+        return listOf(F1RefreshStatus.READING, F1RefreshStatus.BACKOFF, F1RefreshStatus.NETWORK,
+            F1RefreshStatus.RUNNING, F1RefreshStatus.QUEUED, F1RefreshStatus.FAILED,
+            F1RefreshStatus.CANCELLED, F1RefreshStatus.SUCCESS).firstOrNull { it in status }?.label
+    }
 
     fun release() {
         if (!active) return

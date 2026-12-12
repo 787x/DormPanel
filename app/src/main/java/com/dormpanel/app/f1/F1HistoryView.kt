@@ -132,9 +132,8 @@ private fun F1CenterView.careerHistory(sections: LinearLayout, driver: Boolean) 
         }.setNegativeButton("取消", null).show())
     })
     panel.addView(text(status(catalog), 13f, true))
-    if (prefs.spoilers) {
-        panel.addView(text("生涯数据可能包含尚未揭晓的分站，防剧透期间隐藏。", 16f))
-    } else if (historyComparison.isEmpty()) {
+    if (prefs.spoilers) panel.addView(text("防剧透期间按已揭晓的正赛统计。可在设置中批量确认历史场次。", 14f, true))
+    if (historyComparison.isEmpty()) {
         panel.addView(text("最多并列比较三个对象的上游正赛记录。", 16f))
     } else {
         val columns = row().apply { gravity = Gravity.TOP }
@@ -142,10 +141,11 @@ private fun F1CenterView.careerHistory(sections: LinearLayout, driver: Boolean) 
             val part = column()
             part.addView(heading(labels.firstOrNull { it.first == id }?.second ?: id, 21f))
             part.addView(button("移除此比较对象") { historyComparison = historyComparison - id; render() })
-            val result = data(F1Query(F1Kind.RESULTS, filters = mapOf(filter to id)))
+            val result = careerData(F1Query(F1Kind.RESULTS, filters = mapOf(filter to id)))
             val finishStates = data(F1Query(F1Kind.STATUS, filters = mapOf(filter to id)))
             val rows = result.rows
-            part.addView(text(status(result), 13f, true))
+            part.addView(text(if (result.availability == F1Availability.HIDDEN && rows.isNotEmpty())
+                "部分记录受保护 · 以下为已揭晓样本" else status(result), 13f, true))
             if (rows.isNotEmpty()) {
                 val events = rows.map { it.season to it.round }.distinct().size
                 val wins = rows.count { it.rankText() == "1" }
@@ -189,12 +189,20 @@ internal fun F1CenterView.settings(body: LinearLayout) = with(ui) {
     }, LinearLayout.LayoutParams(-1, -2))
     left.addView(text("仅手动模式适用于 F1 中心和卡片。已启用的日历与提醒继续维护赛程。", 14f, true))
     left.addView(button("防剧透 · ${if (prefs.spoilers) "已开启" else "已关闭"}", prefs.spoilers) {
-        repository.update(prefs.copy(spoilers = !prefs.spoilers))
-        render()
+        choose("选择防剧透保护范围", listOf("从当前赛事开始", "保护全部未确认场次", "关闭防剧透")) {
+            val currentYear = calendar.currentYear
+            val rounds = calendar.season(currentYear)?.rounds.orEmpty()
+            val weekend = f1RaceProjection(rounds, now, F1Target.ANY, calendar.settings).weekend
+            val start = weekend?.weekendStart?.atStartOfDay(deviceZone)?.toInstant() ?: now
+            repository.update(prefs.copy(spoilers = it != 2, protectFrom = start.takeIf { _ -> it == 0 }))
+            spoilerReviewYear = currentYear.takeIf { _ -> it == 0 }
+            render()
+        }
     }, LinearLayout.LayoutParams(-1, -2))
-    if (prefs.revealed.isNotEmpty()) left.addView(button("重置已揭晓分站") {
-        track(AlertDialog.Builder(context).setTitle("重新隐藏全部分站成绩？").setPositiveButton("重置") { _, _ ->
-            repository.update(prefs.copy(revealed = emptySet())); render()
+    if (prefs.spoilers) addSpoilerControls(left)
+    if (prefs.revealed.isNotEmpty()) left.addView(button("重置已揭晓场次") {
+        track(AlertDialog.Builder(context).setTitle("重新保护全部未确认场次？").setPositiveButton("重置") { _, _ ->
+            repository.update(prefs.copy(revealed = emptySet(), protectFrom = null)); render()
         }.setNegativeButton("取消", null).show())
     })
     left.addView(button("关注车手与车队") { go(F1Destination(F1Section.PEOPLE, year)) })
@@ -235,7 +243,11 @@ internal fun F1CenterView.settings(body: LinearLayout) = with(ui) {
     right.addView(text("最近成功 · ${status.lastSuccess?.atZone(deviceZone)?.toLocalDateTime() ?: "—"}", 14f, true))
     right.addView(text("最近错误 · ${status.lastError ?: "—"}", 14f, true))
     right.addView(text("缓存 · ${status.cacheBytes?.let { "${it / 1024} KiB" } ?: "尚未统计"}", 14f, true))
-    right.addView(button("刷新当前赛程") { calendar.refresh(calendar.currentYear) })
+    calendar.refreshStatus(calendar.currentYear)?.let { right.addView(text(it.label, 13f, true)) }
+    right.addView(button("刷新当前赛程") {
+        refreshFeedback = if (calendar.refresh(calendar.currentYear)) "已提交刷新" else "刷新目标已取消"
+        render()
+    })
     right.addView(button("刷新本赛季赛事数据") { refreshSettingsData() })
     if (showRefreshStatus) {
         val season = calendar.currentYear
@@ -259,4 +271,49 @@ internal fun F1CenterView.settings(body: LinearLayout) = with(ui) {
     right.addView(link("CalendarF1 赛程来源", "https://calendarf1.com"))
     within(frame, scroll(right))
     body.addView(frame, LinearLayout.LayoutParams(-1, -1))
+}
+
+private fun F1CenterView.addSpoilerControls(panel: LinearLayout) = with(ui) {
+    val cutoff = prefs.protectFrom
+    val scope = cutoff?.atZone(deviceZone)?.toLocalDate()?.let { "从 $it 开始保护" } ?: "保护全部未确认场次"
+    panel.addView(text("$scope · 已揭晓 ${prefs.revealed.size} 场", 14f))
+    if (cutoff != null) panel.addView(text("当前周末的已发布和未来场次均受保护。可批量确认之前已观看的场次。", 13f, true))
+    panel.addView(button("检查赛季或批量确认历史成绩 ▾") {
+        val options = (1950..calendar.currentYear).reversed().toList()
+        choose("选择要检查的历史场次", options.map(Int::toString)) {
+            spoilerReviewYear = options[it]
+            render()
+        }
+    })
+    val year = spoilerReviewYear ?: return@with
+    leaseYear(year)
+    val statuses = f1ResultKinds.filter { year >= it.earliest }.map { kind ->
+        kind to data(F1Query(kind, year))
+    }
+    val eligible = repository.publishedSessions(year, cutoff).filter { (gp, kind) ->
+        gp.publicationKey(kind) !in prefs.revealed
+    }
+    val published = repository.publishedSessions(year).filter { (gp, kind) ->
+        gp.publicationKey(kind) !in prefs.revealed
+    }
+    panel.addView(text("$year · ${published.size} 场已发布待揭晓 · ${eligible.size} 场可批量确认", 14f))
+    statuses.forEach { (kind, state) ->
+        if (state.rows.isEmpty() && state.availability != F1Availability.HIDDEN) {
+            panel.addView(text("${kind.resultLabel} · ${status(state)}", 12f, true))
+        }
+    }
+    if (published.isNotEmpty()) panel.addView(button("查看尚未揭晓的场次") {
+        choose("尚未揭晓 · $year", published.map { (gp, kind) -> "${gp.label} · ${kind.resultLabel}" }) {
+            val (gp, kind) = published[it]
+            go(F1Destination(F1Section.RESULTS, year, gp.id, kind))
+        }
+    })
+    if (eligible.isNotEmpty()) panel.addView(button("批量确认已观看 · ${eligible.size} 场") {
+        val options = eligible.map { (gp, kind) -> gp.publicationKey(kind) to "${gp.label} · ${kind.resultLabel}" }
+        multiSelect("确认已观看的场次", options, options.mapTo(mutableSetOf()) { it.first }, options.size) { selected ->
+            if (!repository.revealPublished(year, selected, cutoff)) refreshFeedback = "未记录揭晓，请核对成绩发布状态"
+            render()
+        }
+    })
+    panel.addView(button("刷新待确认场次") { requestRefresh(); render() })
 }

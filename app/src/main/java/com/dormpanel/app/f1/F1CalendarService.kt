@@ -22,6 +22,7 @@ class F1CalendarService internal constructor(
     private val api: F1Api = F1HttpApi(),
     private val network: F1Network = AndroidF1Network(context.getSystemService(ConnectivityManager::class.java)),
     private val clock: () -> Instant = Instant::now,
+    internal val budget: F1RequestBudget = if (api is F1HttpApi) f1JolpicaBudget else F1RequestBudget(),
 ) {
     internal companion object {
         var overrideFactory: ((Context) -> F1CalendarService)? = null
@@ -73,6 +74,13 @@ class F1CalendarService internal constructor(
     private val loads = mutableSetOf<Int>()
     private val loaded = mutableSetOf<Int>()
     private val checking = mutableSetOf<Int>()
+    private val manual = mutableSetOf<Int>()
+    private val manualOutcome = mutableMapOf<Int, F1RefreshStatus>()
+    private var budgetObserver: AutoCloseable? = null
+    @Volatile internal var scheduleEvidence: Map<Int, F1Season> = emptyMap()
+        private set
+    internal var nextWakeup: Instant? = null
+        private set
     private val attempts = mutableMapOf<Int, Failure>()
     private val listeners = mutableSetOf<() -> Unit>()
     private val statusListeners = mutableSetOf<() -> Unit>()
@@ -90,17 +98,18 @@ class F1CalendarService internal constructor(
     internal var settings = storage.settings()
         private set
 
-    internal val currentYear get() = LocalDate.now().year
+    internal val currentYear get() = clock().atZone(ZoneId.systemDefault()).year
     internal val events: List<F1Event> get() = projection
     internal fun season(year: Int) = seasons[year]
     internal fun loading(year: Int) = year in loads || year in checking
-    internal fun failed(year: Int) = year in attempts
+    internal fun failed(year: Int) = year in attempts ||
+        networkState == F1NetworkState.OFFLINE && year in loaded && (year in manual || seasons[year] == null)
     internal fun unavailable(year: Int) = attempts[year]?.unavailable == true
     internal fun refreshAllowed(year: Int): Boolean {
         val failure = attempts[year]
-        return !loading(year) && (failure == null || !failure.throttled || Instant.now() >= failure.retryAt)
+        return !loading(year) && (failure == null || !failure.throttled || clock() >= failure.retryAt)
     }
-    internal fun stale(year: Int) = season(year)?.let { failed(year) || !isFresh(it, Instant.now()) } == true
+    internal fun stale(year: Int) = season(year)?.let { failed(year) || !isFresh(it, clock()) } == true
 
     internal fun addListener(listener: () -> Unit) { listeners += listener }
     internal fun removeListener(listener: () -> Unit) { listeners -= listener }
@@ -118,6 +127,9 @@ class F1CalendarService internal constructor(
         requestYears = emptySet()
         main.removeCallbacks(wakeup)
         observeNetwork(false)
+        nextWakeup = null
+        manual.clear()
+        manualOutcome.clear()
     }
 
     internal fun refreshOnResume() = refreshDue()
@@ -158,22 +170,41 @@ class F1CalendarService internal constructor(
         refreshDue()
     }
 
-    internal fun canRefresh(year: Int) = started && (settings.enabled || year in centerSeasons) && year in loaded && refreshAllowed(year) && Instant.now() >= f1JolpicaBudget.retryAt
+    internal fun canRefresh(year: Int) = started && !closed && year in 1950..2200 &&
+        (year in requestYears || settings.enabled && year in currentYear - 1..currentYear + 1)
 
     internal fun refresh(year: Int): Boolean {
         if (!canRefresh(year)) return false
-        request(year, force = true)
-        return year in checking
+        manualOutcome.remove(year)
+        manual.add(year)
+        refreshDue()
+        notifyStatus()
+        return true
+    }
+
+    internal fun refreshStatus(year: Int): F1RefreshStatus? = when {
+        year in manual && year in checking -> F1RefreshStatus.RUNNING
+        year in manual && year !in loaded -> F1RefreshStatus.READING
+        year in manual && networkState == F1NetworkState.OFFLINE -> F1RefreshStatus.NETWORK
+        year in manual && allowedAt(year, clock()) > clock() -> F1RefreshStatus.BACKOFF
+        year in manual -> F1RefreshStatus.QUEUED
+        else -> manualOutcome[year]
     }
 
     private fun refreshDue() {
         main.removeCallbacks(wakeup)
+        nextWakeup = null
         val needsReminders = reminderDemand && settings.reminders.active
         val active = started && (settings.enabled || needsReminders || centerSeasons.isNotEmpty()) && !closed
         observeNetwork(active)
         if (!active) {
             requestScope = null
             requestYears = emptySet()
+            val abandoned = manual.toSet()
+            manual.clear()
+            manualOutcome.clear()
+            abandoned.forEach { manualOutcome[it] = F1RefreshStatus.CANCELLED }
+            if (abandoned.isNotEmpty()) notifyStatus()
             return
         }
         if (requestScope == null) requestScope = Any()
@@ -182,9 +213,15 @@ class F1CalendarService internal constructor(
         networkState = state
         val year = currentYear
         val calendarYears = if (settings.enabled || needsReminders) setOf(year, year + 1) + listOfNotNull(visibleSeason) else emptySet()
-        requestYears = (calendarYears + centerSeasons.keys).toSet()
-        val wanted = calendarYears + if (centerAuto) centerSeasons.keys else emptySet()
-        (calendarYears + centerSeasons.keys + listOfNotNull((year - 1).takeIf { settings.enabled })).forEach(::load)
+        val overlayManual = manual.filter { settings.enabled && it in year - 1..year + 1 }
+        requestYears = (calendarYears + centerSeasons.keys + overlayManual).toSet()
+        val abandoned = manual - requestYears
+        manual.retainAll(requestYears)
+        manualOutcome.keys.retainAll(requestYears)
+        abandoned.forEach { manualOutcome[it] = F1RefreshStatus.CANCELLED }
+        if (abandoned.isNotEmpty()) notifyStatus()
+        val wanted = calendarYears + (if (centerAuto) centerSeasons.keys else emptySet()) + manual
+        (calendarYears + centerSeasons.keys + manual + listOfNotNull((year - 1).takeIf { settings.enabled })).forEach(::load)
         // Historical page navigation cannot grow the resident calendar history without bound.
         val keep = wanted + centerSeasons.keys + (year - 1..year + 1)
         (loaded - keep).take((loaded.size - 16).coerceAtLeast(0)).forEach {
@@ -192,7 +229,11 @@ class F1CalendarService internal constructor(
             seasons.remove(it)
             attempts.remove(it)
         }
-        wanted.forEach { if (it in loaded) request(it, force = false) }
+        scheduleEvidence = seasons.toMap()
+        if (networkState != F1NetworkState.OFFLINE) {
+            val now = clock()
+            wanted.filter { it in loaded && it !in checking && allowedAt(it, now) <= now }.forEach(::request)
+        }
         scheduleWakeup(wanted)
     }
 
@@ -217,32 +258,41 @@ class F1CalendarService internal constructor(
         }
     }
 
-    private fun request(year: Int, force: Boolean) {
-        val scope = requestScope ?: return
-        if (year in checking || Instant.now() < f1JolpicaBudget.retryAt) return
-        val now = Instant.now()
+    private fun recovered(year: Int) =
+        attempts[year]?.recoverAfter?.let { recovery > it && networkState != F1NetworkState.OFFLINE } == true
+
+    private fun allowedAt(year: Int, now: Instant): Instant {
         val failure = attempts[year]
-        val recovered = failure?.recoverAfter?.let { recovery > it && networkState != F1NetworkState.OFFLINE } == true
-        if (failure != null && now < failure.retryAt && (failure.throttled || (!force && !recovered))) return
+        val recovered = recovered(year)
+        val independent = failure?.retryAt?.takeUnless { recovered && !failure.throttled } ?: Instant.MIN
+        val freshness = seasons[year]?.takeIf { it.updatedAt <= now && year !in manual && !recovered }
+            ?.updatedAt?.plus(f1RefreshInterval) ?: now
+        return maxOf(freshness, independent, budget.retryAt)
+    }
+
+    private fun request(year: Int) {
+        val scope = requestScope ?: return
+        val recovered = recovered(year)
         val previous = seasons[year]
-        if (!force && !recovered && previous != null && isFresh(previous, now)) return
         val startedAtRecovery = recovery
         checking.add(year)
         notifyStatus()
         worker.execute {
             val result = if (requestScope !== scope || year !in requestYears) null else runCatching {
                 if (network.state() == F1NetworkState.OFFLINE) throw F1Offline()
+                budget.requireAvailable(clock())
                 var payload: F1Payload? = null
-                refreshF1Season(year, previous, api, Instant::now) { incoming, _ -> payload = incoming }.also {
-                    if (!closed && requestScope === scope && year in requestYears) storage.write(year, checkNotNull(payload), it.updatedAt, it.cancelled)
+                refreshF1Season(year, previous, api, clock) { incoming, _ -> payload = incoming }.also {
+                    if (!closed && requestScope === scope && year in requestYears) storage.write(year, checkNotNull(payload), it.updatedAt, it.cancelled, it.cancelledRounds)
                 }
-            }
+            }.onFailure { budget.observeFailure(it, clock()) }
             main.post {
                 if (closed) return@post
                 checking.remove(year)
                 result?.takeIf { requestScope === scope && year in requestYears }?.onSuccess {
                     seasons[year] = it
                     attempts.remove(year)
+                    if (manual.remove(year)) manualOutcome[year] = F1RefreshStatus.SUCCESS
                 }?.onFailure {
                     val count = (attempts[year]?.count ?: 0) + 1
                     val error = it as? Exception ?: throw it
@@ -254,9 +304,13 @@ class F1CalendarService internal constructor(
                             startedAtRecovery.takeUnless { recovered }
                         else -> null
                     }
-                    val retryAt = runCatching { Instant.now().plus(f1RetryDelay(count, error)) }
+                    val retryAt = runCatching {
+                        if (error is F1HttpException && error.budgetBlocked) budget.retryAt
+                        else clock().plus(f1RetryDelay(count, error))
+                    }
                         .getOrDefault(Instant.MAX)
                     attempts[year] = Failure(count, retryAt, throttled, error is F1SeasonUnavailable, recoverAfter)
+                    if (!throttled && error !is F1Offline && network.state() != F1NetworkState.OFFLINE && manual.remove(year)) manualOutcome[year] = F1RefreshStatus.FAILED
                 }
                 publish()
                 refreshDue()
@@ -265,28 +319,29 @@ class F1CalendarService internal constructor(
     }
 
     private fun scheduleWakeup(wanted: Set<Int>) {
-        val now = Instant.now()
+        val now = clock()
         val nextYear = LocalDate.of(currentYear + 1, 1, 1).atStartOfDay(ZoneId.systemDefault()).toInstant()
-        val next = wanted.filter { it in loaded && it !in checking }.mapNotNull { year ->
-            val successDue = seasons[year]?.updatedAt?.plus(f1RefreshInterval)
-            val retry = attempts[year]?.retryAt
-            listOfNotNull(successDue, retry).maxOrNull()?.takeIf { it > now }
-        }.minOrNull()
-        val hold = f1JolpicaBudget.retryAt.takeIf { wanted.isNotEmpty() && it > now }
-        val delay = Duration.between(now, minOf(maxOf(next ?: now, hold ?: now).takeIf { next != null || hold != null } ?: nextYear, nextYear)).toMillis().coerceAtLeast(1000)
-        main.postDelayed(wakeup, delay)
+        val next = if (networkState == F1NetworkState.OFFLINE) null else wanted
+            .filter { it in loaded && it !in checking }.minOfOrNull { allowedAt(it, now) }
+        val target = minOf(next ?: nextYear, nextYear)
+        nextWakeup = target
+        main.postDelayed(wakeup, Duration.between(now, target).toMillis().coerceAtLeast(1000))
     }
 
     private fun observeNetwork(active: Boolean) {
-        if (active && stopObservingNetwork == null) {
-            stopObservingNetwork = network.observe { main.post { refreshDue() } }
-        } else if (!active) {
+        if (active) {
+            if (stopObservingNetwork == null) stopObservingNetwork = network.observe { main.post { refreshDue(); notifyStatus() } }
+            if (budgetObserver == null) budgetObserver = budget.observe { main.post { refreshDue(); notifyStatus() } }
+        } else {
             stopObservingNetwork?.invoke()
             stopObservingNetwork = null
+            budgetObserver?.close()
+            budgetObserver = null
         }
     }
 
     private fun publish() {
+        scheduleEvidence = seasons.toMap()
         val next = seasons.values.flatMap(settings::events)
         if (next != projection) {
             projection = next
@@ -338,4 +393,10 @@ private class AndroidF1Network(private val connectivity: ConnectivityManager) : 
             unregister
         }.getOrNull()
     }
+}
+
+internal enum class F1RefreshStatus(val label: String) {
+    READING("已接受 · 等待读取缓存"), QUEUED("已接受 · 等待刷新"), RUNNING("正在刷新"),
+    NETWORK("已接受 · 等待网络"), BACKOFF("已接受 · 等待退避结束"),
+    SUCCESS("已取得新响应"), FAILED("刷新失败"), CANCELLED("刷新目标已取消"),
 }

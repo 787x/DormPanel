@@ -201,7 +201,8 @@ private fun f1Backup(service: F1CalendarService): ConfigBackupSection {
             season in 1950..2200 && ids.size <= 100 && ids.all { it.matches(Regex("[a-z0-9-]{1,140}")) }
         })
         require(display.getJSONArray("types").length() == settings.types.size)
-        return settings.copy(center = prefs.copy(revealed = service.settings.center.revealed), reminders = options)
+        return settings.copy(center = prefs.copy(revealed = service.settings.center.revealed,
+            protectFrom = service.settings.center.protectFrom), reminders = options)
     }
 
     return ConfigBackupSection("F1 中心与日历", "恢复关注、显示筛选、刷新、防剧透和赛事提醒偏好。", ::capture,

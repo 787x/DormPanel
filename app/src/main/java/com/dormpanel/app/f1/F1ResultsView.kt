@@ -43,8 +43,13 @@ internal fun F1CenterView.results(body: LinearLayout) = with(ui) {
     val session = gp.sessions.firstOrNull { it.type == sessionType }
     val state = data(query, waiting = session?.day(deviceZone)?.let { it >= today.minusDays(2) } == true)
     body.addView(text(status(state), 13f, true))
-    if (state.availability == F1Availability.HIDDEN) {
-        body.addView(revealButton(gp))
+    val resultKind = kind.publicationKind ?: kind
+    val resultState = if (prefs.spoilers && resultKind != kind) {
+        gp.query(resultKind)?.let { data(it, waiting = true) }
+    } else state
+    if (state.availability == F1Availability.HIDDEN || resultState?.availability == F1Availability.HIDDEN) {
+        if (resultState?.canReveal == true) body.addView(revealButton(gp, resultKind))
+        else body.addView(text("需取得已发布的${resultKind.resultLabel}成绩才能揭晓", 15f, true))
         return@with
     }
     if (state.rows.isEmpty()) {

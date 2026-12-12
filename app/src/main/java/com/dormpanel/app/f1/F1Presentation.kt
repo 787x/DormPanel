@@ -47,9 +47,8 @@ internal fun F1GrandPrix.orderedSessions(zone: ZoneId) = sessions.sortedBy { it.
 
 internal fun f1Next(
     rounds: List<F1GrandPrix>, now: Instant, target: F1Target, settings: F1Settings,
-    event: String? = null, type: F1SessionType? = null,
+    event: String? = null, type: F1SessionType? = null, zone: ZoneId = ZoneId.systemDefault(),
 ): F1Weekend? {
-    val zone = ZoneId.systemDefault()
     val today = now.atZone(zone).toLocalDate()
     val options = rounds.asSequence().filter { gp ->
         when (target) {
@@ -148,4 +147,39 @@ internal fun f1QualifyingGap(row: F1Row, all: List<F1Row>): String {
     val time = f1Millis(row.data.f1Text(phase)) ?: return "—"
     val top = all.mapNotNull { f1Millis(it.data.f1Text(phase)) }.minOrNull() ?: return "—"
     return "$phase +${(time - top).f1Seconds()}"
+}
+
+internal fun F1GrandPrix.pastPlan(kind: F1Kind, now: Instant, zone: ZoneId = ZoneId.systemDefault()): Boolean {
+    val session = sessions.firstOrNull { it.type == kind.resultSession }
+    val start = session?.start
+    return if (start != null) start <= now else (session?.date ?: race.date) < now.atZone(zone).toLocalDate()
+}
+
+internal data class F1RaceProjection(
+    val weekend: F1GrandPrix?, val next: F1Weekend?, val planned: F1Weekend?, val featured: F1GrandPrix?,
+)
+
+internal fun f1RaceProjection(
+    rounds: List<F1GrandPrix>, now: Instant, target: F1Target, settings: F1Settings,
+    event: String? = null, session: F1SessionType? = null, zone: ZoneId = ZoneId.systemDefault(),
+): F1RaceProjection {
+    val today = now.atZone(zone).toLocalDate()
+    val next = f1Next(rounds, now, target, settings, event, session, zone)
+    val weekend = if (target == F1Target.FIXED) rounds.singleOrNull { F1EventKey(it) == event } else {
+        rounds.filter { today in it.weekendStart.minusDays(1)..it.race.day(zone).plusDays(1) }
+            .minWithOrNull(compareBy<F1GrandPrix> { today !in it.weekendStart..it.race.day(zone) }
+                .thenBy { kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(today, it.race.day(zone))) })
+    }
+    val planned = weekend?.sessions?.filter { it.start?.let { start -> start <= now } == true &&
+        f1ResultKinds.any { kind -> kind.resultSession == it.type } }
+        ?.maxByOrNull { checkNotNull(it.start) }?.let { F1Weekend(weekend, it) }
+    return F1RaceProjection(weekend, next, planned, weekend ?: next?.gp)
+}
+
+internal fun f1PlannedResult(state: F1DataState?): String = when {
+    state == null -> "计划时间已到"
+    state.rows.isNotEmpty() -> "成绩已发布"
+    state.canReveal || state.availability == F1Availability.HIDDEN -> "成绩受保护"
+    state.availability in setOf(F1Availability.EMPTY, F1Availability.WAITING, F1Availability.IDLE) -> "等待成绩发布"
+    else -> state.availability.label
 }

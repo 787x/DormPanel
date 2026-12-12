@@ -91,6 +91,7 @@ internal class CalendarPortal(
             roundPrefs(service, year).put("year", year)
                 .put("refresh", service.canRefresh(year))
                 .put("loading", service.loading(year))
+                .put("refreshStatus", service.refreshStatus(year)?.label)
                 .put("failed", service.failed(year))
                 .put("unavailable", service.unavailable(year))
                 .put("stale", service.stale(year))
@@ -191,16 +192,17 @@ internal class CalendarPortal(
                 val service = needF1()
                 val year = form.int("f1_year", years(service))
                 form.version(f1Prefs(service))
-                requireField(service.canRefresh(year), "f1_year", "当前不可刷新，请检查总开关、加载进度或限流状态")
+                requireField(service.canRefresh(year), "f1_year", "该赛季当前没有使用场景")
                 ReviewedPortalOperations.Operation("刷新 $year 年 F1 赛程", "通过现有赛程服务获取更新，保留筛选和有效缓存。") { done ->
                     form.version(f1Prefs(service))
                     if (!service.refresh(year)) {
-                        done(false, "当前不可刷新，请检查总开关、加载进度或限流状态")
+                        done(false, "刷新目标已取消")
                         null
                     } else {
                         val listener: () -> Unit = {
-                            if (!service.loading(year)) {
-                                val failed = service.failed(year)
+                            val status = service.refreshStatus(year)
+                            if (status in setOf(F1RefreshStatus.SUCCESS, F1RefreshStatus.FAILED, F1RefreshStatus.CANCELLED)) {
+                                val failed = status != F1RefreshStatus.SUCCESS
                                 done(!failed && service.season(year) != null, when {
                                     service.unavailable(year) -> "数据源暂未发布该赛季赛程"
                                     failed && service.season(year) != null -> "刷新失败，继续使用已有缓存"

@@ -104,6 +104,9 @@ internal class F1Ui(val context: Context, var palette: PanelPalette) {
 
     fun status(state: F1DataState) = buildString {
         append(state.availability.label)
+        if (state.availability == F1Availability.SAFE_HISTORY) state.snapshot?.lastRound?.let { append(" · 截至 R$it") }
+        state.refresh?.let { append(" · ").append(it.label) }
+        if (state.scoringPending) append(" · 计分范围待上游确认")
         state.snapshot?.let { append(" · ").append(it.at.atZone(ZoneId.systemDefault()).format(updateTime)) }
         state.retryAt?.takeIf { it != java.time.Instant.MAX }?.let {
             append(" · ").append(it.atZone(ZoneId.systemDefault()).format(updateTime)).append(" 后重试")

@@ -9,6 +9,12 @@ internal val f1JolpicaBudget = F1RequestBudget()
 
 internal class F1RequestBudget {
     private val calls = ArrayDeque<Instant>()
+    private val listeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
+
+    fun observe(listener: () -> Unit): AutoCloseable {
+        listeners += listener
+        return AutoCloseable { listeners -= listener }
+    }
     @Volatile var retryAt: Instant = Instant.MIN
         private set
 
@@ -16,15 +22,29 @@ internal class F1RequestBudget {
         while (calls.isNotEmpty() && calls.first() <= now.minusSeconds(3600)) calls.removeFirst()
         val hour = if (calls.size >= 360) calls.first().plusSeconds(3600) else Instant.MIN
         val burst = calls.lastOrNull()?.plusMillis(350) ?: Instant.MIN
-        val hold = maxOf(retryAt, hour)
-        if (now < hold) throw F1HttpException(429, Duration.between(now, hold))
+        if (hour > now) hold(hour)
+        requireAvailable(now)
         // A short wait runs only on the HTTP worker and keeps all callers below the burst ceiling.
         if (now < burst) Thread.sleep(Duration.between(now, burst).toMillis().coerceAtLeast(1))
         calls.addLast(maxOf(now, burst))
     }
 
+    fun requireAvailable(now: Instant) {
+        val hold = retryAt
+        if (now < hold) throw F1HttpException(429, Duration.between(now, hold), budgetBlocked = true)
+    }
+
+    fun observeFailure(error: Throwable, now: Instant) {
+        if (error is F1HttpException && error.holdRetry && !error.budgetBlocked) {
+            hold(runCatching { now.plus(f1RetryDelay(1, error)) }.getOrDefault(Instant.MAX))
+        }
+    }
+
     @Synchronized fun hold(until: Instant) {
-        retryAt = maxOf(retryAt, until)
+        if (until > retryAt) {
+            retryAt = until
+            listeners.forEach { it() }
+        }
     }
 }
 

@@ -60,6 +60,8 @@ internal class F1CenterView(
     internal var historyComparison: List<String> = emptyList()
     internal var resultOrder = 0
     internal var showRefreshStatus = false
+    internal var spoilerReviewYear: Int? = null
+    internal var refreshFeedback = ""
     private val queries = linkedSetOf<F1Query>()
     private val years = linkedSetOf<Int>()
     private val timeTick = Runnable { render() }
@@ -147,7 +149,9 @@ internal class F1CenterView(
         title.addView(heading(selection.section.label, 24f), LayoutParams(0, -2, 1f))
         title.addView(text(if (repository.online) "" else "离线 · 使用可用缓存", 13f, true))
         title.addView(button("$year 赛季 ▾") { selectSeason() })
-        title.addView(button("刷新") { subscriptions.refresh(); render() }, LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        val feedback = subscriptions.refreshSummary() ?: refreshFeedback.takeIf(String::isNotEmpty)
+        feedback?.let { title.addView(text(it, 13f, true, 2), LayoutParams(0, -2, 1f)) }
+        title.addView(button("刷新") { requestRefresh(); render() }, LayoutParams(-2, -2).apply { marginStart = dp(8) })
     }
 
     internal fun render() {
@@ -202,15 +206,29 @@ internal class F1CenterView(
             directorySearch = ""
             resultOrder = 0
             showRefreshStatus = false
+            spoilerReviewYear = null
         }
+        if (next != selection) refreshFeedback = ""
         selection = next
         body.removeAllViews()
         render()
     }
 
-    internal fun data(query: F1Query, waiting: Boolean = false): F1DataState {
+    internal fun data(query: F1Query, waiting: Boolean = false, allowBoardFallback: Boolean = true): F1DataState {
         queries += query
-        return repository.state(query, waiting)
+        queries += repository.boardEvidence(query)
+        val current = repository.state(query, waiting)
+        if (!allowBoardFallback || current.availability != F1Availability.HIDDEN) return current
+        val fallback = repository.fallbackBoard(query) ?: return current
+        queries += fallback
+        val safe = repository.state(fallback)
+        return if (safe.rows.isEmpty()) current else safe.copy(
+            availability = F1Availability.SAFE_HISTORY, refresh = current.refresh)
+    }
+
+    internal fun careerData(query: F1Query): F1DataState {
+        queries += query
+        return repository.careerState(query)
     }
 
     internal fun leaseYear(year: Int) { years += year }
@@ -218,7 +236,12 @@ internal class F1CenterView(
     internal fun refreshSettingsData() {
         showRefreshStatus = true
         render()
-        subscriptions.refresh()
+        requestRefresh()
+        render()
+    }
+
+    internal fun requestRefresh() {
+        refreshFeedback = if (subscriptions.refresh()) "已提交刷新" else "没有可刷新的数据"
     }
 
     internal fun choose(title: String, options: List<String>, action: (Int) -> Unit) {
@@ -257,10 +280,13 @@ internal class F1CenterView(
         else -> calendar.season(season)?.feed?.label.orEmpty()
     }
 
-    internal fun revealButton(gp: F1GrandPrix): View = ui.button("揭晓本分站成绩") {
-        track(AlertDialog.Builder(context).setTitle("揭晓 ${gp.label}？")
-            .setMessage("确认后允许显示此分站的成绩与分析。积分榜仍需其余相关分站的成绩均已揭晓。")
-            .setPositiveButton("揭晓") { _, _ -> repository.reveal(gp); render() }
+    internal fun revealButton(gp: F1GrandPrix, kind: F1Kind): View = ui.button("成绩已发布 · 揭晓${kind.resultLabel}") {
+        track(AlertDialog.Builder(context).setTitle("揭晓 ${gp.label} · ${kind.resultLabel}？")
+            .setMessage("本次确认仅授权所选场次。正赛授权也适用于这一场的逐圈和进站分析。")
+            .setPositiveButton("揭晓") { _, _ ->
+                if (!repository.reveal(gp, kind)) refreshFeedback = "成绩暂不可确认，请重试"
+                render()
+            }
             .setNegativeButton("取消", null).show())
     }
 }

@@ -12,8 +12,18 @@ internal data class F1Row(
         .put("circuitId", circuitId).put("lap", lap).put("data", data)
 }
 
-internal data class F1Snapshot(val at: Instant, val rows: List<F1Row>) {
-    val lastRound get() = rows.mapNotNull { it.round }.maxOrNull()
+internal data class F1Snapshot(val at: Instant, val rows: List<F1Row>, val scoringScope: Set<String>? = null) {
+    val lastRound = rows.maxOfOrNull { it.round ?: 0 }?.takeIf { it > 0 }
+    val raceIdentities by lazy {
+        rows.asSequence().map { F1RaceIdentity(it.season, it.round, it.race, it.circuitId) }.distinct().toList()
+    }
+}
+
+internal data class F1RaceIdentity(val year: Int?, val round: Int?, val race: String?, val circuit: String?) {
+    val id by lazy { race?.let(::grandPrixId) }
+
+    fun publicationKey(kind: F1Kind): String? =
+        if (year == null || id == null || circuit == null) null else "$year/$id/$circuit/" + kind.name
 }
 
 internal fun JSONObject.f1Text(key: String): String? =
@@ -42,7 +52,7 @@ private fun F1Row.identity(kind: F1Kind): List<Any?> {
         F1Kind.DRIVERS_TABLE -> listOf(driver()).also { require(number("position") > 0) }
         F1Kind.TEAMS_TABLE -> listOf(team()).also { require(number("position") > 0) }
         F1Kind.RESULTS, F1Kind.SPRINT, F1Kind.QUALIFYING ->
-            listOf(driver(), team(), number("position"), data.f1Text("number"))
+            listOf(driver(), team(), number("position").also { require(it > 0) }, data.f1Text("number"))
     }
     return listOf(season, round) + key
 }
@@ -88,6 +98,9 @@ internal fun fetchF1Snapshot(
                 val previous = circuits.putIfAbsent(season to round, identity)
                 require(previous == null || previous == identity)
             }
+            if (query.kind.table == "RaceTable") {
+                require(race != null && circuit?.matches(Regex("[a-zA-Z0-9_-]{1,80}")) == true)
+            }
             val nested = query.kind.nested
             when {
                 nested == null -> listOf(F1Row(season, round, race, circuit, null, group))
@@ -116,7 +129,8 @@ internal fun fetchF1Snapshot(
 }
 
 internal fun F1Snapshot.encode(): String = JSONObject().put("at", at.toString())
-    .put("rows", JSONArray(rows.map(F1Row::encoded))).toString()
+    .put("rows", JSONArray(rows.map(F1Row::encoded)))
+    .put("scoringScope", scoringScope?.let { JSONArray(it.sorted()) }).toString()
 
 internal fun decodeF1Snapshot(body: String, query: F1Query): F1Snapshot {
     val record = JSONObject(body)
@@ -127,5 +141,11 @@ internal fun decodeF1Snapshot(body: String, query: F1Query): F1Snapshot {
             it.f1Int("lap"), it.getJSONObject("data"))
     }
     require(rows.distinctBy { it.identity(query.kind) }.size == rows.size)
-    return F1Snapshot(Instant.parse(record.getString("at")), rows)
+    require(rows.all { (query.season == null || it.season == query.season || query.kind.table !in setOf("RaceTable", "StandingsTable")) &&
+        (query.round == null || it.round == query.round || query.kind.table !in setOf("RaceTable", "StandingsTable")) })
+    val scope = record.optJSONArray("scoringScope")?.let { array ->
+        require(array.length() in 1..200)
+        (0 until array.length()).map(array::getString).toSet()
+    }
+    return F1Snapshot(Instant.parse(record.getString("at")), rows, scope)
 }
