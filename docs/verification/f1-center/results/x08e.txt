@@ -1,0 +1,7 @@
+
+com.dormpanel.app.f1.F1CenterAndroidTest:...
+com.dormpanel.app.f1.F1CalendarServiceAndroidTest:.....
+
+Time: 66.998
+
+OK (8 tests)

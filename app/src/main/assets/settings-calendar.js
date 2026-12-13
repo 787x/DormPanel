@@ -70,7 +70,71 @@ function showF1() {
   $("f1_year").replaceChildren(...saved.seasons.map(season => new Option(season.year + " 赛季", season.year)));
   $("f1_year").value = saved.seasons.some(season => season.year === year) ? year : saved.currentYear;
   showRounds();
+  showF1Center();
 }
+let f1CenterDraft = null;
+const f1CenterFields = ["f1_drivers", "f1_teams", "f1_favorites", "f1_time", "f1_policy", "f1_target",
+  "f1_spoilers", "f1_remind_mode", "f1_remind_lead"];
+function f1CenterValues(saved) {
+  return {f1_drivers:saved.drivers.join(","), f1_teams:saved.teams.join(","), f1_favorites:saved.grandsPrix.join(","),
+    f1_time:saved.time, f1_policy:saved.refresh, f1_target:saved.target, f1_spoilers:saved.spoilers,
+    f1_remind_mode:saved.reminders.mode, f1_remind_lead:String(saved.reminders.lead),
+    f1_remind_types:saved.reminders.types.join(",")};
+}
+function f1CenterDirty() {
+  if (!f1CenterDraft) return false;
+  const original = f1CenterValues(f1CenterDraft.saved);
+  return Object.keys(original).some(key => original[key] !== f1CenterDraft.values[key]);
+}
+function showF1Center() {
+  const saved = calendarState?.f1?.center;
+  if (!saved) return;
+  if (!f1CenterDraft || !f1CenterDirty()) f1CenterDraft = {saved, values:f1CenterValues(saved)};
+  const values = f1CenterDraft.values;
+  for (const key of f1CenterFields) {
+    const field = $(key);
+    if (key === "f1_spoilers") field.checked = values[key];
+    else if (field !== document.activeElement && field.value !== values[key]) field.value = values[key];
+  }
+  const types = new Set(values.f1_remind_types.split(",").filter(Boolean));
+  $("f1_remind_types").replaceChildren();
+  for (const [id, label] of Object.entries(calendarState.f1.labels)) {
+    choice($("f1_remind_types"), label, id, types.has(id), checked => {
+      if (checked) types.add(id); else types.delete(id);
+      values.f1_remind_types = Object.keys(calendarState.f1.labels).filter(type => types.has(type)).join(",");
+      renderCalendarControls();
+    });
+  }
+  const people = calendarState.f1.people;
+  for (const [id, items] of [["f1_driver_choice", people.drivers], ["f1_team_choice", people.constructors],
+    ["f1_race_choice", season()?.rounds?.map(item => ({id:item.id, label:item.name}))]]) {
+    const selected = $(id).value;
+    sourceOptions(id, (items ?? []).map(item => [item.id, item.label]), selected);
+  }
+  const api = calendarState.f1.api;
+  $("f1_api").textContent = ["Jolpica F1 · CC BY-NC-SA 4.0", api.online ? "" : "离线",
+    api.success ? "最近成功 " + api.success : "暂无赛事数据更新时间",
+    api.cacheBytes == null ? "" : "缓存 " + Math.round(api.cacheBytes / 1024) + " KiB",
+    api.error ?? "", api.retry ? "退避至 " + api.retry : ""].filter(Boolean).join(" · ");
+}
+for (const key of f1CenterFields) $(key).oninput = () => {
+  if (!f1CenterDraft) return;
+  f1CenterDraft.values[key] = key === "f1_spoilers" ? $(key).checked : $(key).value;
+  renderCalendarControls();
+};
+for (const [button, select, field] of [["f1_add_driver", "f1_driver_choice", "f1_drivers"],
+  ["f1_add_team", "f1_team_choice", "f1_teams"], ["f1_add_race", "f1_race_choice", "f1_favorites"]]) {
+  $(button).onclick = () => {
+    const item = $(select).value;
+    if (!item || !f1CenterDraft) return;
+    const picked = new Set(f1CenterDraft.values[field].split(",").map(value => value.trim()).filter(Boolean));
+    picked.add(item);
+    $(field).value = f1CenterDraft.values[field] = [...picked].join(",");
+    renderCalendarControls();
+  };
+}
+$("f1_center_save").onclick = () => submitCalendar("f1_center", f1CenterDraft.saved.version, f1CenterDraft.values);
+$("f1_center_reset").onclick = () => { f1CenterDraft = null; showF1Center(); renderCalendarControls(); };
 function f1Dirty() {
   return f1Draft && (f1Draft.enabled !== f1Draft.saved.enabled ||
     f1Draft.types.size !== f1Draft.saved.types.length || f1Draft.saved.types.some(type => !f1Draft.types.has(type)));
@@ -91,6 +155,7 @@ function showRounds() {
   });
   const draft = roundDraft();
   $("f1_status").textContent = [
+    saved.refreshStatus ?? "",
     saved.loading ? "正在加载或刷新" : "",
     saved.unavailable ? "数据源暂未发布赛程" : saved.failed ? "刷新失败" : "",
     saved.updated ? (saved.stale ? "正在使用可能过期的缓存" : "已有赛程缓存") + " · " + saved.updated : "暂无可用缓存",
@@ -108,7 +173,7 @@ function showRounds() {
       });
   }
 }
-$("f1_year").onchange = () => { showRounds(); renderCalendarControls(); requestCalendarRead(); };
+$("f1_year").onchange = () => { showRounds(); showF1Center(); renderCalendarControls(); requestCalendarRead(); };
 $("f1_mode").onchange = () => { roundDraft().mode = $("f1_mode").value; showRounds(); renderCalendarControls(); };
 $("round_all").onclick = () => {
   roundDraft().picked = new Set([...roundDraft().picked, ...season().available]);
@@ -209,7 +274,7 @@ $("birthday_calendar").onchange = () => {
 function calendarDrafts() {
   return {
     display:displayDirty(),
-    f1:f1Dirty() || [...roundDrafts.values()].some(roundsDirty),
+    f1:f1Dirty() || f1CenterDirty() || [...roundDrafts.values()].some(roundsDirty),
     birthdays:birthdayDraft?.dirty,
     icloud:cloudAccountDraft || cloudSelectionDraft || cloudIntervalDraft,
     webcal:webcalDrafts.size || webcalLinkDraft,
@@ -230,6 +295,13 @@ function renderCalendarControls() {
   const staleRounds = roundChanged && roundDraft().saved.version !== season()?.version;
   $("f1_save").disabled = locked || !f1Changed || staleF1;
   $("f1_reset").disabled = locked || !f1Changed;
+  const centerChanged = f1CenterDirty();
+  const centerStale = centerChanged && f1CenterDraft.saved.version !== calendarState.f1?.center?.version;
+  $("f1_center_fields").disabled = locked || !calendarState.f1?.center;
+  $("f1_center_save").disabled = locked || !centerChanged || centerStale;
+  $("f1_center_reset").disabled = locked || !centerChanged;
+  $("f1_center_dirty").textContent = centerStale ? "设备上的 F1 中心偏好已变化，请取消草稿后重新核对。" :
+    centerChanged ? "有未保存的 F1 中心偏好" : "F1 中心偏好已保存";
   $("display_dirty").textContent = staleDisplay ? "设备上的日历显示设置已变化，草稿已保留。请取消更改后重新核对。" :
     displayChanged ? "有未保存的显示设置" : "显示设置已保存";
   $("f1_dirty").textContent = staleF1 ? "设备上的 F1 设置已变化，草稿已保留。请取消更改后重新核对。" :
@@ -278,6 +350,7 @@ function acceptCalendar(data) {
       }
       if (submitted.kind === "display") displayDraft = null;
       if (submitted.kind === "f1_settings") f1Draft = null;
+      if (submitted.kind === "f1_center") f1CenterDraft = null;
       if (submitted.kind === "f1_rounds") roundDrafts.delete(submitted.year);
       if (submitted.kind === "birthday_save") {
         birthdayDraft = null;

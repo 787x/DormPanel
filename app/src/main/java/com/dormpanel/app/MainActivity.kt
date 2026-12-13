@@ -16,6 +16,8 @@ import com.dormpanel.app.schedule.ProductivityPanel
 import com.dormpanel.app.schedule.ProductivityKind
 import com.dormpanel.app.weather.WeatherCenterSelection
 import com.dormpanel.app.weather.WeatherCenterView
+import com.dormpanel.app.f1.F1CenterView
+import com.dormpanel.app.f1.F1Destination
 import android.os.Handler
 import android.os.Looper
 import android.database.ContentObserver
@@ -226,6 +228,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
     }
 
     private var weatherReturnView: View? = null
+    private var f1ReturnView: View? = null
     private var transitionInProgress = false
     private var activePageInteraction: PageInteraction? = null
     private lateinit var blackoutView: View
@@ -257,6 +260,8 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         (activePageInteraction as? DashboardPageView)?.setTodayActive(resumed && !state.blackout)
         (activePageInteraction as? WeatherCenterView)?.setActive(!state.blackout &&
             lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
+        (activePageInteraction as? F1CenterView)?.setActive(!state.blackout &&
+            lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
     }
     private val appearanceListener: (AppearanceState) -> Unit = { state ->
         pageContainer.setBackgroundColor(PanelPalette.forMode(state.themeMode).background)
@@ -272,6 +277,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         val visible = blackoutView.visibility != View.VISIBLE
         dashboardViewModel.dataSource.weatherRepository.setForeground(visible)
         (activePageInteraction as? WeatherCenterView)?.setActive(visible)
+        (activePageInteraction as? F1CenterView)?.setActive(visible)
     }
 
     override fun onStop() {
@@ -279,6 +285,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         dashboardViewModel.f1Calendar.stop()
         dashboardViewModel.dataSource.weatherRepository.setForeground(false)
         (activePageInteraction as? WeatherCenterView)?.setActive(false)
+        (activePageInteraction as? F1CenterView)?.setActive(false)
         super.onStop()
     }
 
@@ -397,6 +404,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         )
         pageViewFactory.openWeather = { openWeatherCenter(it) }
         pageViewFactory.backFromWeather = ::returnFromWeather
+        pageViewFactory.openF1 = { openF1Center(it) }
         swipeGestureDetector = SwipeGestureDetector(this) { detectedSwipe = it }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -414,6 +422,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         val restoredVisit = PageVisit.restore(savedInstanceState?.getBundle(STATE_PAGE_VISIT)) ?: PageVisit(router.initialPage)
         pageViewFactory.weatherSelection = WeatherCenterSelection.restore(savedInstanceState?.getBundle("weather_selection"),
             dashboardViewModel.dataSource.weatherRepository.places)
+        pageViewFactory.f1Selection = F1Destination.restore(savedInstanceState?.getBundle("f1_selection"))
         showPage(restoredVisit, direction = null, animate = false)
         if (savedInstanceState == null) {
             openReminderIntent(intent)
@@ -520,6 +529,10 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
             val selection = (activePageInteraction as? WeatherCenterView)?.selection ?: pageViewFactory.weatherSelection
             outState.putBundle("weather_selection", selection.save(dashboardViewModel.dataSource.weatherRepository.places))
         }
+        if (currentVisit.includes(PanelPage.F1_CENTER)) {
+            val selection = (activePageInteraction as? F1CenterView)?.selection ?: pageViewFactory.f1Selection
+            outState.putBundle("f1_selection", selection.save())
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -561,6 +574,13 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         showPage(PageVisit(PanelPage.WEATHER, position, currentVisit), position?.enterGesture, animate = position != null)
     }
 
+    private fun openF1Center(selection: F1Destination, position: HorizontalPagePosition? = null) {
+        if (transitionInProgress || currentVisit.includes(PanelPage.F1_CENTER)) return
+        f1ReturnView = pageContainer.getChildAt(0)
+        pageViewFactory.f1Selection = selection
+        showPage(PageVisit(PanelPage.F1_CENTER, position, currentVisit), position?.enterGesture, animate = position != null)
+    }
+
     private fun returnFromWeather() {
         if (currentPage == PanelPage.WEATHER) returnToSource()
     }
@@ -582,6 +602,7 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         val position = HorizontalPagePosition.entries.find { it.enterGesture == direction }
         when (destination) {
             PanelPage.WEATHER -> openWeatherCenter(WeatherCenterSelection(), position)
+            PanelPage.F1_CENTER -> openF1Center(F1Destination(), position)
             PanelPage.AI_CENTER -> openAgent(null, position)
             else -> showPage(PageVisit(destination, position), direction, animate = true)
         }
@@ -594,7 +615,11 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
             PanelPage.CONTROL_CENTER, PanelPage.APPS -> router.direction(currentPage, source.page)
             else -> null
         }
-        val restored = weatherReturnView.takeIf { currentPage == PanelPage.WEATHER }
+        val restored = when (currentPage) {
+            PanelPage.WEATHER -> weatherReturnView
+            PanelPage.F1_CENTER -> f1ReturnView
+            else -> null
+        }
         showPage(source, direction, animate = direction != null, restored = restored)
     }
 
@@ -811,9 +836,11 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         }
         val page = visit.page
         if (!visit.includes(PanelPage.WEATHER)) weatherReturnView = null
+        if (!visit.includes(PanelPage.F1_CENTER)) f1ReturnView = null
         val previousView = pageContainer.getChildAt(pageContainer.childCount - 1)
         (previousView as? DashboardPageView)?.setTodayActive(false)
         (previousView as? AgentCenterView)?.active(false)
+        (previousView as? F1CenterView)?.setActive(false)
         (previousView as? WeatherCenterView)?.let {
             pageViewFactory.weatherSelection = it.selection
             it.setActive(false)
@@ -828,6 +855,8 @@ class MainActivity : AppCompatActivity(), com.dormpanel.app.agent.AgentNavigatio
         (nextView as? DashboardPageView)?.setPageLayout(pageLayout)
         applyPageAppearance(nextView, dashboardViewModel.appearance.state)
         (nextView as? WeatherCenterView)?.setActive(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+            blackoutView.visibility != View.VISIBLE)
+        (nextView as? F1CenterView)?.setActive(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
             blackoutView.visibility != View.VISIBLE)
         (nextView as? DashboardPageView)?.setTodayActive(resumed && blackoutView.visibility != View.VISIBLE)
         currentVisit = visit

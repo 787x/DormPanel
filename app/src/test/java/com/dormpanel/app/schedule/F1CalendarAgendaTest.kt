@@ -9,6 +9,8 @@ import com.dormpanel.app.icloud.CalendarAccess
 import com.dormpanel.app.icloud.CloudCalendar
 import com.dormpanel.app.icloud.CloudCalendarEvent
 import com.dormpanel.app.icloud.CloudEvent
+import com.dormpanel.app.today.ReminderSettings
+import com.dormpanel.app.today.reminderCandidates
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.*
 import org.junit.Test
@@ -57,6 +59,18 @@ class F1CalendarAgendaTest {
         val events = mergeUpcomingCalendar(emptyList(), listOf(far, pending, past, known), now, until, zone, 4)
         assertEquals(listOf(known, pending), events.map { (it as CalendarAgendaItem.Formula1).event })
         assertTrue(mergeUpcomingCalendar(emptyList(), emptyList(), now, until, zone, 4).isEmpty())
+    }
+
+    @Test fun independentLeadPreservesTheLegacyIdentityAndSkipsDateOnlyEntries() {
+        val item = race(now.plusSeconds(3600))
+        val day = now.atZone(zone).toLocalDate()
+        val legacy = reminderCandidates(ReminderSettings(enabled = true), null,
+            listOf(CalendarAgendaItem.Formula1(item, zone)), now, zone, day).single()
+        val configured = reminderCandidates(ReminderSettings(enabled = true, calendarLead = null), null,
+            listOf(CalendarAgendaItem.Formula1(item, zone, 30), CalendarAgendaItem.Formula1(race(null), zone, 30)),
+            now, zone, day).single()
+        assertEquals(legacy.key, configured.key)
+        assertEquals(item.session.start!!.minusSeconds(1800), configured.trigger)
     }
 
     private fun local(time: Instant): CalendarAgendaItem.Local =

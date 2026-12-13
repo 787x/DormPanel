@@ -16,4 +16,5 @@
     <string name="page_return_swipe_right">Swipe right here to return Home →</string>
     <string name="page_return_swipe_down">↓ Swipe down here to return Home</string>
     <string name="page_layout_calendar">Calendar &amp; Timetable</string>
+    <string name="page_f1_center">F1 Center</string>
 </resources>

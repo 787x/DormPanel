@@ -109,8 +109,8 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
             val picked = service.settings.selections[year]
             val loading = service.loading(year)
             options.isVisible = service.settings.enabled
-            refresh.isEnabled = service.refreshAllowed(year)
-            status.text = when {
+            refresh.isEnabled = service.canRefresh(year)
+            status.text = service.refreshStatus(year)?.label ?: when {
                 snapshot == null && loading -> "正在获取赛程，暂不可选择分站"
                 snapshot == null && service.unavailable(year) -> "数据源暂未公布该赛季赛程，暂不可选择分站"
                 snapshot == null && service.failed(year) -> "赛程获取失败，暂不可选择分站"
@@ -181,7 +181,7 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         update()
     }
 
-    fun details(event: F1Event, zone: ZoneId, stale: Boolean) {
+    fun details(event: F1Event, zone: ZoneId, stale: Boolean, openCenter: (() -> Unit)? = null) {
         val session = event.session
         val time = session.start?.let { context.scheduleTime(it, zone) } ?: "时间待定"
         val fields = context.scheduleColumn().apply { setPadding(context.dp(16), 0, context.dp(16), context.dp(12)) }
@@ -193,7 +193,9 @@ internal class F1CalendarDialogs(private val context: Context, private val appea
         if (stale) fields.addView(context.scheduleLabel("缓存可能过期", 16f))
         show(AlertDialog.Builder(context).setTitle("F1 · ${event.gp.label}")
             .setView(ScrollView(context).apply { addView(fields) })
-            .setPositiveButton("关闭", null))
+            .setPositiveButton("关闭", null).apply {
+                openCenter?.let { setNeutralButton("F1 中心") { _, _ -> it() } }
+            })
     }
 
     private fun checkBox(label: String, checked: Boolean, onChange: (Boolean) -> Unit) = CheckBox(context).apply {

@@ -74,6 +74,7 @@ class ControlCenterView internal constructor(
     private val openPageLayout: (() -> Unit)? = null,
     private val openAgentCenter: (() -> Unit)? = null,
     private val openWeatherCenter: (() -> Unit)? = null,
+    private val openF1Center: (() -> Unit)? = null,
 ) : LinearLayout(context), PageInteraction, AppearanceAware {
     private val openPortal: (() -> Unit)? = showPortal?.let { show -> { show(::updateWebDavStatus) } }
     private val density = resources.displayMetrics.density
@@ -332,6 +333,7 @@ class ControlCenterView internal constructor(
             openCalendarSettings?.let { action(context.getString(R.string.page_layout_calendar), click = it).apply { id = R.id.open_calendar_page } },
             openHomeControl?.let { action(context.getString(R.string.home_control_title), click = it).apply { id = R.id.open_home_control_page } },
             openWeatherCenter?.let { action(context.getString(R.string.page_weather), click = it).apply { id = R.id.open_weather_page } },
+            openF1Center?.let { action(context.getString(R.string.page_f1_center), click = it) },
             openAgentCenter?.let { action(context.getString(R.string.page_ai), click = it).apply { id = R.id.open_agent_page } },
         )
         contentScroll.addView(columns, android.widget.FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))

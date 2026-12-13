@@ -106,7 +106,7 @@ internal fun reminderCandidates(settings: ReminderSettings, state: ScheduleState
             }.toList()
     } else emptyList()
 
-    val calendar = if (settings.calendarEnabled) agenda.mapNotNull { event ->
+    val calendar = agenda.mapNotNull { event ->
         val identity = event.identity
         val day = event.firstDay ?: event.start.atZone(zone).toLocalDate()
         if (day < today || day > through || !event.hasStartTime && !event.allDay) return@mapNotNull null
@@ -114,11 +114,12 @@ internal fun reminderCandidates(settings: ReminderSettings, state: ScheduleState
             val time = settings.allDay ?: return@mapNotNull null
             day.atTime(time).atZone(zone).toInstant()
         } else event.start
-        val trigger = if (event.allDay) start else start.minusSeconds((settings.calendarLead ?: return@mapNotNull null) * 60L)
+        val lead = (event as? CalendarAgendaItem.Formula1)?.independentLead ?: settings.calendarLead
+        val trigger = if (event.allDay) start else start.minusSeconds((lead ?: return@mapNotNull null) * 60L)
         ReminderCandidate(listOf("calendar", identity.type.name, identity.sourceId, identity.uid, identity.recurrenceId,
             if (event is CalendarAgendaItem.Birthday) day.toString() else null),
             ReminderKind.CALENDAR, event.title, event.source, day, start, trigger, event.allDay)
-    } else emptyList()
+    }
     return (courses + calendar).distinctBy { it.key }.filter {
         it.deliveryDeadline >= now && settings.quiet?.contains(it.trigger.atZone(zone)) != true
     }.sortedBy { it.trigger }

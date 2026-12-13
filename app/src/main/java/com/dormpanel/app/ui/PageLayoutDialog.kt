@@ -26,6 +26,7 @@ internal fun PanelPage.pageName() = when (this) {
     PanelPage.HOME_CONTROL -> R.string.home_control_title
     PanelPage.CALENDAR -> R.string.calendar_title
     PanelPage.WEATHER -> R.string.page_weather
+    PanelPage.F1_CENTER -> R.string.page_f1_center
     PanelPage.AI_CENTER -> R.string.page_ai
 }
 

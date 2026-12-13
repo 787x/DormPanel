@@ -6,8 +6,7 @@ import com.dormpanel.app.calendar.BirthdayCalendar
 import com.dormpanel.app.calendar.BirthdayStore
 import com.dormpanel.app.calendar.CalendarDisplaySettings
 import com.dormpanel.app.calendar.ChineseLunarDates
-import com.dormpanel.app.f1.F1CalendarService
-import com.dormpanel.app.f1.F1SessionType
+import com.dormpanel.app.f1.*
 import com.dormpanel.app.calendar.sha256
 import java.time.LocalDate
 import java.time.ZoneId
@@ -61,7 +60,29 @@ internal class CalendarPortal(
         .put("selected", service.settings.selections[year]?.let { JSONArray(it.sorted()) } ?: JSONObject.NULL)
         .put("available", JSONArray(service.season(year)?.rounds.orEmpty().map { it.id }.sorted())).stamped()
 
+    private fun centerPrefs(service: F1CalendarService) = service.settings.center.json(includeRevealed = false)
+        .put("reminders", service.settings.reminders.json()).stamped()
+
     private fun f1Json(service: F1CalendarService): JSONObject = f1Prefs(service)
+        .put("center", centerPrefs(service))
+        .put("people", JSONObject().apply {
+            listOf(F1Kind.DRIVERS, F1Kind.TEAMS).forEach { kind ->
+                val key = if (kind == F1Kind.DRIVERS) "driverId" else "constructorId"
+                val rows = service.repository.state(F1Query(kind, service.currentYear)).rows
+                put(kind.endpoint, JSONArray(rows.mapNotNull { item ->
+                    item.data.f1Text(key)?.let {
+                        JSONObject().put("id", it).put("label", if (key == "driverId") item.data.driverLabel()
+                            else item.data.f1Text("name") ?: it)
+                    }
+                }))
+            }
+        })
+        .put("api", service.repository.diagnostics.let {
+            JSONObject().put("online", service.repository.online).put("success", it.lastSuccess?.toString())
+                .put("error", it.lastError).put("cacheBytes", it.cacheBytes)
+                .put("retry", maxOf(f1JolpicaBudget.retryAt, it.retryAt ?: java.time.Instant.MIN)
+                    .takeIf { time -> time > java.time.Instant.now() }?.toString())
+        })
         .put("currentYear", service.currentYear)
         .put("labels", JSONObject(types.associate { it.name to it.shortLabel }))
         .put("seasons", JSONArray(years(service).map { year ->
@@ -70,6 +91,7 @@ internal class CalendarPortal(
             roundPrefs(service, year).put("year", year)
                 .put("refresh", service.canRefresh(year))
                 .put("loading", service.loading(year))
+                .put("refreshStatus", service.refreshStatus(year)?.label)
                 .put("failed", service.failed(year))
                 .put("unavailable", service.unavailable(year))
                 .put("stale", service.stale(year))
@@ -116,6 +138,33 @@ internal class CalendarPortal(
                     service.update(service.settings.copy(enabled = on, types = picked))
                 }
             }
+            "f1_center" -> {
+                form.fields("f1_drivers", "f1_teams", "f1_favorites", "f1_time", "f1_policy", "f1_target",
+                    "f1_spoilers", "f1_remind_mode", "f1_remind_types", "f1_remind_lead")
+                val service = needF1()
+                form.version(centerPrefs(service))
+                val drivers = form.f1Ids("f1_drivers")
+                val teams = form.f1Ids("f1_teams")
+                val favorites = form.f1Ids("f1_favorites")
+                val time = F1TimeMode.valueOf(form.one("f1_time", F1TimeMode.entries.map { it.name }.toSet()))
+                val policy = F1RefreshMode.valueOf(form.one("f1_policy", F1RefreshMode.entries.map { it.name }.toSet()))
+                val target = F1Target.valueOf(form.one("f1_target", F1Target.entries.filter { it != F1Target.FIXED }.map { it.name }.toSet()))
+                val spoilers = form.flag("f1_spoilers")
+                val mode = F1ReminderMode.valueOf(form.one("f1_remind_mode", F1ReminderMode.entries.map { it.name }.toSet()))
+                val names = form.set("f1_remind_types", types.map { it.name }.toSet())
+                val lead = form.one("f1_remind_lead", F1ReminderOptions.leads.map(Int::toString).toSet()).toInt()
+                val reminders = F1ReminderOptions(mode, types.filter { it.name in names }.toSet(), lead)
+                val summary = listOf("关注车手 · ${drivers.joinToString().ifBlank { "无" }}",
+                    "关注车队 · ${teams.joinToString().ifBlank { "无" }}", "收藏分站 · ${favorites.joinToString().ifBlank { "无" }}",
+                    "时间 · ${time.label}", "刷新 · ${policy.label}", "倒计时 · ${target.label}", "防剧透 · ${enabled(spoilers)}",
+                    "赛事提醒 · ${mode.label} · 提前 $lead 分钟 · ${reminders.types.joinToString("、") { it.shortLabel }}")
+                save("保存 F1 中心偏好", summary.joinToString("\n")) {
+                    form.version(centerPrefs(service))
+                    val prefs = service.settings.center.copy(drivers = drivers, teams = teams, grandsPrix = favorites,
+                        time = time, refresh = policy, target = target, spoilers = spoilers)
+                    service.repository.updateSettings(service.settings.copy(center = prefs, reminders = reminders))
+                }
+            }
             "f1_rounds" -> {
                 form.fields("f1_year", "f1_mode", "f1_rounds")
                 val service = needF1()
@@ -143,16 +192,17 @@ internal class CalendarPortal(
                 val service = needF1()
                 val year = form.int("f1_year", years(service))
                 form.version(f1Prefs(service))
-                requireField(service.canRefresh(year), "f1_year", "当前不可刷新，请检查总开关、加载进度或限流状态")
+                requireField(service.canRefresh(year), "f1_year", "该赛季当前没有使用场景")
                 ReviewedPortalOperations.Operation("刷新 $year 年 F1 赛程", "通过现有赛程服务获取更新，保留筛选和有效缓存。") { done ->
                     form.version(f1Prefs(service))
                     if (!service.refresh(year)) {
-                        done(false, "当前不可刷新，请检查总开关、加载进度或限流状态")
+                        done(false, "刷新目标已取消")
                         null
                     } else {
                         val listener: () -> Unit = {
-                            if (!service.loading(year)) {
-                                val failed = service.failed(year)
+                            val status = service.refreshStatus(year)
+                            if (status in setOf(F1RefreshStatus.SUCCESS, F1RefreshStatus.FAILED, F1RefreshStatus.CANCELLED)) {
+                                val failed = status != F1RefreshStatus.SUCCESS
                                 done(!failed && service.season(year) != null, when {
                                     service.unavailable(year) -> "数据源暂未发布该赛季赛程"
                                     failed && service.season(year) != null -> "刷新失败，继续使用已有缓存"
@@ -235,6 +285,12 @@ internal class CalendarPortalForm(private val values: Map<String, String>) {
         values["version"] == (current?.getString("version") ?: ""), "", "设备配置已变化，请放弃相应草稿并读取设备状态")
     fun text(key: String, max: Int) = (values[key] ?: throw SettingsEntryError(key, "提交字段不完整")).also {
         requireField(it.length <= max, key, "输入超出长度限制")
+    }
+    fun f1Ids(key: String): Set<String> {
+        val items = text(key, 4096).split(',').map(String::trim).filter(String::isNotEmpty)
+        requireField(items.size <= 50 && items.size == items.distinct().size &&
+            items.all { it.matches(Regex("[a-zA-Z0-9_-]{1,80}")) }, key, "请填写最多 50 个互不重复的稳定 ID")
+        return items.toSet()
     }
     fun flag(key: String) = one(key, setOf("true", "false")) == "true"
     fun int(key: String, range: IntRange): Int {

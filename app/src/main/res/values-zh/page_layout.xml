@@ -19,4 +19,5 @@
     <string name="home_control_title">智能家居</string>
     <string name="calendar_title">日历与课表</string>
     <string name="apps_navigation">长按应用查看更多选项</string>
+    <string name="page_f1_center">F1 中心</string>
 </resources>

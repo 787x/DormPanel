@@ -13,6 +13,9 @@ import com.dormpanel.app.ha.NativeDeviceControls
 import com.dormpanel.app.productivity.*
 import com.dormpanel.app.schedule.*
 import com.dormpanel.app.today.*
+import com.dormpanel.app.f1.F1CardType
+import com.dormpanel.app.f1.F1CardProvider
+import com.dormpanel.app.f1.F1CardCatalog
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
     val appearance = AppearanceController(PreferencesAppearanceStore(application))
@@ -77,9 +80,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         com.dormpanel.app.apps.AppCardProvider(apps, apps.icons, appearance) + listOf("todo", "memo", "timer").map { ProductivityCardProvider(it, productivity, appearance, productivityData, productivityBindings) } +
         ScheduleCardProvider("calendar", schedule, appearance, cloudCalendar, f1Calendar, importedCalendars) + ScheduleCardProvider("timetable", schedule, appearance) +
         listOf(false, true).map { CourseListCardProvider(it, schedule, appearance) } +
-        com.dormpanel.app.airplay.AirPlayCardProvider(appearance, airPlay) + todayCard + com.dormpanel.app.agent.AgentCardProvider(agent, appearance))
+        com.dormpanel.app.airplay.AirPlayCardProvider(appearance, airPlay) + todayCard + com.dormpanel.app.agent.AgentCardProvider(agent, appearance) +
+        F1CardType.entries.map { F1CardProvider(it, appearance, f1Calendar.repository) })
     val catalog: CardCatalog = CombinedCardCatalog(dataSource.catalog, com.dormpanel.app.apps.AppCardCatalog(apps),
-        ProductivityCatalog(application), ScheduleCatalog(application), com.dormpanel.app.airplay.AirPlayCatalog(application), todayCard.catalog, com.dormpanel.app.agent.AgentCardCatalog)
+        ProductivityCatalog(application), ScheduleCatalog(application), com.dormpanel.app.airplay.AirPlayCatalog(application), todayCard.catalog, com.dormpanel.app.agent.AgentCardCatalog, F1CardCatalog)
     val stateHolder = DashboardStateHolder(
         registry = registry,
         store = DashboardStores.create(application),

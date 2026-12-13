@@ -265,6 +265,33 @@ button{max-width:100%;overflow-wrap:anywhere}
 <p id="f1_dirty" role="status"></p>
 <div class="actions"><button type="button" class="primary" id="f1_save">保存 F1 显示</button>
 <button type="button" id="f1_reset">取消更改</button></div>
+<h3>F1 中心偏好</h3>
+<p id="f1_api" role="status"></p>
+<fieldset id="f1_center_fields" class="calendar-fields">
+<label>关注车手 ID（逗号分隔）<input id="f1_drivers" maxlength="4096"></label>
+<label>关注车队 ID（逗号分隔）<input id="f1_teams" maxlength="4096"></label>
+<label>收藏分站 ID（逗号分隔）<input id="f1_favorites" maxlength="4096"></label>
+<div class="actions"><button type="button" id="f1_add_driver">添加车手</button>
+<select id="f1_driver_choice" aria-label="缓存中的车手"></select>
+<button type="button" id="f1_add_team">添加车队</button><select id="f1_team_choice" aria-label="缓存中的车队"></select>
+<button type="button" id="f1_add_race">收藏分站</button><select id="f1_race_choice" aria-label="缓存中的分站"></select></div>
+<label>时间显示<select id="f1_time"><option value="DEVICE">设备时间</option><option value="UTC">UTC</option>
+<option value="CIRCUIT">赛道当地时间</option></select></label>
+<label>刷新策略<select id="f1_policy"><option value="AUTO">自动</option><option value="LOW">低频</option>
+<option value="MANUAL">非日历数据仅手动</option></select></label>
+<label>默认倒计时<select id="f1_target"><option value="ANY">下一场任意场次</option><option value="RACE">下一场正赛</option>
+<option value="QUALIFYING">下一场排位赛</option><option value="SPRINT">下一场冲刺赛</option>
+<option value="CALENDAR">跟随日历选择</option></select></label>
+<label class="choice"><input type="checkbox" id="f1_spoilers">开启防剧透</label>
+<label>赛事提醒<select id="f1_remind_mode"><option value="CALENDAR">沿用日历提醒</option>
+<option value="ENABLED">独立赛事提醒</option><option value="DISABLED">关闭赛事提醒</option></select></label>
+<label>提前时间<select id="f1_remind_lead"><option value="0">准时</option><option value="5">5 分钟</option>
+<option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select></label>
+<div id="f1_remind_types" class="calendar-options" role="group" aria-label="提醒场次"></div>
+</fieldset>
+<p id="f1_center_dirty" role="status"></p>
+<div class="actions"><button type="button" class="primary" id="f1_center_save">保存 F1 中心偏好</button>
+<button type="button" id="f1_center_reset">取消更改</button></div>
 <h3>赛季与分站</h3>
 <label>赛季<select id="f1_year"></select></label>
 <p id="f1_status" role="status"></p>

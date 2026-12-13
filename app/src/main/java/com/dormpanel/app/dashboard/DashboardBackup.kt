@@ -129,6 +129,9 @@ internal object DashboardBackup {
     private fun parse(text: String): JSONObject = BackupJson(text).read()
 
     private fun safeConfiguration(type: String, json: JSONObject): JSONObject {
+        com.dormpanel.app.f1.F1CardType.fromType(type)?.let {
+            return com.dormpanel.app.f1.F1CardConfig.validate(json).json()
+        }
         HaCardKind.forType(type)?.let { kind ->
             return JSONObject(requireNotNull(HaCardConfiguration.decode(kind, json.toString())).encode(kind))
         }

@@ -51,6 +51,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
     private var academicsDialog: android.app.AlertDialog? = null
     private val cloudDialogs = CloudCalendarDialogs(context, appearance)
     private val f1Dialogs = F1CalendarDialogs(context, appearance)
+    internal var openF1Race: ((com.dormpanel.app.f1.F1GrandPrix) -> Unit)? = null
     private val birthdays = BirthdayStore(context)
     private val dateSettings = CalendarDisplaySettings(context)
     private val birthdayDialogs = BirthdayDialogs(context, appearance, birthdays)
@@ -511,7 +512,7 @@ class SchedulePageView(context: Context, private val source: ScheduleSource, pri
                 is CalendarAgendaItem.Cloud -> cloudCalendar?.let { cloudDialogs.details(it, event.event, event.label(context, date, zone), zone) }
                 is CalendarAgendaItem.Formula1 -> f1Calendar?.let { service ->
                     service.events.firstOrNull { it.id == event.event.id }?.let {
-                        f1Dialogs.details(it, zone, service.stale(it.gp.season))
+                        f1Dialogs.details(it, zone, service.stale(it.gp.season), openF1Race?.let { open -> { open(it.gp) } })
                     }
                 }
             }

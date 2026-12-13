@@ -1,0 +1,17 @@
+--------- beginning of main
+--------- beginning of system
+12-12 14:51:49.994  3675  3691 I DormPanelF1Live: 1950/1/results.json · 23 rows
+12-12 14:51:51.418  3675  3691 I DormPanelF1Live: 2024/1/qualifying.json · 20 rows
+12-12 14:51:52.916  3675  3691 I DormPanelF1Live: 2024/5/sprint.json · 20 rows
+12-12 14:51:54.115  3675  3691 I DormPanelF1Live: 2024/1/driverstandings.json · 20 rows
+12-12 14:51:55.471  3675  3691 I DormPanelF1Live: 2024/constructorstandings.json · 10 rows
+12-12 14:51:56.805  3675  3691 I DormPanelF1Live: 2024/1/pitstops.json · 43 rows
+12-12 14:52:17.862  3675  3691 I DormPanelF1Live: 2024/1/laps.json · 1129 rows
+12-12 14:52:19.405  3675  3691 I DormPanelF1Live: 2024/drivers.json · 25 rows
+12-12 15:10:41.349  4228  4245 I DormPanelF1Live: 2024/drivers.json · 25 rows
+12-12 15:10:43.640  4228  4245 I DormPanelF1Live: 2024/constructors.json · 10 rows
+12-12 15:10:45.076  4228  4245 I DormPanelF1Live: circuits.json · 78 rows
+12-12 15:10:46.550  4228  4245 I DormPanelF1Live: seasons.json · 77 rows
+12-12 15:10:47.784  4228  4245 I DormPanelF1Live: 2024/drivers/norris/status.json · 2 rows
+12-12 15:10:49.446  4228  4245 I DormPanelF1Live: circuits/monza/races.json · 76 rows
+12-12 15:18:05.716  4372  4389 I DormPanelF1Live: 2027 schedule · CalendarF1 · 分站赛程 · 24 rounds · 24 UTC race starts
