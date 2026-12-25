@@ -1018,7 +1018,7 @@ test("时段周次摘要区分停用、复制、删除恢复和重建替换；�
     .getByRole("button", { name: "有限周替换原始系列", exact: true })
     .click();
   await page.locator("#feedbackAccept").click();
-  const added = page.locator("[data-slot-id]").last();
+  const added = page.locator("[data-slot-id]").filter({ has: page.locator("h4", { hasText: "替换规则" }) });
   await added.locator("input[type=date]").fill("2026-09-07");
   await added.locator(".week-picker input").nth(0).check();
   await page.getByRole("button", { name: "预览并保存", exact: true }).click();

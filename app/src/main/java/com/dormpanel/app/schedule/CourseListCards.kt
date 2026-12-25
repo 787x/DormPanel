@@ -117,7 +117,7 @@ internal class CourseListCardView(context: Context, appearance: AppearanceContro
             c=c.baseContext
         }
     }
-    private fun text(value: String,size: Float,secondary: Boolean=false) = object : TextView(context), AppearanceAware {
+    private fun text(value: String,size: Float,secondary: Boolean=false) = object : androidx.appcompat.widget.AppCompatTextView(context), AppearanceAware {
         override fun applyAppearance(state: AppearanceState) {
             val palette=PanelPalette.forMode(state.themeMode)
             setTextColor(if(secondary) palette.secondary else palette.text)

@@ -1,0 +1,29 @@
+name: Android SDK and AirPlay
+description: Configure Linux Android builds
+inputs:
+  native:
+    required: true
+    description: Install pinned AirPlay toolchain
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: gradle/actions/setup-gradle@v4
+    - shell: bash
+      run: |
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+    - if: inputs.native == 'true'
+      shell: bash
+      run: |
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973"
+        echo "DORMPANEL_AIRPLAY_NDK=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+    - if: inputs.native == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/dormpanel-native/cache
+          ~/dormpanel-native/openssl-*
+        key: linux-ndk27-${{ hashFiles('app/src/main/airplay/**') }}

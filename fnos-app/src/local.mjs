@@ -39,7 +39,7 @@ async function absoluteDirectory(path) {
 }
 export class LocalGrants {
   constructor(roots) { this.roots = roots; }
-  async readPrivate(config, name = 'verified.json') {
+  async readMigrationManifest(config, name = 'verified.json') {
     ensure(name === 'verified.json', '无效清单');
     const dir = await this.directory(config.rootId, config.relative, config.directoryIdentity); let file;
     try {

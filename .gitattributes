@@ -3,3 +3,6 @@ schedule-core/src/test/resources/sync-v3/manifest.properties text eol=lf
 schedule-core/src/test/resources/sync-v3/paths.json text eol=lf
 app/src/main/airplay/* text eol=lf
 agent-bridge/deploy/*.sh text eol=lf
+schedule-core/src/test/resources/ics-*.ics text eol=crlf
+schedule-core/src/test/resources/schedule/wakeup.ics text eol=crlf
+schedule-core/src/test/resources/schedule/hubei_2026-2027-1.csv text eol=crlf

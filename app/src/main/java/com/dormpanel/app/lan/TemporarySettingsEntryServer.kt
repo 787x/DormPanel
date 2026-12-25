@@ -51,9 +51,10 @@ internal class TemporarySettingsEntryServer private constructor(
     }
     private val timer = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "settings-entry-expiry").apply { isDaemon = true } }
 
+    private val acceptThread: Thread
+
     init {
-        timer.schedule({ if (finish(null)) onExpired() }, (expiresAt - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
-        Thread({
+        acceptThread = Thread({
             while (!closed.get()) {
                 val socket = try { listener.accept() } catch (_: IOException) { break }
                 if (closed.get()) { socket.close(); break }
@@ -66,7 +67,9 @@ internal class TemporarySettingsEntryServer private constructor(
                     socket.close()
                 }
             }
-        }, "settings-entry-accept").apply { isDaemon = true; start() }
+        }, "settings-entry-accept")
+        timer.schedule({ if (finish(null)) onExpired() }, (expiresAt - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        acceptThread.apply { isDaemon = true; start() }
     }
 
     private fun serve(socket: Socket) {
@@ -263,8 +266,10 @@ internal class TemporarySettingsEntryServer private constructor(
 
     private fun finish(except: Socket?): Boolean {
         if (!closed.compareAndSet(false, true)) return false
-        timer.shutdownNow()
         runCatching { listener.close() }
+        // Linux may retain the listening descriptor until accept() unwinds.
+        try { acceptThread.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        timer.shutdownNow()
         synchronized(clients) { clients.toList().filter { it !== except }.forEach { runCatching { it.close() } } }
         if (except == null) workers.shutdownNow() else workers.shutdown()
         return true

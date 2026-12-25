@@ -24,7 +24,7 @@ class PhoneV3UiTest {
         val pkg=instrumentation.targetContext.packageName; check(pkg.endsWith(".testbed"))
         // This MIUI test device blocks ActivityScenario's background launch. Launch only
         // our testbed via the ordinary MAIN/LAUNCHER intent; do not change OS permissions.
-        Thread {
+        if (android.os.Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)) Thread {
             Thread.sleep(750)
             if(!launched.get()) {
                 val launch=instrumentation.uiAutomation.executeShellCommand("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10008000 -n $pkg/com.dormpanel.phone.TimetableActivity")
@@ -46,6 +46,7 @@ class PhoneV3UiTest {
                 stage("v3 created")
                 scenario.onActivity { dataset=it.source.state.sync!!.datasetId }
                 onView(withText("关闭")).perform(click())
+                onView(withText("＋ / 更多")).perform(click())
                 onView(withText("＋ 课程")).perform(click()); onView(withContentDescription("Class title")).perform(replaceText("PR55 Phone UI"),closeSoftKeyboard())
                 onView(withText("Save")).perform(click())
                 waitFor(scenario) { it.source.state.entries.any { row->row.title=="PR55 Phone UI" } && !it.sharedSync.busy }

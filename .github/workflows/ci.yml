@@ -1,0 +1,245 @@
+name: DormPanel CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['*']
+  schedule:
+    - cron: '17 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 检查范围
+        type: choice
+        default: all
+        options: [all, android, sync, room, panel, phone, fnos, ha, bridge, security]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      android: ${{ steps.select.outputs.android }}
+      fnos: ${{ steps.select.outputs.fnos }}
+      bridge: ${{ steps.select.outputs.bridge }}
+      ha: ${{ steps.select.outputs.ha }}
+      sync: ${{ steps.select.outputs.sync }}
+      room: ${{ steps.select.outputs.room }}
+      panel: ${{ steps.select.outputs.panel }}
+      phone: ${{ steps.select.outputs.phone }}
+      security: ${{ steps.select.outputs.security }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+      - id: select
+        shell: bash
+        env:
+          MODE: ${{ inputs.suite || (github.event_name == 'schedule' && 'security') || (github.event_name == 'pull_request' && 'changes') || (github.ref_type == 'tag' && 'all') || 'main' }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python -m unittest discover -s .github/ci
+          python .github/ci/plan.py | tee -a "$GITHUB_OUTPUT"
+
+  sync:
+    needs: plan
+    if: needs.plan.outputs.sync == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python tools/sync_v2_vectors.py
+          python tools/sync_v3_vectors.py
+
+  android:
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/android
+        with:
+          native: 'true'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: |
+          uv sync --python 3.12 --project agent-bridge --locked --group test
+          echo "DORMPANEL_AGENT_PYTHON=$GITHUB_WORKSPACE/agent-bridge/.venv/bin/python" >> "$GITHUB_ENV"
+      - run: bash gradlew --continue testDebugUnitTest lintDebug :app:assembleDebug :phone-app:assembleDebug
+      - if: github.ref_type == 'tag' || inputs.suite == 'all'
+        run: |
+          bash gradlew :app:assembleRelease :phone-app:assembleRelease
+          sha256sum {app,phone-app}/build/outputs/apk/release/*.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android
+          path: |
+            */build/reports/
+            */build/outputs/apk/**/*.apk
+            SHA256SUMS.txt
+          retention-days: 7
+
+  bridge:
+    needs: plan
+    if: needs.plan.outputs.bridge == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv run --python 3.12 --project agent-bridge --locked --group test python -m unittest discover -s agent-bridge/tests -v
+
+  ha:
+    needs: plan
+    if: needs.plan.outputs.ha == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install aiohttp
+          python -B -m unittest discover -s homeassistant/tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts playwright@1.56.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node --test homeassistant/tests/verify_frontend.cjs
+      - shell: pwsh
+        run: ./tools/build-ha-release.ps1 -OutputDirectory ./ha-candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ha-candidate
+          path: ha-candidate/
+          if-no-files-found: error
+
+  fnos:
+    needs: plan
+    if: needs.plan.outputs.fnos == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: fnos-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fnos-app/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - id: backend
+        run: node --test test/*.test.mjs
+      - if: "!cancelled() && steps.backend.outcome != 'skipped'"
+        run: |
+          npx playwright install --with-deps chromium
+          node --test --test-concurrency=1 browser-test/*.browser.mjs
+      - run: npm run build
+      - if: github.ref_type == 'tag' || inputs.suite == 'all' || inputs.suite == 'fnos'
+        run: |
+          curl -fsSL --retry 3 https://static2.fnnas.com/fnpack/fnpack-1.2.1-linux-amd64 -o fnpack
+          echo '72d2a4095da676b64510b023731a227b369d80f8079bc45ff8a2f802ec0480c1  fnpack' | sha256sum -c -
+          chmod +x fnpack
+          ./fnpack build --directory build/dormpanel-schedule-manager
+          npm run verify:package
+          sha256sum *.fpk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag' || inputs.suite == 'all' || inputs.suite == 'fnos'
+        with:
+          name: fnos-candidate
+          path: |
+            fnos-app/*.fpk
+            fnos-app/SHA256SUMS.txt
+          if-no-files-found: error
+
+  emulator:
+    needs: plan
+    if: needs.plan.outputs.room == 'true' || needs.plan.outputs.panel == 'true' || needs.plan.outputs.phone == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/android
+        with:
+          native: ${{ needs.plan.outputs.panel }}
+      - run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          ROOM: ${{ needs.plan.outputs.room }}
+          PANEL: ${{ needs.plan.outputs.panel }}
+          PHONE: ${{ needs.plan.outputs.phone }}
+        with:
+          api-level: 28
+          profile: pixel_2
+          pre-emulator-launch-script: bash .github/ci/display.sh
+          arch: x86_64
+          disable-animations: true
+          script: bash .github/ci/emulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator
+          path: |
+            instrumentation/
+            emulator.log
+          retention-days: 7
+
+  security:
+    needs: plan
+    if: needs.plan.outputs.security == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+  gate:
+    if: always()
+    needs: [plan, sync, android, bridge, ha, fnos, emulator, security]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python - <<'PY'
+          import json, os
+          jobs = json.loads(os.environ["RESULTS"])
+          plan = jobs.pop("plan")
+          flags = plan["outputs"]
+          if plan["result"] != "success":
+              raise SystemExit("分流失败")
+          for name, job in jobs.items():
+              keys = ["room", "phone", "panel"] if name == "emulator" else [name]
+              values = [flags[key] for key in keys]
+              if not set(values) <= {"true", "false"}:
+                  raise SystemExit(f"{name} 缺少有效的分流结果")
+              expected = "success" if "true" in values else "skipped"
+              if job["result"] != expected:
+                  raise SystemExit(f"{name} 预期 {expected}，实际 {job['result']}")
+          PY
