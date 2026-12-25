@@ -1201,10 +1201,13 @@ class CoreDashboardTest {
             var clockId = ""
             var retained: DashboardCardView? = null
             var largeSize = 0f
+            val timing = ControlledClock()
             scenario.onActivity { activity ->
                 val holder = model(activity).stateHolder
                 holder.state.cards.toList().filter { it.providerType != "clock" }.forEach { holder.delete(it.id) }
                 clockId = holder.state.cards.single().id
+                descendants(activity.findViewById(R.id.dashboard_grid)).filterIsInstance<ClockCardView>()
+                    .single().replaceTimingForTest(timing)
             }
             for ((index, size) in listOf(CardSize(4, 3), CardSize(2, 1), CardSize(3, 3), CardSize(4, 3)).withIndex()) {
                 scenario.onActivity { assertTrue(model(it).stateHolder.resize(clockId, size) is com.dormpanel.app.dashboard.layout.LayoutMutationResult.Success) }
@@ -1217,7 +1220,15 @@ class CoreDashboardTest {
                     else assertSame(retained, view)
                     if (size.rowSpan == 3) {
                         assertEquals(104f, time.maximumTextSp, 0f)
-                        assertEquals(largeSize, time.textSize, 1f)
+                        assertTrue(time.text.toString().contains("12:34"))
+                        val available = time.width - time.compoundPaddingLeft - time.compoundPaddingRight
+                        // A two-digit hour plus AM/PM can fit at 104sp in four columns but not three.
+                        // Check the narrow card against its own width, and restoration at the original width.
+                        val paint = android.text.TextPaint(time.paint).apply { textSize = largeSize }
+                        val expected = if (size.columnSpan == 4) largeSize else
+                            largeSize * minOf(1f, (available - 2) / paint.measureText(time.text.toString()))
+                        assertEquals("Clock ${size.columnSpan} columns: ${time.text}", expected, time.textSize, 1f)
+                        assertTrue(time.layout.getLineWidth(0) <= available + 1)
                     } else assertTrue(time.textSize < largeSize)
                 }
                 captureReview("pr12-clock-${size.columnSpan}x${size.rowSpan}-$index")
