@@ -188,6 +188,8 @@ jobs:
           PHONE: ${{ needs.plan.outputs.phone }}
         with:
           api-level: 28
+          profile: pixel_2
+          pre-emulator-launch-script: bash .github/ci/display.sh
           arch: x86_64
           disable-animations: true
           script: bash .github/ci/emulator.sh

@@ -205,8 +205,8 @@ class CoreDashboardTest {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             waitForCards(scenario)
             navigate(swipe(.5f, .2f, .5f, .8f))
-            onView(withText(R.string.theme_light)).perform(ViewActions.click())
-            onView(withContentDescription(R.string.card_opacity)).perform(swipe(.9f, .5f, .05f, .5f))
+            onView(withText(R.string.theme_light)).perform(ViewActions.scrollTo(), ViewActions.click())
+            onView(withContentDescription(R.string.card_opacity)).perform(ViewActions.scrollTo(), swipe(.9f, .5f, .05f, .5f))
             onView(withId(R.id.control_center_scroll)).check(matches(isDisplayed()))
             scenario.onActivity {
                 assertEquals(ThemeMode.LIGHT, model(it).appearance.state.themeMode)

@@ -18,9 +18,11 @@ if [[ $PHONE == true ]]; then
 fi
 if [[ $PANEL == true ]]; then
   # The AVD has a portrait natural orientation. MainActivity requests landscape.
-  adb shell wm size 800x1280
+  adb shell wm size reset
+  adb shell wm size | grep -F "Physical size: 800x1280"
   adb shell wm density 160
   adb shell settings put global policy_control immersive.full=*
+  adb shell settings put secure show_ime_with_hard_keyboard 0
   run_tests app com.dormpanel.app.CoreDashboardTest
 fi
 exit "$result"

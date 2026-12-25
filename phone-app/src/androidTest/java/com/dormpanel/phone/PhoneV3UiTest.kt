@@ -46,6 +46,7 @@ class PhoneV3UiTest {
                 stage("v3 created")
                 scenario.onActivity { dataset=it.source.state.sync!!.datasetId }
                 onView(withText("关闭")).perform(click())
+                onView(withText("＋ / 更多")).perform(click())
                 onView(withText("＋ 课程")).perform(click()); onView(withContentDescription("Class title")).perform(replaceText("PR55 Phone UI"),closeSoftKeyboard())
                 onView(withText("Save")).perform(click())
                 waitFor(scenario) { it.source.state.entries.any { row->row.title=="PR55 Phone UI" } && !it.sharedSync.busy }
