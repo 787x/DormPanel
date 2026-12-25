@@ -745,7 +745,24 @@ test('PR61 真实 v3 业务版本、RAW、比较方向、回退取消和确认�
   await row.getByRole('button',{name:'预览恢复到此版本',exact:true}).click();await expect(f.page.locator('#historyOutput')).toContainText('删除 1');
   const original=new Map(remote.objects);await f.page.locator('#historyCancel').click();assert.deepEqual(remote.objects,original);assert.equal(v.db.frame.local.entries.length,1);
   await row.getByRole('button',{name:'预览恢复到此版本',exact:true}).click();await f.page.locator('#historyConfirm').click();
-  await expect(f.page.locator('#feedbackAccept')).toHaveText('确认回退');await f.page.locator('#feedbackAccept').click();
+  await expect(f.page.locator('#feedbackAccept')).toHaveText('确认回退');
+  // Separate the rollback transaction and history reload from the DOM assertion.
+  // Listen before the single click so even immediate responses are captured.
+  async function responseJson(method,path,view){
+    const response=await f.page.waitForResponse(r=>{
+      const url=new URL(r.url());
+      return r.request().method()===method && url.pathname.endsWith(path) && (!view || url.searchParams.get('view')===view);
+    });
+    assert.equal(response.status(),200,response.ok()?undefined:await response.text());
+    return response.json();
+  }
+  const [receipt,history]=await Promise.all([
+    responseJson('POST','/api/history/rollback'),
+    responseJson('GET','/api/history','business'),
+    f.page.locator('#feedbackAccept').click(),
+  ]);
+  assert.equal(receipt.target,v.root.id);
+  assert.equal(history.rows.length,3);
   await expect(f.page.locator('#historyRows article')).toHaveCount(3);assert.equal(v.db.frame.local.entries.length,0);
   for(const [path,bytes] of original)assert(remote.objects.get(path).equals(bytes));
   assert.deepEqual(f.errors,[]);
