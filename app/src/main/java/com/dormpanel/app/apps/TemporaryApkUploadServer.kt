@@ -52,28 +52,28 @@ class TemporaryApkUploadServer private constructor(private val server: ServerSoc
             if (parts[0] == "GET" && path == base) { reply(output, 200, FORM); return }
             if (parts[0] != "POST" || path != "${base}upload") { reply(output, 405, "Method not allowed."); return }
             if (!uploading.compareAndSet(false, true)) { reply(output, 409, "Another upload is in progress."); return }
-            try {
+            fun receive(): Pair<Int, String> {
+                if (closed.get() || System.currentTimeMillis() >= expiresAt) return 404 to "Session expired."
                 val headers = lines.drop(1).mapNotNull { line ->
                     val at = line.indexOf(':'); if (at <= 0) null else line.substring(0, at).lowercase() to line.substring(at + 1).trim()
                 }.toMap()
-                val length = headers["content-length"]?.toLongOrNull() ?: run { reply(output, 411, "File length required."); return }
-                if (length <= 0) { reply(output, 411, "File length required."); return }
+                val length = headers["content-length"]?.toLongOrNull() ?: return 411 to "File length required."
+                if (length <= 0) return 411 to "File length required."
                 val contentType = headers["content-type"].orEmpty()
                 if (contentType.startsWith("multipart/form-data", true)) {
                     val boundary = Regex("boundary=(?:\"([^\"]+)\"|([^;]+))", RegexOption.IGNORE_CASE)
                         .find(contentType)?.let { it.groupValues[1].ifEmpty { it.groupValues[2].trim() } }
-                    if (boundary == null || boundary.length !in 1..70) { reply(output, 400, "Invalid upload boundary."); return }
-                    if (length > ApkStaging.LIMIT + 16 * 1024) { reply(output, 413, "APK exceeds 256 MiB."); return }
+                    if (boundary == null || boundary.length !in 1..70) return 400 to "Invalid upload boundary."
+                    if (length > ApkStaging.LIMIT + 16 * 1024) return 413 to "APK exceeds 256 MiB."
                     val accepted = readMultipart(input, length, boundary)
-                    if (!accepted) { reply(output, 422, "Invalid APK. Retry with one ordinary APK file."); return }
-                    if (!finish()) { reply(output, 404, "Session expired."); return }
-                    reply(output, 200, "APK received. Confirm installation on DormPanel.")
-                    return
+                    if (!accepted) return 422 to "Invalid APK. Retry with one ordinary APK file."
+                    if (!finish()) return 404 to "Session expired."
+                    return 200 to "APK received. Confirm installation on DormPanel."
                 }
                 if (!contentType.startsWith("application/vnd.android.package-archive")) {
-                    reply(output, 400, "Choose one .apk file."); return
+                    return 400 to "Choose one .apk file."
                 }
-                if (length > ApkStaging.LIMIT) { reply(output, 413, "APK exceeds 256 MiB."); return }
+                if (length > ApkStaging.LIMIT) return 413 to "APK exceeds 256 MiB."
                 val bounded = object : InputStream() {
                     var remaining = length
                     override fun read(): Int { if (remaining <= 0) return -1; val value = input.read(); if (value >= 0) remaining--; return value }
@@ -85,10 +85,13 @@ class TemporaryApkUploadServer private constructor(private val server: ServerSoc
                     }
                 }
                 val accepted = try { accept(bounded, length) } catch (_: Exception) { false }
-                if (bounded.remaining != 0L || !accepted) { reply(output, 422, "Invalid APK. Retry with one ordinary APK file."); return }
-                if (!finish()) { reply(output, 404, "Session expired."); return }
-                reply(output, 200, "APK received. Confirm installation on DormPanel.")
-            } finally { uploading.set(false) }
+                if (bounded.remaining != 0L || !accepted) return 422 to "Invalid APK. Retry with one ordinary APK file."
+                if (!finish()) return 404 to "Session expired."
+                return 200 to "APK received. Confirm installation on DormPanel."
+            }
+            // Make retries possible as soon as the client sees a rejection.
+            val (code, message) = try { receive() } finally { uploading.set(false) }
+            reply(output, code, message)
         } } catch (_: Exception) { /* client disconnected or session closed */ }
     }
     override fun close() { finish() }

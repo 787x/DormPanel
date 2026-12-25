@@ -124,10 +124,23 @@ internal class TemporarySettingsEntryServer private constructor(
                 if (!fileRequest && request[0] != "POST") { reply(it, 405, "Method not allowed."); return }
                 val post = request[0] == "POST"
                 if (post && !submitting.compareAndSet(false, true)) { reply(it, 409, "Submission in progress."); return }
+                // Only the request that acquired the slot may release it. A later POST
+                // can already own it while this socket is still writing its response.
+                var ownsSubmission = post
+                fun releaseSubmission() {
+                    if (ownsSubmission) {
+                        ownsSubmission = false
+                        submitting.set(false)
+                    }
+                }
+                fun respond(code: Int, message: String) {
+                    releaseSubmission()
+                    reply(socket, code, message)
+                }
                 try {
                     val pairs = lines.drop(1).filter { line -> line.isNotEmpty() }.map { line ->
                         val colon = line.indexOf(':')
-                        if (colon <= 0) { reply(it, 400, "Invalid request."); return }
+                        if (colon <= 0) { respond(400, "Invalid request."); return }
                         line.substring(0, colon).lowercase() to line.substring(colon + 1).trim()
                     }
                     val headers = pairs.toMap()
@@ -136,19 +149,19 @@ internal class TemporarySettingsEntryServer private constructor(
                         headers["origin"]?.let { value -> value != origin } == true ||
                         headers["sec-fetch-site"] == "cross-site" ||
                         fileRequest && headers["sec-fetch-site"]?.let { value -> value != "same-origin" } == true) {
-                        reply(it, 403, "请求来源无效"); return
+                        respond(403, "请求来源无效"); return
                     }
                     if (fileRequest && !post) {
                         val download = transfer?.download(checkNotNull(fileId))
-                        if (download == null || !isActive()) reply(it, 404, "没有可下载的已确认文件")
+                        if (download == null || !isActive()) respond(404, "没有可下载的已确认文件")
                         else send(it, 200, download.bytes, if (layout || config) "application/json; charset=utf-8" else "text/calendar; charset=utf-8",
                             attachment = download.filename)
                         return
                     }
                     if (pairs.count { entry -> entry.first == "content-length" } != 1 ||
-                        headers.containsKey("transfer-encoding")) { reply(it, 411, "Content length required."); return }
+                        headers.containsKey("transfer-encoding")) { respond(411, "Content length required."); return }
                     val length = headers["content-length"]?.toIntOrNull()
-                    if (length == null || length < 0) { reply(it, 411, "Content length required."); return }
+                    if (length == null || length < 0) { respond(411, "Content length required."); return }
                     val type = headers["content-type"].orEmpty().lowercase()
                     val memoRequest = !fileRequest && type == "application/vnd.dormpanel.memo+form"
                     val limit = streamLimit ?: when {
@@ -158,25 +171,25 @@ internal class TemporarySettingsEntryServer private constructor(
                         memoRequest -> 128 * 1024
                         else -> BODY_LIMIT
                     }.toLong()
-                    if (length > limit) { reply(it, 413, "请求超过容量上限"); return }
+                    if (length > limit) { respond(413, "请求超过容量上限"); return }
                     if (fileRequest && type != (if (layout || config) "application/json" else "application/octet-stream") ||
                         !fileRequest && !memoRequest && (type.substringBefore(';').trim() != "application/x-www-form-urlencoded" ||
                             type.contains(';') && type.substringAfter(';').trim() != "charset=utf-8")) {
-                        reply(it, 415, "Unsupported form type."); return
+                        respond(415, "Unsupported form type."); return
                     }
                     if (streamKind != null && streamLimit != null) {
-                        if (length == 0) { reply(it, 400, "文件为空"); return }
+                        if (length == 0) { respond(400, "文件为空"); return }
                         val bounded = BoundedUpload(input, length, now() + 180_000L) { isActive() && now() < it }
                         val accepted = streams?.upload(streamKind, checkNotNull(fileId), bounded, length.toLong()) == true
-                        if (!isActive()) reply(it, 404, "会话已结束")
-                        else if (!accepted || bounded.remaining != 0) reply(it, 422, "设备未能接收或验证此文件")
-                        else reply(it, 200, "文件已检查，等待设备确认")
+                        if (!isActive()) respond(404, "会话已结束")
+                        else if (!accepted || bounded.remaining != 0) respond(422, "设备未能接收或验证此文件")
+                        else respond(200, "文件已检查，等待设备确认")
                         return
                     }
                     val checksum = headers["x-dormpanel-crc32"]
                     if (fileRequest && (length == 0 || checksum?.matches(CRC32_HEX) != true ||
                             pairs.count { entry -> entry.first == "x-dormpanel-crc32" } != 1)) {
-                        reply(it, 400, "缺少有效的文件校验值或文件为空"); return
+                        respond(400, "缺少有效的文件校验值或文件为空"); return
                     }
                     val bytes = ByteArray(length)
                     val started = now()
@@ -190,26 +203,26 @@ internal class TemporarySettingsEntryServer private constructor(
                     if (fileRequest) {
                         val crc = java.util.zip.CRC32().apply { update(bytes) }.value
                         when {
-                            !isActive() -> reply(it, 404, "会话已结束")
-                            crc != checksum?.toLongOrNull(16) -> reply(it, 422, "文件传输校验失败，请重新上传")
-                            transfer?.upload(checkNotNull(fileId), bytes) == true -> reply(it, 200, "文件已接收")
-                            else -> reply(it, 409, "设备暂不能接收此文件，请检查操作状态后重试")
+                            !isActive() -> respond(404, "会话已结束")
+                            crc != checksum?.toLongOrNull(16) -> respond(422, "文件传输校验失败，请重新上传")
+                            transfer?.upload(checkNotNull(fileId), bytes) == true -> respond(200, "文件已接收")
+                            else -> respond(409, "设备暂不能接收此文件，请检查操作状态后重试")
                         }
                         return
                     }
-                    val values = parse(bytes) ?: run { reply(it, 400, "表单格式无效"); return }
+                    val values = parse(bytes) ?: run { respond(400, "表单格式无效"); return }
                     if (memoRequest && (values["_action"] != "management_submit" ||
                             values["module"] != "memo" || values["key"] != "save")) {
-                        reply(it, 400, "备忘请求格式无效"); return
+                        respond(400, "备忘请求格式无效"); return
                     }
                     if (closed.get() || now() >= expiresAt) {
-                        reply(it, 404, "会话已结束"); return
+                        respond(404, "会话已结束"); return
                     }
                     val response = try { onPost(values) } catch (_: Exception) {
                         SettingsEntryReply(500, """{"message":"设备暂时无法处理请求"}""")
                     }
                     if (!response.terminal) {
-                        if (!closed.get()) reply(it, response.code, response.text)
+                        if (!closed.get()) respond(response.code, response.text)
                         return
                     }
                     if (now() >= expiresAt || !finish(it)) {
@@ -217,7 +230,7 @@ internal class TemporarySettingsEntryServer private constructor(
                     }
                     try { reply(it, response.code, response.text) }
                     finally { onFinished(values) }
-                } finally { if (post) submitting.set(false) }
+                } finally { releaseSubmission() }
             }
         } catch (_: IOException) { /* Closed or disconnected browser. */ }
         finally { clients.remove(socket) }
