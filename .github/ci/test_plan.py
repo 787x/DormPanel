@@ -7,7 +7,20 @@ from plan import ALL, SYNC, plan, select
 
 class SelectionTest(unittest.TestCase):
     def test_docs(self):
-        self.assertEqual(select(["README.md", "docs/guide.md"]), set())
+        self.assertEqual(select(["README.md", "docs/guide.md", "LICENSE", "fnos-app/README.md"]), set())
+        self.assertEqual(select(["README.md", "homeassistant/a.py"]), {"ha", "security"})
+
+    @patch.dict(os.environ, MODE="main", BASE="before", HEAD="after")
+    @patch("plan.subprocess.check_output")
+    def test_main_push(self, diff):
+        diff.return_value = b"docs/guide.md\0LICENSE\0fnos-app/README.md\0"
+        self.assertEqual(plan(), set())
+        self.assertEqual(diff.call_args.args[0][-1], "before..after")
+        for paths in [b"homeassistant/a.py\0", b"app/a.kt\0docs/a.md\0", b""]:
+            diff.return_value = paths
+            self.assertEqual(plan(), ALL)
+        with patch.dict(os.environ, BASE="0" * 40):
+            self.assertEqual(plan(), ALL)
 
     def test_modules(self):
         self.assertEqual(select(["homeassistant/tests/a.py"]), {"ha", "security"})
@@ -23,7 +36,6 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(select([".github/workflows/ci.yml"]), ALL)
 
     def test_modes(self):
-        for mode, expected in [("all", ALL), ("sync", SYNC), ("security", {"security"}),
-                               ("main", {"sync"})]:
+        for mode, expected in [("all", ALL), ("sync", SYNC), ("security", {"security"})]:
             with patch.dict(os.environ, MODE=mode):
                 self.assertEqual(plan(), expected)

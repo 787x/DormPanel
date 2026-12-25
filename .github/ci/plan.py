@@ -6,11 +6,17 @@ ALL = set("android fnos bridge ha sync room panel phone security".split())
 SYNC = {"sync", "android", "fnos", "room"}
 
 
+def is_document(path):
+    name = path.rsplit("/", 1)[-1].lower()
+    return (path.startswith("docs/") or name.endswith((".md", ".rst", ".mdx"))
+            or name in {"readme", "readme.txt", "license", "license.txt"})
+
+
 def select(paths):
     jobs = set()
     for path in paths:
         root = path.split("/")[0]
-        if root in ("docs", "LICENSE") or ("/" not in path and path.endswith(".md")):
+        if is_document(path):
             continue
         jobs.add("security")
         if root in ("app", "phone-app"):
@@ -39,19 +45,30 @@ def select(paths):
 
 def plan():
     mode = os.environ["MODE"]
-    if mode == "main":
-        return {"sync"}
     if mode == "all":
         return ALL
     if mode == "sync":
         return SYNC
     if mode in ALL:
         return {mode}
-    if mode != "changes":
+    if mode not in ("changes", "main"):
         raise ValueError(mode)
-    diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z",
-                                    os.environ["BASE"] + "..." + os.environ["HEAD"]])
-    return select(os.fsdecode(diff).split("\0")[:-1])
+    base, head = os.environ["BASE"], os.environ["HEAD"]
+    main = mode == "main"
+    if main and (not base or base == "0" * 40):
+        return ALL
+    # Push events compare endpoint trees, including every commit in the push.
+    revision = base + (".." if main else "...") + head
+    try:
+        diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", revision])
+    except subprocess.CalledProcessError:
+        if main:  # A force push can leave the previous commit unreachable.
+            return ALL
+        raise
+    paths = os.fsdecode(diff).split("\0")[:-1]
+    if main:
+        return set() if paths and all(map(is_document, paths)) else ALL
+    return select(paths)
 
 
 if __name__ == "__main__":
