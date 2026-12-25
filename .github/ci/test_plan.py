@@ -24,6 +24,6 @@ class SelectionTest(unittest.TestCase):
 
     def test_modes(self):
         for mode, expected in [("all", ALL), ("sync", SYNC), ("security", {"security"}),
-                               ("main", {"sync"})]:
+                               ("main", ALL)]:
             with patch.dict(os.environ, MODE=mode):
                 self.assertEqual(plan(), expected)

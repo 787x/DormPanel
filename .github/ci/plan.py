@@ -39,9 +39,7 @@ def select(paths):
 
 def plan():
     mode = os.environ["MODE"]
-    if mode == "main":
-        return {"sync"}
-    if mode == "all":
+    if mode in ("main", "all"):
         return ALL
     if mode == "sync":
         return SYNC
