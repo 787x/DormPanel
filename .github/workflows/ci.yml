@@ -39,9 +39,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           persist-credentials: false
       - id: select
+        shell: bash
         env:
           MODE: ${{ inputs.suite || (github.event_name == 'schedule' && 'security') || (github.event_name == 'pull_request' && 'changes') || (github.ref_type == 'tag' && 'all') || 'main' }}
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -218,4 +219,19 @@ jobs:
       - env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          jq -e '.plan.result == "success" and all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS"
+          python - <<'PY'
+          import json, os
+          jobs = json.loads(os.environ["RESULTS"])
+          plan = jobs.pop("plan")
+          flags = plan["outputs"]
+          if plan["result"] != "success":
+              raise SystemExit("分流失败")
+          for name, job in jobs.items():
+              keys = ["room", "phone", "panel"] if name == "emulator" else [name]
+              values = [flags[key] for key in keys]
+              if not set(values) <= {"true", "false"}:
+                  raise SystemExit(f"{name} 缺少有效的分流结果")
+              expected = "success" if "true" in values else "skipped"
+              if job["result"] != expected:
+                  raise SystemExit(f"{name} 预期 {expected}，实际 {job['result']}")
+          PY
