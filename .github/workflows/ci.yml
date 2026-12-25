@@ -39,14 +39,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && '0' || '1' }}
           persist-credentials: false
       - id: select
         shell: bash
         env:
           MODE: ${{ inputs.suite || (github.event_name == 'schedule' && 'security') || (github.event_name == 'pull_request' && 'changes') || (github.ref_type == 'tag' && 'all') || 'main' }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           python -m unittest discover -s .github/ci
           python .github/ci/plan.py | tee -a "$GITHUB_OUTPUT"
