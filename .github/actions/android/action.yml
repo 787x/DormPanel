@@ -13,11 +13,11 @@ runs:
         java-version: '21'
     - uses: gradle/actions/setup-gradle@v4
     - shell: bash
-      run: sdkmanager "platforms;android-37" "build-tools;37.0.0"
+      run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-37" "build-tools;37.0.0"
     - if: inputs.native == 'true'
       shell: bash
       run: |
-        sdkmanager "ndk;27.0.12077973"
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973"
         echo "DORMPANEL_AIRPLAY_NDK=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
     - if: inputs.native == 'true'
       uses: actions/cache@v4

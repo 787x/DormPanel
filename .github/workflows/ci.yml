@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       android: ${{ steps.select.outputs.android }}
@@ -54,7 +54,7 @@ jobs:
   sync:
     needs: plan
     if: needs.plan.outputs.sync == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +65,7 @@ jobs:
   android:
     needs: plan
     if: needs.plan.outputs.android == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -90,7 +90,7 @@ jobs:
   bridge:
     needs: plan
     if: needs.plan.outputs.bridge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -100,7 +100,7 @@ jobs:
   ha:
     needs: plan
     if: needs.plan.outputs.ha == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -128,7 +128,7 @@ jobs:
   fnos:
     needs: plan
     if: needs.plan.outputs.fnos == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     defaults:
       run:
@@ -167,7 +167,7 @@ jobs:
   emulator:
     needs: plan
     if: needs.plan.outputs.room == 'true' || needs.plan.outputs.panel == 'true' || needs.plan.outputs.phone == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -197,7 +197,7 @@ jobs:
   security:
     needs: plan
     if: needs.plan.outputs.security == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -213,7 +213,7 @@ jobs:
   gate:
     if: always()
     needs: [plan, sync, android, bridge, ha, fnos, emulator, security]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
