@@ -198,7 +198,7 @@ jobs:
         with:
           name: emulator
           path: |
-            */build/reports/androidTests/
+            instrumentation/
             emulator.log
           retention-days: 7
 

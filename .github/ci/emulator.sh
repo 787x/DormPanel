@@ -7,9 +7,21 @@ run_tests() {
   if [[ $1 == schedule-core ]]; then variant=Debug; fi
   bash gradlew ":$1:connected${variant}AndroidTest" -Pdormpanel.testBuildType=x08eTest \
     "-Pandroid.testInstrumentationRunnerArguments.class=$2" || result=1
+  local reports="$1/build/reports/androidTests/connected/${variant,}"
+  if [[ ! -s "$reports/$2.html" ]]; then
+    echo "::error::Missing instrumentation report for $2"
+    result=1
+  fi
+  if [[ -d "$reports" ]]; then
+    cp -r "$reports" "instrumentation/$2"
+  fi
 }
+mkdir -p instrumentation
 if [[ $ROOM == true ]]; then
-  run_tests schedule-core com.dormpanel.app.schedule.ScheduleDatasetMigrationRoomTest,com.dormpanel.app.schedule.SyncV3RoomAndroidTest,com.dormpanel.app.schedule.AppendOnlyRoomSyncTest
+  # This Gradle runner only applies the first class in a comma-separated filter.
+  for suite in ScheduleDatasetMigrationRoomTest SyncV3RoomAndroidTest AppendOnlyRoomSyncTest; do
+    run_tests schedule-core "com.dormpanel.app.schedule.$suite"
+  done
 fi
 if [[ $PHONE == true ]]; then
   adb shell wm size 1080x1920
