@@ -5,6 +5,9 @@ import org.junit.Test
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class TemporaryApkUploadServerTest {
     private fun post(url: String, body: ByteArray, type: String): Int {
@@ -28,6 +31,37 @@ class TemporaryApkUploadServerTest {
             assertEquals(listOf("valid"), received)
             assertTrue(runCatching { post(server.url + "upload", "valid".toByteArray(), "application/vnd.android.package-archive") }.getOrDefault(404) != 200)
         } finally { server.close(); directory.deleteRecursively() }
+    }
+
+    @Test fun processingRejectsConcurrentUploadButRejectionAllowsImmediateRetry() {
+        val directory = Files.createTempDirectory("apk-retry").toFile()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val mime = "application/vnd.android.package-archive"
+        val server = TemporaryApkUploadServer.startForTest("127.0.0.1", directory, 60_000,
+            { input, _ ->
+                val body = input.readBytes().decodeToString()
+                if (body == "pending") {
+                    entered.countDown()
+                    assertTrue(release.await(5, TimeUnit.SECONDS))
+                }
+                body == "valid"
+            })
+        try {
+            val url = server.url + "upload"
+            val first = FutureTask { post(url, "pending".toByteArray(), mime) }
+            Thread(first).start()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(409, post(url, "valid".toByteArray(), mime))
+            release.countDown()
+            assertEquals(422, first.get(5, TimeUnit.SECONDS))
+            repeat(10) { assertEquals(422, post(url, "bad".toByteArray(), mime)) }
+            assertEquals(200, post(url, "valid".toByteArray(), mime))
+        } finally {
+            release.countDown()
+            server.close()
+            directory.deleteRecursively()
+        }
     }
 
     @Test fun multipartFileStreamsToReceiver() {
