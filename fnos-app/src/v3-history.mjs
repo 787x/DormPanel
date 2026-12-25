@@ -76,7 +76,7 @@ export class V3History {
     const { state, ...metadata } = o, m = this.meta, hash = sha(bytes), refs = causal(o), primary = refs[0] ? this.node(refPath(this.datasetId, refs[0])) : null;
     const jumps = primary ? [refPath(this.datasetId, refs[0])] : [];
     for (let n = 1; jumps[n - 1]; n++) { const next = this.node(jumps[n - 1]).jumps[n - 1]; if (!next) break; jumps.push(next); }
-    const node = { ...metadata, hash, size: bytes.length, verifiedAt: Date.now(), businessHash: state ? businessHash(state,{registry:this.registry}) : null, root: o.type === 2 ? path : primary?.root ?? null, depth: primary ? primary.depth + 1 : 0, jumps };
+    const node = { ...metadata, noSharedRecords: (state?.sharedRecords ?? []).length === 0, hash, size: bytes.length, verifiedAt: Date.now(), businessHash: state ? businessHash(state,{registry:this.registry}) : null, root: o.type === 2 ? path : primary?.root ?? null, depth: primary ? primary.depth + 1 : 0, jumps };
     m.atomic(() => {
       const identity = m.get('identity', o.objectId), old = m.get('node', path); ensure(!identity || identity.path === path, 'v3 duplicate objectId'); ensure(!old || old.hash === hash, 'v3 identity changed');
       if (!old && o.type !== 1) ensure(m.count('members:' + o.epochId) < 256, 'v3 epoch capacity');
@@ -177,7 +177,7 @@ export class V3History {
     let result = branches[0]; for (const b of branches.slice(1)) { const next = merge(base, result, b,null,new Set(),[...this.registry.adapters.values()]); ensure(!next.conflicts.length, 'v3 unresolved branch conflict'); result = next.state; } return result;
   }
   async verify(path, expectedHash = null) {
-    if (this.node(path)) { if(!this.domainValidated.has(path))await this.value(path,expectedHash); ensure(!expectedHash || this.node(path).hash === expectedHash, 'v3 reference identity changed'); this.meta.atomic(() => this.meta.remove('todo', path)); return this.node(path); }
+    if (this.node(path)) { if(this.node(path).noSharedRecords !== true && !this.domainValidated.has(path))await this.value(path,expectedHash); ensure(!expectedHash || this.node(path).hash === expectedHash, 'v3 reference identity changed'); this.meta.atomic(() => this.meta.remove('todo', path)); return this.node(path); }
     const m = this.meta; let control = m.get('control', 'walk');
     if (!control) m.atomic(() => { control = { root: path, depth: 1, id: randomUUID() }; m.put('control', 'walk', control); m.put('stack:' + control.id, '0', { path, expectedHash }); });
     ensure(control.id, 'v3 unsupported private validation cursor'); const stack = 'stack:' + control.id, visiting = 'visiting:' + control.id;
@@ -196,7 +196,7 @@ export class V3History {
     if (!this.node(path)) return this.verify(path, expectedHash); ensure(!expectedHash || this.node(path).hash === expectedHash, 'v3 reference identity changed'); return this.node(path);
   }
   async verifyReady(path, expectedHash, fresh = null) {
-    if (this.node(path)) {if(!this.domainValidated.has(path))await this.value(path,expectedHash);return;} this.budget.work('validation', 256);
+    if (this.node(path)) {if(this.node(path).noSharedRecords !== true && !this.domainValidated.has(path))await this.value(path,expectedHash);return;} this.budget.work('validation', 256);
     const bytes = fresh ? encode(fresh,{registry:this.registry}) : await this.cache.load(path, this.remote, expectedHash); ensure(bytes, 'v3 missing object'); const o = fresh ?? decode(bytes,{registry:this.registry}); ensure(objectPath(o)===path); if(o.state)this.registry.validate(wireRecords(o.state.sharedRecords??[])); ensure(o.datasetId === this.datasetId && o.descriptorHash === this.descriptorHash && o.type !== 1 && (o.format??3)===(this.node(this.descriptorPath).format??3), 'v3 descriptor identity');
     for (const r of o.refs) { const target = this.node(refPath(this.datasetId, r)); ensure(target && target.hash === r.hash && target.type === r.type && target.epochId === r.epochId && target.epochNumber === r.epochNumber && target.objectId === r.objectId && target.descriptorHash === this.descriptorHash, 'v3 reference identity'); }
     if (o.type === 2 && o.epochNumber > 1) { const source = o.refs.map(r => refPath(this.datasetId, r)); ensure(this.frontier(source).length === source.length, 'v3 checkpoint redundant frontier'); ensure(same(o.state, await this.merged(source)), 'v3 checkpoint extra edit'); }

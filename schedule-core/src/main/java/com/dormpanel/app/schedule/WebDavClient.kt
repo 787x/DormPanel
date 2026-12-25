@@ -70,7 +70,8 @@ class WebDavClient(http: OkHttpClient = OkHttpClient.Builder().followRedirects(f
                     if (match != null) header("If-Match", match)
                     if (lastModified != null && etag == null) header("If-Modified-Since", lastModified) }
                 .method(method, if (payload != null) payload.toRequestBody("application/octet-stream".toMediaType()) else if (method == "PROPFIND") PROPERTIES.toRequestBody("application/xml; charset=utf-8".toMediaType()) else null).build()
-            val response = try { transport(account,method == "PUT" && match == null && !create).newCall(request).execute() } catch (_: IOException) { throw WebDavException("Network unavailable or TLS certificate rejected.") }
+            val response = try { transport(account,method == "PUT" && match == null && !create).newCall(request).execute() } catch (_: java.net.SocketTimeoutException) { throw WebDavException("WebDAV request timed out.") }
+            catch (_: IOException) { throw WebDavException("Network unavailable or TLS certificate rejected.") }
             if (response.code in listOf(301, 302, 307, 308)) {
                 if (method == "PUT" && match == null && !create) {
                     response.close(); throw WebDavException("Immutable upload redirected; verify the original path before retry.")

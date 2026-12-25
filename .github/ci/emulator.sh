@@ -12,12 +12,15 @@ if [[ $ROOM == true ]]; then
   run_tests schedule-core com.dormpanel.app.schedule.ScheduleDatasetMigrationRoomTest,com.dormpanel.app.schedule.SyncV3RoomAndroidTest,com.dormpanel.app.schedule.AppendOnlyRoomSyncTest
 fi
 if [[ $PHONE == true ]]; then
+  adb shell wm size 1080x1920
+  adb shell wm density 360
   run_tests phone-app com.dormpanel.phone.PhoneV3UiTest
 fi
 if [[ $PANEL == true ]]; then
-  adb shell wm size 1280x800
+  # The AVD has a portrait natural orientation. MainActivity requests landscape.
+  adb shell wm size 800x1280
   adb shell wm density 160
-  adb shell settings put system system_locales zh-CN
+  adb shell settings put global policy_control immersive.full=*
   run_tests app com.dormpanel.app.CoreDashboardTest
 fi
 exit "$result"

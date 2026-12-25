@@ -36,7 +36,7 @@ internal fun Context.occurrenceTime(item: ClassOccurrence, zone: java.time.ZoneI
 
 /** A Button opts out of the global button tint traversal, including on subsequent theme changes. */
 internal class X08eClassicCourseButton(context: Context, private val item: ClassOccurrence,
-    private val colored: Boolean, label: String, click: () -> Unit) : Button(context), AppearanceAware {
+    private val colored: Boolean, label: String, click: () -> Unit) : androidx.appcompat.widget.AppCompatButton(context), AppearanceAware {
     init {
         text = label; textSize = 16f; maxLines = 7; isAllCaps = false; gravity = Gravity.START
         minWidth = 0; minimumWidth = 0; minHeight = context.dp(48)

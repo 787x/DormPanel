@@ -30,9 +30,9 @@ export class DatasetMigration {
     ensure(!blockers(db, source).length, blockers(db, source).join('；'));
     ensure(json([...db.frame.frontier].sort()) === json([...source.tips].sort()), '源前沿尚未同步，请先同步并重新归档准备');
     const candidate = await this.location(input.rootId, input.candidateRelative);
-    const marker = await c.grants.readPrivate(candidate);
+    const marker = await c.grants.readMigrationManifest(candidate);
     ensure(marker.format === 'DormPanel-compact-1' && marker.migrated === false && marker.sourceDatasetId === source.datasetId && marker.datasetId !== source.datasetId, '精简候选标记或身份不符');
-    const archive = await this.location(input.rootId, marker.archive), manifest = await c.grants.readPrivate(archive);
+    const archive = await this.location(input.rootId, marker.archive), manifest = await c.grants.readMigrationManifest(archive);
     ensure(archive.directoryIdentity !== candidate.directoryIdentity, '归档与目标目录必须独立');
     const saved = await loadGraph(new LocalCommitStore(archive, c.grants), { datasetId: manifest.datasetId, hashes: Object.fromEntries((manifest.commits ?? []).map(r => [r.id, r.sha256])) });
     ensure(manifest.format === 'DormPanel-history-1' && manifest.complete === true && Object.values(manifest.verification ?? {}).length === 4 && Object.values(manifest.verification).every(v => v === true), '完整历史归档未完成');
@@ -86,7 +86,7 @@ export class DatasetMigration {
         ensure(graphIdentity(source) === m.identity.source, '退役旧库出现新提交或历史变化，需要重新检查');
         const archive = await loadGraph(new LocalCommitStore(m.archive, c.grants), { datasetId: m.sourceDatasetId, hashes: m.sourceHashes });
         ensure(graphIdentity(archive) === m.identity.source, '退役归档变化');
-        ensure(hash(Buffer.from(json(await c.grants.readPrivate(m.archive)))).toString('hex') === m.identity.archive, '退役归档完成标记变化');
+        ensure(hash(Buffer.from(json(await c.grants.readMigrationManifest(m.archive)))).toString('hex') === m.identity.archive, '退役归档完成标记变化');
         const target = await loadGraph(c.remote(c.connection(m.targetConnectionId)), { datasetId: m.targetDatasetId, hashes: m.fpkVerification.hashes });
         ensure(!target.deferred.length, '新库历史不完整');
         m.phase = 'retired'; delete m.previousPhase; m.failure = null;

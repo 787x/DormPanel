@@ -37,7 +37,6 @@ class TemporaryLanUploadServer private constructor(
     private val acceptThread: Thread
 
     init {
-        expiry = timer.schedule({ if (finish(null)) onExpired() }, (expiresAt - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
         acceptThread = Thread({
             while (!closed.get()) {
                 val socket = try { listener.accept() } catch (_: IOException) { break }
@@ -50,7 +49,9 @@ class TemporaryLanUploadServer private constructor(
                     socket.close()
                 }
             }
-        }, "lan-upload-accept").apply { isDaemon = true; start() }
+        }, "lan-upload-accept")
+        expiry = timer.schedule({ if (finish(null)) onExpired() }, (expiresAt - now()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        acceptThread.apply { isDaemon = true; start() }
     }
 
     private fun serve(socket: Socket) {
@@ -124,8 +125,10 @@ class TemporaryLanUploadServer private constructor(
 
     private fun finish(except: Socket?): Boolean {
         if (!closed.compareAndSet(false, true)) return false
-        expiry.cancel(false); timer.shutdownNow()
+        expiry.cancel(false); timer.shutdown()
         try { listener.close() } catch (_: IOException) {}
+        // Linux may retain the listening descriptor until accept() unwinds.
+        try { acceptThread.join(500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
         synchronized(clients) { clients.toList().filter { it !== except }.forEach { try { it.close() } catch (_: IOException) {} } }
         if (except == null) workers.shutdownNow() else workers.shutdown()
         return true

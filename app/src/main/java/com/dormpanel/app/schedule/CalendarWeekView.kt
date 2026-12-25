@@ -33,7 +33,7 @@ internal fun CalendarPageEntry.sourceLabel(context: Context) = when (this) {
 
 internal class CalendarEntryButton(
     context: Context, private val entry: CalendarPageEntry, label: String, compact: Boolean, click: () -> Unit,
-) : Button(context), AppearanceAware {
+) : androidx.appcompat.widget.AppCompatButton(context), AppearanceAware {
     init {
         text = label
         textSize = if (compact) 14f else 18f

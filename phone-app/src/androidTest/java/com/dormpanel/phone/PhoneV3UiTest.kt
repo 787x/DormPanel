@@ -24,7 +24,7 @@ class PhoneV3UiTest {
         val pkg=instrumentation.targetContext.packageName; check(pkg.endsWith(".testbed"))
         // This MIUI test device blocks ActivityScenario's background launch. Launch only
         // our testbed via the ordinary MAIN/LAUNCHER intent; do not change OS permissions.
-        Thread {
+        if (android.os.Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)) Thread {
             Thread.sleep(750)
             if(!launched.get()) {
                 val launch=instrumentation.uiAutomation.executeShellCommand("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10008000 -n $pkg/com.dormpanel.phone.TimetableActivity")
