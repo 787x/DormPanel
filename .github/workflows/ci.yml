@@ -146,8 +146,10 @@ jobs:
           cache-dependency-path: fnos-app/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npm run check
-      - run: npm test
-      - run: |
+      - id: backend
+        run: node --test test/*.test.mjs
+      - if: "!cancelled() && steps.backend.outcome != 'skipped'"
+        run: |
           npx playwright install --with-deps chromium
           node --test --test-concurrency=1 browser-test/*.browser.mjs
       - run: npm run build

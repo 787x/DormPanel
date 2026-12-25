@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 trap 'adb logcat -d > emulator.log' EXIT
+result=0
 run_tests() {
-  bash gradlew ":$1:connectedDebugAndroidTest" "-Pandroid.testInstrumentationRunnerArguments.class=$2"
+  local variant=X08eTest
+  if [[ $1 == schedule-core ]]; then variant=Debug; fi
+  bash gradlew ":$1:connected${variant}AndroidTest" -Pdormpanel.testBuildType=x08eTest \
+    "-Pandroid.testInstrumentationRunnerArguments.class=$2" || result=1
 }
 if [[ $ROOM == true ]]; then
   run_tests schedule-core com.dormpanel.app.schedule.ScheduleDatasetMigrationRoomTest,com.dormpanel.app.schedule.SyncV3RoomAndroidTest,com.dormpanel.app.schedule.AppendOnlyRoomSyncTest
@@ -16,3 +20,4 @@ if [[ $PANEL == true ]]; then
   adb shell settings put system system_locales zh-CN
   run_tests app com.dormpanel.app.CoreDashboardTest
 fi
+exit "$result"
