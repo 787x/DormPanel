@@ -72,6 +72,10 @@ jobs:
       - uses: ./.github/actions/android
         with:
           native: 'true'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: |
+          uv sync --python 3.12 --project agent-bridge --locked --group test
+          echo "DORMPANEL_AGENT_PYTHON=$GITHUB_WORKSPACE/agent-bridge/.venv/bin/python" >> "$GITHUB_ENV"
       - run: bash gradlew --continue testDebugUnitTest lintDebug :app:assembleDebug :phone-app:assembleDebug
       - if: github.ref_type == 'tag' || inputs.suite == 'all'
         run: |
