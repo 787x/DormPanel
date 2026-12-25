@@ -212,6 +212,27 @@ class TemporarySettingsEntryServerTest {
         }
     }
 
+    @Test fun slowRejectedResponseDoesNotBlockTheNextSubmission() {
+        val calls = AtomicInteger()
+        TemporarySettingsEntryServer.start("127.0.0.1", { _, _ -> "" }, {
+            calls.incrementAndGet()
+            SettingsEntryReply(422, "x".repeat(8 * 1024 * 1024))
+        }, { fail("Rejected submission delivered") }).use { server ->
+            // Hold the response body in flight after the handler has returned.
+            Socket().use { slow ->
+                slow.receiveBufferSize = 4096
+                slow.soTimeout = 5000
+                slow.connect(java.net.InetSocketAddress("127.0.0.1", server.port))
+                val request = "POST /${server.token}/ HTTP/1.1\r\nHost: local\r\n" +
+                    "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=b"
+                slow.getOutputStream().write(request.toByteArray())
+                assertTrue(slow.getInputStream().bufferedReader().readLine().startsWith("HTTP/1.1 422 "))
+                post(server.url, "key=%ZZ").use { assertEquals(400, it.code) }
+                assertEquals(1, calls.get())
+            }
+        }
+    }
+
     @Test fun malformedOversizedAndRejectedRequestsDoNotConsumeSession() {
         TemporarySettingsEntryServer.start("127.0.0.1", { _, _ -> "<!doctype html>" },
             { SettingsEntryReply(422, "invalid") }, { fail("Rejected submission delivered") }).use { server ->
