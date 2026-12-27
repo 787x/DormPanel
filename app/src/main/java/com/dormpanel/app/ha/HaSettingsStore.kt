@@ -27,9 +27,16 @@ class HaTokenStore(context: Context) {
         prefs.getString("fleet", null)?.let {
             return HaFleet.restore(org.json.JSONObject(checkNotNull(cipher.decrypt(it))))
         }
-        val token = if (legacy.baseUrl.isBlank()) null else readFor(HaEndpoint.parse(legacy.baseUrl).base)
-        check(!prefs.contains("payload") || token != null)
-        return HaFleet.migrate(legacy, token).also { if (token != null) saveFleet(it) }
+        val endpoint = runCatching { HaEndpoint.parse(legacy.baseUrl).base }.getOrNull()
+        val bound = prefs.getString("endpoint", null)
+        // Decrypt before migration. A damaged payload must never be replaced by an empty fleet.
+        val token = if (prefs.contains("payload")) checkNotNull(read()?.takeIf(String::isNotBlank)) else null
+        val matched = endpoint != null && (bound == null || bound == endpoint)
+        val fleet = HaFleet.migrate(legacy.copy(baseUrl = endpoint.orEmpty()), token.takeIf { matched })
+        if (token == null) return fleet
+        val migrated = if (matched) fleet else fleet.recoverLegacy(legacy, token, bound)
+        saveFleet(migrated)
+        return migrated
     }
     internal fun saveFleet(value: HaFleet) {
         val encrypted = cipher.encrypt(value.json(true).toString())

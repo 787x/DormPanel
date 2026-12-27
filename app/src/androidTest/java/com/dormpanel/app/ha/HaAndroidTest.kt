@@ -190,6 +190,43 @@ class HaAndroidTest {
         } finally { prefs.edit().putString("fleet", saved).commit() }
     }
 
+    @Test fun unmatchedLegacyTokenStaysUnboundAndSettingsRemainEditable() {
+        val isolated = context.createDeviceProtectedStorageContext()
+        val prefs = isolated.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val before = prefs.all
+        try {
+            val store = HaTokenStore(isolated)
+            for (url in listOf("", "https://new.invalid", "http://[")) {
+                prefs.edit().clear().commit()
+                store.write("old-fixture", "https://old.invalid")
+                val old = HaConnectionSettings(BackendMode.HOME_ASSISTANT, url, "weather.home")
+                val migrated = store.loadFleet(old)
+                assertTrue(migrated.servers.all { it.routes.isEmpty() })
+                assertNull(store.read())
+                assertFalse(migrated.json().toString().contains("old-fixture"))
+                assertEquals("weather.home", migrated.settings.weatherEntity)
+                val draft = migrated.json()
+                val server = draft.getJSONArray("servers").getJSONObject(0)
+                server.getJSONArray("keys").put(JSONObject().put("id", "fresh")
+                    .put("name", "新凭据").put("token", "new-fixture"))
+                server.put("addresses", org.json.JSONArray().put(JSONObject().put("id", "new")
+                    .put("url", "https://new.invalid").put("key", "fresh").put("enabled", true)))
+                store.saveFleet(migrated.review(draft))
+                val reopened = HaTokenStore(isolated).loadFleet(old)
+                assertEquals("new-fixture", reopened.current!!.token(reopened.routes.single()))
+                assertTrue(reopened.servers.flatMap { it.keys }.any { it.token == "old-fixture" })
+            }
+            prefs.edit().clear().putString("payload", "damaged").commit()
+            assertTrue(runCatching { store.loadFleet(HaConnectionSettings()) }.isFailure)
+            assertEquals("damaged", prefs.getString("payload", null))
+            assertFalse(store.hasFleet())
+        } finally {
+            val editor = prefs.edit().clear()
+            before.forEach { (name, value) -> editor.putString(name, value as String) }
+            editor.commit()
+        }
+    }
+
     @Test fun encryptedFleetMigrationIsIdempotentAndFailsClosed() {
         val isolated = context.createDeviceProtectedStorageContext()
         val prefs = isolated.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)

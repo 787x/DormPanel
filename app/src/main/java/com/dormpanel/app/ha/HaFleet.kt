@@ -64,6 +64,17 @@ internal data class HaFleet(
                 }
         }))
 
+    // Keep the old key outside the active server, even when a new address is added later.
+    internal fun recoverLegacy(value: HaConnectionSettings, token: String, bound: String?): HaFleet {
+        val active = current ?: HaServer(haId(), "Home Assistant", haId(), emptyList(), emptyList(),
+            value.copy(mode = BackendMode.DEMO, baseUrl = ""))
+        val oldUrl = bound?.let { runCatching { HaEndpoint.parse(it).base }.getOrNull() }
+        val recovery = HaServer(haId(), "旧凭据（待确认）", haId(),
+            listOf(HaKey(haId(), "旧凭据", token)),
+            listOfNotNull(oldUrl?.let { HaAddress(it, "", enabled = false) }), HaConnectionSettings())
+        return copy(servers = listOf(active, recovery), selected = active.id)
+    }
+
     fun review(draft: JSONObject): HaFleet {
         require(draft.getString("revision") == revision) { "配置已修改，请重新加载" }
         return decode(draft, this)
