@@ -128,6 +128,18 @@ class HaEntityStore {
     var registryKnown = false
     var forecast = emptyList<WeatherForecast>()
     var forecastType = "daily"
+    // A new session may use a different credential even within the same server.
+    // Only registry responses from this session may enrich the new snapshot.
+    internal fun resetRegistries() {
+        invalidateDiscovery()
+        metadata.clear()
+        devices.clear()
+        areas.clear()
+        registryKnown = false
+        deviceRegistryKnown = false
+        scriptServices(null)
+    }
+
     fun snapshot(array: JSONArray) {
         invalidateDiscovery(); entities.clear()
         array.objects().map(HaEntity::parse).forEach { entities[it.id] = it }

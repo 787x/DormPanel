@@ -51,14 +51,18 @@ internal class HomeCardFilters(private val context: Context, private val changed
 
     private fun weight(value: Float) = LinearLayout.LayoutParams(0, -1, value)
 
-    fun dismiss() = choices?.dismiss()
+    fun dismiss() {
+        choices?.dismiss()
+        choices = null
+    }
 
     private fun choose(title: Int, options: Map<String, String>, selected: String?, set: (String?) -> Unit) {
         val keys = listOf(null) + options.keys
         val labels = (listOf(all) + options.values).toTypedArray()
         choices = AlertDialog.Builder(context).setTitle(title)
             .setSingleChoiceItems(labels, keys.indexOf(selected)) { dialog, index ->
-                dialog.dismiss()
+                if (dialog !== choices) return@setSingleChoiceItems
+                dismiss()
                 set(keys[index])
                 changed()
             }.setNegativeButton(android.R.string.cancel, null).show().also {
@@ -89,8 +93,10 @@ internal class HomeCardFilters(private val context: Context, private val changed
         val options = cards.flatMap { it.rooms }.distinctBy { it.id }.sortedBy { it.name }
             .associateTo(linkedMapOf()) { it.id to it.name }
         if (cards.any { it.rooms.isEmpty() }) options[""] = unassigned
+        val newTypes = cards.distinctBy { it.providerType }.associate { it.providerType to typeName(it) }
+        if (rooms != options || types != newTypes) dismiss()
         rooms = options
-        types = cards.distinctBy { it.providerType }.associate { it.providerType to typeName(it) }
+        types = newTypes
         roomId = roomId?.takeIf { it in rooms }
         type = type?.takeIf { it in types }
     }

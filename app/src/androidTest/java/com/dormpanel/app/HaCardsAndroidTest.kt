@@ -32,6 +32,41 @@ class HaCardsAndroidTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
 
+    @Test fun roomMenuClosesWhenItsOptionsDisappear() {
+        val catalog = object : CardCatalog {
+            override var candidates = listOf(CardAddCandidate("a", CardCategory.HOME, "light", "Lamp", "", "{}",
+                rooms = listOf(HomeArea("office", "Office"))))
+            lateinit var publish: (List<CardAddCandidate>) -> Unit
+            override fun addListener(listener: (List<CardAddCandidate>) -> Unit) {
+                publish = listener
+                listener(candidates)
+            }
+            override fun removeListener(listener: (List<CardAddCandidate>) -> Unit) = Unit
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var picker: CardPickerDialog
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                picker = CardPickerDialog(activity, catalog, model.appearance) { true }
+                picker.show()
+            }
+            try {
+                val label = context.getString(R.string.name_with_status, context.getString(R.string.picker_room),
+                    context.getString(R.string.home_all))
+                onView(withText(label)).perform(click())
+                onView(withText("Office")).check(matches(isDisplayed()))
+                scenario.onActivity {
+                    catalog.candidates = listOf(catalog.candidates.single().copy(rooms = emptyList()))
+                    catalog.publish(catalog.candidates)
+                }
+                onView(withText(label)).check(matches(isDisplayed()))
+                onView(withText("Lamp")).check(matches(isDisplayed()))
+            } finally {
+                scenario.onActivity { picker.dismiss() }
+            }
+        }
+    }
+
     @Test fun largeCatalogFiltersAcrossPagesAndAddsExactCandidate() {
         val office = HomeArea("office", "Office")
         val catalog = object : CardCatalog {

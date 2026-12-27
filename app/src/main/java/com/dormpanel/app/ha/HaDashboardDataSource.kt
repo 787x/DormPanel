@@ -247,7 +247,13 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         memory.scope(scope)
         switchSourceId = identity
         store.homeSourceId = switchSourceId
-        if (changedServer) { store.temperatureUnit = ""; store.snapshot(org.json.JSONArray()); store.metadata.clear(); store.areas.clear(); store.devices.clear(); store.scriptServices(null); store.registryKnown = false; store.forecast = emptyList(); weatherId = "" }
+        if (changedServer) {
+            store.temperatureUnit = ""
+            store.snapshot(org.json.JSONArray())
+            store.resetRegistries()
+            store.forecast = emptyList()
+            weatherId = ""
+        }
         val credential = token?.takeIf { value.mode == BackendMode.HOME_ASSISTANT && value.baseUrl.isNotBlank() && it.isNotBlank() }
         val endpoint = credential?.let { runCatching { HaEndpoint.parse(value.baseUrl) }.getOrNull() }
         // Apply the replacement configuration directly so a reconnect can retain the
@@ -303,6 +309,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         fun applySnapshot(snapshot: JSONObject) {
             val states = snapshot.optJSONArray("result")
             if (!snapshot.optBoolean("success") || states == null) { socket.resyncFailed(); return }
+            store.resetRegistries()
             store.snapshot(states)
             // Events preceding the get_states result are already represented by its newer snapshot.
             bufferedEvents.clear()
