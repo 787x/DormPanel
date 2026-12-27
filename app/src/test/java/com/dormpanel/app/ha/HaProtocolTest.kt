@@ -171,6 +171,102 @@ class HaProtocolTest {
         override fun close() { source.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); server.close(); http.dispatcher.executorService.shutdown() }
     }
 
+    @Test fun cooldownSurvivesReconfigurationButNewTokenCanConnectImmediately() {
+        Fixture(reject = true).use { f ->
+            val original = HaFleet.migrate(HaConnectionSettings(BackendMode.HOME_ASSISTANT,
+                f.server.url("/").toString()), "old")
+            val server = original.current!!
+            val key = server.keys.single()
+            var credential = key.token
+            val routing = HaRouting(f.http, f.scheduler, f.source, { credential }) { address, standby ->
+                f.source.configureRoute(original.settings.copy(baseUrl = address?.url.orEmpty()),
+                    address?.let { credential }, server.scope, standby)
+            }
+            try {
+                routing.start(original.routes, server.scope)
+                f.until { 300000L in f.scheduler.pendingDelays() }
+                f.scheduler.advance(60000)
+                routing.credentialsChanged(original, original.copy(servers = listOf(server.copy(name = "renamed"))))
+                routing.start(original.routes, server.scope)
+                assertTrue(240000L in f.scheduler.pendingDelays())
+                assertEquals(240000L, routing.cooldownMillis)
+                assertEquals(1, f.server.requestCount)
+                credential = "renewed"
+                val updated = original.copy(servers = listOf(server.copy(keys = listOf(key.copy(token = credential)))))
+                routing.credentialsChanged(original, updated)
+                assertTrue(routing.rejectedKeys.isEmpty())
+                assertEquals(0L, routing.cooldownMillis)
+                f.enqueueSocket()
+                routing.start(updated.routes, server.scope)
+                f.until { f.server.requestCount == 2 && 300000L in f.scheduler.pendingDelays() }
+                assertFalse(240000L in f.scheduler.pendingDelays())
+            } finally { routing.close() }
+        }
+    }
+
+    @Test fun networkRetriesSkipRejectedCredentialsUntilCooldownExpires() {
+        Fixture(reject = true).use { f ->
+            MockWebServer().use { backup ->
+                backup.enqueue(MockResponse().setResponseCode(503))
+                backup.enqueue(MockResponse().setResponseCode(503))
+                f.enqueueSocket()
+                val routes = listOf(HaAddress(f.server.url("/").toString(), "bad"),
+                    HaAddress(f.server.url("/shared").toString(), "bad"),
+                    HaAddress(backup.url("/").toString(), "other"))
+                val routing = HaRouting(f.http, f.scheduler, f.source, { it.key }) { address, standby ->
+                    f.source.configureRoute(HaConnectionSettings(BackendMode.HOME_ASSISTANT, address!!.url),
+                        address.key, "stable", standby)
+                }
+                try {
+                    routing.start(routes)
+                    f.until { 1000L in f.scheduler.pendingDelays() && backup.requestCount == 1 }
+                    f.scheduler.advance(1000)
+                    f.until { backup.requestCount == 2 && 2000L in f.scheduler.pendingDelays() }
+                    assertEquals(1, f.server.requestCount)
+                    f.scheduler.advance(299000)
+                    f.until { f.server.requestCount == 2 }
+                } finally { routing.close() }
+            }
+        }
+    }
+
+    @Test fun preferredIdleHasNoRoutePollAndFallbackChecksAtFiveMinutes() {
+        Fixture().use { live ->
+            Fixture(reject = true).use { rejected ->
+                val first = HaAddress(rejected.server.url("/").toString(), "bad")
+                val second = HaAddress(live.server.url("/").toString(), "good")
+                val route = HaRouting(live.http, live.scheduler, live.source, { "fixture" }) { address, standby ->
+                    val settings = HaConnectionSettings(BackendMode.HOME_ASSISTANT, address!!.url)
+                    live.source.configureRoute(settings, "fixture", "stable", standby)
+                }
+                try {
+                    route.start(listOf(second,first))
+                    live.until { live.source.connected }
+                    live.awaitAppearanceIdle()
+                    repeat(24) {
+                        live.scheduler.advance(3600000L)
+                        assertFalse(300000L in live.scheduler.pendingDelays())
+                    }
+                    assertEquals(1,live.server.requestCount)
+                    assertEquals(0,rejected.server.requestCount)
+                    live.enqueueSocket()
+                    rejected.enqueueSocket()
+                    route.start(listOf(first,second))
+                    live.until { live.source.connected && rejected.server.requestCount == 1 }
+                    live.awaitAppearanceIdle()
+                    route.checkPreferred()
+                    live.scheduler.advance(299999)
+                    assertEquals(1,rejected.server.requestCount)
+                    assertTrue(1L in live.scheduler.pendingDelays())
+                    live.scheduler.advance(1)
+                    live.until { rejected.server.requestCount == 2 && 300000L in live.scheduler.pendingDelays() }
+                    assertTrue(live.source.connected)
+                } finally { route.close() }
+                assertFalse(300000L in live.scheduler.pendingDelays())
+            }
+        }
+    }
+
     @Test fun applicationReconfigureKeepsHistoryCooldownForTheSameHaIdentity() {
         Fixture().use { f ->
             f.start()

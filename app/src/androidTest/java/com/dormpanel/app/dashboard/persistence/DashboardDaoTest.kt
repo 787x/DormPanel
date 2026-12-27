@@ -4,6 +4,14 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.dormpanel.app.appearance.AppearanceController
+import com.dormpanel.app.appearance.AppearanceState
+import com.dormpanel.app.appearance.AppearanceStore
+import com.dormpanel.app.dashboard.DashboardBackup
+import com.dormpanel.app.dashboard.DashboardStateHolder
+import com.dormpanel.app.dashboard.card.coreCardRegistry
+import com.dormpanel.app.data.FakeDashboardDataSource
 import com.dormpanel.app.dashboard.card.WeatherCardConfiguration
 import com.dormpanel.app.dashboard.card.SWITCH_GROUP_CARD
 import com.dormpanel.app.dashboard.card.SwitchCardConfiguration
@@ -41,6 +49,65 @@ class DashboardDaoTest {
     @After
     fun closeDatabase() {
         database.close()
+    }
+
+    @Test fun restoringHiddenCardThenSwitchingKeepsOneCopyPerOwner() {
+        val store = RoomDashboardStore(database)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        fun <T> await(operation: ((Result<T>) -> Unit) -> Unit): T {
+            val result = CompletableFuture<Result<T>>()
+            operation { result.complete(it) }
+            return result.get(5, TimeUnit.SECONDS).getOrThrow()
+        }
+        try {
+            val lamp = PlacedCard("lamp", "light", 0, 0, CardSize(2, 2), """{"lightId":"desk"}""")
+            val full = (0..1).flatMap { y -> (0..3).map { x ->
+                PlacedCard("w-$x-$y", "weather_compact_2x3", x * 2, y * 3, CardSize(2, 3))
+            } }
+            val hidden = ParkedCard("A", RawDashboardCard.from(lamp))
+            val other = hidden.copy(owner = "C")
+            store.stageLayout("A", listOf(hidden, other))
+            await<Unit> { store.save(full, it) }
+            val registry = coreCardRegistry(FakeDashboardDataSource(), AppearanceController(object : AppearanceStore {
+                override fun read() = AppearanceState()
+                override fun write(state: AppearanceState) = Unit
+            }))
+            lateinit var holder: DashboardStateHolder
+            instrumentation.runOnMainSync { holder = DashboardStateHolder(registry, store, initialOwner = "A") }
+            await<StoredDashboard>(store::load)
+            assertEquals(1, holder.hiddenCount)
+            val layout = DashboardBackup.decode(DashboardBackup.encode(listOf(lamp)), registry)
+            val db = database.openHelper.writableDatabase
+            db.execSQL("CREATE TRIGGER fail_park BEFORE INSERT ON dashboard_parked " +
+                "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+            val failed = await<Boolean> { done -> instrumentation.runOnMainSync {
+                holder.restore(holder.previewRestore(layout, emptyList())) { result ->
+                    done(Result.success(result.isFailure))
+                }
+            } }
+            db.execSQL("DROP TRIGGER fail_park")
+            assertTrue(failed)
+            assertEquals(1, holder.hiddenCount)
+            assertEquals(listOf(hidden, other), dao.parked())
+            assertEquals(full.toSet(), await<StoredDashboard>(store::load).cards.toSet())
+            // A subsequent ordinary save must still include the original hidden rows.
+            instrumentation.runOnMainSync { holder.delete(full.first().id) }
+            val edited = await<StoredDashboard>(store::load)
+            assertEquals(full.size - 1, edited.cards.size)
+            assertEquals(listOf(hidden, other), edited.parked)
+            await<Unit> { done -> instrumentation.runOnMainSync {
+                holder.restore(holder.previewRestore(layout, emptyList()), done)
+            } }
+            assertEquals(listOf(other), dao.parked())
+            assertEquals(0, holder.hiddenCount)
+            instrumentation.runOnMainSync { holder.switchOwner("B") }
+            val saved = await<StoredDashboard>(store::load)
+            assertEquals("B", saved.owner)
+            assertEquals(listOf(hidden, other), saved.parked)
+            assertTrue(saved.cards.isEmpty())
+        } finally {
+            store.close()
+        }
     }
 
     @Test fun groupedSwitchConfigurationSurvivesDiskReopenBesideLegacyCard() {
@@ -206,8 +273,10 @@ class DashboardDaoTest {
                 old.version = 1
             }
             val migrated = Room.databaseBuilder(context, DashboardDatabase::class.java, name)
-                .addMigrations(DashboardDatabase.MIGRATION_1_2, DashboardDatabase.MIGRATION_2_3).build()
+                .addMigrations(DashboardDatabase.MIGRATION_1_2, DashboardDatabase.MIGRATION_2_3, DashboardDatabase.MIGRATION_3_4).build()
             try {
+                    assertNull(migrated.dashboardDao().getState()?.owner)
+                    org.junit.Assert.assertTrue(migrated.dashboardDao().parked().isEmpty())
                     assertEquals("existing", migrated.dashboardDao().getCards().single().id)
                     assertNull(migrated.dashboardDao().getCards().single().visibilityRuleJson)
                     assertEquals(42L, migrated.dashboardDao().getState()?.revision)
@@ -247,6 +316,7 @@ class DashboardDaoTest {
 
     @Test fun mixedWeatherLayoutSurvivesDiskDatabaseReopen() {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val parked = listOf(ParkedCard("second", RawDashboardCard("light-a", "light", 0, 0, 2, 2, "{}")))
         val name = "weather-layout-${UUID.randomUUID()}.db"
         val config = WeatherCardConfiguration.Bound("city", WeatherSourceRef.QWeatherCity("101010100")).encode()
         val cards = listOf(
@@ -268,6 +338,7 @@ class DashboardDaoTest {
         try {
             withStore { store ->
                 val saved = CompletableFuture<Result<Unit>>()
+                store.stageLayout("first", parked)
                 store.save(cards) { saved.complete(it) }
                 saved.get(10, TimeUnit.SECONDS).getOrThrow()
             }
@@ -275,6 +346,8 @@ class DashboardDaoTest {
                 val restored = CompletableFuture<Result<StoredDashboard>>()
                 store.load { restored.complete(it) }
                 val snapshot = restored.get(10, TimeUnit.SECONDS).getOrThrow()
+                assertEquals("first", snapshot.owner)
+                assertEquals(parked, snapshot.parked)
                 assertEquals(cards.associateBy { it.id }, snapshot.cards.associateBy { it.id })
                 assertEquals(emptyList<QuarantinedCard>(), snapshot.quarantine)
             }

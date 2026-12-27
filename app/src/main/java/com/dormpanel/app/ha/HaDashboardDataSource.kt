@@ -184,7 +184,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         if (numberHelper(entity, if (property == "brightness") 1 else 0) != null) socket.service("input_number", "set_value", entity,
             JSONObject().put("value", value))
     }
-    private val socket = HaWebSocketClient(http, scheduler, ::statusChanged, ::initialize, ::event)
+    private var socket = HaWebSocketClient(http, scheduler, ::statusChanged, ::initialize, ::event)
     private val sensorHistory = HaSensorHistory(http, scheduler)
     private val cardControls = HaCardControls(store, scheduler, sensorHistory,
         { id, callback -> socket.service(id.substringBefore('.'), "turn_on", id, callback = callback) },
@@ -231,10 +231,21 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         cardControls.connection(connected, value.state == HaConnectionState.AUTH_ERROR)
         publish(rebuild = true); statusListeners.toList().forEach { it(value) }
     }
-    fun configure(value: HaConnectionSettings, token: String?) {
-        val changedServer = settings.baseUrl != value.baseUrl
-        stopConnection(); settings = value; memory.scope(value.baseUrl)
-        switchSourceId = com.dormpanel.app.weather.weatherDigest(value.baseUrl)
+    fun configure(value: HaConnectionSettings, token: String?) = configureRoute(value, token, value.baseUrl, null, false)
+
+    internal fun configureRoute(value: HaConnectionSettings, token: String?, scope: String,
+                                candidate: HaStandby?, managed: Boolean = true, coolingDown: Boolean = false) {
+        val identity = com.dormpanel.app.weather.weatherDigest(scope)
+        val changedServer = switchSourceId != identity
+        stopConnection()
+        if (candidate != null) {
+            socket = candidate.socket
+            forecasts.socket = socket
+        }
+        socket.externallyManaged = managed
+        settings = value
+        memory.scope(scope)
+        switchSourceId = identity
         store.homeSourceId = switchSourceId
         if (changedServer) { store.temperatureUnit = ""; store.snapshot(org.json.JSONArray()); store.metadata.clear(); store.areas.clear(); store.devices.clear(); store.scriptServices(null); store.registryKnown = false; store.forecast = emptyList(); weatherId = "" }
         val credential = token?.takeIf { value.mode == BackendMode.HOME_ASSISTANT && value.baseUrl.isNotBlank() && it.isNotBlank() }
@@ -243,7 +254,12 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         // deadline for the same endpoint and token. An absent configuration clears it.
         sensorHistory.configure(endpoint, credential.takeIf { endpoint != null })
         when {
+            candidate != null -> {
+                socket.adopt(::statusChanged, ::initialize, ::event)
+                initializeSession(candidate.snapshot)
+            }
             endpoint != null -> socket.start(endpoint, credential)
+            coolingDown -> statusChanged(HaStatus(HaConnectionState.AUTH_ERROR, "Authentication rejected; retry pending."))
             credential == null -> statusChanged(HaStatus(HaConnectionState.NOT_CONFIGURED,
                 if (value.mode == BackendMode.HOME_ASSISTANT) "Enter HA URL and access token." else "Demo backend"))
             else -> statusChanged(HaStatus(HaConnectionState.ERROR, "Invalid HA base URL."))
@@ -274,7 +290,8 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         registryPending.clear()
         registryDirty.clear()
     }
-    private fun initialize() {
+    private fun initialize() = initializeSession(null)
+    private fun initializeSession(verified: JSONObject?) {
         bufferedEvents.clear()
         socket.request(JSONObject().put("type", "get_config")) { result ->
             val unit = result.optJSONObject("result")?.optJSONObject("unit_system")?.text("temperature").orEmpty()
@@ -283,30 +300,34 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
                 if (connected) publish()
             }
         }
-        socket.request(JSONObject().put("type", "subscribe_events").put("event_type", "state_changed")) { subscription ->
-            if (!subscription.optBoolean("success")) { socket.resyncFailed(); return@request }
-            socket.request(JSONObject().put("type", "get_states")) { snapshot ->
-                val states = snapshot.optJSONArray("result")
-                if (!snapshot.optBoolean("success") || states == null) { socket.resyncFailed(); return@request }
-                store.snapshot(states)
-                // Events preceding the get_states result are already represented by its newer snapshot.
-                bufferedEvents.clear()
-                refreshRegistry("entity") {
-                    refreshRegistry("device") {
-                        refreshRegistry("area") {
-                            refreshRegistry("service") {
-                                initialized = true
-                                bufferedEvents.forEach(store::event); bufferedEvents.clear()
-                                store.lightStates(true).values.forEach(memory::observe)
-                                selectWeather(); socket.synchronized()
-                                negotiateControls()
-                                fetchForecast()
-                                relayReadyListeners.toList().forEach { it() }
-                                registryDirty.toList().forEach { kind -> registryDirty -= kind; refreshRegistry(kind) }
-                            }
+        fun applySnapshot(snapshot: JSONObject) {
+            val states = snapshot.optJSONArray("result")
+            if (!snapshot.optBoolean("success") || states == null) { socket.resyncFailed(); return }
+            store.snapshot(states)
+            // Events preceding the get_states result are already represented by its newer snapshot.
+            bufferedEvents.clear()
+            refreshRegistry("entity") {
+                refreshRegistry("device") {
+                    refreshRegistry("area") {
+                        refreshRegistry("service") {
+                            initialized = true
+                            bufferedEvents.forEach(store::event); bufferedEvents.clear()
+                            store.lightStates(true).values.forEach(memory::observe)
+                            selectWeather(); socket.synchronized()
+                            negotiateControls()
+                            fetchForecast()
+                            relayReadyListeners.toList().forEach { it() }
+                            registryDirty.toList().forEach { kind -> registryDirty -= kind; refreshRegistry(kind) }
                         }
                     }
                 }
+            }
+        }
+        if (verified != null) applySnapshot(verified) else {
+            socket.request(JSONObject().put("type", "subscribe_events").put("event_type", "state_changed")) { subscription ->
+                if (subscription.optBoolean("success")) {
+                    socket.request(JSONObject().put("type", "get_states"), ::applySnapshot)
+                } else socket.resyncFailed()
             }
         }
         (listOf("entity", "device", "area").map { "${it}_registry_updated" } + listOf("service_registered", "service_removed")).forEach { event ->

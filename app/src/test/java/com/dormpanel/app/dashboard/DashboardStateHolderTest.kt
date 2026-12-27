@@ -19,13 +19,78 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class DashboardStateHolderTest {
+    @Test fun failedLegacyOwnerWriteKeepsSwitchBlocked() {
+        val store = DelayedStore()
+        val holder = DashboardStateHolder(registry(), store)
+        store.loaded(Result.success(StoredDashboard(true, 1, emptyList())))
+        store.saved(Result.failure(IllegalStateException("disk full")))
+        assertTrue(holder.state.storageError)
+        assertFalse(holder.readyForSwitch())
+    }
+
+    @Test fun visibleCardSupersedesStaleHiddenCopyOnLoad() {
+        val lamp = com.dormpanel.app.dashboard.model.PlacedCard("lamp", "light", 0, 0,
+            CardSize(2, 2), """{"lightId":"desk"}""")
+        val stale = com.dormpanel.app.dashboard.persistence.ParkedCard("demo",
+            com.dormpanel.app.dashboard.persistence.RawDashboardCard.from(lamp.copy(column = 2)))
+        val store = FakeStore(StoredDashboard(true, 1, listOf(lamp), owner = "demo", parked = listOf(stale)))
+        val holder = DashboardStateHolder(registry(), store)
+        assertEquals(0, holder.hiddenCount)
+        assertEquals(listOf(lamp), store.savedSnapshots.single())
+        holder.switchOwner("other")
+        holder.switchOwner("demo")
+        assertEquals(listOf(lamp), holder.state.cards)
+    }
+
+    @Test fun legacyDemoOwnerMustBeDurableBeforeSwitch() {
+        val store = DelayedStore()
+        val holder = DashboardStateHolder(registry(), store)
+        val lamp = com.dormpanel.app.dashboard.model.PlacedCard("lamp", "light", 0, 0,
+            CardSize(2, 2), """{"lightId":"desk"}""")
+        store.loaded(Result.success(StoredDashboard(true, 1, listOf(lamp))))
+        assertFalse(holder.readyForSwitch())
+        assertEquals("demo", store.savedOwner)
+        store.saved(Result.success(Unit))
+        assertTrue(holder.readyForSwitch())
+        // The HA selection committed, but the corresponding layout write never ran.
+        val disk = StoredDashboard(true, 2, store.lastSnapshot, owner = store.savedOwner)
+        val restarted = DashboardStateHolder(registry(), FakeStore(disk), initialOwner = "real-ha")
+        assertTrue(restarted.state.cards.isEmpty())
+        restarted.switchOwner("demo")
+        assertEquals(listOf(lamp), restarted.state.cards)
+    }
+
+    @Test fun switchingKeepsCommonCardsAndRecoversHiddenCards() {
+        val initial = DashboardStateHolder(registry(), FakeStore(StoredDashboard(false,0,emptyList())))
+        val original = initial.state.cards
+        initial.switchOwner("other")
+        assertEquals(original.take(3), initial.state.cards)
+        initial.switchOwner("demo")
+        assertEquals(original, initial.state.cards)
+
+        val weather = original[2]
+        val full = (0..1).flatMap { y -> (0..3).map { x ->
+            weather.copy(id = "shared-$x-$y", column = x * 2, row = y * 3)
+        } }
+        val saved = original[4]
+        val parked = com.dormpanel.app.dashboard.persistence.ParkedCard("demo",
+            com.dormpanel.app.dashboard.persistence.RawDashboardCard.from(saved))
+        val holder = DashboardStateHolder(registry(), FakeStore(StoredDashboard(true,1,full,owner = "other",parked = listOf(parked))))
+        assertEquals(1,holder.hiddenCount)
+        assertEquals(full.toSet(),holder.state.cards.toSet())
+        holder.delete("shared-3-0")
+        holder.switchOwner("demo")
+        assertEquals(0,holder.hiddenCount)
+        assertEquals(saved.copy(column = 6, row = 0),holder.state.cards.single { it.id == saved.id })
+    }
+
     @Test fun `automatic fallback persists the chosen size and retains neighbors`() {
         val cards = buildList {
             for (row in 0..5) for (column in 0..3) {
                 if (row != 5 || column != 3) add(com.dormpanel.app.dashboard.model.PlacedCard("$column:$row", "sensor", column * 2, row, CardSize(2, 1)))
             }
         }
-        val store = FakeStore(StoredDashboard(true, 1, cards))
+        val store = FakeStore(StoredDashboard(true, 1, cards, owner = "demo"))
         val holder = DashboardStateHolder(registry(), store)
         val candidate = com.dormpanel.app.dashboard.catalog.CardAddCandidate("clock", com.dormpanel.app.dashboard.catalog.CardCategory.INFORMATION, "clock", "Clock", "Local", "{}")
         assertTrue(holder.add(candidate) is LayoutMutationResult.Success)
@@ -48,7 +113,7 @@ class DashboardStateHolderTest {
 
     @Test
     fun `initialized empty dashboard is restored without reseeding`() {
-        val store = FakeStore(StoredDashboard(true, 4, emptyList()))
+        val store = FakeStore(StoredDashboard(true, 4, emptyList(), owner = "demo"))
 
         val holder = DashboardStateHolder(registry(), store)
 
@@ -241,12 +306,17 @@ class DashboardStateHolderTest {
         assertTrue(repaired.state.cards.none { it.providerType.startsWith("mock.") })
         assertEquals(1, store.savedSnapshots.size)
         val valid = repaired.state.cards.map { it.copy(id = "custom-${it.id}") }
-        val restoredStore = FakeStore(StoredDashboard(true, 2, valid))
+        val restoredStore = FakeStore(StoredDashboard(true, 2, valid, owner = "demo"))
         assertEquals(valid, DashboardStateHolder(registry(), restoredStore).state.cards)
         assertTrue(restoredStore.savedSnapshots.isEmpty())
     }
 
     private class DelayedStore : DashboardStore {
+        private var stagedOwner: String? = null
+        var savedOwner: String? = null
+        override fun stageLayout(owner: String, parked: List<com.dormpanel.app.dashboard.persistence.ParkedCard>) {
+            stagedOwner = owner
+        }
         lateinit var loaded: (Result<StoredDashboard>) -> Unit
         lateinit var saved: (Result<Unit>) -> Unit
         var saves = 0
@@ -256,6 +326,7 @@ class DashboardStateHolderTest {
         var lastSnapshot = emptyList<com.dormpanel.app.dashboard.model.PlacedCard>()
         override fun save(cards: List<com.dormpanel.app.dashboard.model.PlacedCard>, callback: (Result<Unit>) -> Unit) {
             saves++
+            savedOwner = stagedOwner
             saved = callback
             lastSnapshot = cards
         }

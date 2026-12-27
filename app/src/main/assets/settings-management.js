@@ -51,9 +51,11 @@ function acceptConfig(data) {
 }
 function reconcileConfig(current, discard = false) {
   if (!current?.bases) return false;
+  if (current.ha?.fleet) window.updateHaStatus?.(current.ha);
   let conflicts = false;
   const update = {
     include_ha: () => {
+      if (current.ha.fleet && window.updateHaEditor) return window.updateHaEditor(current.ha);
       if (![...$("ha_mode").options].some(option => option.value === current.ha.mode)) {
         $("ha_mode").add(new Option("首次配置时启用 HA",""));
       }

@@ -7,6 +7,15 @@ import androidx.room.Query
 
 @Dao
 interface DashboardDao {
+    @Query("SELECT * FROM dashboard_parked ORDER BY owner, `row`, `column`, id")
+    fun parked(): List<ParkedCard>
+
+    @Query("DELETE FROM dashboard_parked")
+    fun clearParked()
+
+    @Insert
+    fun park(cards: List<ParkedCard>)
+
     @Query("SELECT * FROM dashboard_quarantine ORDER BY recoveryId")
     fun getQuarantine(): List<DashboardQuarantineEntity>
 

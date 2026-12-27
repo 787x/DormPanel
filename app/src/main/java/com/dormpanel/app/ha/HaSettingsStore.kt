@@ -22,9 +22,54 @@ class HaTokenStore(context: Context) {
             generateKey()
         }
     }
-    fun read(): String? = prefs.getString("payload", null)?.let(cipher::decrypt)
+    internal fun hasFleet() = prefs.contains("fleet")
+    internal fun hasIsolatedToken() = prefs.contains("isolatedPayload")
+    internal fun loadFleet(legacy: HaConnectionSettings): HaFleet {
+        prefs.getString("fleet", null)?.let {
+            return HaFleet.restore(org.json.JSONObject(checkNotNull(cipher.decrypt(it))))
+        }
+        val endpoint = runCatching { HaEndpoint.parse(legacy.baseUrl).base }.getOrNull()
+        val bound = prefs.getString("endpoint", null)
+        // Decrypt before migration. A damaged payload must never be replaced by an empty fleet.
+        val payload = prefs.getString("payload", null)
+        val token = payload?.let { checkNotNull(cipher.decrypt(it)) }
+        if (token != null && !token.isValidHaToken()) {
+            // Keep the original ciphertext outside the routable key list, even after later saves.
+            val disabled = HaFleet.migrate(legacy.copy(baseUrl = endpoint.orEmpty()), null)
+            val recovered = if (disabled.current != null) disabled else {
+                val server = HaServer(haId(), "Home Assistant", haId(), emptyList(), emptyList(),
+                    legacy.copy(mode = BackendMode.DEMO, baseUrl = ""))
+                disabled.copy(servers = listOf(server), selected = server.id)
+            }
+            saveFleet(recovered, prefs.edit().putString("isolatedPayload", payload).putString("isolatedEndpoint", bound))
+            return recovered
+        }
+        val matched = endpoint != null && (bound == null || bound == endpoint)
+        val fleet = HaFleet.migrate(legacy.copy(baseUrl = endpoint.orEmpty()), token.takeIf { matched })
+        if (token == null) return fleet
+        val migrated = if (matched) fleet else fleet.recoverLegacy(legacy, token, bound)
+        saveFleet(migrated)
+        return migrated
+    }
+    internal fun saveFleet(value: HaFleet) = saveFleet(value, prefs.edit())
+    private fun saveFleet(value: HaFleet, editor: android.content.SharedPreferences.Editor) {
+        val encrypted = cipher.encrypt(value.json(true).toString())
+        check(HaFleet.restore(org.json.JSONObject(checkNotNull(cipher.decrypt(encrypted)))) == value)
+        check(editor.putString("fleet", encrypted).remove("payload").remove("endpoint").commit())
+    }
+    fun read(): String? {
+        if (prefs.contains("fleet")) {
+            val fleet = loadFleet(HaConnectionSettings())
+            return fleet.current?.token(fleet.primary)
+        }
+        return prefs.getString("payload", null)?.let(cipher::decrypt)
+    }
     // Legacy credentials have no explicit binding. The backend adopts them for its existing URL.
     internal fun readFor(endpoint: String): String? {
+        if (prefs.contains("fleet")) {
+            val fleet = loadFleet(HaConnectionSettings())
+            return fleet.current?.token(fleet.primary)?.takeIf { endpoint == fleet.settings.baseUrl }
+        }
         val bound = prefs.getString("endpoint", null)
         if (endpoint.isBlank() || (bound != null && bound != endpoint)) return null
         val token = read()?.takeIf(String::isNotBlank) ?: return null
@@ -43,7 +88,9 @@ class HaTokenStore(context: Context) {
 }
 class HaSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("ha_settings", Context.MODE_PRIVATE)
-    fun read() = HaConnectionSettings(
+    private val credentials = HaTokenStore(context)
+    fun read() = if (credentials.hasFleet()) credentials.loadFleet(readLegacy()).settings else readLegacy()
+    internal fun readLegacy() = HaConnectionSettings(
         runCatching { BackendMode.valueOf(prefs.getString("mode", "DEMO")!!) }.getOrDefault(BackendMode.DEMO),
         prefs.getString("url", "")!!, prefs.getString("weather", "")!!,
         prefs.getString("theme", "")!!, prefs.getString("opacity", "")!!,

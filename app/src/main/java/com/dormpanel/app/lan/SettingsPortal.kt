@@ -62,11 +62,11 @@ internal class SettingsPortal(
         close()
         val session = Session(calendarDate, onSaved)
         fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
-        val scripts = asset("settings-console.js")
+        val scripts = asset("jsQR.js") + "\n;" + asset("settings-console.js")
             .replace("{{MANAGEMENT_SCRIPT}}", listOf("settings-management.js", "settings-productivity.js",
                 "settings-dashboard.js", "settings-agent.js", "settings-files.js", "settings-courses.js").joinToString("\n", transform = ::asset))
             .replace("{{CALENDAR_SCRIPT}}", asset("settings-calendar.js"))
-            .replace("{{LAYOUT_SCRIPT}}", asset("settings-layout-files.js"))
+            .replace("{{LAYOUT_SCRIPT}}", asset("settings-layout-files.js")) + "\n;" + asset("settings-ha.js")
         val template = asset("settings-portal.html").replace("{{PORTAL_SCRIPT}}", scripts)
             .replace("{{EXTRA_SECTIONS}}", asset("settings-management.html"))
         phone.start({ nonce, remaining ->
@@ -224,7 +224,9 @@ internal class SettingsPortal(
                 ?.let { runCatching { HaEndpoint.parse(it).base }.getOrNull() }.orEmpty())
                 .put("configured", hasToken && ha.baseUrl.isNotEmpty())
                 .put("mode", if (!hasToken && ha.baseUrl.isBlank() && ha.mode == BackendMode.DEMO) "" else ha.mode.name)
-                .put("weather", ha.weatherEntity))
+                .put("weather", ha.weatherEntity)
+                .put("fleet", backend.fleet.json()).put("live", backend.liveAddress?.url.orEmpty())
+                .put("state", backend.ha.status.state.name).put("problem", backend.routeProblem))
             .put("dav", JSONObject().put("url", runCatching { WebDavClient().url(davPublic.first).toString() }.getOrDefault(""))
                 .put("username", davPublic.second).put("configured", oldAccount != null))
             .put("places", JSONArray(savedPlaces.values.map { place ->
@@ -680,7 +682,7 @@ internal class SettingsPortal(
             val refresh = this.refresh
             val limit = this.limit
             val groups = listOf(
-                listOf("ha_url", "ha_token", "ha_mode", "ha_weather"),
+                if ("ha_fleet" in values) listOf("ha_fleet") else listOf("ha_url", "ha_token", "ha_mode", "ha_weather"),
                 listOf("dav_url", "dav_username", "dav_password"),
                 credentialFields,
                 listOf("mode", "budget"), listOf("places"),
@@ -702,7 +704,16 @@ internal class SettingsPortal(
             val pendingKey = weatherAtSubmission.pendingKey
             val jwt = qw?.auth as? QWeatherAuth.Jwt
             return buildList {
-                if (includes(0)) {
+                if ("ha_fleet" in values) {
+                    val prior = backend.fleet
+                    val draft = checked("ha_fleet", "请检查服务器名称、地址、凭据及配置版本") {
+                        prior.review(JSONObject(field("ha_fleet", 128 * 1024)))
+                    }
+                    add(immediate("Home Assistant", draft.summary(prior)) {
+                        check(backend.tokenStamp() == tokenStamp)
+                        backend.saveFleet(draft)
+                    })
+                } else if (includes(0)) {
                     val raw = field("ha_url", 2048)
                     val url = checked("ha_url", "请输入有效的 HA 服务地址") {
                         require(raw.isNotBlank()); HaEndpoint.parse(raw).base

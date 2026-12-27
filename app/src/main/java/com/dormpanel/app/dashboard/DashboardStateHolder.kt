@@ -19,6 +19,8 @@ import com.dormpanel.app.dashboard.card.HaCardConfiguration
 import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.card.SwitchCardConfiguration
 import java.util.UUID
+import com.dormpanel.app.dashboard.persistence.ParkedCard
+import com.dormpanel.app.dashboard.persistence.RawDashboardCard
 import com.dormpanel.app.dashboard.catalog.CardAddCandidate
 
 enum class ConfigurationSaveState { SAVING, FAILED }
@@ -34,7 +36,58 @@ class DashboardStateHolder(
     private val registry: DashboardCardRegistry,
     private val store: DashboardStore,
     private val weatherPlaces: com.dormpanel.app.weather.WeatherPlaceStore? = null,
+    initialOwner: String = "demo",
 ) {
+    private var owner = initialOwner
+    private var parked = emptyList<ParkedCard>()
+    internal val hiddenCount get() = parked.count { it.owner == owner }
+    internal var onHidden: (Int) -> Unit = {}
+    internal fun readyForSwitch() = canRestore()
+
+    private fun PlacedCard.belongsToHa() = providerType.isSwitchCard() ||
+        HaCardKind.forType(providerType) != null || providerType in setOf("light", "sensor", "climate", "fan")
+
+    private fun remainingParked(scope: String, visible: List<PlacedCard>): List<ParkedCard> {
+        val ids = visible.mapTo(hashSetOf()) { it.id }
+        return parked.filterNot { it.owner == scope && it.card.id in ids }
+    }
+
+    private fun arrange(cards: List<PlacedCard>, previous: String): List<PlacedCard> {
+        // Older restores could leave a stale hidden copy of a visible card on disk.
+        val pending = remainingParked(previous, cards)
+        val visible = cards.filterNot { previous != owner && it.belongsToHa() }.toMutableList()
+        val inactive = pending.filter { it.owner != owner }.toMutableList()
+        if (previous != owner) cards.filter { it.belongsToHa() }.forEach {
+            inactive += ParkedCard(previous, RawDashboardCard.from(it))
+        }
+        for (saved in pending.filter { it.owner == owner }) {
+            val card = runCatching { saved.card.toModel() }.getOrNull()
+            when {
+                card == null -> inactive += saved
+                engine.validate(visible + card) == null -> visible += card
+                else -> {
+                    val result = engine.addFirstAvailable(visible, card)
+                    if (result is LayoutMutationResult.Success) visible += result.cards.first { it.id == card.id }
+                    else inactive += saved
+                }
+            }
+        }
+        parked = inactive
+        store.stageLayout(owner, parked)
+        return visible
+    }
+
+    internal fun switchOwner(next: String) {
+        val previous = owner
+        owner = next
+        if (!state.loaded) return
+        val cards = arrange(state.cards, previous)
+        state = state.copy(cards = cards)
+        persist(cards)
+        notifyListeners()
+        if (hiddenCount > 0) onHidden(hiddenCount)
+    }
+
     private val engine = DashboardLayoutEngine(DashboardGridPolicy.definition, registry)
     // All owner operations and callbacks run on the UI scheduler.
     private var closed = false
@@ -99,7 +152,9 @@ class DashboardStateHolder(
             return
         }
         restoring = true
+        val restoredParked = remainingParked(owner, preview.layout.cards)
         fun complete(result: Result<Unit>) {
+            if (result.isSuccess) parked = restoredParked else store.stageLayout(owner, parked)
             restoring = false
             recordRestore(when (result.exceptionOrNull()) {
                 null -> DashboardRestoreOutcome.SUCCESS
@@ -116,6 +171,8 @@ class DashboardStateHolder(
             done(result)
         }
         try {
+            // Room captures the staged rows in the same revision-checked transaction as the layout.
+            store.stageLayout(owner, restoredParked)
             store.restore(preview.revision, preview.layout.cards, preview.layout.isolated, ::complete)
         } catch (error: java.util.concurrent.RejectedExecutionException) {
             complete(Result.failure(error))
@@ -353,11 +410,15 @@ class DashboardStateHolder(
                 val repair = com.dormpanel.app.dashboard.layout.DashboardLayoutRepair(
                     DashboardGridPolicy.definition, registry,
                 ).repair(stored.rawCards, stored.quarantine)
-                val restored = if (!stored.initialized) seededCards() else repair.cards
+                parked = stored.parked
+                val restored = arrange(if (!stored.initialized) seededCards() else repair.cards, stored.owner ?: owner)
+                if (hiddenCount > 0) onHidden(hiddenCount)
                 state = DashboardUiState(cards = restored, loaded = true)
                 // Submit before notifying: a listener may synchronously edit or close this holder.
                 if (!stored.initialized) persist(restored)
-                else if (restored.map(com.dormpanel.app.dashboard.persistence.RawDashboardCard::from) != stored.rawCards ||
+                // Persist even the legacy demo owner before readyForSwitch can become true.
+                else if (stored.owner != owner || parked != stored.parked ||
+                    restored.map(RawDashboardCard::from) != stored.rawCards ||
                     repair.quarantine != stored.quarantine) {
                     pendingRecovery = repair.quarantine
                     persist(restored)

@@ -631,7 +631,7 @@ class CoreDashboardTest {
         }
         val store = object : DashboardStore {
             override fun load(callback: (Result<StoredDashboard>) -> Unit) =
-                callback(Result.success(StoredDashboard(true, 1, listOf(card))))
+                callback(Result.success(StoredDashboard(true, 1, listOf(card), owner = "demo")))
             override fun save(cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit) = callback(Result.success(Unit))
             override fun saveRepair(cards: List<PlacedCard>, quarantine: List<QuarantinedCard>, callback: (Result<Unit>) -> Unit) =
                 fail("Unexpected layout repair")
