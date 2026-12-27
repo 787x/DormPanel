@@ -51,6 +51,7 @@ function acceptConfig(data) {
 }
 function reconcileConfig(current, discard = false) {
   if (!current?.bases) return false;
+  if (current.ha?.fleet) window.updateHaStatus?.(current.ha);
   let conflicts = false;
   const update = {
     include_ha: () => {

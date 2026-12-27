@@ -370,6 +370,13 @@ try {
     press('＋ 添加地址');
     fill('input[inputmode=url]', 'http://fixture.invalid:8123');
     press('↑ 上移');
+    const draft = $('ha_fleet').value;
+    reconcileConfig({...model,ha:{...model.ha,live:'http://backup.invalid',state:'CONNECTED'}});
+    if (!$('ha_status').textContent.includes('http://backup.invalid') ||
+        !$('ha_status').textContent.includes('已连接')) throw new Error('HA status was not refreshed');
+    if ($('ha_fleet').value !== draft || !$('include_ha').checked ||
+        manager.querySelector('input[type=password]').value !== 'local-fixture-only')
+      throw new Error('HA status refresh changed the draft');
   })()`);
   await waitFor("!busy");
   await click('webcal_edit_reset');

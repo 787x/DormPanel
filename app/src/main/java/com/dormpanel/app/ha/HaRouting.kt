@@ -19,8 +19,23 @@ internal class HaRouting(
     private var round = HaRound(addresses)
     private var standby: HaWebSocketClient? = null
     private var timer: (() -> Unit)? = null
-    private val rejected = linkedSetOf<String>()
-    val rejectedKeys: Set<String> get() = rejected
+    private var scope = ""
+    private val retryAt = mutableMapOf<Pair<String, String>, Long>()
+    val rejectedKeys: Set<String> get() = retryAt.keys.filter { it.first == scope }.mapTo(mutableSetOf()) { it.second }
+    private fun reject(address: HaAddress) {
+        retryAt[scope to address.key] = scheduler.elapsedMillis() + 300_000L
+    }
+    private fun available(address: HaAddress) =
+        (retryAt[scope to address.key] ?: 0L) <= scheduler.elapsedMillis()
+
+    fun credentialsChanged(before: HaFleet, after: HaFleet) {
+        // An edited token can retry immediately. Reordering routes or switching servers cannot reset the cooldown.
+        retryAt.keys.removeAll { (owner, id) ->
+            val old = before.servers.find { it.scope == owner }?.keys?.find { it.id == id }
+            val updated = after.servers.find { it.scope == owner }?.keys?.find { it.id == id }
+            updated == null || updated.token != old?.token
+        }
+    }
     private var attempts = 0
     private var generation = 0
     private var unregister: (() -> Unit)? = null
@@ -33,7 +48,7 @@ internal class HaRouting(
             private fun changed() = scheduler.execute {
                 if (addresses.isEmpty() || standby != null) return@execute
                 if (ha.connected) checkPreferred()
-                else if (ha.status.state == HaConnectionState.RECONNECTING) start(addresses)
+                else if (ha.status.state == HaConnectionState.RECONNECTING) start(addresses, scope)
             }
         }
         runCatching {
@@ -46,23 +61,18 @@ internal class HaRouting(
         val current = active
         if (current != null) when (status.state) {
             HaConnectionState.CONNECTED -> {
-                rejected.remove(current.key)
+                retryAt.remove(scope to current.key)
                 attempts = 0
                 round = HaRound(addresses.filterNot { it == current })
                 scheduleCheck()
             }
             HaConnectionState.AUTH_ERROR, HaConnectionState.RECONNECTING -> {
                 cancel()
-                if (status.state == HaConnectionState.AUTH_ERROR) rejected.add(current.key)
-                val next = round.next(current.key.takeIf { status.state == HaConnectionState.AUTH_ERROR })
+                if (status.state == HaConnectionState.AUTH_ERROR) reject(current)
+                val next = round.next(current.key.takeIf { status.state == HaConnectionState.AUTH_ERROR }, ::available)
                 val expected = generation
                 if (next != null) scheduler.execute { if (expected == generation) connect(next) }
-                else timer = scheduler.after(if (status.state == HaConnectionState.AUTH_ERROR) 300000L else reconnectDelay(attempts++)) {
-                    if (expected == generation) {
-                        round = HaRound(addresses)
-                        connect(round.next())
-                    }
-                }
+                else scheduleRetry()
             }
             else -> Unit
         }
@@ -70,12 +80,27 @@ internal class HaRouting(
     init {
         ha.addStatusListener(listener)
     }
-    fun start(routes: List<HaAddress>) {
-        if (addresses != routes) rejected.clear()
+    private fun scheduleRetry() {
+        val expected = generation
+        val now = scheduler.elapsedMillis()
+        val earliest = addresses.minOf { retryAt[scope to it.key] ?: 0L }
+        val delay = if (earliest > now) earliest - now else reconnectDelay(attempts++)
+        timer = scheduler.after(delay) {
+            if (expected == generation) {
+                round = HaRound(addresses)
+                round.next(available = ::available)?.let { connect(it) } ?: scheduleRetry()
+            }
+        }
+    }
+
+    fun start(routes: List<HaAddress>, owner: String = "") {
+        scope = owner
         addresses = routes
         attempts = 0
         round = HaRound(routes)
-        connect(round.next())
+        val next = round.next(available = ::available)
+        connect(next)
+        if (next == null && routes.isNotEmpty()) scheduleRetry()
     }
     private fun cancel() {
         generation++
@@ -100,13 +125,13 @@ internal class HaRouting(
         probe(HaRound(addresses.takeWhile { it != active }))
     }
     private fun probe(checks: HaRound, denied: String? = null) {
-        val address = checks.next(denied) ?: return scheduleCheck()
+        val address = checks.next(denied, ::available) ?: return scheduleCheck()
         val expected = generation
         lateinit var candidate: HaWebSocketClient
         candidate = HaWebSocketClient(http, scheduler, { status ->
             if (status.state == HaConnectionState.AUTH_ERROR || status.state == HaConnectionState.RECONNECTING) {
                 timer?.invoke()
-                if (status.state == HaConnectionState.AUTH_ERROR) rejected.add(address.key)
+                if (status.state == HaConnectionState.AUTH_ERROR) reject(address)
                 candidate.stop()
                 standby = null
                 scheduler.execute {

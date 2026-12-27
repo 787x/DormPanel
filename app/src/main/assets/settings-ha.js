@@ -217,13 +217,16 @@ if (model.ha.fleet) (() => {
       Array.from(root.querySelectorAll('input[type="password"]')).pop()?.focus();
     });
   }
+  window.updateHaStatus = data => {
+    const states = {NOT_CONFIGURED:"未配置",CONNECTING:"连接中",SYNCING:"同步状态中",CONNECTED:"已连接",
+      RECONNECTING:"重连中",AUTH_ERROR:"认证失败",ERROR:"连接异常"};
+    const active = data.fleet.servers.find(s => s.id === data.fleet.selected);
+    $("ha_status").textContent = [active?.name,states[data.state],data.live,data.problem].filter(Boolean).join(" · ");
+  };
   window.updateHaEditor = data => {
     fleet = JSON.parse(JSON.stringify(data.fleet));
     selected = fleet.selected;
     payload.value = "";
-    const states = {NOT_CONFIGURED:"未配置",CONNECTING:"连接中",SYNCING:"同步状态中",CONNECTED:"已连接",
-      RECONNECTING:"重连中",AUTH_ERROR:"认证失败",ERROR:"连接异常"};
-    $("ha_status").textContent = [fleet.servers.find(s => s.id === selected)?.name,states[data.state],data.live,data.problem].filter(Boolean).join(" · ");
     render();
   };
   $("include_ha").addEventListener("change", () => {
@@ -255,5 +258,6 @@ if (model.ha.fleet) (() => {
   window.clearHaEditor = () => { stopCamera(); root.replaceChildren(); fleet = null; payload.value = ""; };
   document.addEventListener("visibilitychange",() => { if (document.hidden) stopCamera(); });
   window.addEventListener("pagehide",() => stopCamera());
+  window.updateHaStatus(model.ha);
   window.updateHaEditor(model.ha);
 })();

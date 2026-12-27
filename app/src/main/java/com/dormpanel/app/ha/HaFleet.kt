@@ -20,11 +20,11 @@ internal data class HaServer(
 internal class HaRound(routes: List<HaAddress>) {
     private val remaining = routes.iterator()
     private val denied = mutableSetOf<String>()
-    fun next(rejected: String? = null): HaAddress? {
+    fun next(rejected: String? = null, available: (HaAddress) -> Boolean = { true }): HaAddress? {
         rejected?.let(denied::add)
         while (remaining.hasNext()) {
             val address = remaining.next()
-            if (address.key !in denied) return address
+            if (address.key !in denied && available(address)) return address
         }
         return null
     }

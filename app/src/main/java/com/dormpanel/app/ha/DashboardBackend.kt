@@ -114,6 +114,9 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     }
     fun save(value: HaConnectionSettings, enteredToken: String) {
         val normalized = value.copy(baseUrl = if (value.baseUrl.isBlank()) "" else HaEndpoint.parse(value.baseUrl).base)
+        if (normalized.baseUrl.isEmpty() && (enteredToken.isNotBlank() || fleet.primary != null)) {
+            throw HaTokenRequired("请输入 HA 服务地址，移除地址请使用服务器管理")
+        }
         requireHaToken(normalized.baseUrl, savedEndpoint(), hasToken(), enteredToken,
             required = normalized.mode == BackendMode.HOME_ASSISTANT && normalized.baseUrl.isNotBlank())
         val server = fleet.current
@@ -127,8 +130,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
             oldKey?.name ?: "新凭据-" + haId().take(5), enteredToken.trim())
         val addresses = server.addresses.toMutableList()
         require(addresses.size <= 1 || normalized.baseUrl == primary?.url) { "请在服务器管理中修改地址" }
-        if (normalized.baseUrl.isEmpty()) addresses.clear()
-        else {
+        if (normalized.baseUrl.isNotEmpty()) {
             val replacement = HaAddress(normalized.baseUrl, key?.id.orEmpty(),
                 key != null && (primary?.enabled != false || enteredToken.isNotBlank()), primary?.id ?: haId())
             if (primary == null) addresses.add(replacement) else addresses[addresses.indexOf(primary)] = replacement
@@ -142,6 +144,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
         val updated = value.copy(revision = haId())
         check((if (updated.mode == BackendMode.DEMO) "demo" else updated.current?.scope.orEmpty()) == scope || canChangeScope()) { "桌面正在保存，请稍后重试" }
         tokens.saveFleet(updated)
+        routes.credentialsChanged(fleet, updated)
         val previous = scope
         fleet = updated
         activate()
@@ -161,7 +164,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
         active = if (settings.mode == BackendMode.DEMO) demo else ha
         activeCatalog = if (settings.mode == BackendMode.DEMO) demoCatalog else ha.catalog
         home.activate(if (settings.mode == BackendMode.DEMO) demoHome else ha) {
-            routes.start(if (settings.mode == BackendMode.DEMO) emptyList() else fleet.routes)
+            routes.start(if (settings.mode == BackendMode.DEMO) emptyList() else fleet.routes, scope)
         }
         active.addListener(relay); activeCatalog.addListener(catalogRelay)
         unsubscribeCards = active.haCards?.observe { cardListeners.toList().forEach { it() } }

@@ -272,6 +272,7 @@ class HaAndroidTest {
                 if (msg.getString("type") == "get_states") ready.offer(webSocket)
             }
         })
+        preferred.enqueue(MockResponse().setResponseCode(503))
         preferred.enqueue(peer(true))
         preferred.enqueue(peer())
         preferred.enqueue(peer())
@@ -280,9 +281,10 @@ class HaAndroidTest {
         val urls = listOf(preferred, unused, backup).map { HaEndpoint.parse(it.url("/").toString()).base }
         val first = HaFleet.migrate(HaConnectionSettings(BackendMode.HOME_ASSISTANT, urls[0]), "fixture-a")
         val server = first.current!!
-        val key = server.keys.single()
-        val modified = server.copy(keys = server.keys + HaKey("b","备用","fixture-b"),
-            addresses = server.addresses + HaAddress(urls[1], key.id) + HaAddress(urls[2],"b"))
+        // The network-failed primary can recover while the rejected credential stays blocked.
+        val modified = server.copy(keys = server.keys + HaKey("b","备用","fixture-b") + HaKey("bad","失效","fixture-bad"),
+            addresses = server.addresses + HaAddress(urls[0] + "/alternate", "bad") +
+                HaAddress(urls[1], "bad") + HaAddress(urls[2],"b"))
         try {
             HaTokenStore(context).saveFleet(first.copy(servers = listOf(modified)))
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -311,10 +313,11 @@ class HaAndroidTest {
                 assertNotNull(ready.poll(5,TimeUnit.SECONDS))
                 Thread.sleep(10500)
                 awaitAddress(urls[0])
-                assertEquals(3, preferred.requestCount)
+                assertEquals(4, preferred.requestCount)
+                assertEquals(0, unused.requestCount)
                 onBackend {
                     assertEquals(it.ha.haCards.scope, com.dormpanel.app.weather.weatherDigest(server.scope))
-                    assertTrue(it.routeProblem.isEmpty())
+                    assertEquals("认证失败：失效", it.routeProblem)
                 }
             }
         } finally {
@@ -358,6 +361,9 @@ class HaAndroidTest {
                 scenario.onActivity { activity ->
                     val value = ViewModelProvider(activity)[DashboardViewModel::class.java].dataSource
                     backend.set(value)
+                    val before = value.fleet
+                    assertTrue(runCatching { value.save(value.settings, "missing-address") }.isFailure)
+                    assertEquals(before, value.fleet)
                     HaSettingsDialog(activity, value).show()
                 }
                 onView(withText("Home Assistant")).check(matches(isDisplayed()))
@@ -395,6 +401,9 @@ class HaAndroidTest {
                     assertTrue(value.ha.connected)
                     assertEquals(HaEndpoint.parse(server.url("/").toString()).base, value.settings.baseUrl)
                     assertEquals("instrumentation-token", HaTokenStore(context).read())
+                    val before = value.fleet
+                    assertTrue(runCatching { value.save(value.settings.copy(baseUrl = ""), "replacement") }.isFailure)
+                    assertEquals(before, HaTokenStore(context).loadFleet(HaConnectionSettings()))
                     try {
                         value.save(value.settings.copy(mode = BackendMode.DEMO, baseUrl = other.url("/proxy").toString()), "")
                         fail("DEMO accepted reuse at another endpoint")
