@@ -6,8 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [DashboardCardEntity::class, DashboardStateEntity::class, DashboardQuarantineEntity::class],
-    version = 3,
+    entities = [DashboardCardEntity::class, DashboardStateEntity::class, DashboardQuarantineEntity::class, ParkedCard::class],
+    version = 4,
     exportSchema = false,
 )
 abstract class DashboardDatabase : RoomDatabase() {
@@ -27,6 +27,13 @@ abstract class DashboardDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE dashboard_state ADD COLUMN owner TEXT")
+                db.execSQL("CREATE TABLE dashboard_parked (owner TEXT NOT NULL, id TEXT NOT NULL, providerType TEXT NOT NULL, `column` INTEGER NOT NULL, `row` INTEGER NOT NULL, columnSpan INTEGER NOT NULL, rowSpan INTEGER NOT NULL, configurationJson TEXT NOT NULL, visibilityRuleJson TEXT, PRIMARY KEY(owner,id))")
+            }
+        }
+
         @Volatile
         private var instance: DashboardDatabase? = null
 
@@ -35,7 +42,7 @@ abstract class DashboardDatabase : RoomDatabase() {
                 context.applicationContext,
                 DashboardDatabase::class.java,
                 "dashboard.db",
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
         }
     }
 }

@@ -22,9 +22,33 @@ class HaTokenStore(context: Context) {
             generateKey()
         }
     }
-    fun read(): String? = prefs.getString("payload", null)?.let(cipher::decrypt)
+    internal fun hasFleet() = prefs.contains("fleet")
+    internal fun loadFleet(legacy: HaConnectionSettings): HaFleet {
+        prefs.getString("fleet", null)?.let {
+            return HaFleet.restore(org.json.JSONObject(checkNotNull(cipher.decrypt(it))))
+        }
+        val token = if (legacy.baseUrl.isBlank()) null else readFor(HaEndpoint.parse(legacy.baseUrl).base)
+        check(!prefs.contains("payload") || token != null)
+        return HaFleet.migrate(legacy, token).also { if (token != null) saveFleet(it) }
+    }
+    internal fun saveFleet(value: HaFleet) {
+        val encrypted = cipher.encrypt(value.json(true).toString())
+        check(HaFleet.restore(org.json.JSONObject(checkNotNull(cipher.decrypt(encrypted)))) == value)
+        check(prefs.edit().putString("fleet", encrypted).remove("payload").remove("endpoint").commit())
+    }
+    fun read(): String? {
+        if (prefs.contains("fleet")) {
+            val fleet = loadFleet(HaConnectionSettings())
+            return fleet.current?.token(fleet.primary)
+        }
+        return prefs.getString("payload", null)?.let(cipher::decrypt)
+    }
     // Legacy credentials have no explicit binding. The backend adopts them for its existing URL.
     internal fun readFor(endpoint: String): String? {
+        if (prefs.contains("fleet")) {
+            val fleet = loadFleet(HaConnectionSettings())
+            return fleet.current?.token(fleet.primary)?.takeIf { endpoint == fleet.settings.baseUrl }
+        }
         val bound = prefs.getString("endpoint", null)
         if (endpoint.isBlank() || (bound != null && bound != endpoint)) return null
         val token = read()?.takeIf(String::isNotBlank) ?: return null
@@ -43,7 +67,9 @@ class HaTokenStore(context: Context) {
 }
 class HaSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("ha_settings", Context.MODE_PRIVATE)
-    fun read() = HaConnectionSettings(
+    private val credentials = HaTokenStore(context)
+    fun read() = if (credentials.hasFleet()) credentials.loadFleet(readLegacy()).settings else readLegacy()
+    internal fun readLegacy() = HaConnectionSettings(
         runCatching { BackendMode.valueOf(prefs.getString("mode", "DEMO")!!) }.getOrDefault(BackendMode.DEMO),
         prefs.getString("url", "")!!, prefs.getString("weather", "")!!,
         prefs.getString("theme", "")!!, prefs.getString("opacity", "")!!,

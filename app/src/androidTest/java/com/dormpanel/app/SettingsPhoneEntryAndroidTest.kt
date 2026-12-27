@@ -458,10 +458,57 @@ class SettingsPhoneEntryAndroidTest {
 
 
 
+    @Test fun multipleHaAddressesWaitForOneLocalApproval() {
+        val prefs = context.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val saved = prefs.getString("fleet", null)
+        val store = HaTokenStore(context)
+        val original = com.dormpanel.app.ha.HaFleet.migrate(
+            HaConnectionSettings(BackendMode.DEMO, "https://ha.invalid"), "approval-fixture-only")
+        try {
+            store.saveFleet(original)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var portal: SettingsPortal
+                scenario.onActivity {
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    portal = SettingsPortal(it, vm.dataSource, vm.webDav.settings, vm.webDav, localAddress = { "127.0.0.1" })
+                    portal.show()
+                }
+                try {
+                    val url = qrUrl()
+                    val state = jsonReply(url,"_action=config_state").getJSONObject("config")
+                    assertFalse(state.toString().contains("approval-fixture-only"))
+                    val fleet = state.getJSONObject("ha").getJSONObject("fleet")
+                    val addresses = fleet.getJSONArray("servers").getJSONObject(0).getJSONArray("addresses")
+                    for (i in 1..2) addresses.put(org.json.JSONObject(addresses.getJSONObject(0).toString())
+                        .put("id","addr$i").put("url","https://ha$i.invalid"))
+                    fun submit(): String {
+                        val id = operationId()
+                        val body = configPayload(url, "ha_fleet=" + encoded(fleet.toString()), id)
+                        assertTrue(request(url,body).contains("pending"))
+                        assertEquals(original,store.loadFleet(HaConnectionSettings()))
+                        return id
+                    }
+                    val cancel = submit()
+                    onView(withText("取消")).perform(click())
+                    assertEquals("cancelled",awaitReceipt(url,"config_status","configReceipt",cancel).getString("state"))
+                    val accept = submit()
+                    onView(withText("确认")).perform(click())
+                    assertEquals("success",awaitReceipt(url,"config_status","configReceipt",accept).getString("state"))
+                    val updated = store.loadFleet(HaConnectionSettings())
+                    assertEquals(3,updated.routes.size)
+                    assertTrue(updated.routes.all { updated.current!!.token(it) == "approval-fixture-only" })
+                    assertFalse(request(url).contains("approval-fixture-only"))
+                } finally { scenario.onActivity { portal.close() } }
+            }
+        } finally { prefs.edit().putString("fleet",saved).commit() }
+    }
+
     @Test fun firstHaSetupWorksWithAdvancedCollapsed() {
         val store = HaSettingsStore(context)
         val before = store.read()
         val tokenPrefs = context.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val priorFleet = tokenPrefs.getString("fleet", null)
+        tokenPrefs.edit().remove("fleet").commit()
         val oldPayload = tokenPrefs.getString("payload", null)
         val oldBinding = tokenPrefs.getString("endpoint", null)
         store.write(HaConnectionSettings())
@@ -483,7 +530,7 @@ class SettingsPhoneEntryAndroidTest {
             }
         } finally {
             store.write(before)
-            tokenPrefs.edit().putString("payload", oldPayload).putString("endpoint", oldBinding).commit()
+            tokenPrefs.edit().putString("fleet", priorFleet).putString("payload", oldPayload).putString("endpoint", oldBinding).commit()
         }
     }
 
@@ -500,6 +547,8 @@ class SettingsPhoneEntryAndroidTest {
         val savedHa = haStore.read()
         val tokens = HaTokenStore(context)
         val tokenPrefs = context.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val priorFleet = tokenPrefs.getString("fleet", null)
+        tokenPrefs.edit().remove("fleet").commit()
         val savedPayload = tokenPrefs.getString("payload", null)
         val savedBinding = tokenPrefs.getString("endpoint", null)
         val dav = WebDavSettings(context)
@@ -611,7 +660,7 @@ class SettingsPhoneEntryAndroidTest {
             listOf("weather_service", "weather_budget", "weather_places", "weather_refresh")
                 .forEach { context.deleteSharedPreferences("$namespace-$it") }
             haStore.write(savedHa)
-            tokenPrefs.edit().putString("payload", savedPayload).putString("endpoint", savedBinding).commit()
+            tokenPrefs.edit().putString("fleet", priorFleet).putString("payload", savedPayload).putString("endpoint", savedBinding).commit()
         }
     }
 
@@ -1333,13 +1382,15 @@ class SettingsPhoneEntryAndroidTest {
     @Test fun layoutPortalRequiresReviewAndReportsSanitizedState() {
         val savedHa = HaSettingsStore(context).read()
         val tokenPrefs = context.getSharedPreferences("ha_credentials", android.content.Context.MODE_PRIVATE)
+        val priorFleet = tokenPrefs.getString("fleet", null)
+        tokenPrefs.edit().remove("fleet").commit()
         val savedToken = tokenPrefs.getString("payload", null)
         val savedEndpoint = tokenPrefs.getString("endpoint", null)
         try {
             checkLayoutPortal()
         } finally {
             HaSettingsStore(context).write(savedHa)
-            tokenPrefs.edit().putString("payload", savedToken).putString("endpoint", savedEndpoint).commit()
+            tokenPrefs.edit().putString("fleet", priorFleet).putString("payload", savedToken).putString("endpoint", savedEndpoint).commit()
         }
     }
 

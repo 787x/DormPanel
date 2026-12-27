@@ -169,6 +169,7 @@ internal class TemporarySettingsEntryServer private constructor(
                         fileRequest && config -> ConfigBackupPortal.MAX_BYTES
                         fileRequest -> com.dormpanel.app.calendar.MAX_ICS_BYTES
                         memoRequest -> 128 * 1024
+                        headers["x-dormpanel-form"] == "ha" -> 256 * 1024
                         else -> BODY_LIMIT
                     }.toLong()
                     if (length > limit) { respond(413, "请求超过容量上限"); return }

@@ -19,6 +19,8 @@ import com.dormpanel.app.dashboard.card.HaCardConfiguration
 import com.dormpanel.app.data.HaCardKind
 import com.dormpanel.app.dashboard.card.SwitchCardConfiguration
 import java.util.UUID
+import com.dormpanel.app.dashboard.persistence.ParkedCard
+import com.dormpanel.app.dashboard.persistence.RawDashboardCard
 import com.dormpanel.app.dashboard.catalog.CardAddCandidate
 
 enum class ConfigurationSaveState { SAVING, FAILED }
@@ -34,7 +36,51 @@ class DashboardStateHolder(
     private val registry: DashboardCardRegistry,
     private val store: DashboardStore,
     private val weatherPlaces: com.dormpanel.app.weather.WeatherPlaceStore? = null,
+    initialOwner: String = "demo",
 ) {
+    private var owner = initialOwner
+    private var parked = emptyList<ParkedCard>()
+    internal val hiddenCount get() = parked.count { it.owner == owner }
+    internal var onHidden: (Int) -> Unit = {}
+    internal fun readyForSwitch() = canRestore()
+
+    private fun PlacedCard.belongsToHa() = providerType.isSwitchCard() ||
+        HaCardKind.forType(providerType) != null || providerType in setOf("light", "sensor", "climate", "fan")
+
+    private fun arrange(cards: List<PlacedCard>, previous: String): List<PlacedCard> {
+        val visible = cards.filterNot { previous != owner && it.belongsToHa() }.toMutableList()
+        val inactive = parked.filter { it.owner != owner }.toMutableList()
+        if (previous != owner) cards.filter { it.belongsToHa() }.forEach {
+            inactive += ParkedCard(previous, RawDashboardCard.from(it))
+        }
+        for (saved in parked.filter { it.owner == owner }) {
+            val card = runCatching { saved.card.toModel() }.getOrNull()
+            when {
+                card == null -> inactive += saved
+                engine.validate(visible + card) == null -> visible += card
+                else -> {
+                    val result = engine.addFirstAvailable(visible, card)
+                    if (result is LayoutMutationResult.Success) visible += result.cards.first { it.id == card.id }
+                    else inactive += saved
+                }
+            }
+        }
+        parked = inactive
+        store.stageLayout(owner, parked)
+        return visible
+    }
+
+    internal fun switchOwner(next: String) {
+        val previous = owner
+        owner = next
+        if (!state.loaded) return
+        val cards = arrange(state.cards, previous)
+        state = state.copy(cards = cards)
+        persist(cards)
+        notifyListeners()
+        if (hiddenCount > 0) onHidden(hiddenCount)
+    }
+
     private val engine = DashboardLayoutEngine(DashboardGridPolicy.definition, registry)
     // All owner operations and callbacks run on the UI scheduler.
     private var closed = false
@@ -353,11 +399,13 @@ class DashboardStateHolder(
                 val repair = com.dormpanel.app.dashboard.layout.DashboardLayoutRepair(
                     DashboardGridPolicy.definition, registry,
                 ).repair(stored.rawCards, stored.quarantine)
-                val restored = if (!stored.initialized) seededCards() else repair.cards
+                parked = stored.parked
+                val restored = arrange(if (!stored.initialized) seededCards() else repair.cards, stored.owner ?: owner)
+                if (hiddenCount > 0) onHidden(hiddenCount)
                 state = DashboardUiState(cards = restored, loaded = true)
                 // Submit before notifying: a listener may synchronously edit or close this holder.
                 if (!stored.initialized) persist(restored)
-                else if (restored.map(com.dormpanel.app.dashboard.persistence.RawDashboardCard::from) != stored.rawCards ||
+                else if (stored.owner != owner && (stored.owner != null || owner != "demo") || parked != stored.parked || restored.map(com.dormpanel.app.dashboard.persistence.RawDashboardCard::from) != stored.rawCards ||
                     repair.quarantine != stored.quarantine) {
                     pendingRecovery = repair.quarantine
                     persist(restored)

@@ -16,10 +16,13 @@ data class StoredDashboard(
     val cards: List<PlacedCard>,
     val rawCards: List<RawDashboardCard> = cards.map(RawDashboardCard::from),
     val quarantine: List<QuarantinedCard> = emptyList(),
+    val owner: String? = null,
+    val parked: List<ParkedCard> = emptyList(),
 )
 
 /** Owner calls and completion callbacks are serialized on the UI scheduler. */
 interface DashboardStore {
+    fun stageLayout(owner: String, parked: List<ParkedCard>) {}
     fun load(callback: (Result<StoredDashboard>) -> Unit)
     fun save(cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit = {})
     fun saveAtRevision(expectedRevision: Long, cards: List<PlacedCard>, callback: (Result<Unit>) -> Unit) {
@@ -40,6 +43,12 @@ class RoomDashboardStore(
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) : DashboardStore {
     constructor(context: Context) : this(DashboardDatabase.getInstance(context))
+    private var owner: String? = null
+    private var parked = emptyList<ParkedCard>()
+    override fun stageLayout(owner: String, parked: List<ParkedCard>) {
+        this.owner = owner
+        this.parked = parked.toList()
+    }
     private var closed = false
     private val dao = database.dashboardDao()
 
@@ -52,6 +61,7 @@ class RoomDashboardStore(
                     val state = dao.getState()
                     val raw = dao.getCards().map { it.toRaw() }
                     StoredDashboard(
+                        owner = state?.owner, parked = dao.parked(),
                         initialized = state != null,
                         revision = state?.revision ?: 0L,
                         cards = raw.mapNotNull { runCatching { it.toModel() }.getOrNull() },
@@ -86,6 +96,8 @@ class RoomDashboardStore(
         callback: (Result<Unit>) -> Unit, expectedRevision: Long? = null) {
         check(!closed) { "Dashboard store is closed" }
         val recoverySnapshot = quarantine?.toList()
+        val savedOwner = owner
+        val savedParked = parked
         val immutableSnapshot = cards.toList()
         executor.execute {
             val result = runCatching {
@@ -114,7 +126,11 @@ class RoomDashboardStore(
                             dao.insertQuarantine(additions.map(DashboardQuarantineEntity::from))
                         }
                     }
-                    dao.putState(DashboardStateEntity(STATE_ID, nextRevision))
+                    if (savedOwner != null) {
+                        dao.clearParked()
+                        if (savedParked.isNotEmpty()) dao.park(savedParked)
+                    }
+                    dao.putState(DashboardStateEntity(STATE_ID, nextRevision, savedOwner ?: dao.getState()?.owner))
                 }
             }
             mainHandler.post { callback(result) }

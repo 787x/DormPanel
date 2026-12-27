@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** One HA subscription (or one fallback timer) per entity and forecast type. */
-internal class HaForecastSubscriptions(private val socket: HaWebSocketClient, private val scheduler: HaScheduler) {
+internal class HaForecastSubscriptions(internal var socket: HaWebSocketClient, private val scheduler: HaScheduler) {
     data class Result(val forecast: JSONArray? = null, val error: String? = null)
     private data class Key(val entity: String, val type: String)
     private class Feed {

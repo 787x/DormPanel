@@ -206,8 +206,10 @@ class DashboardDaoTest {
                 old.version = 1
             }
             val migrated = Room.databaseBuilder(context, DashboardDatabase::class.java, name)
-                .addMigrations(DashboardDatabase.MIGRATION_1_2, DashboardDatabase.MIGRATION_2_3).build()
+                .addMigrations(DashboardDatabase.MIGRATION_1_2, DashboardDatabase.MIGRATION_2_3, DashboardDatabase.MIGRATION_3_4).build()
             try {
+                    assertNull(migrated.dashboardDao().getState()?.owner)
+                    org.junit.Assert.assertTrue(migrated.dashboardDao().parked().isEmpty())
                     assertEquals("existing", migrated.dashboardDao().getCards().single().id)
                     assertNull(migrated.dashboardDao().getCards().single().visibilityRuleJson)
                     assertEquals(42L, migrated.dashboardDao().getState()?.revision)
@@ -247,6 +249,7 @@ class DashboardDaoTest {
 
     @Test fun mixedWeatherLayoutSurvivesDiskDatabaseReopen() {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val parked = listOf(ParkedCard("second", RawDashboardCard("light-a", "light", 0, 0, 2, 2, "{}")))
         val name = "weather-layout-${UUID.randomUUID()}.db"
         val config = WeatherCardConfiguration.Bound("city", WeatherSourceRef.QWeatherCity("101010100")).encode()
         val cards = listOf(
@@ -268,6 +271,7 @@ class DashboardDaoTest {
         try {
             withStore { store ->
                 val saved = CompletableFuture<Result<Unit>>()
+                store.stageLayout("first", parked)
                 store.save(cards) { saved.complete(it) }
                 saved.get(10, TimeUnit.SECONDS).getOrThrow()
             }
@@ -275,6 +279,8 @@ class DashboardDaoTest {
                 val restored = CompletableFuture<Result<StoredDashboard>>()
                 store.load { restored.complete(it) }
                 val snapshot = restored.get(10, TimeUnit.SECONDS).getOrThrow()
+                assertEquals("first", snapshot.owner)
+                assertEquals(parked, snapshot.parked)
                 assertEquals(cards.associateBy { it.id }, snapshot.cards.associateBy { it.id })
                 assertEquals(emptyList<QuarantinedCard>(), snapshot.quarantine)
             }

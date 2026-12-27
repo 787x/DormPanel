@@ -37,10 +37,23 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     override fun activateEntity(id: String) = home.activateEntity(id)
     override fun command(target: HomeTarget, command: HomeCommand) = home.command(target, command)
     private val demoCatalog = SourceCardCatalog(demo, labels) { controlCardCandidates(demoHome.homeState.entities) }
-    var settings = preferences.read(); private set
+    internal var storageUnavailable = false
+        private set
+    internal var fleet = runCatching { tokens.loadFleet(preferences.readLegacy()) }.getOrElse {
+        storageUnavailable = true
+        HaFleet(emptyList(), "", BackendMode.DEMO)
+    }
+        private set
+    val settings get() = fleet.settings
+    internal var canChangeScope = { true }
+    internal var hiddenCards = { 0 }
+    internal var onScopeChanged: (String) -> Unit = {}
+    internal val scope get() = if (settings.mode == BackendMode.DEMO) "demo" else fleet.current?.scope.orEmpty()
+    internal var liveAddress: HaAddress? = null
+        private set
     private var weatherHaAccount: String? = null
     internal val weatherServices = com.dormpanel.app.weather.WeatherServices(context, scheduler, ha,
-        { settings.baseUrl.takeIf { it.isNotEmpty() }?.let { com.dormpanel.app.weather.weatherDigest(it) }.orEmpty() },
+        { scope.takeIf { it.isNotEmpty() }?.let { com.dormpanel.app.weather.weatherDigest(it) }.orEmpty() },
         { weatherHaAccount })
     val weatherRepository get() = weatherServices.repository
     private var active: DashboardDataSource = demo
@@ -74,14 +87,26 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
         override fun addListener(listener: (List<CardAddCandidate>) -> Unit) { catalogListeners += listener; listener(candidates) }
         override fun removeListener(listener: (List<CardAddCandidate>) -> Unit) { catalogListeners -= listener }
     }
+    internal val routeProblem: String get() {
+        val refused = fleet.current?.keys.orEmpty().filter { it.id in routes.rejectedKeys }
+        return if (refused.isEmpty()) ha.status.detail else "认证失败：" + refused.joinToString { it.name }
+    }
+    internal val routes = HaRouting(http, scheduler, ha, { fleet.current?.token(it) }) { address, candidate ->
+        liveAddress = address
+        val token = fleet.current?.token(address)
+        weatherHaAccount = token?.let { com.dormpanel.app.weather.weatherDigest(scope + Char.MIN_VALUE + it) }
+        ha.configureRoute(settings.copy(baseUrl = address?.url.orEmpty()), token, scope, candidate)
+        weatherRepository.onConfigurationChanged()
+    }
     init {
+        routes.watchNetwork(context)
         appearance.themeCommand = ha::requestTheme; appearance.opacityCommand = ha::requestOpacity
         activate()
     }
     private fun savedEndpoint() = runCatching { HaEndpoint.parse(settings.baseUrl).base }.getOrDefault("")
-    private fun savedToken() = tokens.readFor(savedEndpoint())
+    private fun savedToken() = fleet.current?.token(fleet.primary)
     fun hasToken() = !savedToken().isNullOrBlank()
-    internal fun tokenStamp() = com.dormpanel.app.weather.weatherDigest(savedToken().orEmpty())
+    internal fun tokenStamp() = fleet.revision
     internal fun testToken(endpoint: HaEndpoint, entered: String): String {
         val saved = savedToken()
         requireHaToken(endpoint.base, savedEndpoint(), !saved.isNullOrBlank(), entered, required = true)
@@ -91,27 +116,52 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
         val normalized = value.copy(baseUrl = if (value.baseUrl.isBlank()) "" else HaEndpoint.parse(value.baseUrl).base)
         requireHaToken(normalized.baseUrl, savedEndpoint(), hasToken(), enteredToken,
             required = normalized.mode == BackendMode.HOME_ASSISTANT && normalized.baseUrl.isNotBlank())
-        if (enteredToken.isNotBlank()) {
-            require(normalized.baseUrl.isNotBlank()) { "请输入 HA 服务地址" }
-            tokens.write(enteredToken.trim(), normalized.baseUrl)
+        val server = fleet.current
+        if (server == null) {
+            saveFleet(HaFleet.migrate(normalized, enteredToken.trim()).copy(revision = fleet.revision))
+            return
         }
-        check(preferences.write(normalized)) { "无法保存 HA 连接配置" }
-        settings = normalized
+        val primary = fleet.primary
+        val oldKey = server.keys.find { it.id == primary?.key }
+        val key = if (enteredToken.isBlank()) oldKey else HaKey(oldKey?.id ?: haId(),
+            oldKey?.name ?: "新凭据-" + haId().take(5), enteredToken.trim())
+        val addresses = server.addresses.toMutableList()
+        require(addresses.size <= 1 || normalized.baseUrl == primary?.url) { "请在服务器管理中修改地址" }
+        if (normalized.baseUrl.isEmpty()) addresses.clear()
+        else {
+            val replacement = HaAddress(normalized.baseUrl, key?.id.orEmpty(),
+                key != null && (primary?.enabled != false || enteredToken.isNotBlank()), primary?.id ?: haId())
+            if (primary == null) addresses.add(replacement) else addresses[addresses.indexOf(primary)] = replacement
+        }
+        val changed = server.copy(mapping = normalized.copy(mode = BackendMode.DEMO, baseUrl = ""),
+            keys = server.keys.filterNot { it.id == key?.id } + listOfNotNull(key), addresses = addresses)
+        saveFleet(fleet.copy(mode = normalized.mode, servers = fleet.servers.map { if (it == server) changed else it }))
+    }
+    internal fun saveFleet(value: HaFleet) {
+        check(!storageUnavailable && value.revision == fleet.revision) { "配置已变化或无法解密" }
+        val updated = value.copy(revision = haId())
+        check((if (updated.mode == BackendMode.DEMO) "demo" else updated.current?.scope.orEmpty()) == scope || canChangeScope()) { "桌面正在保存，请稍后重试" }
+        tokens.saveFleet(updated)
+        val previous = scope
+        fleet = updated
         activate()
+        if (previous != scope || hiddenCards() > 0 && canChangeScope()) onScopeChanged(scope)
     }
     internal fun reconnect() = activate()
-    fun clearCredentials() { tokens.clear(); activate() }
+    fun clearCredentials() {
+        val id = fleet.primary?.key ?: return
+        saveFleet(fleet.copy(servers = fleet.servers.map { server ->
+            if (server != fleet.current) server else server.copy(keys = server.keys.filterNot { it.id == id },
+                addresses = server.addresses.map { if (it.key == id) it.copy(key = "", enabled = false) else it })
+        }))
+    }
     private fun activate() {
         unsubscribeCards?.invoke()
         active.removeListener(relay); activeCatalog.removeListener(catalogRelay)
         active = if (settings.mode == BackendMode.DEMO) demo else ha
         activeCatalog = if (settings.mode == BackendMode.DEMO) demoCatalog else ha.catalog
         home.activate(if (settings.mode == BackendMode.DEMO) demoHome else ha) {
-            val token = savedToken()
-            weatherHaAccount = token?.takeIf { settings.mode == BackendMode.HOME_ASSISTANT && settings.baseUrl.isNotBlank() }
-                ?.let { com.dormpanel.app.weather.weatherDigest(settings.baseUrl + Char.MIN_VALUE + it) }
-            ha.configure(settings, token)
-            weatherRepository.onConfigurationChanged()
+            routes.start(if (settings.mode == BackendMode.DEMO) emptyList() else fleet.routes)
         }
         active.addListener(relay); activeCatalog.addListener(catalogRelay)
         unsubscribeCards = active.haCards?.observe { cardListeners.toList().forEach { it() } }
@@ -123,5 +173,5 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     override fun setLightPower(id: String, on: Boolean) = active.setLightPower(id, on)
     override fun setBrightness(id: String, percent: Int) = active.setBrightness(id, percent)
     override fun setColorTemperature(id: String, kelvin: Int) = active.setColorTemperature(id, kelvin)
-    fun close() { unsubscribeCards?.invoke(); cardListeners.clear(); weatherServices.close(); home.close(); ha.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown() }
+    fun close() { routes.close(); unsubscribeCards?.invoke(); cardListeners.clear(); weatherServices.close(); home.close(); ha.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown() }
 }

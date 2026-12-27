@@ -171,6 +171,42 @@ class HaProtocolTest {
         override fun close() { source.stop(); http.dispatcher.cancelAll(); http.connectionPool.evictAll(); server.close(); http.dispatcher.executorService.shutdown() }
     }
 
+    @Test fun preferredIdleHasNoRoutePollAndFallbackChecksAtFiveMinutes() {
+        Fixture().use { live ->
+            Fixture(reject = true).use { rejected ->
+                val first = HaAddress(rejected.server.url("/").toString(), "bad")
+                val second = HaAddress(live.server.url("/").toString(), "good")
+                val route = HaRouting(live.http, live.scheduler, live.source, { "fixture" }) { address, standby ->
+                    val settings = HaConnectionSettings(BackendMode.HOME_ASSISTANT, address!!.url)
+                    live.source.configureRoute(settings, "fixture", "stable", standby)
+                }
+                try {
+                    route.start(listOf(second,first))
+                    live.until { live.source.connected }
+                    live.awaitAppearanceIdle()
+                    repeat(24) {
+                        live.scheduler.advance(3600000L)
+                        assertFalse(300000L in live.scheduler.pendingDelays())
+                    }
+                    assertEquals(1,live.server.requestCount)
+                    assertEquals(0,rejected.server.requestCount)
+                    live.enqueueSocket()
+                    rejected.enqueueSocket()
+                    route.start(listOf(first,second))
+                    live.until { live.source.connected && rejected.server.requestCount == 1 }
+                    live.awaitAppearanceIdle()
+                    live.scheduler.advance(299999)
+                    assertEquals(1,rejected.server.requestCount)
+                    assertTrue(1L in live.scheduler.pendingDelays())
+                    live.scheduler.advance(1)
+                    live.until { rejected.server.requestCount == 2 && 300000L in live.scheduler.pendingDelays() }
+                    assertTrue(live.source.connected)
+                } finally { route.close() }
+                assertFalse(300000L in live.scheduler.pendingDelays())
+            }
+        }
+    }
+
     @Test fun applicationReconfigureKeepsHistoryCooldownForTheSameHaIdentity() {
         Fixture().use { f ->
             f.start()

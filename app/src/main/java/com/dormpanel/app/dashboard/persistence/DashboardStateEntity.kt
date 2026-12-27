@@ -7,4 +7,8 @@ import androidx.room.PrimaryKey
 data class DashboardStateEntity(
     @PrimaryKey val id: Int,
     val revision: Long,
+    val owner: String? = null,
 )
+
+@Entity(tableName = "dashboard_parked", primaryKeys = ["owner", "id"])
+data class ParkedCard(val owner: String, @androidx.room.Embedded val card: RawDashboardCard)

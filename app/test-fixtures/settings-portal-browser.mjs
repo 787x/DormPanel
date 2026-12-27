@@ -7,9 +7,9 @@ import http from 'node:http';
 import {crc32} from 'node:zlib';
 
 const asset = name => readFileSync(new URL('../src/main/assets/' + name, import.meta.url), 'utf8');
-const scripts = asset('settings-console.js').replace('{{MANAGEMENT_SCRIPT}}', ['management','productivity','dashboard','files','courses'].map(name => asset('settings-' + name + '.js')).join('\n'))
+const scripts = asset('jsQR.js') + '\n;' + asset('settings-console.js').replace('{{MANAGEMENT_SCRIPT}}', ['management','productivity','dashboard','files','courses'].map(name => asset('settings-' + name + '.js')).join('\n'))
   .replace('{{CALENDAR_SCRIPT}}', asset('settings-calendar.js'))
-  .replace('{{LAYOUT_SCRIPT}}', asset('settings-layout-files.js'));
+  .replace('{{LAYOUT_SCRIPT}}', asset('settings-layout-files.js')) + '\n;' + asset('settings-ha.js');
 const raw = asset('settings-portal.html').replace('{{PORTAL_SCRIPT}}', scripts)
   .replace('{{EXTRA_SECTIONS}}', asset('settings-management.html'));
 const cloud = {connected:true, status:'iCloud · 已连接', pending:true, retained:false, minutes:30, intervals:[15,30,60],
@@ -43,7 +43,7 @@ let downloads = 0;
 let rejectFinal = false;
 const step = {revision:0,state:'ready',message:''};
 const qw = {budget:20, keys:[], modes:{AUTO:'自动'}, mode:'AUTO', status:'未配置', host:'', auth:'KEY', keyId:'', kid:'', iss:'', sub:'', guide:'https://example.invalid', configured:false};
-const model = {ha:{url:'',mode:'',weather:''}, dav:{url:'',username:''}, places:[], qw, step, calendarOperation:operation,
+const model = {ha:{url:'',mode:'',weather:'',fleet:{servers:[],selected:'',mode:'DEMO',revision:'fixture'}}, dav:{url:'',username:''}, places:[], qw, step, calendarOperation:operation,
   initialTab:'home',configVersion:0,bases:{include_ha:0,include_dav:0,include_qw:0,include_refresh:0,places:0}};
 let volume = 'LOW', managementPost, apkPhase;
 const sourceReads = [];
@@ -352,7 +352,25 @@ try {
   await type('webcal_url',link);
   await click('webcal_link_reset');
   assert.equal(await evalJs("$('webcal_url').value"),'');
-  await type('ha_url','http://fixture.invalid:8123');
+  await evalJs(`(() => {
+    const manager = $('ha_manager');
+    function press(text) {
+      [...manager.querySelectorAll('button')].find(button => button.textContent === text).click();
+    }
+    function fill(selector, value) {
+      const input = [...manager.querySelectorAll(selector)].at(-1);
+      input.value = value;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+    press('＋ 服务器');
+    press('＋ 添加凭据');
+    fill('input[type=password]', 'local-fixture-only');
+    press('＋ 添加地址');
+    fill('input[inputmode=url]', 'http://fallback.invalid:8123');
+    press('＋ 添加地址');
+    fill('input[inputmode=url]', 'http://fixture.invalid:8123');
+    press('↑ 上移');
+  })()`);
   await waitFor("!busy");
   await click('webcal_edit_reset');
   await cancelDiscard(); // iCloud draft alone.
@@ -514,6 +532,9 @@ try {
   await waitFor("configPending && calendarOperation.state === 'pending'");
   await type('dav_url','http://draft.invalid/');
   model.ha.url = 'http://fixture.invalid:8123';
+  model.ha.fleet = JSON.parse(finalPosts[1].ha_fleet);
+  delete model.ha.fleet.servers[0].keys[0].token;
+  model.ha.fleet.revision = 'updated';
   model.bases.include_ha = 1;
   model.dav.url = 'http://device-change.invalid/';
   model.bases.include_dav = 2;
@@ -521,7 +542,11 @@ try {
   await waitFor("!configPending && $('feedback').textContent.includes('已保存')");
   assert.equal(await evalJs('window.confirmations.length'),beforeFinal);
   assert.equal(finalPosts.length,2);
-  assert.equal(finalPosts[1].ha_url,'http://fixture.invalid:8123');
+  const submittedHa = JSON.parse(finalPosts[1].ha_fleet).servers[0];
+  assert.equal(submittedHa.addresses[0].url,'http://fixture.invalid:8123');
+  assert.equal(submittedHa.addresses[1].key,submittedHa.keys[0].id);
+  assert.equal(await evalJs("$('ha_fleet').value"),'');
+  assert.equal(await evalJs("sessionStorage.getItem(configStorage)"),null);
   assert.equal(await evalJs("model.bases.include_dav"),0);
   assert.equal(await evalJs("$('dav_url').value"),'http://draft.invalid/');
   assert.match(await evalJs("$('feedback').textContent"),/设备基准已变化/);

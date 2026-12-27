@@ -86,6 +86,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         ProductivityCatalog(application), ScheduleCatalog(application), com.dormpanel.app.airplay.AirPlayCatalog(application), todayCard.catalog, com.dormpanel.app.agent.AgentCardCatalog, F1CardCatalog)
     val stateHolder = DashboardStateHolder(
         registry = registry,
+        initialOwner = dataSource.scope,
         store = DashboardStores.create(application),
         weatherPlaces = dataSource.weatherRepository.places,
     )
@@ -94,6 +95,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     internal val diagnostics = com.dormpanel.app.diagnostics.DeviceDiagnostics(application, this)
 
     init {
+        dataSource.canChangeScope = stateHolder::readyForSwitch
+        dataSource.onScopeChanged = stateHolder::switchOwner
+        dataSource.hiddenCards = { stateHolder.hiddenCount }
+        stateHolder.onHidden = { count ->
+            android.widget.Toast.makeText(application, "有 $count 张 HA 卡片暂无空位，腾出空间后可在服务器管理中找回", android.widget.Toast.LENGTH_LONG).show()
+        }
         stateHolder.useRestoreHistory(DashboardRestoreHistory(application))
         dataSource.ha.onNativeProtocolSupported = nativeControls::protocolSupported
         termProfiles.editable = { schedule.editable }

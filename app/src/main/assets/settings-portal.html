@@ -69,6 +69,12 @@ button{max-width:100%;overflow-wrap:anywhere}
 .management-field label:first-child{margin-top:0}
 .layout-map{display:grid;gap:3px;padding:.4rem;background:var(--bg);border-radius:.65rem;margin:.7rem 0}
 .layout-map a{min-width:0;overflow:hidden;padding:.25rem;border-radius:.4rem;background:var(--soft);font-size:.8rem;text-decoration:none}
+#ha_manager article{background:var(--bg);padding:14px;border-radius:14px;margin:10px 0;overflow-wrap:anywhere}
+#ha_manager .actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+#ha_manager button{min-height:44px}
+#ha_manager video{display:block;width:100%;max-height:300px}
+#ha_manager h3{margin:22px 0 8px}
+#ha_manager output{display:block;font-size:14px;color:var(--accent)}
 </style>
 </head>
 <body><main>
@@ -126,14 +132,14 @@ button{max-width:100%;overflow-wrap:anywhere}
 </nav>
 <section id="ha" hidden>
 <h2>Home Assistant</h2><p class="muted" id="ha_status"></p>
-<label>服务地址<input id="ha_url" type="text" inputmode="url" placeholder="http://homeassistant.local:8123" maxlength="2048" autocapitalize="none" spellcheck="false"></label>
+<input id="ha_fleet" hidden type="password" autocomplete="off"><div id="ha_manager"></div><div id="ha_legacy"><label>服务地址<input id="ha_url" type="text" inputmode="url" placeholder="http://homeassistant.local:8123" maxlength="2048" autocapitalize="none" spellcheck="false"></label>
 <label>长期访问令牌<input id="ha_token" type="password" autocomplete="new-password" maxlength="8192" placeholder="仅同一服务端点可留空"></label>
 <button type="button" data-reveal="ha_token" aria-pressed="false">显示令牌</button>
 <details><summary>高级选项</summary>
 <label>连接模式<select id="ha_mode"><option value="">首次配置时启用 HA</option><option value="HOME_ASSISTANT">连接 Home Assistant</option><option value="DEMO">演示模式</option></select></label>
 <label>首选天气实体<input id="ha_weather" placeholder="weather.home（留空自动选择）" maxlength="255" autocapitalize="none"></label>
 </details>
-<label><input type="checkbox" id="include_ha">发送 Home Assistant 修改</label>
+</div><label><input type="checkbox" id="include_ha">发送 Home Assistant 修改</label>
 </section>
 <section id="dav" hidden>
 <h2>WebDAV</h2><p class="muted" id="dav_status"></p>

@@ -162,10 +162,136 @@ class HaAndroidTest {
             assertNull(store.read())
         } finally { prefs.edit().putString("payload", saved).commit() }
     }
+    @Test fun serverPickerSwitchesWithoutRebindingCards() {
+        val prefs = context.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val saved = prefs.getString("fleet", null)
+        val servers = listOf("宿舍","家里").map { name ->
+            HaServer(haId(),name,haId(),emptyList(),emptyList(),HaConnectionSettings())
+        }
+        val fleet = HaFleet(servers,servers.first().id,BackendMode.HOME_ASSISTANT)
+        try {
+            HaTokenStore(context).saveFleet(fleet)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity {
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    HaSettingsDialog(it,vm.dataSource).show()
+                }
+                onView(withText("管理服务器、地址优先级与凭据")).perform(click())
+                onView(withText("切换到此服务器")).perform(click())
+                onView(withText("保存并应用")).perform(click())
+                scenario.onActivity {
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    assertEquals(servers.last(),vm.dataSource.fleet.current)
+                    assertTrue(vm.stateHolder.state.cards.any { card -> card.providerType == "clock" })
+                    assertFalse(vm.stateHolder.state.cards.any { card -> card.providerType == "light" })
+                }
+            }
+            assertEquals(servers.last(),HaTokenStore(context).loadFleet(HaConnectionSettings()).current)
+        } finally { prefs.edit().putString("fleet", saved).commit() }
+    }
+
+    @Test fun encryptedFleetMigrationIsIdempotentAndFailsClosed() {
+        val isolated = context.createDeviceProtectedStorageContext()
+        val prefs = isolated.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val before = prefs.all
+        try {
+            val store = HaTokenStore(isolated)
+            val old = HaConnectionSettings(BackendMode.HOME_ASSISTANT,"https://example.invalid","weather.home")
+            store.write("migration-fixture",old.baseUrl)
+            val migrated = store.loadFleet(old)
+            assertEquals(old,migrated.settings)
+            assertFalse(prefs.contains("payload"))
+            assertFalse(prefs.getString("fleet","")!!.contains("migration-fixture"))
+            assertEquals(migrated,HaTokenStore(isolated).loadFleet(HaConnectionSettings()))
+            prefs.edit().putString("fleet","damaged").commit()
+            assertTrue(runCatching { store.loadFleet(old) }.isFailure)
+            assertEquals("damaged",prefs.getString("fleet",null))
+        } finally {
+            val editor = prefs.edit().clear()
+            before.forEach { (name, value) -> editor.putString(name,value as String) }
+            editor.commit()
+        }
+    }
+
+    @Test fun fallbackRejectsSharedKeyAndOnlyPromotesStableSocket() {
+        val credentials = context.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val previous = credentials.getString("fleet", null)
+        val preferred = MockWebServer()
+        val unused = MockWebServer()
+        val backup = MockWebServer()
+        val ready = LinkedBlockingQueue<WebSocket>()
+        fun peer(reject: Boolean = false) = MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send(JSONObject().put("type", "auth_required").toString())
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val msg = JSONObject(text)
+                if (msg.getString("type") == "auth") {
+                    webSocket.send(JSONObject().put("type", if (reject) "auth_invalid" else "auth_ok").toString())
+                    return
+                }
+                webSocket.send(JSONObject().put("type", "result").put("success", true).put("id", msg.getInt("id"))
+                    .put("result", org.json.JSONArray()).toString())
+                if (msg.getString("type") == "get_states") ready.offer(webSocket)
+            }
+        })
+        preferred.enqueue(peer(true))
+        preferred.enqueue(peer())
+        preferred.enqueue(peer())
+        unused.enqueue(MockResponse().setResponseCode(503))
+        backup.enqueue(peer())
+        val urls = listOf(preferred, unused, backup).map { HaEndpoint.parse(it.url("/").toString()).base }
+        val first = HaFleet.migrate(HaConnectionSettings(BackendMode.HOME_ASSISTANT, urls[0]), "fixture-a")
+        val server = first.current!!
+        val key = server.keys.single()
+        val modified = server.copy(keys = server.keys + HaKey("b","备用","fixture-b"),
+            addresses = server.addresses + HaAddress(urls[1], key.id) + HaAddress(urls[2],"b"))
+        try {
+            HaTokenStore(context).saveFleet(first.copy(servers = listOf(modified)))
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                fun onBackend(block: (DashboardBackend) -> Unit) {
+                    scenario.onActivity { block(ViewModelProvider(it)[DashboardViewModel::class.java].dataSource) }
+                }
+                fun awaitAddress(url: String) {
+                    repeat(100) {
+                        var connected = false
+                        onBackend { connected = it.ha.connected && it.liveAddress?.url == url }
+                        if (connected) return
+                        Thread.sleep(100)
+                    }
+                    fail("HA connection did not reach expected address")
+                }
+                awaitAddress(urls[2])
+                assertEquals(0, unused.requestCount)
+                ready.clear()
+                onBackend { it.routes.checkPreferred() }
+                val failed = checkNotNull(ready.poll(5,TimeUnit.SECONDS))
+                Thread.sleep(9000)
+                assertTrue(failed.close(1001, "fixture disconnect"))
+                Thread.sleep(1500)
+                awaitAddress(urls[2])
+                onBackend { it.routes.checkPreferred() }
+                assertNotNull(ready.poll(5,TimeUnit.SECONDS))
+                Thread.sleep(10500)
+                awaitAddress(urls[0])
+                assertEquals(3, preferred.requestCount)
+                onBackend {
+                    assertEquals(it.ha.haCards.scope, com.dormpanel.app.weather.weatherDigest(server.scope))
+                    assertTrue(it.routeProblem.isEmpty())
+                }
+            }
+        } finally {
+            credentials.edit().putString("fleet", previous).commit()
+            listOf(preferred,unused,backup).forEach { it.close() }
+        }
+    }
+
     @Test fun settingsSurfaceAndRealWebSocketOnApi28() {
         val preferences = HaSettingsStore(context)
         val saved = preferences.read()
         val tokenPrefs = context.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val savedFleet = tokenPrefs.getString("fleet", null)
+        tokenPrefs.edit().remove("fleet").commit()
         val savedPayload = tokenPrefs.getString("payload", null)
         val savedBinding = tokenPrefs.getString("endpoint", null)
         val appearancePrefs = com.dormpanel.app.appearance.PreferencesAppearanceStore(context)
@@ -223,7 +349,7 @@ class HaAndroidTest {
                 onView(withText("Home Assistant")).check(matches(isDisplayed()))
                 val urlField = onView(withContentDescription("Home Assistant base URL"))
                 urlField.perform(replaceText(other.url("/proxy").toString()), closeSoftKeyboard())
-                onView(withText("Test Connection")).perform(scrollTo(), click())
+                onView(withText(com.dormpanel.app.R.string.ha_test)).perform(scrollTo(), click())
                 onView(withText("服务器地址已改变，请重新输入该服务器的访问令牌")).check(matches(isDisplayed()))
                 onView(withText("Save / Reconnect")).perform(click())
                 assertEquals(0, other.requestCount)
@@ -242,7 +368,7 @@ class HaAndroidTest {
                 other.enqueue(MockResponse().setBody("{}"))
                 onView(withContentDescription("Access token (blank keeps saved token)"))
                     .perform(scrollTo(), replaceText("replacement-token"), closeSoftKeyboard())
-                onView(withText("Test Connection")).perform(scrollTo(), click())
+                onView(withText(com.dormpanel.app.R.string.ha_test)).perform(scrollTo(), click())
                 val diagnostic = other.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS)
                 assertNotNull(diagnostic)
                 assertEquals("/proxy/api/config", diagnostic!!.path)
@@ -258,7 +384,7 @@ class HaAndroidTest {
 
             }
         } finally {
-            other.close(); server.close(); preferences.write(saved); tokenPrefs.edit().putString("payload", savedPayload).putString("endpoint", savedBinding).commit(); appearancePrefs.write(savedAppearance)
+            other.close(); server.close(); preferences.write(saved); tokenPrefs.edit().putString("fleet", savedFleet).putString("payload", savedPayload).putString("endpoint", savedBinding).commit(); appearancePrefs.write(savedAppearance)
         }
     }
 }

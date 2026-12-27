@@ -266,6 +266,7 @@ function renderState() {
     "与 X08E 的连接中断" : "已连接 X08E · " + Math.max(0, seconds) + " 秒内有效";
 }
 function end(title,message) {
+  window.clearHaEditor?.();
   if (transferPending?.kind === "apk") message = "扫码会话已结束，APK 最终结果尚未核对。请在 X08E 查看安装结果。";
   clearTimeout(configPoll);
   clearTimeout(modulePoll);
@@ -337,7 +338,7 @@ async function request(fields, rejected = () => {}, quiet = false) {
   try {
     const response = await fetch(location.pathname,{
       method:"POST", body:new URLSearchParams(fields), cache:"no-store", signal:timeout.signal,
-      headers:fields._action === "management_submit" && fields.module === "memo"
+      headers:fields.ha_fleet ? {"X-DormPanel-Form":"ha"} : fields._action === "management_submit" && fields.module === "memo"
         ? {"Content-Type":"application/vnd.dormpanel.memo+form"} : undefined
     });
     disconnected = false;
@@ -490,6 +491,7 @@ async function submitFinal(discardDraft = false) {
     for (const id of ids) fields[id] = $(id).value;
   }
   if (fields.qw_auth === "jwt") fields.qw_api = "";
+  if (fields.ha_fleet !== undefined && !window.validateHaEditor()) return;
   if (pendingPlaces.length) fields.places = JSON.stringify(pendingPlaces);
   if (Object.keys(fields).length === 3) { $("feedback").textContent = "请选择要发送的分区或加入待确认地点。"; return; }
   if (placeDirty && !discardDraft) {

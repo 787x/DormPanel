@@ -29,10 +29,19 @@ internal fun networkError(error: Throwable): String = if (generateSequence(error
 /** Socket callbacks are serialized onto scheduler. Generation guards reject obsolete connections. */
 class HaWebSocketClient(
     private val http: OkHttpClient, private val scheduler: HaScheduler,
-    private val onStatus: (HaStatus) -> Unit,
-    private val onReady: () -> Unit,
-    private val onEvent: (JSONObject) -> Unit,
+    private var onStatus: (HaStatus) -> Unit,
+    private var onReady: () -> Unit,
+    private var onEvent: (JSONObject) -> Unit,
 ) {
+    internal var externallyManaged = false
+    internal fun adopt(status: (HaStatus) -> Unit, ready: () -> Unit, events: (JSONObject) -> Unit) {
+        onStatus = status
+        onReady = ready
+        onEvent = events
+        watchdog?.invoke()
+        watchdog = scheduler.after(25000) { resyncFailed() }
+        onStatus(HaStatus(HaConnectionState.SYNCING))
+    }
     private var socket: WebSocket? = null
     private var generation = 0
     private var nextId = 0
@@ -82,6 +91,7 @@ class HaWebSocketClient(
         generation++; socket?.cancel(); socket = null; watchdog?.invoke(); watchdog = null
         pending.values.forEach { it.first() }; pending.clear(); subscriptions.clear()
         onStatus(HaStatus(HaConnectionState.RECONNECTING, detail))
+        if (externallyManaged) return
         retry = scheduler.after(reconnectDelay(attempt++)) { retry = null; connect() }
     }
     fun resyncFailed() { disconnected(generation, "Unable to synchronize HA state; retrying.") }

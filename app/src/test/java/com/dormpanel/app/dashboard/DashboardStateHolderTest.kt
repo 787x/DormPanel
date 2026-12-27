@@ -19,6 +19,30 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class DashboardStateHolderTest {
+    @Test fun switchingKeepsCommonCardsAndRecoversHiddenCards() {
+        val initial = DashboardStateHolder(registry(), FakeStore(StoredDashboard(false,0,emptyList())))
+        val original = initial.state.cards
+        initial.switchOwner("other")
+        assertEquals(original.take(3), initial.state.cards)
+        initial.switchOwner("demo")
+        assertEquals(original, initial.state.cards)
+
+        val weather = original[2]
+        val full = (0..1).flatMap { y -> (0..3).map { x ->
+            weather.copy(id = "shared-$x-$y", column = x * 2, row = y * 3)
+        } }
+        val saved = original[4]
+        val parked = com.dormpanel.app.dashboard.persistence.ParkedCard("demo",
+            com.dormpanel.app.dashboard.persistence.RawDashboardCard.from(saved))
+        val holder = DashboardStateHolder(registry(), FakeStore(StoredDashboard(true,1,full,owner = "other",parked = listOf(parked))))
+        assertEquals(1,holder.hiddenCount)
+        assertEquals(full.toSet(),holder.state.cards.toSet())
+        holder.delete("shared-3-0")
+        holder.switchOwner("demo")
+        assertEquals(0,holder.hiddenCount)
+        assertEquals(saved.copy(column = 6, row = 0),holder.state.cards.single { it.id == saved.id })
+    }
+
     @Test fun `automatic fallback persists the chosen size and retains neighbors`() {
         val cards = buildList {
             for (row in 0..5) for (column in 0..3) {
