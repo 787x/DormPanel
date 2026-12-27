@@ -537,8 +537,11 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         val next = buildList {
             add(CardAddCandidate("clock", CardCategory.INFORMATION, "clock", "Clock", "Local time", "{}"))
             addAll(weatherCards)
-            data.lights.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "light", it.name, "Home Assistant light", entityConfiguration("lightId", it.id))) }
-            data.sensors.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "sensor", it.name, "Home Assistant climate", entityConfiguration("sensorId", it.id))) }
+            data.lights.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "light", it.name, "Home Assistant light", entityConfiguration("lightId", it.id),
+                entityIds = listOf(it.id.removePrefix("ha:")))) }
+            val groups = store.sensorGroups().associateBy { it.id }
+            data.sensors.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "sensor", it.name, "Home Assistant climate", entityConfiguration("sensorId", it.id),
+                entityIds = groups[it.id]?.let { group -> listOfNotNull(group.temperature, group.humidity) }.orEmpty())) }
             addAll(data.switches.cardCandidates())
             addAll(haCardCandidates(cardControls))
             if (connected && switchRegistryReady) {
@@ -546,7 +549,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
                     store.discovered(kind.name.lowercase()).mapNotNull { store.homeDevice(it, connected) }
                 }))
             }
-        }
+        }.map(store::withPickerMetadata)
         if (next != candidates) { candidates = next; catalogListeners.toList().forEach { it(next) } }
     }
     override fun addListener(listener: (DashboardData) -> Unit) { listeners += listener; listener(state) }

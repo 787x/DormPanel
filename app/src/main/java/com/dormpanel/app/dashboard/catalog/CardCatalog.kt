@@ -1,5 +1,7 @@
 package com.dormpanel.app.dashboard.catalog
 
+import com.dormpanel.app.home.HomeArea
+import com.dormpanel.app.home.HomeControlState
 import com.dormpanel.app.data.DashboardDataSource
 import com.dormpanel.app.data.DashboardData
 import com.dormpanel.app.dashboard.card.CLASSIC_WEATHER_CARD
@@ -19,7 +21,7 @@ internal fun haCardCandidates(source: HaCardData): List<CardAddCandidate> =
     HaCardKind.entries.flatMap { kind ->
         source.discover(kind).map {
             CardAddCandidate(it.id, CardCategory.HOME, kind.type, it.name, "",
-                HaCardConfiguration(source.scope, it.id).encode(kind), kind.description())
+                HaCardConfiguration(source.scope, it.id).encode(kind), kind.description(), entityIds = listOf(it.id))
         }
     }
 
@@ -33,6 +35,9 @@ data class CardAddCandidate(
     val description: String,
     val configurationJson: String,
     val descriptionResource: Int? = null,
+    val entityIds: List<String> = emptyList(),
+    val rooms: List<HomeArea> = emptyList(),
+    val deviceName: String = "",
 )
 
 /** Discovery contract, independent of views and network protocols. Callbacks run on the main thread. */
@@ -61,14 +66,16 @@ internal fun CatalogLabels.weatherCandidates() =
 
 /** Catalog is a projection of the current source, not a second device-state owner. */
 class SourceCardCatalog(private val source: DashboardDataSource, private val labels: CatalogLabels,
+    private val homeState: (() -> HomeControlState)? = null,
     private val extraCandidates: () -> List<CardAddCandidate> = { emptyList() },
 ) : CardCatalog {
     override val candidates: List<CardAddCandidate>
-        get() = buildList {
+        get() = buildList<CardAddCandidate> {
             add(CardAddCandidate("clock", CardCategory.INFORMATION, "clock", labels.clock, labels.clockDetail, "{}"))
             addAll(labels.weatherCandidates())
             source.state.sensors.values.forEach {
-                add(CardAddCandidate("sensor:${it.id}", CardCategory.HOME, "sensor", it.name, labels.sensor, entityConfiguration("sensorId", it.id)))
+                add(CardAddCandidate("sensor:${it.id}", CardCategory.HOME, "sensor", it.name, labels.sensor, entityConfiguration("sensorId", it.id),
+                    entityIds = listOf("temperature:${it.id}", "humidity:${it.id}")))
             }
             source.state.lights.values.forEach {
                 val description = when {
@@ -76,11 +83,23 @@ class SourceCardCatalog(private val source: DashboardDataSource, private val lab
                     it.capabilities.brightness -> labels.dimmableLight
                     else -> labels.light
                 }
-                add(CardAddCandidate("light:${it.id}", CardCategory.HOME, "light", it.name, description, entityConfiguration("lightId", it.id)))
+                add(CardAddCandidate("light:${it.id}", CardCategory.HOME, "light", it.name, description, entityConfiguration("lightId", it.id),
+                    entityIds = listOf(it.id)))
             }
             addAll(source.state.switches.cardCandidates())
             source.haCards?.let { addAll(haCardCandidates(it)) }
             addAll(extraCandidates())
+            homeState?.invoke()?.let { home ->
+                val areas = home.areas.associateBy { it.id }
+                val entities = home.entities.associateBy { it.id.removePrefix("ha:") }
+                forEachIndexed { index, card ->
+                    val rooms = card.entityIds.mapNotNull { id ->
+                        val entity = entities[id] ?: entities[id.replaceFirst('.', ':')]
+                        areas[entity?.areaId]
+                    }.distinct()
+                    if (rooms.isNotEmpty()) this[index] = card.copy(rooms = rooms)
+                }
+            }
         }
     private val subscriptions = mutableMapOf<(List<CardAddCandidate>) -> Unit, (DashboardData) -> Unit>()
     override fun addListener(listener: (List<CardAddCandidate>) -> Unit) {
@@ -105,7 +124,8 @@ internal fun DashboardSwitches.cardCandidates(): List<CardAddCandidate> {
         ordered.forEach { channel ->
             val config = SwitchCardConfiguration(sourceId, channel.identity.deviceId, listOf(SwitchChannelBinding(channel.identity)))
             add(CardAddCandidate("switch:${channel.identity.entityId}", CardCategory.HOME, SWITCH_CARD,
-                channel.name, "Tap to toggle one switch", config.encode(), com.dormpanel.app.R.string.card_switch_description))
+                channel.name, "Tap to toggle one switch", config.encode(), com.dormpanel.app.R.string.card_switch_description,
+                entityIds = listOf(channel.identity.entityId.removePrefix("ha:"))))
         }
         ordered.filter { it.identity.deviceId != null && !it.identity.isVirtual }.groupBy { it.identity.deviceId }.forEach { (device, members) ->
             // Larger devices require an explicit selection. For smaller devices the dialog
@@ -114,7 +134,8 @@ internal fun DashboardSwitches.cardCandidates(): List<CardAddCandidate> {
             val config = SwitchCardConfiguration(sourceId, device, initial)
             add(CardAddCandidate("switch-group:$device", CardCategory.HOME, SWITCH_GROUP_CARD,
                 deviceNames[device] ?: device.orEmpty(), "Control up to three channels independently",
-                config.encode(), com.dormpanel.app.R.string.card_switch_group_description))
+                config.encode(), com.dormpanel.app.R.string.card_switch_group_description,
+                entityIds = members.map { it.identity.entityId.removePrefix("ha:") }))
         }
     }
 }

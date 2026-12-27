@@ -36,7 +36,9 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     override fun removeHomeListener(listener: (HomeControlState) -> Unit) = home.removeHomeListener(listener)
     override fun activateEntity(id: String) = home.activateEntity(id)
     override fun command(target: HomeTarget, command: HomeCommand) = home.command(target, command)
-    private val demoCatalog = SourceCardCatalog(demo, labels) { controlCardCandidates(demoHome.homeState.entities) }
+    private val demoCatalog = SourceCardCatalog(demo, labels, { demoHome.homeState }) {
+        controlCardCandidates(demoHome.homeState.entities)
+    }
     internal var storageUnavailable = false
         private set
     internal val hasIsolatedToken get() = tokens.hasIsolatedToken()

@@ -1,5 +1,6 @@
 package com.dormpanel.app.ha
 
+import com.dormpanel.app.dashboard.catalog.CardAddCandidate
 import com.dormpanel.app.data.*
 import com.dormpanel.app.home.*
 import org.json.JSONArray
@@ -70,6 +71,16 @@ class HaEntityStore {
     }
     internal var homeSourceId = ""
     internal var temperatureUnit = ""
+
+    internal fun withPickerMetadata(card: CardAddCandidate): CardAddCandidate {
+        if (card.entityIds.isEmpty()) return card
+        val entries = card.entityIds.mapNotNull(metadata::get)
+        val rooms = entries.mapNotNull { entry ->
+            areas[entry.area.ifBlank { devices[entry.device]?.areaId.orEmpty() }]
+        }.distinct()
+        val names = entries.mapNotNull { devices[it.device]?.name }.distinct()
+        return card.copy(rooms = rooms, deviceName = names.joinToString())
+    }
 
     internal fun homeDevice(e: HaEntity, connected: Boolean): HomeEntity? {
         val controls = e.deviceState(temperatureUnit) ?: return null
