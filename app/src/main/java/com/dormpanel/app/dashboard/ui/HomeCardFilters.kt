@@ -96,8 +96,8 @@ internal class HomeCardFilters(private val context: Context, private val changed
     }
 
     fun filter(cards: List<CardAddCandidate>): List<CardAddCandidate> {
-        room.text = context.getString(R.string.picker_room) + " · " + (rooms[roomId] ?: all)
-        kind.text = context.getString(R.string.picker_type) + " · " + (types[type] ?: all)
+        room.text = context.getString(R.string.name_with_status, context.getString(R.string.picker_room), rooms[roomId] ?: all)
+        kind.text = context.getString(R.string.name_with_status, context.getString(R.string.picker_type), types[type] ?: all)
         room.setOnClickListener { choose(R.string.picker_room, rooms, roomId) { roomId = it } }
         kind.setOnClickListener { choose(R.string.picker_type, types, type) { type = it } }
         val words = search.text.trim().split(whitespace).filter { it.isNotEmpty() }

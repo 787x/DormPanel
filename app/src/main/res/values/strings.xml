@@ -202,6 +202,7 @@
     <string name="picker_reset">Reset</string>
     <string name="picker_no_results">No matches. Try another room, type or keyword.</string>
     <string name="picker_count">%1$d results</string>
+    <string name="picker_page">%1$d / %2$d</string>
     <string name="picker_previous">Previous</string>
     <string name="picker_next">Next</string>
 </resources>

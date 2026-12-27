@@ -100,7 +100,10 @@ class CardPickerDialog(context: Context, private val catalog: CardCatalog,
                 setOnClickListener { page += offset; render() }
             }
             pager.addView(move(R.string.picker_previous, -1))
-            pager.addView(TextView(context).apply { text = "   ${page + 1} / ${last + 1}   " })
+            pager.addView(TextView(context).apply {
+                setPadding(16.dp, 0, 16.dp, 0)
+                text = context.getString(R.string.picker_page, page + 1, last + 1)
+            })
             pager.addView(move(R.string.picker_next, 1))
         }
         scroll.scrollTo(0, 0)
@@ -119,7 +122,8 @@ class CardPickerDialog(context: Context, private val catalog: CardCatalog,
                         if (home) { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
                     })
                     addView(TextView(context).apply {
-                        text = if (home) "${homeFilters.roomName(candidate)} · ${homeFilters.typeName(candidate)}"
+                        text = if (home) context.getString(R.string.name_with_status,
+                            homeFilters.roomName(candidate), homeFilters.typeName(candidate))
                             else candidate.descriptionResource?.let(context::getString) ?: candidate.description
                         textSize = 20f
                         if (home) { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
