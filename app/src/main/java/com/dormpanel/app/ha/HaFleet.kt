@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.util.UUID
 
 internal fun haId() = UUID.randomUUID().toString()
+internal fun String.isValidHaToken() = length in 1..8192 && all { it.code in 33..126 }
 internal data class HaKey(val id: String, val name: String, val token: String) {
     override fun toString() = "HaKey($id)"
 }
@@ -105,11 +106,15 @@ internal data class HaFleet(
     }
 
     companion object {
-        fun migrate(value: HaConnectionSettings, token: String?): HaFleet {
+        fun create(value: HaConnectionSettings, token: String?) = singleServer(value, token, legacy = false)
+        fun migrate(value: HaConnectionSettings, token: String?) = singleServer(value, token, legacy = true)
+
+        private fun singleServer(value: HaConnectionSettings, token: String?, legacy: Boolean): HaFleet {
             if (value.baseUrl.isBlank()) return HaFleet(emptyList(), "", value.mode)
             val url = HaEndpoint.parse(value.baseUrl).base
             val key = token?.takeIf { it.isNotBlank() }?.let { HaKey(haId(), "默认凭据", it) }
-            val server = HaServer(haId(), "Home Assistant", url, listOfNotNull(key),
+            // Only an upgrade needs to match cards that were originally bound by URL.
+            val server = HaServer(haId(), "Home Assistant", if (legacy) url else haId(), listOfNotNull(key),
                 listOf(HaAddress(url, key?.id.orEmpty(), key != null)), value.copy(mode = BackendMode.DEMO, baseUrl = ""))
             return HaFleet(listOf(server), server.id, value.mode)
         }
@@ -122,7 +127,7 @@ internal data class HaFleet(
                 val keys = s.rows("keys").map { k ->
                     val kid = k.identifier()
                     val secret = k.optString("token").trim().ifBlank { old?.keys?.find { it.id == kid }?.token.orEmpty() }
-                    require(secret.length in 1..8192 && secret.all { it.code in 33..126 })
+                    require(secret.isValidHaToken())
                     HaKey(kid, k.label(), secret)
                 }.uniqueBy { it.id }.uniqueBy { it.name }
                 val addresses = s.rows("addresses").map { a ->

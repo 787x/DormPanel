@@ -7,6 +7,15 @@ import org.json.JSONObject
 class HaFleetTest {
     private val settings = HaConnectionSettings(BackendMode.HOME_ASSISTANT, "http://local", "weather.home", "input_select.theme")
     private val legacy = HaFleet.migrate(settings, "secret_fixture")
+    @Test fun onlyLegacyMigrationUsesUrlAsCardScope() {
+        val first = HaFleet.create(settings, "fixture")
+        val second = HaFleet.create(settings, "fixture")
+        assertNotEquals(legacy.current!!.scope, first.current!!.scope)
+        assertNotEquals(first.current!!.scope, second.current!!.scope)
+        assertEquals(first, HaFleet.restore(first.json(true)))
+        assertEquals(first, first.review(first.json()))
+    }
+
     @Test fun migrationAndPublicRoundTrip() {
         assertEquals(settings, legacy.settings)
         assertEquals("http://local", legacy.current!!.scope)

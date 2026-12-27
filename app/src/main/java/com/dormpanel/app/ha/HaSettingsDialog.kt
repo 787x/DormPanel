@@ -35,6 +35,9 @@ class HaSettingsDialog(private val context: Context, private val backend: Dashbo
         var revision = backend.tokenStamp()
         label(if (backend.storageUnavailable) "无法解密 HA 配置，已保留原数据，请解锁后重启应用" else
             "当前服务器 · " + (backend.fleet.current?.name ?: "未配置"))
+        if (backend.hasIsolatedToken && !backend.hasToken()) {
+            label("旧令牌格式无效，已加密隔离。请填写新的长期访问令牌，不要包含 Bearer 前缀。")
+        }
         if (backend.fleet.servers.any { server -> server.keys.isNotEmpty() && server.addresses.none { it.key.isNotEmpty() } }) {
             label("有服务器的凭据尚未绑定。请在服务器管理中核对地址后绑定，或为当前服务器输入新令牌。")
         }

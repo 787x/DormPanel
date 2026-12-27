@@ -190,6 +190,115 @@ class HaAndroidTest {
         } finally { prefs.edit().putString("fleet", saved).commit() }
     }
 
+    private fun withInitialFleet(initial: HaFleet, test: (ActivityScenario<MainActivity>) -> Unit) {
+        val prefs = context.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val before = prefs.all
+        try {
+            HaTokenStore(context).saveFleet(initial)
+            ActivityScenario.launch(MainActivity::class.java).use(test)
+        } finally {
+            val editor = prefs.edit().clear()
+            before.forEach { (name, value) -> editor.putString(name, value as String) }
+            editor.commit()
+        }
+    }
+
+    private fun ActivityScenario<MainActivity>.awaitModel(ready: (DashboardViewModel) -> Boolean) {
+        repeat(150) {
+            var matched = false
+            onActivity { matched = ready(ViewModelProvider(it)[DashboardViewModel::class.java]) }
+            if (matched) return
+            Thread.sleep(50)
+        }
+        fail("Dashboard did not reach the expected state")
+    }
+
+    @Test fun newServerAtDeletedUrlDoesNotInheritItsCards() {
+        MockWebServer().use { peer ->
+            peer.enqueue(MockResponse().setResponseCode(503))
+            val initial = HaFleet.migrate(HaConnectionSettings(BackendMode.HOME_ASSISTANT,
+                peer.url("/").toString()), null)
+            withInitialFleet(initial) { scenario ->
+                scenario.awaitModel { it.stateHolder.readyForSwitch() }
+                scenario.onActivity {
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    assertTrue(vm.stateHolder.state.cards.any { it.id == "seed-light" })
+                    vm.dataSource.saveFleet(initial.copy(servers = emptyList(), selected = ""))
+                    assertFalse(vm.stateHolder.state.cards.any { it.id == "seed-light" })
+                }
+                scenario.awaitModel { it.stateHolder.readyForSwitch() }
+                scenario.onActivity {
+                    val vm = ViewModelProvider(it)[DashboardViewModel::class.java]
+                    vm.dataSource.save(initial.settings, "new-fixture")
+                    assertNotEquals(initial.selected, vm.dataSource.fleet.selected)
+                    assertFalse(vm.stateHolder.state.cards.any { it.id == "seed-light" })
+                    assertNotEquals(initial.current!!.scope, vm.dataSource.scope)
+                    assertEquals(vm.dataSource.scope, HaTokenStore(context).loadFleet(initial.settings).current!!.scope)
+                }
+            }
+        }
+    }
+
+    @Test fun renameDuringCooldownKeepsAuthenticationError() {
+        MockWebServer().use { peer ->
+            peer.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send("""{"type":"auth_required"}""")
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    webSocket.send("""{"type":"auth_invalid"}""")
+                }
+            }))
+            val initial = HaFleet.migrate(HaConnectionSettings(BackendMode.HOME_ASSISTANT,
+                peer.url("/").toString()), "bad-fixture")
+            withInitialFleet(initial) { scenario ->
+                scenario.awaitModel { it.dataSource.ha.status.state == HaConnectionState.AUTH_ERROR }
+                scenario.onActivity {
+                    val backend = ViewModelProvider(it)[DashboardViewModel::class.java].dataSource
+                    backend.saveFleet(initial.copy(servers = listOf(initial.current!!.copy(name = "renamed"))))
+                    assertTrue(backend.hasToken())
+                    assertEquals(HaConnectionState.AUTH_ERROR, backend.ha.status.state)
+                    assertTrue(backend.routeProblem.contains("秒"))
+                    assertEquals(1, peer.requestCount)
+                    backend.saveFleet(backend.fleet.copy(servers = emptyList(), selected = ""))
+                    assertEquals(HaConnectionState.NOT_CONFIGURED, backend.ha.status.state)
+                }
+            }
+        }
+    }
+
+    @Test fun malformedLegacyTokenIsIsolatedAndCanBeReplaced() {
+        val isolated = context.createDeviceProtectedStorageContext()
+        val prefs = isolated.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)
+        val before = prefs.all
+        try {
+            val old = HaConnectionSettings(BackendMode.HOME_ASSISTANT, "https://old.invalid", "weather.home")
+            for (invalid in listOf("Bearer fake-fixture", "中", "x".repeat(8193), " ")) {
+                prefs.edit().clear().commit()
+                val store = HaTokenStore(isolated)
+                store.write(invalid, old.baseUrl)
+                val encrypted = prefs.getString("payload", null)
+                val migrated = store.loadFleet(old)
+                assertEquals(old, migrated.settings)
+                assertTrue(migrated.routes.isEmpty())
+                assertTrue(migrated.current!!.keys.isEmpty())
+                assertNull(store.readFor(old.baseUrl))
+                assertEquals(encrypted, prefs.getString("isolatedPayload", null))
+                assertFalse(prefs.contains("payload"))
+                val server = migrated.current!!
+                val replacement = server.copy(keys = listOf(HaKey("fresh", "新凭据", "new-fixture")),
+                    addresses = listOf(HaAddress(old.baseUrl, "fresh")))
+                store.saveFleet(migrated.copy(servers = listOf(replacement)))
+                assertEquals("new-fixture", HaTokenStore(isolated).readFor(old.baseUrl))
+                assertEquals(encrypted, prefs.getString("isolatedPayload", null))
+            }
+        } finally {
+            val editor = prefs.edit().clear()
+            before.forEach { (name, value) -> editor.putString(name, value as String) }
+            editor.commit()
+        }
+    }
+
     @Test fun unmatchedLegacyTokenStaysUnboundAndSettingsRemainEditable() {
         val isolated = context.createDeviceProtectedStorageContext()
         val prefs = isolated.getSharedPreferences("ha_credentials", Context.MODE_PRIVATE)

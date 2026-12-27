@@ -234,7 +234,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
     fun configure(value: HaConnectionSettings, token: String?) = configureRoute(value, token, value.baseUrl, null, false)
 
     internal fun configureRoute(value: HaConnectionSettings, token: String?, scope: String,
-                                candidate: HaStandby?, managed: Boolean = true) {
+                                candidate: HaStandby?, managed: Boolean = true, coolingDown: Boolean = false) {
         val identity = com.dormpanel.app.weather.weatherDigest(scope)
         val changedServer = switchSourceId != identity
         stopConnection()
@@ -259,6 +259,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
                 initializeSession(candidate.snapshot)
             }
             endpoint != null -> socket.start(endpoint, credential)
+            coolingDown -> statusChanged(HaStatus(HaConnectionState.AUTH_ERROR, "Authentication rejected; retry pending."))
             credential == null -> statusChanged(HaStatus(HaConnectionState.NOT_CONFIGURED,
                 if (value.mode == BackendMode.HOME_ASSISTANT) "Enter HA URL and access token." else "Demo backend"))
             else -> statusChanged(HaStatus(HaConnectionState.ERROR, "Invalid HA base URL."))

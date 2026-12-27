@@ -39,6 +39,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     private val demoCatalog = SourceCardCatalog(demo, labels) { controlCardCandidates(demoHome.homeState.entities) }
     internal var storageUnavailable = false
         private set
+    internal val hasIsolatedToken get() = tokens.hasIsolatedToken()
     internal var fleet = runCatching { tokens.loadFleet(preferences.readLegacy()) }.getOrElse {
         storageUnavailable = true
         HaFleet(emptyList(), "", BackendMode.DEMO)
@@ -89,13 +90,18 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
     }
     internal val routeProblem: String get() {
         val refused = fleet.current?.keys.orEmpty().filter { it.id in routes.rejectedKeys }
-        return if (refused.isEmpty()) ha.status.detail else "认证失败：" + refused.joinToString { it.name }
+        if (refused.isEmpty()) return ha.status.detail
+        val seconds = (routes.cooldownMillis + 999) / 1000
+        return "认证失败：" + refused.joinToString { it.name } +
+            if (seconds > 0) "，约 ${seconds} 秒后重试" else ""
     }
     internal val routes = HaRouting(http, scheduler, ha, { fleet.current?.token(it) }) { address, candidate ->
         liveAddress = address
         val token = fleet.current?.token(address)
         weatherHaAccount = token?.let { com.dormpanel.app.weather.weatherDigest(scope + Char.MIN_VALUE + it) }
-        ha.configureRoute(settings.copy(baseUrl = address?.url.orEmpty()), token, scope, candidate)
+        val coolingDown = address == null && settings.mode == BackendMode.HOME_ASSISTANT && fleet.routes.isNotEmpty()
+        ha.configureRoute(settings.copy(baseUrl = address?.url.orEmpty()), token, scope, candidate,
+            coolingDown = coolingDown)
         weatherRepository.onConfigurationChanged()
     }
     init {
@@ -121,7 +127,7 @@ class DashboardBackend(context: Context, appearance: AppearanceController, label
             required = normalized.mode == BackendMode.HOME_ASSISTANT && normalized.baseUrl.isNotBlank())
         val server = fleet.current
         if (server == null) {
-            saveFleet(HaFleet.migrate(normalized, enteredToken.trim()).copy(revision = fleet.revision))
+            saveFleet(HaFleet.create(normalized, enteredToken.trim()).copy(revision = fleet.revision))
             return
         }
         val primary = fleet.primary

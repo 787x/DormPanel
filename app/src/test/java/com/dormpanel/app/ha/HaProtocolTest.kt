@@ -189,11 +189,13 @@ class HaProtocolTest {
                 routing.credentialsChanged(original, original.copy(servers = listOf(server.copy(name = "renamed"))))
                 routing.start(original.routes, server.scope)
                 assertTrue(240000L in f.scheduler.pendingDelays())
+                assertEquals(240000L, routing.cooldownMillis)
                 assertEquals(1, f.server.requestCount)
                 credential = "renewed"
                 val updated = original.copy(servers = listOf(server.copy(keys = listOf(key.copy(token = credential)))))
                 routing.credentialsChanged(original, updated)
                 assertTrue(routing.rejectedKeys.isEmpty())
+                assertEquals(0L, routing.cooldownMillis)
                 f.enqueueSocket()
                 routing.start(updated.routes, server.scope)
                 f.until { f.server.requestCount == 2 && 300000L in f.scheduler.pendingDelays() }

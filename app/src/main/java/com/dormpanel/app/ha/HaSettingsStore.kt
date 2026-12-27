@@ -23,6 +23,7 @@ class HaTokenStore(context: Context) {
         }
     }
     internal fun hasFleet() = prefs.contains("fleet")
+    internal fun hasIsolatedToken() = prefs.contains("isolatedPayload")
     internal fun loadFleet(legacy: HaConnectionSettings): HaFleet {
         prefs.getString("fleet", null)?.let {
             return HaFleet.restore(org.json.JSONObject(checkNotNull(cipher.decrypt(it))))
@@ -30,7 +31,19 @@ class HaTokenStore(context: Context) {
         val endpoint = runCatching { HaEndpoint.parse(legacy.baseUrl).base }.getOrNull()
         val bound = prefs.getString("endpoint", null)
         // Decrypt before migration. A damaged payload must never be replaced by an empty fleet.
-        val token = if (prefs.contains("payload")) checkNotNull(read()?.takeIf(String::isNotBlank)) else null
+        val payload = prefs.getString("payload", null)
+        val token = payload?.let { checkNotNull(cipher.decrypt(it)) }
+        if (token != null && !token.isValidHaToken()) {
+            // Keep the original ciphertext outside the routable key list, even after later saves.
+            val disabled = HaFleet.migrate(legacy.copy(baseUrl = endpoint.orEmpty()), null)
+            val recovered = if (disabled.current != null) disabled else {
+                val server = HaServer(haId(), "Home Assistant", haId(), emptyList(), emptyList(),
+                    legacy.copy(mode = BackendMode.DEMO, baseUrl = ""))
+                disabled.copy(servers = listOf(server), selected = server.id)
+            }
+            saveFleet(recovered, prefs.edit().putString("isolatedPayload", payload).putString("isolatedEndpoint", bound))
+            return recovered
+        }
         val matched = endpoint != null && (bound == null || bound == endpoint)
         val fleet = HaFleet.migrate(legacy.copy(baseUrl = endpoint.orEmpty()), token.takeIf { matched })
         if (token == null) return fleet
@@ -38,10 +51,11 @@ class HaTokenStore(context: Context) {
         saveFleet(migrated)
         return migrated
     }
-    internal fun saveFleet(value: HaFleet) {
+    internal fun saveFleet(value: HaFleet) = saveFleet(value, prefs.edit())
+    private fun saveFleet(value: HaFleet, editor: android.content.SharedPreferences.Editor) {
         val encrypted = cipher.encrypt(value.json(true).toString())
         check(HaFleet.restore(org.json.JSONObject(checkNotNull(cipher.decrypt(encrypted)))) == value)
-        check(prefs.edit().putString("fleet", encrypted).remove("payload").remove("endpoint").commit())
+        check(editor.putString("fleet", encrypted).remove("payload").remove("endpoint").commit())
     }
     fun read(): String? {
         if (prefs.contains("fleet")) {

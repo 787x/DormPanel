@@ -22,6 +22,10 @@ internal class HaRouting(
     private var scope = ""
     private val retryAt = mutableMapOf<Pair<String, String>, Long>()
     val rejectedKeys: Set<String> get() = retryAt.keys.filter { it.first == scope }.mapTo(mutableSetOf()) { it.second }
+    val cooldownMillis: Long get() {
+        val earliest = addresses.minOfOrNull { retryAt[scope to it.key] ?: 0L } ?: return 0L
+        return (earliest - scheduler.elapsedMillis()).coerceAtLeast(0L)
+    }
     private fun reject(address: HaAddress) {
         retryAt[scope to address.key] = scheduler.elapsedMillis() + 300_000L
     }
@@ -82,9 +86,7 @@ internal class HaRouting(
     }
     private fun scheduleRetry() {
         val expected = generation
-        val now = scheduler.elapsedMillis()
-        val earliest = addresses.minOf { retryAt[scope to it.key] ?: 0L }
-        val delay = if (earliest > now) earliest - now else reconnectDelay(attempts++)
+        val delay = cooldownMillis.takeIf { it > 0 } ?: reconnectDelay(attempts++)
         timer = scheduler.after(delay) {
             if (expected == generation) {
                 round = HaRound(addresses)
