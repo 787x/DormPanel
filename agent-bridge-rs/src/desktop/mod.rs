@@ -120,6 +120,24 @@ pub fn send_control_command(home: &Path, cmd: &str) {
     let _ = std::fs::write(control_file(home), cmd.as_bytes());
 }
 
+#[cfg(windows)]
+fn focus_existing_ui_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    let title: Vec<u16> = "DormPanel Agent Bridge\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn focus_existing_ui_window() {}
+
 fn spawn_ui_process(home: &Path, open_pair: bool) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
@@ -185,6 +203,8 @@ pub fn run_tray_daemon(home: PathBuf, start_hidden: bool) -> Result<()> {
                 TrayAction::ShowWindow => {
                     if ui_child.is_none() {
                         ui_child = spawn_ui_process(&home, false);
+                    } else {
+                        focus_existing_ui_window();
                     }
                 }
                 TrayAction::OpenPair => {
