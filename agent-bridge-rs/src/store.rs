@@ -691,29 +691,76 @@ impl Store {
         state: Option<&str>,
         start: Option<i64>,
         end: Option<i64>,
+        before: Option<&str>,
         limit: usize,
     ) -> Result<Value> {
-        let limit = limit.clamp(1, 50) as i64;
+        let limit = limit.clamp(1, 50);
+        let cursor: Option<(i64, String)> = match before {
+            Some(b) if !b.is_empty() => {
+                let raw = URL_SAFE_NO_PAD.decode(b)?;
+                let val: Value = serde_json::from_slice(&raw)?;
+                let arr = val
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| anyhow::anyhow!("invalid cursor"))?;
+                let ts = arr[0]
+                    .as_i64()
+                    .ok_or_else(|| anyhow::anyhow!("invalid cursor"))?;
+                let id = arr[1]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid cursor"))?
+                    .to_string();
+                Some((ts, id))
+            }
+            _ => None,
+        };
+        let fetch_limit = (limit + 1) as i64;
         self.with_conn(|db| {
+            let (before_started, before_id) = match &cursor {
+                Some((ts, id)) => (Some(*ts), Some(id.as_str())),
+                None => (None, None),
+            };
             let mut stmt = db.prepare(
-                "SELECT body FROM tasks
+                "SELECT started, id, body FROM tasks
                  WHERE (?1 IS NULL OR provider=?1)
                    AND (?2 IS NULL OR project=?2)
                    AND (?3 IS NULL OR state=?3)
                    AND (?4 IS NULL OR started>=?4)
                    AND (?5 IS NULL OR started<?5)
-                 ORDER BY started DESC, id DESC LIMIT ?6",
+                   AND (?6 IS NULL OR started<?6 OR (started=?6 AND id<?7))
+                 ORDER BY started DESC, id DESC LIMIT ?8",
             )?;
-            let rows = stmt.query_map(params![provider, project, state, start, end, limit], |r| {
-                r.get::<_, String>(0)
-            })?;
-            let mut items = Vec::new();
+            let rows = stmt.query_map(
+                params![provider, project, state, start, end, before_started, before_id, fetch_limit],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            let mut entries = Vec::new();
             for row in rows {
-                if let Ok(v) = serde_json::from_str::<Value>(&row?) {
-                    items.push(v);
+                let (st, id, body) = row?;
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    entries.push((st, id, v));
                 }
             }
-            Ok(json!({ "items": items, "next": Value::Null }))
+            let has_more = entries.len() > limit;
+            if has_more {
+                entries.truncate(limit);
+            }
+            let next = if has_more {
+                entries.last().map(|(st, id, _)| {
+                    let encoded = serde_json::to_vec(&json!([st, id])).unwrap_or_default();
+                    Value::String(URL_SAFE_NO_PAD.encode(encoded))
+                })
+            } else {
+                None
+            };
+            let items: Vec<Value> = entries.into_iter().map(|(_, _, v)| v).collect();
+            Ok(json!({ "items": items, "next": next }))
         })
     }
 

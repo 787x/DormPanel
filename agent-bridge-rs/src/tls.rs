@@ -83,7 +83,13 @@ pub fn generate_tls(dir: &Path, lan: Option<&str>) -> Result<String> {
     let fingerprint = hex::encode(Sha256::digest(cert.der().as_ref()));
 
     fs::write(dir.join("tls.pem"), pem_cert.as_bytes())?;
-    fs::write(dir.join("tls.key"), pem_key.as_bytes())?;
+    let key_path = dir.join("tls.key");
+    fs::write(&key_path, pem_key.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
     Ok(fingerprint)
 }
 
@@ -119,8 +125,10 @@ pub fn build_rustls_config(home: &Path, config: &BridgeConfig) -> Result<Arc<Ser
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
         .context("tls.key contains no private key")?;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let server_config = ServerConfig::builder()
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(Arc::new(server_config))

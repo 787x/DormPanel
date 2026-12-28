@@ -56,8 +56,8 @@ fn pairing_snapshot_ingest_and_tls_fingerprint() {
     assert_eq!(snap["hostId"], store.host_id);
 }
 
-#[test]
-fn strict_vs_relaxed_managed_switches_and_auto_discover() {
+#[tokio::test]
+async fn strict_vs_relaxed_managed_switches_and_auto_discover() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
     let projects_root = dir.path().join("projects");
@@ -94,12 +94,12 @@ fn strict_vs_relaxed_managed_switches_and_auto_discover() {
     // Strict mode with allowDiff=false: client has 0 projects until explicit control-grant
     strict_cfg.managed.as_mut().unwrap().projects.get_mut("alpha-repo").unwrap().allow_diff = Some(false);
     let strict_engine = ManagedEngine::from_config(store.clone(), &strict_cfg).unwrap().unwrap();
-    let strict_snap = strict_engine.snapshot(client_id).unwrap();
+    let strict_snap = strict_engine.snapshot(client_id).await.unwrap();
     assert_eq!(strict_snap["projects"].as_array().unwrap().len(), 0);
 
     // Explicit grant works in strict mode
     set_grants(&store, client_id, "alpha-repo", &["task_control".into()]).unwrap();
-    let strict_snap2 = strict_engine.snapshot(client_id).unwrap();
+    let strict_snap2 = strict_engine.snapshot(client_id).await.unwrap();
     assert_eq!(strict_snap2["projects"].as_array().unwrap().len(), 1);
 
     // 2. Relaxed mode: autoDiscoverRoots + autoGrantAll + allowFullDiff + defaultUseExisting
@@ -111,7 +111,7 @@ fn strict_vs_relaxed_managed_switches_and_auto_discover() {
     relaxed_cfg.managed = Some(rm);
 
     let relaxed_engine = ManagedEngine::from_config(store.clone(), &relaxed_cfg).unwrap().unwrap();
-    let snap = relaxed_engine.snapshot(client_id).unwrap();
+    let snap = relaxed_engine.snapshot(client_id).await.unwrap();
     let projs = snap["projects"].as_array().unwrap();
     assert_eq!(projs.len(), 1);
     assert_eq!(projs[0]["id"], "alpha-repo");

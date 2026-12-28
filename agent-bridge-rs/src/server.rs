@@ -1,6 +1,6 @@
 use anyhow::Result;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,6 +23,9 @@ use crate::protocol::{VERSION, clock, is_valid_identifier};
 use crate::store::Store;
 use crate::tls::build_rustls_config;
 
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
@@ -43,6 +46,13 @@ fn extract_bearer(headers: &HeaderMap) -> &str {
 fn check_origin(headers: &HeaderMap) -> Result<(), StatusCode> {
     if headers.contains_key("origin") {
         return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+fn check_origin_control(headers: &HeaderMap) -> Result<(), ControlError> {
+    if headers.contains_key("origin") {
+        return Err(ControlError::new(403, "origin_rejected"));
     }
     Ok(())
 }
@@ -80,6 +90,8 @@ pub fn build_router(state: AppState) -> Router {
             .route("/v1/control", get(control_snapshot))
             .route("/v1/control/tasks", get(control_tasks_page))
             .route("/v1/control/tasks/{task_id}", get(control_task_detail))
+            .route("/v1/control/observations/{obs_id}", get(control_observation))
+            .route("/v1/control/audit", get(control_audit))
             .route("/v1/control/receipts", get(control_receipts))
             .route("/v1/control/receipts/{op_id}", get(control_receipt))
             .route("/v1/control/commands", post(control_command))
@@ -197,7 +209,9 @@ async fn ws_events(
         .auth(extract_bearer(&headers))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, st, client.id, q.epoch, q.cursor.unwrap_or(0))))
+    Ok(ws
+        .max_message_size(1024)
+        .on_upgrade(move |socket| handle_ws(socket, st, client.id, q.epoch, q.cursor.unwrap_or(0))))
 }
 
 async fn handle_ws(
@@ -269,30 +283,55 @@ async fn handle_ws(
         return;
     }
 
-    // 3. Live loop
+    // 3. Live loop (register notified BEFORE draining stream to prevent TOCTOU missed wakes)
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
+    heartbeat.tick().await;
     loop {
-        tokio::select! {
-            _ = st.notify.notified() => {
-                if st.store.with_conn(|db| {
-                    let ok = db.query_row("SELECT 1 FROM clients WHERE id=?1", rusqlite::params![client_id], |_| Ok(true)).ok().unwrap_or(false);
-                    Ok(ok)
-                }).unwrap_or(false) == false {
-                    let _ = socket.send(Message::Close(Some(CloseFrame { code: 4401, reason: "revoked".into() }))).await;
-                    return;
-                }
-                if let Ok(frames) = st.store.read_stream_frames(cursor, None, &client_id) {
-                    for (seq, mut frame) in frames {
-                        if let Some(obj) = frame.as_object_mut() {
-                            obj.insert("delivery".into(), json!("live"));
-                        }
-                        if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
-                            return;
-                        }
-                        cursor = seq;
+        // Register wake interest before checking DB so concurrent writes cannot slip through.
+        let notified = st.notify.notified();
+        tokio::pin!(notified);
+
+        let still_valid = st
+            .store
+            .with_conn(|db| {
+                let ok = db
+                    .query_row(
+                        "SELECT 1 FROM clients WHERE id=?1",
+                        rusqlite::params![client_id],
+                        |_| Ok(true),
+                    )
+                    .ok()
+                    .unwrap_or(false);
+                Ok(ok)
+            })
+            .unwrap_or(false);
+        if !still_valid {
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: 4401,
+                    reason: "revoked".into(),
+                })))
+                .await;
+            return;
+        }
+
+        if let Ok(frames) = st.store.read_stream_frames(cursor, None, &client_id) {
+            if !frames.is_empty() {
+                for (seq, mut frame) in frames {
+                    if let Some(obj) = frame.as_object_mut() {
+                        obj.insert("delivery".into(), json!("live"));
                     }
+                    if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
+                        return;
+                    }
+                    cursor = seq;
                 }
+                continue;
             }
+        }
+
+        tokio::select! {
+            _ = &mut notified => {}
             _ = heartbeat.tick() => {
                 let hb = json!({
                     "version": VERSION,
@@ -322,10 +361,19 @@ async fn handle_ws(
 
 async fn post_event(
     State(st): State<AppState>,
+    peer: Option<Extension<PeerAddr>>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, StatusCode> {
     check_origin(&headers)?;
+    // Local publisher endpoint must only accept loopback connections.
+    if let Some(Extension(PeerAddr(addr))) = peer {
+        if !addr.ip().is_loopback() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    } else {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let pub_id = st
         .store
         .auth_publisher(extract_bearer(&headers))
@@ -349,6 +397,7 @@ struct TasksQuery {
     state: Option<String>,
     start: Option<i64>,
     end: Option<i64>,
+    before: Option<String>,
     limit: Option<usize>,
 }
 
@@ -370,9 +419,10 @@ async fn list_tasks(
             q.state.as_deref(),
             q.start,
             q.end,
+            q.before.as_deref(),
             q.limit.unwrap_or(20),
         )
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(Json(page))
 }
 
@@ -492,26 +542,47 @@ async fn project_git(
 // --- Managed Control endpoints ---
 
 async fn control_snapshot(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
     let client = st
         .store
         .auth(extract_bearer(&headers))
         .map_err(|_| ControlError::new(503, "storage"))?
         .ok_or_else(|| ControlError::new(401, "unauthorized"))?;
     let engine = st.managed.as_ref().ok_or_else(|| ControlError::new(404, "disabled"))?;
-    Ok(Json(engine.snapshot(&client.id)?))
+    Ok(Json(engine.snapshot(&client.id).await?))
 }
 
-async fn control_tasks_page(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ControlError> {
+#[derive(Deserialize)]
+struct ControlTasksQuery {
+    group: Option<String>,
+    project: Option<String>,
+    provider: Option<String>,
+    state: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn control_tasks_page(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ControlTasksQuery>,
+) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
     let client = st
         .store
         .auth(extract_bearer(&headers))
         .map_err(|_| ControlError::new(503, "storage"))?
         .ok_or_else(|| ControlError::new(401, "unauthorized"))?;
     let engine = st.managed.as_ref().ok_or_else(|| ControlError::new(404, "disabled"))?;
-    let snap = engine.snapshot(&client.id)?;
-    let items = snap["tasks"].clone();
-    let total = items.as_array().map(|a| a.len()).unwrap_or(0);
-    Ok(Json(json!({ "items": items, "total": total, "limit": 64, "next": Value::Null })))
+    Ok(Json(engine.tasks_page(
+        &client.id,
+        q.group.as_deref(),
+        q.project.as_deref(),
+        q.provider.as_deref(),
+        q.state.as_deref(),
+        q.before.as_deref(),
+        q.limit.unwrap_or(20),
+    )?))
 }
 
 async fn control_task_detail(
@@ -519,6 +590,7 @@ async fn control_task_detail(
     headers: HeaderMap,
     AxumPath(task_id): AxumPath<String>,
 ) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
     let client = st
         .store
         .auth(extract_bearer(&headers))
@@ -528,7 +600,43 @@ async fn control_task_detail(
     Ok(Json(engine.task_detail(&client.id, &task_id)?))
 }
 
+async fn control_observation(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(obs_id): AxumPath<String>,
+) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
+    let client = st
+        .store
+        .auth(extract_bearer(&headers))
+        .map_err(|_| ControlError::new(503, "storage"))?
+        .ok_or_else(|| ControlError::new(401, "unauthorized"))?;
+    let engine = st.managed.as_ref().ok_or_else(|| ControlError::new(404, "disabled"))?;
+    Ok(Json(engine.task_by_observation(&client.id, &obs_id)?))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    limit: Option<usize>,
+}
+
+async fn control_audit(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
+    let client = st
+        .store
+        .auth(extract_bearer(&headers))
+        .map_err(|_| ControlError::new(503, "storage"))?
+        .ok_or_else(|| ControlError::new(401, "unauthorized"))?;
+    let engine = st.managed.as_ref().ok_or_else(|| ControlError::new(404, "disabled"))?;
+    Ok(Json(engine.audit_page(&client.id, q.limit.unwrap_or(50))?))
+}
+
 async fn control_receipts(State(st): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
     let client = st
         .store
         .auth(extract_bearer(&headers))
@@ -543,6 +651,7 @@ async fn control_receipt(
     headers: HeaderMap,
     AxumPath(op_id): AxumPath<String>,
 ) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
     let client = st
         .store
         .auth(extract_bearer(&headers))
@@ -557,6 +666,7 @@ async fn control_command(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
     let client = st
         .store
         .auth(extract_bearer(&headers))
@@ -579,6 +689,7 @@ async fn control_workspace(
     AxumPath(workspace): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
 ) -> Result<Json<Value>, ControlError> {
+    check_origin_control(&headers)?;
     let client = st
         .store
         .auth(extract_bearer(&headers))
@@ -610,14 +721,23 @@ pub async fn run_https_server(
     let tls_cfg = build_rustls_config(&home, &cfg)?;
     let acceptor = TlsAcceptor::from(tls_cfg);
     let git_projects = Arc::new(cfg.effective_git_projects());
-    let mut managed = ManagedEngine::from_config(store.clone(), &cfg)?;
-    if let Some(ref mut eng) = managed {
-        if let Some(ref mut codex) = eng.codex {
-            let _ = codex.discover_models(&home).await;
-        }
+    let notify = Arc::new(Notify::new());
+    let managed = ManagedEngine::from_config_with_notify(store.clone(), &cfg, notify.clone())?;
+
+    // Discover Codex models asynchronously in background so listener startup is never blocked
+    if let Some(ref eng) = managed {
+        let eng_c = eng.clone();
+        let probe_cwd = eng
+            .projects
+            .values()
+            .next()
+            .map(|p| p.root.clone())
+            .unwrap_or_else(|| home.clone());
+        tokio::spawn(async move {
+            eng_c.discover_codex_models(probe_cwd).await;
+        });
     }
 
-    let notify = Arc::new(Notify::new());
     let host_label = if store.public_labels {
         Some(cfg.host_label.clone().unwrap_or_else(|| "DormPanel Agent".to_string()))
     } else {
@@ -690,19 +810,26 @@ pub async fn run_https_server(
         listeners.push(TcpListener::bind(addr).await?);
     }
 
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(64));
     let mut handles = Vec::new();
     for listener in listeners {
         let app = router.clone();
         let acc = acceptor.clone();
+        let limit = conn_limit.clone();
         let mut sd = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     res = listener.accept() => {
-                        let Ok((stream, _peer)) = res else { continue };
+                        let Ok((stream, peer)) = res else { continue };
+                        let Ok(permit) = limit.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let acc_c = acc.clone();
-                        let app_c = app.clone();
+                        let app_c = app.clone().layer(Extension(PeerAddr(peer)));
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let Ok(tls_stream) = acc_c.accept(stream).await else { return };
                             let io = hyper_util::rt::TokioIo::new(tls_stream);
                             let service = hyper_util::service::TowerToHyperService::new(app_c);

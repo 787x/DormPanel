@@ -1,8 +1,10 @@
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::protocol::{clock, stable};
 
@@ -11,6 +13,9 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const GIT_OUTPUT_LIMIT: usize = 256 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn query_git_project(
     projects: &BTreeMap<String, PathBuf>,
@@ -93,21 +98,67 @@ pub fn inspect_repo(root: &Path, host_id: &str, public_labels: bool) -> Result<V
 }
 
 pub fn run_git(root: &Path, args: &[&str]) -> Result<String> {
+    let devnull = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut cmd = Command::new("git");
     cmd.arg("--no-pager")
         .arg("--no-optional-locks")
+        .arg("-c")
+        .arg("core.hooksPath=")
+        .arg("-c")
+        .arg("diff.external=")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .arg("-C")
         .arg(root)
         .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", devnull)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C");
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output()?;
-    if !out.status.success() {
-        bail!("git exited with status {}", out.status);
+    let mut child = cmd.spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing git stdout"))?;
+
+    let reader_handle = std::thread::spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
+        let mut buf = Vec::new();
+        let mut limited = stdout.by_ref().take((GIT_OUTPUT_LIMIT + 1) as u64);
+        limited.read_to_end(&mut buf)?;
+        let exceeded = buf.len() > GIT_OUTPUT_LIMIT;
+        Ok((buf, exceeded))
+    });
+
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("git timed out");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let (buf, exceeded) = reader_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("git reader panicked"))??;
+    if exceeded {
+        bail!("git output exceeded limit");
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    if !status.success() {
+        bail!("git exited with status {}", status);
+    }
+    Ok(String::from_utf8_lossy(&buf).trim_end().to_string())
 }

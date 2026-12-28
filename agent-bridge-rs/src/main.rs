@@ -3,11 +3,12 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
+use std::io::Read;
 use std::path::PathBuf;
 
 use dormpanel_bridge::config::{BridgeConfig, default_home, resolve_codex_executable, validate_lan_ip};
 use dormpanel_bridge::desktop;
-use dormpanel_bridge::hooks::{default_claude_settings, manage_claude_hooks};
+use dormpanel_bridge::hooks::{default_claude_settings, manage_claude_hooks, report_claude_event};
 use dormpanel_bridge::managed::set_grants;
 use dormpanel_bridge::server::run_https_server;
 use dormpanel_bridge::store::Store;
@@ -80,11 +81,19 @@ enum Commands {
         #[arg(long)]
         settings: Option<PathBuf>,
     },
+    /// Internal fail-open Claude Code hook event reporter (reads JSON from stdin)
+    ClaudeEvent,
 }
 
 #[cfg(windows)]
-fn attach_parent_console_if_cli(is_cli: bool) {
-    if is_cli {
+fn maybe_attach_parent_console_early() {
+    // Inspect raw args BEFORE clap parses so --help, --version, and parse errors print to parent console.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let is_gui_launch = raw.is_empty()
+        || raw
+            .iter()
+            .any(|a| a == "desktop" || a == "ui");
+    if !is_gui_launch {
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
         }
@@ -92,16 +101,12 @@ fn attach_parent_console_if_cli(is_cli: bool) {
 }
 
 #[cfg(not(windows))]
-fn attach_parent_console_if_cli(_is_cli: bool) {}
+fn maybe_attach_parent_console_early() {}
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let is_desktop = matches!(
-        cli.command,
-        None | Some(Commands::Desktop { .. }) | Some(Commands::Ui { .. })
-    );
-    attach_parent_console_if_cli(!is_desktop);
+    maybe_attach_parent_console_early();
 
+    let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(default_home);
 
     match cli.command {
@@ -266,6 +271,22 @@ fn main() -> Result<()> {
             let path = settings.unwrap_or_else(default_claude_settings);
             let res = manage_claude_hooks(&home, &path, &action, &store)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Some(Commands::ClaudeEvent) => {
+            // Fail-open: never emit stdout/stderr or non-zero exit code to Claude Code.
+            if let Ok(cfg) = BridgeConfig::load(&home) {
+                let mut buf = Vec::new();
+                if std::io::stdin()
+                    .take(1024 * 1024 + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                {
+                    if let Ok(payload) = String::from_utf8(buf) {
+                        report_claude_event(&home, &cfg, &payload);
+                    }
+                }
+            }
             Ok(())
         }
     }

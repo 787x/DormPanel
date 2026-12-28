@@ -24,6 +24,7 @@ class SelectionTest(unittest.TestCase):
 
     def test_modules(self):
         self.assertEqual(select(["homeassistant/tests/a.py"]), {"ha", "security"})
+        self.assertEqual(select(["agent-bridge-rs/src/main.rs"]), {"bridge", "security"})
         self.assertEqual(select(["fnos-app/web/a.js"]), {"fnos", "security"})
         self.assertEqual(select(["app/src/main/res/layout/a.xml"]), {"android", "panel", "security"})
         self.assertIn("phone", select(["phone-app/src/a.kt"]))
