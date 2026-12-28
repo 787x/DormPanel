@@ -247,7 +247,13 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         memory.scope(scope)
         switchSourceId = identity
         store.homeSourceId = switchSourceId
-        if (changedServer) { store.temperatureUnit = ""; store.snapshot(org.json.JSONArray()); store.metadata.clear(); store.areas.clear(); store.devices.clear(); store.scriptServices(null); store.registryKnown = false; store.forecast = emptyList(); weatherId = "" }
+        if (changedServer) {
+            store.temperatureUnit = ""
+            store.snapshot(org.json.JSONArray())
+            store.resetRegistries()
+            store.forecast = emptyList()
+            weatherId = ""
+        }
         val credential = token?.takeIf { value.mode == BackendMode.HOME_ASSISTANT && value.baseUrl.isNotBlank() && it.isNotBlank() }
         val endpoint = credential?.let { runCatching { HaEndpoint.parse(value.baseUrl) }.getOrNull() }
         // Apply the replacement configuration directly so a reconnect can retain the
@@ -303,6 +309,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         fun applySnapshot(snapshot: JSONObject) {
             val states = snapshot.optJSONArray("result")
             if (!snapshot.optBoolean("success") || states == null) { socket.resyncFailed(); return }
+            store.resetRegistries()
             store.snapshot(states)
             // Events preceding the get_states result are already represented by its newer snapshot.
             bufferedEvents.clear()
@@ -537,8 +544,11 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
         val next = buildList {
             add(CardAddCandidate("clock", CardCategory.INFORMATION, "clock", "Clock", "Local time", "{}"))
             addAll(weatherCards)
-            data.lights.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "light", it.name, "Home Assistant light", entityConfiguration("lightId", it.id))) }
-            data.sensors.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "sensor", it.name, "Home Assistant climate", entityConfiguration("sensorId", it.id))) }
+            data.lights.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "light", it.name, "Home Assistant light", entityConfiguration("lightId", it.id),
+                entityIds = listOf(it.id.removePrefix("ha:")))) }
+            val groups = store.sensorGroups().associateBy { it.id }
+            data.sensors.values.forEach { add(CardAddCandidate(it.id, CardCategory.HOME, "sensor", it.name, "Home Assistant climate", entityConfiguration("sensorId", it.id),
+                entityIds = groups[it.id]?.let { group -> listOfNotNull(group.temperature, group.humidity) }.orEmpty())) }
             addAll(data.switches.cardCandidates())
             addAll(haCardCandidates(cardControls))
             if (connected && switchRegistryReady) {
@@ -546,7 +556,7 @@ class HaDashboardDataSource(private val scheduler: HaScheduler, http: OkHttpClie
                     store.discovered(kind.name.lowercase()).mapNotNull { store.homeDevice(it, connected) }
                 }))
             }
-        }
+        }.map(store::withPickerMetadata)
         if (next != candidates) { candidates = next; catalogListeners.toList().forEach { it(next) } }
     }
     override fun addListener(listener: (DashboardData) -> Unit) { listeners += listener; listener(state) }

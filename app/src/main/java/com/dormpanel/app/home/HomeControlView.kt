@@ -55,7 +55,8 @@ private val renderers = mapOf(
     HomeKind.LIGHT to PowerRenderer(true), HomeKind.SWITCH to PowerRenderer(), HomeKind.SENSOR to SensorRenderer(),
     HomeKind.SCENE to ActionRenderer(R.string.home_activate), HomeKind.SCRIPT to ActionRenderer(R.string.home_run),
 ) + DEVICE_CONTROL_KINDS.associateWith { DeviceRenderer }
-private data class HomeRow(val key: String, val title: String = "", val entity: HomeEntity? = null)
+private data class HomeRow(val key: String, val title: String = "", val entity: HomeEntity? = null,
+    val scope: String? = null)
 
 class HomeControlView(context: Context, private val backend: DashboardBackend,
     private val appearance: AppearanceController, private val claimGesture: () -> Unit,
@@ -72,6 +73,7 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
     private var areaChoices = emptyList<Pair<String?, String>>()
     private var selected: String? = null
     private var theme = appearance.state
+    private var displayedScope = backend.scope
     private var dialog: LightQuickControls? = null
     private var deviceDetails: HomeDeviceDetails? = null
     private val statusListener: (HaStatus) -> Unit = { bind(backend.homeState) }
@@ -103,6 +105,11 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
     override fun onAttachedToWindow() { super.onAttachedToWindow(); backend.addHomeListener(listener); backend.ha.addStatusListener(statusListener) }
     override fun onDetachedFromWindow() { closePortal(); backend.removeHomeListener(listener); backend.ha.removeStatusListener(statusListener); dialog?.dismiss(); deviceDetails?.dismiss(); super.onDetachedFromWindow() }
     private fun bind(state: HomeControlState) {
+        if (displayedScope != backend.scope) {
+            displayedScope = backend.scope
+            dialog?.dismiss()
+            deviceDetails?.dismiss()
+        }
         backend.homeSelection.reconcile(state)
         val choice = backend.homeSelection.areaId
         val choices = listOf(null to context.getString(R.string.home_all)) + state.areas.map { it.id to it.name } +
@@ -132,7 +139,7 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
                 add(HomeRow("header:$groupId", heading))
                 group.entities.groupBy { it.kind }.forEach { (kind, entities) ->
                     if (kind == HomeKind.SCENE || kind == HomeKind.SCRIPT) add(HomeRow("section:$groupId:$kind", context.getString(if (kind == HomeKind.SCENE) R.string.home_scenes else R.string.home_scripts)))
-                    entities.forEach { add(HomeRow("entity:${it.id}", entity = it)) }
+                    entities.forEach { add(HomeRow("entity:${it.id}", entity = it, scope = displayedScope)) }
                 }
             }
             if (isEmpty()) add(HomeRow("empty", context.getString(R.string.home_empty)))
@@ -239,6 +246,7 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
                 if (e.kind != HomeKind.INPUT_BOOLEAN) {
                     details.visibility = VISIBLE
                     details.setOnClickListener {
+                        if (row.scope != backend.scope) return@setOnClickListener
                         deviceDetails?.dismiss()
                         deviceDetails = HomeDeviceDetails(context, backend, appearance, target, e.kind) { deviceDetails = null }
                             .also { it.show() }
@@ -266,6 +274,8 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
                 action.visibility = VISIBLE; action.setText(label)
                 action.isEnabled = e.availability == Availability.AVAILABLE && e.actionable && actionState?.canRun != false
                 action.setOnClickListener {
+                    // ListAdapter can still display the previous server while its diff runs.
+                    if (row.scope != backend.scope) return@setOnClickListener
                     val accepted = backend.activateEntity(e.id)
                     if (actionState == null && (actionKind != null || !accepted))
                         Toast.makeText(context, if (accepted) R.string.home_action_sent else R.string.home_action_failed, Toast.LENGTH_SHORT).show()
@@ -274,6 +284,7 @@ class HomeControlView(context: Context, private val backend: DashboardBackend,
             if (renderer.details) {
                 details.visibility = VISIBLE
                 details.setOnClickListener {
+                    if (row.scope != backend.scope) return@setOnClickListener
                     dialog?.dismiss()
                     dialog = LightQuickControls(context, backend, appearance, e.id, CardInteractionScope(true, claimGesture)) { dialog = null }.also { it.show() }
                 }

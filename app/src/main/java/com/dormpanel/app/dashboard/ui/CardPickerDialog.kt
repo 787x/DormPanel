@@ -21,12 +21,17 @@ class CardPickerDialog(context: Context, private val catalog: CardCatalog,
     private val root = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(24.dp, 20.dp, 24.dp, 20.dp) }
     private val navigation = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val candidates = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+    private val scroll = ScrollView(context).apply { isFillViewport = true; addView(candidates) }
+    private var page = 0
+    private val homeFilters = HomeCardFilters(context) { page = 0; render() }
+    private val pager = LinearLayout(context).apply { gravity = Gravity.CENTER }
     private val tiles = mutableListOf<View>()
     private val categoryButtons = mutableMapOf<CardCategory, Button>()
     private var selected = CardCategory.INFORMATION
     private var current = emptyList<CardAddCandidate>()
     private val catalogListener: (List<CardAddCandidate>) -> Unit = { next ->
         current = next
+        homeFilters.updateCatalog(next.filter { it.category == CardCategory.HOME })
         if (next.none { it.category == selected }) selected = next.firstOrNull()?.category ?: CardCategory.INFORMATION
         render()
     }
@@ -35,14 +40,21 @@ class CardPickerDialog(context: Context, private val catalog: CardCatalog,
         requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val header = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
         header.addView(TextView(context).apply { setText(R.string.dashboard_add_card); textSize = 32f }, LinearLayout.LayoutParams(0, 64.dp, 1f))
+        header.addView(homeFilters.search, LinearLayout.LayoutParams(520.dp, 56.dp))
         header.addView(Button(context).apply { setText(android.R.string.cancel); setOnClickListener { dismiss() } }, LinearLayout.LayoutParams(120.dp, 56.dp))
         root.addView(header)
         val body = LinearLayout(context)
         body.addView(navigation, LinearLayout.LayoutParams(220.dp, ViewGroup.LayoutParams.MATCH_PARENT).apply { marginEnd = 24.dp })
-        body.addView(ScrollView(context).apply { isFillViewport = true; addView(candidates) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(homeFilters.bar, LinearLayout.LayoutParams(-1, 60.dp))
+            addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(pager, LinearLayout.LayoutParams(-1, 52.dp))
+        }
+        body.addView(content, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         root.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
-        setOnDismissListener { catalog.removeListener(catalogListener); appearance.removeListener(appearanceListener) }
+        setOnDismissListener { homeFilters.dismiss(); catalog.removeListener(catalogListener); appearance.removeListener(appearanceListener) }
     }
     override fun show() {
         super.show()
@@ -66,23 +78,67 @@ class CardPickerDialog(context: Context, private val catalog: CardCatalog,
                     CardCategory.APPS -> R.string.category_apps
                 })
                 textSize = 22f; isAllCaps = false; isSelected = category == selected
-                setOnClickListener { selected = category; render() }
+                setOnClickListener { selected = category; page = 0; render() }
             }
             categoryButtons[category] = button
             navigation.addView(button, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 64.dp).apply { bottomMargin = 12.dp })
         }
-        current.filter { it.category == selected }.chunked(2).forEach { pair ->
+        val home = selected == CardCategory.HOME
+        homeFilters.search.visibility = if (home) View.VISIBLE else View.GONE
+        homeFilters.bar.visibility = homeFilters.search.visibility
+        val entries = current.filter { it.category == selected }
+        val matches = if (home) homeFilters.filter(entries) else entries
+        val pageSize = 32
+        val last = if (home) matches.lastIndex.coerceAtLeast(0) / pageSize else 0
+        page = page.coerceIn(0, last)
+        pager.removeAllViews()
+        pager.visibility = if (last > 0) View.VISIBLE else View.GONE
+        if (last > 0) {
+            fun move(label: Int, offset: Int) = Button(context).apply {
+                setText(label)
+                isEnabled = page + offset in 0..last
+                setOnClickListener { page += offset; render() }
+            }
+            pager.addView(move(R.string.picker_previous, -1))
+            pager.addView(TextView(context).apply {
+                setPadding(16.dp, 0, 16.dp, 0)
+                text = context.getString(R.string.picker_page, page + 1, last + 1)
+            })
+            pager.addView(move(R.string.picker_next, 1))
+        }
+        scroll.scrollTo(0, 0)
+        val visible = if (home) matches.subList(page * pageSize, minOf(matches.size, (page + 1) * pageSize)) else matches
+        visible.chunked(2).forEach { pair ->
             val row = LinearLayout(context)
             pair.forEach { candidate ->
                 val tile = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
-                    setPadding(20.dp, 12.dp, 20.dp, 12.dp)
+                    setPadding(16.dp, 8.dp, 16.dp, 8.dp)
                     isClickable = true; isFocusable = true
                     contentDescription = context.getString(R.string.picker_add_description, candidate.displayName)
-                    addView(TextView(context).apply { text = candidate.displayName; textSize = 24f })
                     addView(TextView(context).apply {
-                        text = candidate.descriptionResource?.let(context::getString) ?: candidate.description
+                        text = candidate.displayName
+                        textSize = 24f
+                        if (home) { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+                    })
+                    addView(TextView(context).apply {
+                        text = if (home) context.getString(R.string.name_with_status,
+                            homeFilters.roomName(candidate), homeFilters.typeName(candidate))
+                            else candidate.descriptionResource?.let(context::getString) ?: candidate.description
                         textSize = 20f
+                        if (home) { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+                    })
+                    if (home && candidate.descriptionResource != null) addView(TextView(context).apply {
+                        setText(candidate.descriptionResource)
+                        textSize = 16f
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    if (home && candidate.entityIds.isNotEmpty()) addView(TextView(context).apply {
+                        text = candidate.entityIds.joinToString()
+                        textSize = 15f
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
                     })
                     setOnClickListener { if (onAdd(candidate)) dismiss() }
                 }
@@ -92,6 +148,11 @@ class CardPickerDialog(context: Context, private val catalog: CardCatalog,
             if (pair.size == 1) row.addView(View(context), LinearLayout.LayoutParams(0, 120.dp, 1f))
             candidates.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = 12.dp })
         }
+        if (home && matches.isEmpty()) candidates.addView(TextView(context).apply {
+            setText(R.string.picker_no_results)
+            gravity = Gravity.CENTER
+            textSize = 20f
+        })
         if (current.isEmpty()) candidates.addView(TextView(context).apply { setText(R.string.picker_empty); textSize = 24f })
         style(appearance.state)
     }
@@ -99,9 +160,12 @@ class CardPickerDialog(context: Context, private val catalog: CardCatalog,
         val palette = PanelPalette.forMode(state.themeMode)
         root.setBackgroundColor(palette.background)
         applyAppearanceTree(root, state)
+        homeFilters.search.setHintTextColor(palette.secondary)
         tiles.forEach { tile ->
             tile.background = GradientDrawable().apply { cornerRadius = 16.dp.toFloat(); setColor(palette.surface) }
-            (tile as ViewGroup).getChildAt(1).let { (it as TextView).setTextColor(palette.secondary) }
+            tile as ViewGroup
+            (tile.getChildAt(1) as TextView).setTextColor(if (selected == CardCategory.HOME) palette.accent else palette.secondary)
+            for (i in 2 until tile.childCount) (tile.getChildAt(i) as TextView).setTextColor(palette.secondary)
         }
         categoryButtons.forEach { (category, button) ->
             button.setTextColor(if (category == selected) palette.accent else palette.secondary)

@@ -1,5 +1,6 @@
 package com.dormpanel.app.ha
 
+import com.dormpanel.app.dashboard.catalog.CardAddCandidate
 import com.dormpanel.app.data.*
 import com.dormpanel.app.home.*
 import org.json.JSONArray
@@ -71,6 +72,16 @@ class HaEntityStore {
     internal var homeSourceId = ""
     internal var temperatureUnit = ""
 
+    internal fun withPickerMetadata(card: CardAddCandidate): CardAddCandidate {
+        if (card.entityIds.isEmpty()) return card
+        val entries = card.entityIds.mapNotNull(metadata::get)
+        val rooms = entries.mapNotNull { entry ->
+            areas[entry.area.ifBlank { devices[entry.device]?.areaId.orEmpty() }]
+        }.distinct()
+        val names = entries.mapNotNull { devices[it.device]?.name }.distinct()
+        return card.copy(rooms = rooms, deviceName = names.joinToString())
+    }
+
     internal fun homeDevice(e: HaEntity, connected: Boolean): HomeEntity? {
         val controls = e.deviceState(temperatureUnit) ?: return null
         val meta = metadata[e.id]
@@ -117,6 +128,18 @@ class HaEntityStore {
     var registryKnown = false
     var forecast = emptyList<WeatherForecast>()
     var forecastType = "daily"
+    // A new session may use a different credential even within the same server.
+    // Only registry responses from this session may enrich the new snapshot.
+    internal fun resetRegistries() {
+        invalidateDiscovery()
+        metadata.clear()
+        devices.clear()
+        areas.clear()
+        registryKnown = false
+        deviceRegistryKnown = false
+        scriptServices(null)
+    }
+
     fun snapshot(array: JSONArray) {
         invalidateDiscovery(); entities.clear()
         array.objects().map(HaEntity::parse).forEach { entities[it.id] = it }

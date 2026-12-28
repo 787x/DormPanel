@@ -213,6 +213,24 @@ class HaAndroidTest {
         fail("Dashboard did not reach the expected state")
     }
 
+    @Test fun switchingServerClosesOldLightControls() {
+        val server = HaServer(haId(), "Other", haId(), emptyList(), emptyList(), HaConnectionSettings())
+        val initial = HaFleet(listOf(server), server.id, BackendMode.DEMO)
+        withInitialFleet(initial) { scenario ->
+            scenario.awaitModel { it.stateHolder.readyForSwitch() }
+            onView(withId(R.id.page_container)).perform(swipeRight())
+            onView(withText("Study")).perform(click())
+            onView(org.hamcrest.Matchers.allOf(withText(R.string.home_details),
+                withParent(hasDescendant(withText("Desk light"))))).perform(click())
+            onView(withContentDescription(R.string.light_brightness)).check(matches(isDisplayed()))
+            scenario.onActivity {
+                val backend = ViewModelProvider(it)[DashboardViewModel::class.java].dataSource
+                backend.saveFleet(initial.copy(mode = BackendMode.HOME_ASSISTANT))
+            }
+            onView(withText(R.string.home_configure)).check(matches(isDisplayed()))
+        }
+    }
+
     @Test fun newServerAtDeletedUrlDoesNotInheritItsCards() {
         MockWebServer().use { peer ->
             peer.enqueue(MockResponse().setResponseCode(503))

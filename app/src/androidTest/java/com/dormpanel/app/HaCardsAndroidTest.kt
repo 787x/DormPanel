@@ -11,6 +11,9 @@ import androidx.test.espresso.matcher.ViewMatchers.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dormpanel.app.appearance.ThemeMode
 import com.dormpanel.app.dashboard.DashboardViewModel
+import com.dormpanel.app.dashboard.catalog.*
+import com.dormpanel.app.dashboard.ui.CardPickerDialog
+import com.dormpanel.app.home.HomeArea
 import com.dormpanel.app.dashboard.card.HaCardConfiguration
 import com.dormpanel.app.dashboard.layout.LayoutMutationResult
 import com.dormpanel.app.dashboard.model.CardSize
@@ -28,6 +31,78 @@ class HaCardsAndroidTest {
     @get:Rule val isolation = IsolatedDashboardRule()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
+
+    @Test fun roomMenuClosesWhenItsOptionsDisappear() {
+        val catalog = object : CardCatalog {
+            override var candidates = listOf(CardAddCandidate("a", CardCategory.HOME, "light", "Lamp", "", "{}",
+                rooms = listOf(HomeArea("office", "Office"))))
+            lateinit var publish: (List<CardAddCandidate>) -> Unit
+            override fun addListener(listener: (List<CardAddCandidate>) -> Unit) {
+                publish = listener
+                listener(candidates)
+            }
+            override fun removeListener(listener: (List<CardAddCandidate>) -> Unit) = Unit
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var picker: CardPickerDialog
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                picker = CardPickerDialog(activity, catalog, model.appearance) { true }
+                picker.show()
+            }
+            try {
+                val label = context.getString(R.string.name_with_status, context.getString(R.string.picker_room),
+                    context.getString(R.string.home_all))
+                onView(withText(label)).perform(click())
+                onView(withText("Office")).check(matches(isDisplayed()))
+                scenario.onActivity {
+                    catalog.candidates = listOf(catalog.candidates.single().copy(rooms = emptyList()))
+                    catalog.publish(catalog.candidates)
+                }
+                onView(withText(label)).check(matches(isDisplayed()))
+                onView(withText("Lamp")).check(matches(isDisplayed()))
+            } finally {
+                scenario.onActivity { picker.dismiss() }
+            }
+        }
+    }
+
+    @Test fun largeCatalogFiltersAcrossPagesAndAddsExactCandidate() {
+        val office = HomeArea("office", "Office")
+        val catalog = object : CardCatalog {
+            override val candidates = (1..101).map { n ->
+                CardAddCandidate("item$n", CardCategory.HOME, if (n % 2 == 0) "light" else "switch",
+                    "Tile $n", "", "config$n", entityIds = listOf("test.id_$n"),
+                    rooms = if (n > 50) listOf(office) else emptyList(), deviceName = "Unit $n")
+            }
+            override fun addListener(listener: (List<CardAddCandidate>) -> Unit) = listener(candidates)
+            override fun removeListener(listener: (List<CardAddCandidate>) -> Unit) = Unit
+        }
+        var added: CardAddCandidate? = null
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[DashboardViewModel::class.java]
+                CardPickerDialog(activity, catalog, model.appearance) { added = it; true }.show()
+            }
+            fun select(label: Int, choice: String) {
+                onView(withText(context.getString(label) + " · " + context.getString(R.string.home_all))).perform(click())
+                onView(withText(choice)).perform(click())
+            }
+            onView(withText(R.string.picker_next)).perform(click())
+            onView(withText("Tile 33")).check(matches(isDisplayed()))
+            select(R.string.picker_room, "Office")
+            select(R.string.picker_type, context.getString(R.string.card_light))
+            onView(withText(context.getString(R.string.picker_count, 25))).check(matches(isDisplayed()))
+            val search = onView(withHint(R.string.picker_search))
+            search.perform(replaceText("id_99"))
+            onView(withText(R.string.picker_no_results)).check(matches(isDisplayed()))
+            onView(withText(R.string.picker_reset)).perform(click())
+            onView(withText(context.getString(R.string.picker_count, 101))).check(matches(isDisplayed()))
+            search.perform(replaceText("UNIT  ID_99"), closeSoftKeyboard())
+            onView(withText("Tile 99")).perform(click())
+            assertSame(catalog.candidates[98], added)
+        }
+    }
 
     @Test fun pickerShortcutsHistoryAndBackupOnPanel() {
         org.junit.Assume.assumeTrue(context.packageName.endsWith(".testbed"))

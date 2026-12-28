@@ -176,4 +176,13 @@
     <string name="temperature_unknown">色温 · 未知</string>
     <string name="light_pending_temperature">%1$s · 已关闭 · 色温将在下次开灯时生效</string>
     <string name="light_number_error">请输入 %1$d 至 %2$d 之间的整数</string>
+    <string name="picker_room">房间</string>
+    <string name="picker_type">类型</string>
+    <string name="picker_search">搜索名称、设备或实体 ID</string>
+    <string name="picker_reset">重置</string>
+    <string name="picker_no_results">没有匹配的卡片，试试其他房间、类型或关键词</string>
+    <string name="picker_count">共 %1$d 项</string>
+    <string name="picker_page">%1$d / %2$d</string>
+    <string name="picker_previous">上一页</string>
+    <string name="picker_next">下一页</string>
 </resources>

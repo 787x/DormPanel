@@ -1,5 +1,7 @@
 package com.dormpanel.app.ha
 
+import com.dormpanel.app.dashboard.catalog.CardAddCandidate
+import com.dormpanel.app.dashboard.catalog.CardCategory
 import com.dormpanel.app.data.Availability
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,6 +10,23 @@ import org.junit.Test
 import javax.crypto.KeyGenerator
 
 class HaCoreTest {
+    @Test fun pickerPrefersEntityRoomAndKeepsEveryRoomOfAGroup() {
+        val store = HaEntityStore()
+        store.areaRegistry(JSONArray("""[{"area_id":"a","name":"Kitchen"},{"area_id":"b","name":"Desk"}]"""))
+        store.deviceRegistry(JSONArray("""[{"id":"d","name":"Panel","area_id":"a"}]"""))
+        store.metadata["switch.one"] = HaMetadata("switch.one", "d", "", "b", false)
+        store.metadata["switch.two"] = HaMetadata("switch.two", "d", "", "", false)
+        fun project(vararg ids: String) = store.withPickerMetadata(
+            CardAddCandidate("id", CardCategory.HOME, "switch", "Switch", "", "{}", entityIds = ids.toList()))
+        assertEquals("Desk", project("switch.one").rooms.single().name)
+        assertEquals("Kitchen", project("switch.two").rooms.single().name)
+        assertEquals("Panel", project("switch.two").deviceName)
+        assertEquals(listOf("b", "a"), project("switch.one", "switch.two").rooms.map { it.id })
+        assertTrue(project("switch.unknown").rooms.isEmpty())
+        store.areaRegistry(JSONArray())
+        assertTrue(project("switch.one").rooms.isEmpty())
+    }
+
     @Test fun blankTokenOnlyReusesTheNormalizedBoundEndpoint() {
         val saved = HaEndpoint.parse("http://ha.example/panel").base
         for (equivalent in listOf("ha.example/panel/", "WS://HA.EXAMPLE:80/panel/api/websocket",

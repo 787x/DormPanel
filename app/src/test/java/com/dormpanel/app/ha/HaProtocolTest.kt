@@ -53,6 +53,7 @@ class HaProtocolTest {
         @Volatile var rejectShortcuts = false
         @Volatile var rejectDeviceServices = false
         @Volatile var switchEntryId = "outlet-entry"
+        @Volatile var denyRegistries = false
         @Volatile var failFullRegistry = false
         @Volatile var fullRegistryError = "unavailable"
         @Volatile var snapshotSwitch = "off"
@@ -96,7 +97,8 @@ class HaProtocolTest {
                             .put("success", false).put("error", JSONObject().put("code", "unauthorized")).toString())
                         return
                     }
-                    if (failFullRegistry && message.optString("type") == "config/entity_registry/list") {
+                    if (denyRegistries && "_registry/list" in message.optString("type") ||
+                        failFullRegistry && message.optString("type") == "config/entity_registry/list") {
                         webSocket.send(JSONObject().put("id", message.getInt("id")).put("type", "result")
                             .put("success", false).put("error", JSONObject().put("code", fullRegistryError)).toString())
                         return
@@ -900,6 +902,33 @@ class HaProtocolTest {
             assertEquals(100, home.entities.single().light!!.brightness)
             assertTrue(home.entities.single().isOn)
             assertFalse(home.connected)
+        }
+    }
+
+    @Test fun newSessionCannotInheritRegistryDataWhenFallbackHasLessAccess() {
+        Fixture().use { f ->
+            Fixture().use { backup ->
+                fun connect(route: Fixture, key: String) {
+                    val settings = HaConnectionSettings(BackendMode.HOME_ASSISTANT, route.server.url("/").toString())
+                    f.source.configureRoute(settings, key, "same-server", null)
+                    f.until { f.source.connected }
+                }
+                fun lamp() = f.source.catalog.candidates.single { "light.a" in it.entityIds }
+                connect(f, "primary")
+                assertEquals("Bedroom", lamp().rooms.single().name)
+                assertEquals("Lamp", lamp().deviceName)
+                backup.denyRegistries = true
+                backup.fullRegistryError = "forbidden"
+                connect(backup, "limited")
+                assertTrue(lamp().rooms.isEmpty())
+                assertEquals("", lamp().deviceName)
+                assertTrue(f.source.homeState.devices.isEmpty())
+                assertTrue(f.source.homeState.areas.isEmpty())
+                f.enqueueSocket()
+                f.areaName = "New room"
+                connect(f, "primary")
+                assertEquals("New room", lamp().rooms.single().name)
+            }
         }
     }
 

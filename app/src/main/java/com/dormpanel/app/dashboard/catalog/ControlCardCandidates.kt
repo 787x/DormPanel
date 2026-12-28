@@ -19,7 +19,8 @@ internal fun controlCardCandidates(entities: List<HomeEntity>) = entities.mapNot
     val config = SwitchCardConfiguration(target.sourceId, target.identity.deviceId,
         listOf(SwitchChannelBinding(target.identity)), entity.name)
     CardAddCandidate("control:${entity.id}", CardCategory.HOME, type, entity.name, "", config.encode(),
-        if (entity.kind == HomeKind.CLIMATE) R.string.card_climate_description else R.string.card_fan_description)
+        if (entity.kind == HomeKind.CLIMATE) R.string.card_climate_description else R.string.card_fan_description,
+        entityIds = listOf(entity.id.removePrefix("ha:")))
 }
 
 internal fun controlCardTarget(json: String, kind: HomeKind): HomeTarget? {
