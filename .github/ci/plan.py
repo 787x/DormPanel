@@ -38,6 +38,8 @@ def select(paths):
             jobs.add("ha")
         elif root == "agent-bridge":
             jobs.update(("bridge", "android"))
+        elif root == "agent-bridge-rs":
+            jobs.add("bridge")
         else:
             return ALL
     return jobs
