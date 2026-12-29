@@ -50,9 +50,54 @@ export function parseCookies(cookieHeader) {
     if (idx < 0) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
   }
   return out;
+}
+
+/**
+ * 内存滑动窗口失败限流器：仅对认证/配对失败计次，防止暴力破解而不影响正常请求。
+ */
+export class FailureRateLimiter {
+  constructor({ maxFailures = 15, windowMs = 15 * 60 * 1000 } = {}) {
+    this.maxFailures = maxFailures;
+    this.windowMs = windowMs;
+    this.buckets = new Map();
+  }
+
+  _prune(key, now) {
+    const list = this.buckets.get(key);
+    if (!list) return [];
+    const cutoff = now - this.windowMs;
+    const kept = list.filter((ts) => ts > cutoff);
+    if (kept.length === 0) this.buckets.delete(key);
+    else this.buckets.set(key, kept);
+    return kept;
+  }
+
+  isBlocked(key, now = Date.now()) {
+    return this._prune(key, now).length >= this.maxFailures;
+  }
+
+  recordFailure(key, now = Date.now()) {
+    const kept = this._prune(key, now);
+    kept.push(now);
+    this.buckets.set(key, kept);
+    // 防止极端情况下 Map 无限增长
+    if (this.buckets.size > 4096) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+    }
+  }
+
+  reset(key) {
+    this.buckets.delete(key);
+  }
 }
 
 export function buildSessionCookie(token, { secure = false, maxAgeSec = Math.floor(SESSION_TTL_MS / 1000) } = {}) {

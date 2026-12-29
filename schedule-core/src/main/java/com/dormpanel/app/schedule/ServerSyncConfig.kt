@@ -49,14 +49,19 @@ class ServerSyncConfig(context: Context) {
         }
     }
 
-    fun isActive(): Boolean = !prefs.getString("space_id", null).isNullOrBlank() &&
-        !prefs.getString("server_url", null).isNullOrBlank() &&
-        !secrets.getString("token", null).isNullOrBlank()
+    fun isActive(): Boolean = binding() != null
+
+    fun hasCorruptedToken(): Boolean {
+        val hasMeta = !prefs.getString("space_id", null).isNullOrBlank() && !prefs.getString("server_url", null).isNullOrBlank()
+        val encrypted = secrets.getString("token", null)
+        return hasMeta && !encrypted.isNullOrBlank() && runCatching { cipher.decrypt(encrypted) }.isFailure
+    }
 
     fun binding(): ServerSyncBinding? {
         val url = prefs.getString("server_url", null)?.takeIf { it.isNotBlank() } ?: return null
         val spaceId = prefs.getString("space_id", null)?.takeIf { it.isNotBlank() } ?: return null
-        val token = secrets.getString("token", null)?.let(cipher::decrypt) ?: return null
+        val encrypted = secrets.getString("token", null) ?: return null
+        val token = runCatching { cipher.decrypt(encrypted) }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
         return ServerSyncBinding(
             serverUrl = url,
             spaceId = spaceId,

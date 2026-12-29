@@ -14,6 +14,7 @@ import {
   buildSessionCookie,
   clearSessionCookie,
   validateUsername,
+  FailureRateLimiter,
 } from './auth.mjs';
 import {
   emptyState,
@@ -30,7 +31,7 @@ import {
   ensure,
   courseColors,
 } from './domain.mjs';
-import { fieldMerge } from './field-merge.mjs';
+import { fieldMerge, fieldMergeStale } from './field-merge.mjs';
 import {
   upsertLocalEntry,
   deleteLocalEntry,
@@ -101,9 +102,16 @@ export async function createSyncServer({
   publicUrl = 'http://100.93.75.119:8780',
   secureCookie = false,
   bootstrapAdmin = null,
+  rateLimitMaxFailures = 15,
 }) {
   const db = new SyncDatabase(dbPath);
-  const wsHub = new SyncWsHub(db);
+  const wsHub = new SyncWsHub(db, { publicUrl });
+  const authLimiter = new FailureRateLimiter({ maxFailures: rateLimitMaxFailures });
+
+  function clientKey(req, scope) {
+    const ip = req.socket?.remoteAddress || 'unknown';
+    return `${scope}:${ip}`;
+  }
 
   if (bootstrapAdmin && db.userCount() === 0) {
     const username = validateUsername(bootstrapAdmin.username);
@@ -115,10 +123,13 @@ export async function createSyncServer({
     });
   }
 
-  function requireAuth(req, { write = false, admin = false } = {}) {
+  function requireAuth(req, { write = false, admin = false, sessionOnly = false } = {}) {
     const auth = authenticateRequest(db, req);
     if (!auth) throw httpError(401, '未登录或令牌已失效');
     if (write && !verifyCsrf(auth, req)) throw httpError(403, 'CSRF 校验失败，请刷新页面重试');
+    if ((admin || sessionOnly) && auth.kind !== 'session') {
+      throw httpError(403, '设备令牌无权执行此管理操作，请在网页端登录后操作');
+    }
     if (admin && auth.role !== 'admin') throw httpError(403, '需要管理员权限');
     return auth;
   }
@@ -127,6 +138,9 @@ export async function createSyncServer({
     const space = db.getSpace(spaceId);
     if (!space) throw httpError(404, '课表空间不存在');
     if (space.ownerUserId !== auth.userId) throw httpError(403, '无权访问该课表空间');
+    if (auth.kind === 'device' && auth.boundSpaceId && auth.boundSpaceId !== spaceId) {
+      throw httpError(403, '当前设备令牌仅限访问已绑定的课表空间');
+    }
     return space;
   }
 
@@ -223,17 +237,26 @@ export async function createSyncServer({
 
     // 3. Auth (Login / Register / Logout / Me / Device Login)
     if (method === 'POST' && path === '/api/auth/login') {
+      const limitKey = clientKey(req, 'login');
+      if (authLimiter.isBlocked(limitKey)) {
+        throw httpError(429, '登录失败次数过多，请稍后再试');
+      }
       const body = await readJsonBody(req, 64 * 1024);
       const user = db.getUserWithPasswordByUsername(String(body.username || '').trim());
       if (!user || user.disabled || !verifyPassword(String(body.password || ''), user.passwordHash)) {
+        authLimiter.recordFailure(limitKey);
         throw httpError(401, '用户名或密码错误');
       }
+      authLimiter.reset(limitKey);
       if (body.mode === 'device') {
         const spaces = db.listSpacesForUser(user.id);
-        const targetSpaceId = body.spaceId || spaces[0]?.id || null;
+        const requestedSpaceId = body.spaceId ? String(body.spaceId) : null;
+        if (requestedSpaceId && !spaces.some((s) => s.id === requestedSpaceId)) {
+          throw httpError(403, '指定的课表空间不存在或无权访问');
+        }
         const { token, device } = issueDeviceToken(db, {
           userId: user.id,
-          spaceId: targetSpaceId,
+          spaceId: requestedSpaceId,
           name: String(body.deviceName || 'DormPanel 设备').trim().slice(0, 64),
           platform: String(body.platform || 'phone').slice(0, 24),
         });
@@ -305,11 +328,22 @@ export async function createSyncServer({
 
     // 4. Pairing Exchange (unauthenticated endpoint using one-time 6-char code)
     if (method === 'POST' && path === '/api/pair/exchange') {
+      const limitKey = clientKey(req, 'pair');
+      if (authLimiter.isBlocked(limitKey)) {
+        throw httpError(429, '配对码尝试次数过多，请稍后再试');
+      }
       const body = await readJsonBody(req, 64 * 1024);
       const code = String(body.code || '').trim().toUpperCase();
-      if (!/^[A-Z0-9]{6}$/.test(code)) throw httpError(400, '配对码格式无效');
+      if (!/^[A-Z0-9]{6}$/.test(code)) {
+        authLimiter.recordFailure(limitKey);
+        throw httpError(400, '配对码格式无效');
+      }
       const pairing = db.consumePairingCode(code);
-      if (!pairing) throw httpError(404, '配对码无效或已过期');
+      if (!pairing) {
+        authLimiter.recordFailure(limitKey);
+        throw httpError(404, '配对码无效或已过期');
+      }
+      authLimiter.reset(limitKey);
       const { token, device } = issueDeviceToken(db, {
         userId: pairing.userId,
         spaceId: pairing.spaceId,
@@ -337,6 +371,9 @@ export async function createSyncServer({
     }
     if (method === 'POST' && path === '/api/spaces') {
       const auth = requireAuth(req, { write: true });
+      if (auth.kind === 'device' && auth.boundSpaceId) {
+        throw httpError(403, '已绑定单个空间的设备令牌不能创建新空间');
+      }
       const body = await readJsonBody(req);
       const name = String(body.name || '新课表').trim().slice(0, 64);
       ensure(name.length > 0, '空间名称不能为空');
@@ -349,6 +386,9 @@ export async function createSyncServer({
         deviceId: auth.deviceId,
         summary: body.initialState ? '从设备上传初始化空间' : '新建空白空间',
       });
+      if (auth.kind === 'device' && auth.deviceId && !auth.boundSpaceId) {
+        db.bindDeviceSpace(auth.deviceId, space.id);
+      }
       return sendJson(res, 201, { space });
     }
 
@@ -358,7 +398,7 @@ export async function createSyncServer({
       const sub = spaceMatch[2] || '';
 
       if (method === 'PATCH' && sub === '') {
-        const auth = requireAuth(req, { write: true });
+        const auth = requireAuth(req, { write: true, sessionOnly: true });
         requireOwnedSpace(spaceId, auth);
         const body = await readJsonBody(req, 64 * 1024);
         const name = String(body.name || '').trim().slice(0, 64);
@@ -367,7 +407,7 @@ export async function createSyncServer({
       }
 
       if (method === 'DELETE' && sub === '') {
-        const auth = requireAuth(req, { write: true });
+        const auth = requireAuth(req, { write: true, sessionOnly: true });
         requireOwnedSpace(spaceId, auth);
         const spaces = db.listSpacesForUser(auth.userId);
         if (spaces.length <= 1) throw httpError(400, '至少保留一个课表空间');
@@ -377,7 +417,7 @@ export async function createSyncServer({
 
       // Pairing Code Generation
       if (method === 'POST' && sub === 'pairing') {
-        const auth = requireAuth(req, { write: true });
+        const auth = requireAuth(req, { write: true, sessionOnly: true });
         const space = requireOwnedSpace(spaceId, auth);
         const pairing = issuePairing(db, { userId: auth.userId, spaceId: space.id });
         const origin = req.headers.origin || publicUrl;
@@ -455,10 +495,17 @@ export async function createSyncServer({
 
           if (baseRevision === space.currentRevision) {
             nextState = incomingState;
+          } else if (baseRevision > 0) {
+            const baseRev = db.getRevision(space.id, baseRevision);
+            const mergedResult = baseRev
+              ? fieldMerge(baseRev.state, incomingState, space.state)
+              : fieldMergeStale(incomingState, space.state);
+            nextState = mergedResult.state;
+            mergeNote = mergedResult.notes.join('；');
+            merged = true;
           } else {
-            const baseRev = baseRevision > 0 ? db.getRevision(space.id, baseRevision) : null;
-            const baseState = baseRev ? baseRev.state : emptyState();
-            const mergedResult = fieldMerge(baseState, incomingState, space.state);
+            // baseRevision === 0：首次将本机课表并入目标空间
+            const mergedResult = fieldMerge(emptyState(), incomingState, space.state);
             nextState = mergedResult.state;
             mergeNote = mergedResult.notes.join('；');
             merged = true;
@@ -747,6 +794,8 @@ export async function createSyncServer({
         const today = new Date().toISOString().slice(0, 10);
         const start = url.searchParams.get('start') || today;
         const end = url.searchParams.get('end') || start;
+        date(start);
+        date(end);
         const tz = url.searchParams.get('zone') || 'Asia/Shanghai';
         const includeEvents = url.searchParams.get('includeEvents') === 'true';
         const ics = exportIcs(space.state, { start, end, zone: tz, includeEvents });
@@ -790,12 +839,12 @@ export async function createSyncServer({
 
     // 6. Devices Management
     if (method === 'GET' && path === '/api/devices') {
-      const auth = requireAuth(req);
+      const auth = requireAuth(req, { sessionOnly: true });
       return sendJson(res, 200, { devices: db.listDevicesForUser(auth.userId) });
     }
     const devMatch = /^\/api\/devices\/([^/]+)$/.exec(path);
     if (method === 'DELETE' && devMatch) {
-      const auth = requireAuth(req, { write: true });
+      const auth = requireAuth(req, { write: true, sessionOnly: true });
       const deviceId = decodeURIComponent(devMatch[1]);
       const ok = db.revokeDevice(deviceId, auth.userId);
       if (!ok) throw httpError(404, '设备不存在或已吊销');

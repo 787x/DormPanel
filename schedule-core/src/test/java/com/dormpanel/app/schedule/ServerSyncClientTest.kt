@@ -133,4 +133,41 @@ class ServerSyncClientTest {
         assertTrue(SharedAction.SYNC in server.primary)
         assertTrue(SharedAction.SERVER_DISCONNECT in server.primary)
     }
+
+    @Test
+    fun fieldMergeReplayPreservesSourcesProfilesAndTimeInvariants() {
+        val profile = TermScheduleProfile(
+            termKey = "2026-2027-1",
+            timezone = "Asia/Shanghai",
+            week1Monday = LocalDate.of(2026, 9, 7),
+            phases = listOf(SchedulePhase(LocalDate.of(2026, 9, 7), listOf(PeriodTime(1, LocalTime.of(8, 0), LocalTime.of(8, 45))))),
+        )
+        val captured = ScheduleState(
+            entries = listOf(TimetableEntry("c1", "高数", 1, 480, 570, "教一")),
+        )
+        // 上传期间本地新增了学期配置，并把课程时间改到了 600..660
+        val current = ScheduleState(
+            entries = listOf(TimetableEntry("c1", "高数", 1, 600, 660, "教一")),
+            profiles = mapOf("2026-2027-1" to profile),
+            customProfileKeys = setOf("2026-2027-1"),
+        )
+        // 服务端同时把结束时间改到了 590（与本地 600 交叉），并改了标题
+        val serverMerged = ScheduleState(
+            entries = listOf(TimetableEntry("c1", "高等数学", 1, 480, 590, "教一")),
+        )
+        val replayed = ServerFieldMerge.replay(captured, current, serverMerged)
+        assertTrue(replayed.entries[0].endMinute > replayed.entries[0].startMinute)
+        assertTrue("2026-2027-1" in replayed.profiles)
+        assertTrue("2026-2027-1" in replayed.customProfileKeys)
+    }
+
+    @Test
+    fun sharedRecordsJsonRoundTripPreservesAllBytes() {
+        val records = listOf(
+            SharedRecord("todo.list", "11111111-1111-4111-8111-111111111111", 1, true, emptyList(), listOf(0, 0, 0, 3, 65, 66, 67)),
+        )
+        val raw = ServerStateJson.encodeSharedRecords(records)
+        val decoded = ServerStateJson.decodeSharedRecords(raw)
+        assertEquals(records, decoded)
+    }
 }

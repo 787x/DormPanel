@@ -465,6 +465,10 @@ export class SyncDatabase {
     return res.changes > 0;
   }
 
+  bindDeviceSpace(deviceId, spaceId) {
+    this.db.prepare('UPDATE devices SET space_id = ? WHERE id = ?').run(spaceId, deviceId);
+  }
+
   createPairingCode({ code, userId, spaceId, expiresAt }) {
     const now = Date.now();
     this.db.prepare('DELETE FROM pairing_codes WHERE expires_at < ? OR used_at IS NOT NULL').run(now);

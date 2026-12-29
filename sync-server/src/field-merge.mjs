@@ -53,7 +53,7 @@ function toMap(list, keyField) {
   return map;
 }
 
-function mergeKeyedCollection(baseList, localList, remoteList, keyField, fieldNames, label, notes) {
+function mergeKeyedCollection(baseList, localList, remoteList, keyField, fieldNames, label, notes, sanitize = null) {
   const bMap = toMap(baseList, keyField);
   const lMap = toMap(localList, keyField);
   const rMap = toMap(remoteList, keyField);
@@ -79,7 +79,9 @@ function mergeKeyedCollection(baseList, localList, remoteList, keyField, fieldNa
     }
     // 两端都有变更且不同
     if (b !== undefined && l !== undefined && r !== undefined) {
-      out.push(mergeFields(b, l, r, fieldNames, notes, `${label}[${key}]`));
+      let merged = mergeFields(b, l, r, fieldNames, notes, `${label}[${key}]`);
+      if (sanitize) merged = sanitize(merged, l, r, notes, `${label}[${key}]`);
+      out.push(merged);
     } else if (l !== undefined && r !== undefined) {
       // 同 ID 并发新建，按最新提交保留
       out.push(l);
@@ -94,6 +96,53 @@ function mergeKeyedCollection(baseList, localList, remoteList, keyField, fieldNa
     }
   }
   return out;
+}
+
+function isoWeekday(isoDate) {
+  const [y, m, d] = String(isoDate).split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  return dow === 0 ? 7 : dow;
+}
+
+function sanitizeEvent(merged, local, _remote, notes, label) {
+  if (BigInt(merged.end) <= BigInt(merged.start)) {
+    notes.push(`${label}起止时间跨字段冲突，已整条采纳最新提交`);
+    return local;
+  }
+  return merged;
+}
+
+function sanitizeEntry(merged, local, _remote, notes, label) {
+  if (merged.endMinute <= merged.startMinute) {
+    notes.push(`${label}起止时间跨字段冲突，已整条采纳最新提交`);
+    return local;
+  }
+  return merged;
+}
+
+function sanitizeDayAdjustment(merged, local, _remote, notes, label) {
+  if (merged.mode === 'none') {
+    return { ...merged, weekday: null };
+  }
+  if (
+    merged.mode === 'weekday' &&
+    (merged.weekday == null || merged.weekday < 1 || merged.weekday > 7 || merged.weekday === isoWeekday(merged.date))
+  ) {
+    notes.push(`${label}调休规则跨字段冲突，已整条采纳最新提交`);
+    return local;
+  }
+  return merged;
+}
+
+function sanitizeOverride(merged, local, _remote, notes, label) {
+  const badMinutes = merged.startMinute != null && merged.endMinute != null && merged.endMinute <= merged.startMinute;
+  const badPeriods = merged.periodStart != null && merged.periodEnd != null && merged.periodEnd < merged.periodStart;
+  const badScope = (merged.anchorDate == null && merged.date != null) || (merged.anchorDate != null && merged.weekday != null);
+  if (badMinutes || badPeriods || badScope) {
+    notes.push(`${label}时间/范围跨字段冲突，已整条采纳最新提交`);
+    return local;
+  }
+  return merged;
 }
 
 function mergeSources(base, local, remote, notes) {
@@ -216,6 +265,8 @@ function mergeSharedRecords(base, local, remote, notes, now) {
   const rMap = toSharedMap(remote);
   const keys = [...new Set([...bMap.keys(), ...lMap.keys(), ...rMap.keys()])].sort();
   const out = [];
+  let memoCount = [...new Set([...lMap.values(), ...rMap.values()].filter((x) => x.typeId === MEMO).map((x) => x.recordId))].length;
+  let totalCount = keys.length;
 
   for (const key of keys) {
     const b = bMap.get(key);
@@ -245,13 +296,20 @@ function mergeSharedRecords(base, local, remote, notes, now) {
           const titleSame = ld.title === rd.title;
           const bodySame = ld.body === rd.body;
           if (!titleSame && ld.title !== bd.title && rd.title !== bd.title || !bodySame && ld.body !== bd.body && rd.body !== bd.body) {
-            // 备忘录正文或标题同字段冲突：保留 remote 原记录 + 生成冲突副本保存 local
-            out.push(r);
-            const suffix = ` (冲突副本 ${formatConflictStamp(now)})`;
-            const copyTitle = truncateUtf8(`${ld.title}${suffix}`, 256);
-            const copyId = randomUUID();
-            out.push(encodeSharedBack(MEMO, { title: copyTitle, body: ld.body }, copyId));
-            notes.push(`备忘录「${rd.title}」并发编辑，已自动保留冲突副本`);
+            // 备忘录正文或标题同字段冲突：若未达上限（256 备忘 / 4096 总记录）则保留 remote + 生成冲突副本，否则 LWW 保留历史
+            if (memoCount < 256 && totalCount < 4096) {
+              out.push(r);
+              const suffix = ` (冲突副本 ${formatConflictStamp(now)})`;
+              const copyTitle = truncateUtf8(`${ld.title}${suffix}`, 256);
+              const copyId = randomUUID();
+              out.push(encodeSharedBack(MEMO, { title: copyTitle, body: ld.body }, copyId));
+              memoCount++;
+              totalCount++;
+              notes.push(`备忘录「${rd.title}」并发编辑，已自动保留冲突副本`);
+            } else {
+              out.push(l);
+              notes.push(`备忘录「${rd.title}」并发编辑但备忘数量已达上限，已采纳最新提交（旧版可在历史中回退）`);
+            }
             continue;
           }
           const mergedMemo = {
@@ -354,10 +412,29 @@ function repairReferentialIntegrity(state, base, local, remote, notes) {
     }
   }
 
-  // 清理没有对应任务的悬空 todo.plan
+  // 清理没有对应任务的悬空 todo.plan，并协调 task.completed 与重复计划状态的一致性
   for (const [k, r] of [...sharedByKey.entries()]) {
-    if (r.typeId === PLAN && !sharedByKey.has(`${TASK}/${r.recordId}`)) {
-      sharedByKey.delete(k);
+    if (r.typeId === PLAN) {
+      const taskRec = sharedByKey.get(`${TASK}/${r.recordId}`);
+      if (!taskRec) {
+        sharedByKey.delete(k);
+        continue;
+      }
+      const decodedPlan = tryDecodeShared(r);
+      const task = tryDecodeShared(taskRec);
+      const p = decodedPlan?.plan;
+      if (p && task) {
+        const repeatActive = p.repeat && p.repeat !== 'NONE' && !p.ended;
+        const terminalSkipped = Boolean(p.skippedFinal);
+        const terminalDone = Boolean(p.ended) && !p.skippedFinal;
+        if ((repeatActive || terminalSkipped) && task.completed) {
+          sharedByKey.set(`${TASK}/${r.recordId}`, encodeSharedBack(TASK, { ...task, completed: false }, r.recordId));
+          notes.push(`任务「${task.text.slice(0, 16)}」存在活跃重复计划，已自动保持未完成状态`);
+        } else if (terminalDone && !task.completed) {
+          sharedByKey.set(`${TASK}/${r.recordId}`, encodeSharedBack(TASK, { ...task, completed: true }, r.recordId));
+          notes.push(`任务「${task.text.slice(0, 16)}」重复计划已终止完成，已自动同步完成状态`);
+        }
+      }
     }
   }
 
@@ -402,8 +479,8 @@ export function fieldMerge(base, local, remote, now = Date.now()) {
   const dayAdjFields = schemas.find(([n]) => n === 'dayAdjustments')[3].map(([f]) => f);
   const overrideFields = schemas.find(([n]) => n === 'classOverrides')[3].map(([f]) => f);
 
-  const events = mergeKeyedCollection(base.events, local.events, remote.events, 'id', eventsFields, '事件', notes);
-  const entries = mergeKeyedCollection(base.entries, local.entries, remote.entries, 'id', entriesFields, '课程', notes);
+  const events = mergeKeyedCollection(base.events, local.events, remote.events, 'id', eventsFields, '事件', notes, sanitizeEvent);
+  const entries = mergeKeyedCollection(base.entries, local.entries, remote.entries, 'id', entriesFields, '课程', notes, sanitizeEntry);
   const dayAdjustments = mergeKeyedCollection(
     base.dayAdjustments,
     local.dayAdjustments,
@@ -412,6 +489,7 @@ export function fieldMerge(base, local, remote, now = Date.now()) {
     dayAdjFields,
     '日期调整',
     notes,
+    sanitizeDayAdjustment,
   );
   const classOverrides = mergeKeyedCollection(
     base.classOverrides,
@@ -421,6 +499,7 @@ export function fieldMerge(base, local, remote, now = Date.now()) {
     overrideFields,
     '课程修改',
     notes,
+    sanitizeOverride,
   );
   const { sources, imported } = mergeSources(base, local, remote, notes);
   const { profiles, customProfileKeys } = mergeProfiles(base, local, remote, notes);
@@ -439,6 +518,92 @@ export function fieldMerge(base, local, remote, now = Date.now()) {
   };
 
   repairReferentialIntegrity(draft, base, local, remote, notes);
+  const validated = parseAndValidateState(draft);
+  return { state: validated, notes };
+}
+
+/**
+ * 长期离线设备的安全降级合并：当设备携带的 baseRevision 已被历史保留策略清理时，
+ * 不允许用老旧离线状态覆盖服务端最新数据；以服务端最新状态 (remote) 为主，
+ * 仅安全合入 local 中服务端不存在的新增记录，并对备忘录差异保留冲突副本。
+ */
+export function fieldMergeStale(local, remote, now = Date.now()) {
+  const notes = ['设备离线较久（基线版本已归档），已以服务端最新版本为主并保留本机新增记录'];
+  const mergeAdditive = (lList, rList, keyField) => {
+    const rMap = toMap(rList, keyField);
+    const out = [...rList];
+    for (const item of lList) {
+      if (!rMap.has(item[keyField])) out.push(item);
+    }
+    return out;
+  };
+
+  const events = mergeAdditive(local.events, remote.events, 'id');
+  const entries = mergeAdditive(local.entries, remote.entries, 'id');
+  const dayAdjustments = mergeAdditive(local.dayAdjustments, remote.dayAdjustments, 'date');
+  const classOverrides = mergeAdditive(local.classOverrides, remote.classOverrides, 'key');
+
+  const rSourceIds = new Set(remote.sources.map((s) => s.id));
+  const sources = [...remote.sources];
+  const imported = [...remote.imported];
+  for (const s of local.sources) {
+    if (!rSourceIds.has(s.id)) {
+      sources.push(s);
+      imported.push(...local.imported.filter((o) => o.sourceId === s.id));
+    }
+  }
+
+  const rProfileKeys = new Set(remote.profiles.map((p) => p.termKey));
+  const profiles = [...remote.profiles];
+  const customSet = new Set(remote.customProfileKeys);
+  for (const p of local.profiles) {
+    if (!rProfileKeys.has(p.termKey)) {
+      profiles.push(p);
+      if (local.customProfileKeys.includes(p.termKey)) customSet.add(p.termKey);
+    }
+  }
+
+  const rShared = new Map(canonicalRecords(remote.sharedRecords ?? []).map((r) => [`${r.typeId}/${r.recordId}`, r]));
+  const sharedOut = [...rShared.values()];
+  let memoCount = sharedOut.filter((r) => r.typeId === MEMO).length;
+  let totalCount = sharedOut.length;
+
+  for (const r of canonicalRecords(local.sharedRecords ?? [])) {
+    const k = `${r.typeId}/${r.recordId}`;
+    const existing = rShared.get(k);
+    if (!existing) {
+      if (totalCount < 4096 && (r.typeId !== MEMO || memoCount < 256)) {
+        sharedOut.push(r);
+        totalCount++;
+        if (r.typeId === MEMO) memoCount++;
+      }
+    } else if (r.typeId === MEMO && !eq(r, existing) && memoCount < 256 && totalCount < 4096) {
+      const ld = tryDecodeShared(r);
+      const rd = tryDecodeShared(existing);
+      if (ld && rd) {
+        const suffix = ` (离线副本 ${formatConflictStamp(now)})`;
+        const copyTitle = truncateUtf8(`${ld.title}${suffix}`, 256);
+        sharedOut.push(encodeSharedBack(MEMO, { title: copyTitle, body: ld.body }, randomUUID()));
+        memoCount++;
+        totalCount++;
+        notes.push(`备忘录「${rd.title}」存在离线差异，已自动保留离线副本`);
+      }
+    }
+  }
+
+  const draft = {
+    events,
+    entries,
+    sources,
+    imported,
+    dayAdjustments,
+    classOverrides,
+    profiles,
+    customProfileKeys: [...customSet],
+    sharedRecords: sharedOut,
+  };
+
+  repairReferentialIntegrity(draft, remote, local, remote, notes);
   const validated = parseAndValidateState(draft);
   return { state: validated, notes };
 }

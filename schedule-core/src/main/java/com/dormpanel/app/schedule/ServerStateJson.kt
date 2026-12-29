@@ -150,6 +150,41 @@ object ServerStateJson {
         return root
     }
 
+    fun encodeSharedRecords(records: List<SharedRecord>): String = JSONArray().apply {
+        records.forEach { r ->
+            put(
+                JSONObject()
+                    .put("typeId", r.typeId)
+                    .put("recordId", r.recordId)
+                    .put("schemaVersion", r.schemaVersion)
+                    .put("required", r.required)
+                    .put("dependencies", JSONArray(r.dependencies))
+                    .put("payload", r.payload.toHex()),
+            )
+        }
+    }.toString()
+
+    fun decodeSharedRecords(raw: String): List<SharedRecord> {
+        val arr = JSONArray(raw)
+        val out = mutableListOf<SharedRecord>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val deps = mutableListOf<String>()
+            o.optJSONArray("dependencies")?.let { da ->
+                for (d in 0 until da.length()) deps += da.getString(d)
+            }
+            out += SharedRecord(
+                typeId = o.getString("typeId"),
+                recordId = o.getString("recordId"),
+                schemaVersion = o.getInt("schemaVersion"),
+                required = o.optBoolean("required", false),
+                dependencies = deps,
+                payload = o.getString("payload").fromHex(),
+            )
+        }
+        return out
+    }
+
     fun decode(root: JSONObject): ScheduleState {
         val events = mutableListOf<CalendarEvent>()
         root.optJSONArray("events")?.let { arr ->

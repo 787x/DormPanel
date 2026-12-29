@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { createSyncServer } from '../src/server.mjs';
-import { emptyState, LIST, TASK, MEMO, ACADEMIC, encodeProductivity, durableRecords, wireRecords, decodeProductivity } from '../src/domain.mjs';
-import { fieldMerge } from '../src/field-merge.mjs';
+import { emptyState, LIST, TASK, MEMO, PLAN, ACADEMIC, encodeProductivity, durableRecords, wireRecords, decodeProductivity } from '../src/domain.mjs';
+import { fieldMerge, fieldMergeStale } from '../src/field-merge.mjs';
+import { parseCookies } from '../src/auth.mjs';
 import { upsertLocalEntry } from '../src/state-ops.mjs';
 
 function makeTempDir() {
@@ -309,6 +310,202 @@ test('Sync Server API: 多用户隔离、配对码、并发同步、历史一键
     assert.equal(revert.json.state.entries[0].id, 'c1');
 
     ws.close();
+  } finally {
+    await app.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fieldMerge: 跨字段不变量保护（课程起止时间交叉、调休模式冲突、重复计划与完成态冲突）', () => {
+  const listId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const taskId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+  let base = emptyState();
+  base = upsertLocalEntry(base, {
+    id: 'c-time',
+    title: '物理',
+    day: 1,
+    startMinute: 480,
+    endMinute: 570,
+    location: '教一',
+  }).state;
+  base.dayAdjustments.push({ date: '2026-10-05', mode: 'weekday', weekday: 3, label: '调休' });
+  base.sharedRecords = durableRecords([
+    encodeProductivity({ typeId: LIST, id: listId, name: '清单' }),
+    encodeProductivity({ typeId: TASK, id: taskId, listId, position: 0, completed: false, text: '背单词' }),
+  ]);
+
+  // remote: 结束时间改为 590，调休改星期四，任务设为活跃重复计划
+  const remote = structuredClone(base);
+  remote.entries[0].endMinute = 590;
+  remote.dayAdjustments[0].weekday = 4;
+  remote.sharedRecords = durableRecords([
+    encodeProductivity({ typeId: LIST, id: listId, name: '清单' }),
+    encodeProductivity({ typeId: TASK, id: taskId, listId, position: 0, completed: false, text: '背单词' }),
+    encodeProductivity({
+      typeId: PLAN,
+      id: taskId,
+      plan: {
+        anchor: { date: '2026-10-05', time: null, offset: null },
+        priority: 'NORMAL',
+        repeat: 'DAILY',
+        occurrence: 0,
+      },
+    }),
+  ]);
+
+  // local: 开始时间改为 600、结束时间改为 660；调休改为停课 none；勾选任务完成
+  const local = structuredClone(base);
+  local.entries[0].startMinute = 600;
+  local.entries[0].endMinute = 660;
+  local.dayAdjustments[0] = { date: '2026-10-05', mode: 'none', weekday: null, label: '放假' };
+  local.sharedRecords = durableRecords([
+    encodeProductivity({ typeId: LIST, id: listId, name: '清单' }),
+    encodeProductivity({ typeId: TASK, id: taskId, listId, position: 0, completed: true, text: '背单词' }),
+  ]);
+
+  // 即使两端同时改了起止时间/调休模式/重复与完成态，合并结果必须合法通过领域校验
+  const { state: merged } = fieldMerge(base, local, remote);
+  assert.ok(merged.entries[0].endMinute > merged.entries[0].startMinute);
+  assert.equal(merged.dayAdjustments[0].mode, 'none');
+  assert.equal(merged.dayAdjustments[0].weekday, null);
+  const task = wireRecords(merged.sharedRecords).filter((r) => r.typeId === TASK).map(decodeProductivity)[0];
+  assert.equal(task.completed, false);
+});
+
+test('fieldMergeStale & 长期离线同步：基线已清理时不覆盖服务端近期更新，仅合入新增与备忘副本', () => {
+  const memoId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  let remote = emptyState();
+  remote = upsertLocalEntry(remote, {
+    id: 'c-shared',
+    title: '最新服务端标题',
+    day: 1,
+    startMinute: 480,
+    endMinute: 570,
+    location: '新教室',
+  }).state;
+  remote.sharedRecords = durableRecords([
+    encodeProductivity({ typeId: MEMO, id: memoId, title: '笔记', body: '服务端最新内容' }),
+  ]);
+
+  let staleLocal = emptyState();
+  staleLocal = upsertLocalEntry(staleLocal, {
+    id: 'c-shared',
+    title: '200版本前的老标题',
+    day: 1,
+    startMinute: 480,
+    endMinute: 570,
+    location: '老教室',
+  }).state;
+  staleLocal = upsertLocalEntry(staleLocal, {
+    id: 'c-offline-new',
+    title: '离线新建课程',
+    day: 5,
+    startMinute: 600,
+    endMinute: 690,
+    location: '实验楼',
+  }).state;
+  staleLocal.sharedRecords = durableRecords([
+    encodeProductivity({ typeId: MEMO, id: memoId, title: '笔记', body: '离线老设备改写的内容' }),
+  ]);
+
+  const { state: merged, notes } = fieldMergeStale(staleLocal, remote);
+  const shared = merged.entries.find((e) => e.id === 'c-shared');
+  const added = merged.entries.find((e) => e.id === 'c-offline-new');
+  assert.equal(shared.title, '最新服务端标题');
+  assert.equal(shared.location, '新教室');
+  assert.ok(added);
+  assert.equal(added.title, '离线新建课程');
+  const memos = wireRecords(merged.sharedRecords).filter((r) => r.typeId === MEMO).map(decodeProductivity);
+  assert.equal(memos.length, 2);
+  assert.ok(notes.some((n) => n.includes('基线版本已归档')));
+});
+
+test('安全边界：设备令牌作用域隔离、WS Origin 校验、非法 Cookie 容错与登录限流', async () => {
+  assert.deepEqual(parseCookies('bad=%E0%A4%A; ok=hello%20world'), { bad: '%E0%A4%A', ok: 'hello world' });
+
+  const dir = makeTempDir();
+  const app = await createSyncServer({
+    dbPath: join(dir, 'security.sqlite'),
+    webDir: join(process.cwd(), 'web'),
+    rateLimitMaxFailures: 3,
+  });
+  const addr = await app.listen(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    const setup = await req(baseUrl, '/api/setup', {
+      method: 'POST',
+      body: { username: 'admin', password: 'password123', displayName: 'Admin' },
+    });
+    const cookie = setup.setCookie.split(';')[0];
+    const csrf = setup.json.user.csrfToken;
+    const space1 = setup.json.spaces[0].id;
+
+    // 创建第二个空间
+    const sp2Res = await req(baseUrl, '/api/spaces', {
+      method: 'POST',
+      cookie,
+      csrf,
+      body: { name: '第二个空间' },
+    });
+    assert.equal(sp2Res.status, 201);
+    const space2 = sp2Res.json.space.id;
+
+    // 为 space1 生成配对码并兑换设备 Token
+    const pair = await req(baseUrl, `/api/spaces/${space1}/pairing`, { method: 'POST', cookie, csrf });
+    const ex = await req(baseUrl, '/api/pair/exchange', {
+      method: 'POST',
+      body: { code: pair.json.code, deviceName: 'X08E', platform: 'x08e' },
+    });
+    assert.equal(ex.status, 200);
+    const devToken = ex.json.deviceToken;
+
+    // 1. 设备 Token 无法访问未绑定的 space2
+    const crossSpace = await req(baseUrl, `/api/spaces/${space2}/state`, { bearer: devToken });
+    assert.equal(crossSpace.status, 403);
+
+    // 2. 即使所属用户是 admin，设备 Token 也无法访问管理员接口、删除空间或吊销设备
+    const adminApi = await req(baseUrl, '/api/admin/users', { bearer: devToken });
+    assert.equal(adminApi.status, 403);
+    const delSpace = await req(baseUrl, `/api/spaces/${space1}`, { method: 'DELETE', bearer: devToken });
+    assert.equal(delSpace.status, 403);
+    const listDevs = await req(baseUrl, '/api/devices', { bearer: devToken });
+    assert.equal(listDevs.status, 403);
+
+    // 3. WebSocket Cookie 认证跨站 Origin 必须被拒绝 403
+    const evilWs = new WebSocket(`ws://127.0.0.1:${addr.port}/api/ws?spaceId=${space1}`, {
+      headers: { cookie, origin: 'https://evil.example' },
+    });
+    const wsStatus = await new Promise((resolve) => {
+      evilWs.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+      evilWs.on('open', () => resolve(200));
+    });
+    assert.equal(wsStatus, 403);
+
+    // 4. WebSocket Cookie 认证同源 Origin 放行
+    const goodWs = new WebSocket(`ws://127.0.0.1:${addr.port}/api/ws?spaceId=${space1}`, {
+      headers: { cookie, origin: baseUrl },
+    });
+    const goodOpen = await new Promise((resolve) => {
+      goodWs.on('open', () => resolve(true));
+      goodWs.on('error', () => resolve(false));
+    });
+    assert.equal(goodOpen, true);
+    goodWs.close();
+
+    // 5. 连续登录失败触发 429 限流
+    for (let i = 0; i < 3; i++) {
+      const fail = await req(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { username: 'admin', password: 'wrong-password' },
+      });
+      assert.equal(fail.status, 401);
+    }
+    const blocked = await req(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: { username: 'admin', password: 'password123' },
+    });
+    assert.equal(blocked.status, 429);
   } finally {
     await app.close();
     rmSync(dir, { recursive: true, force: true });

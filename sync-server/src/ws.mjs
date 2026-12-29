@@ -2,8 +2,16 @@ import { WebSocketServer } from 'ws';
 import { authenticateRequest } from './auth.mjs';
 
 export class SyncWsHub {
-  constructor(db) {
+  constructor(db, { publicUrl = null } = {}) {
     this.db = db;
+    this.allowedOrigin = null;
+    if (publicUrl) {
+      try {
+        this.allowedOrigin = new URL(publicUrl).origin;
+      } catch {
+        this.allowedOrigin = null;
+      }
+    }
     this.wss = new WebSocketServer({ noServer: true });
     this.clients = new Set();
     this.heartbeat = setInterval(() => {
@@ -54,9 +62,36 @@ export class SyncWsHub {
       socket.destroy();
       return;
     }
+    // 对浏览器 Session Cookie 认证强制校验 Origin，防止跨站 WebSocket 劫持 (CSWSH)
+    if (auth.kind === 'session') {
+      const origin = req.headers.origin;
+      const host = req.headers.host;
+      let originOk = false;
+      if (typeof origin === 'string' && origin.length > 0) {
+        try {
+          const parsed = new URL(origin);
+          if (['http:', 'https:'].includes(parsed.protocol)) {
+            if (host && parsed.host === host) originOk = true;
+            else if (this.allowedOrigin && parsed.origin === this.allowedOrigin) originOk = true;
+          }
+        } catch {
+          originOk = false;
+        }
+      }
+      if (!originOk) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
     const spaceId = url.searchParams.get('spaceId') || auth.boundSpaceId;
     if (!spaceId) {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (auth.kind === 'device' && auth.boundSpaceId && auth.boundSpaceId !== spaceId) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
     }
