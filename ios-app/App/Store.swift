@@ -1,6 +1,7 @@
 import DormCore
 import JavaScriptCore
 import SwiftUI
+import UIKit
 
 typealias JSON = [String: Any]
 struct Failure: LocalizedError {
@@ -56,20 +57,6 @@ final class Domain {
     return text
   }
 }
-struct Server: Codable {
-  var url: String, space: String, secret: String
-  var revision = 0
-  var acknowledged: String?
-  var pending: Capture?
-}
-struct DAV: Codable {
-  var url: String, secret: String, format: Int
-  var writer = UUID().uuidString.lowercased()
-  var baseline: String?
-  var pending: String?
-  var attempted: String?
-  var create = false
-}
 struct Book: Codable, Identifiable {
   var id = UUID()
   var name = "我的课表"
@@ -93,26 +80,31 @@ struct Library: Codable {
   @Published var conflict: String?
   let domain = Domain()
   var book: Book { library.books[library.index] }
-  var ready = true
+  @Published private(set) var ready = false
   var debounce: Task<Void, Never>?
   private let file = FileManager.default.urls(
     for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "DormPanel.json")
-  init() {
+  init() { loadIfAvailable() }
+  func loadIfAvailable() {
+    guard !ready, UIApplication.shared.isProtectedDataAvailable else { return }
     do {
       try FileManager.default.createDirectory(
         at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-      if FileManager.default.fileExists(atPath: file.path) {
+      do {
         let loaded = try JSONDecoder().decode(Library.self, from: Data(contentsOf: file))
         guard loaded.books.indices.contains(loaded.index) else { throw Failure("索引损坏") }
         library = loaded
+      } catch CocoaError.fileReadNoSuchFile {
+        // Only a missing file permits starting a new library.
       }
+      ready = true
     } catch {
       ready = false
       message = "本机数据无法读取，已阻止覆盖。" + error.localizedDescription
     }
   }
   func persist(_ next: Library) throws {
-    guard ready else { throw Failure("存储只读") }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable) else { throw Failure("存储只读") }
     try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtection])
     library = next
   }

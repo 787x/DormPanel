@@ -25,6 +25,11 @@ try{
  const state=run('course',{}, {title:'iOS 课程',startMinute:490,endMinute:540,day:2})
  const body={clientMutationId:crypto.randomUUID(),baseRevision:0,state}
  const saved=await api(path+'sync',body)
+ token='invalid'
+ await assert.rejects(api(path+'sync',body),/401/)
+ const renewal=await api('auth/login',{...account,mode:'device',platform:'ios'})
+ assert.ok(renewal.spaces.some(s=>s.id===login.spaces[0].id))
+ token=renewal.deviceToken
  const retry=await api(path+'sync',body)
  assert.equal(saved.revision,retry.revision)
  assert.ok(retry.idempotent)

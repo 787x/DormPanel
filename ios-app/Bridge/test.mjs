@@ -58,7 +58,10 @@ console.log('Kotlin and Node fixtures OK')
  local.entries[0].location='冲突'
  const branch=plan(local,{baseline:root.baseline})
  publish(sibling)
- assert.equal(plan(local,{baseline:root.baseline}).conflicts.length,1)
+ const conflicts=plan(local,{baseline:root.baseline}).conflicts
+ assert.equal(conflicts.length,1)
+ assert.throws(()=>plan(local,{baseline:root.baseline,choice:{}}))
+ assert.equal(plan(local,{baseline:root.baseline,choice:{[conflicts[0].key]:'remote'}}).state.entries[0].location,'更改')
  assert.equal(plan(local,{baseline:root.baseline,choice:'remote'}).state.entries[0].location,'更改')
  publish(branch)
  assert.throws(()=>plan({}))

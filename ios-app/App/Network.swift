@@ -1,6 +1,7 @@
 import DormCore
 import Foundation
 import Security
+import UIKit
 
 enum Vault {
   static func query(_ id: String) -> JSON {
@@ -138,7 +139,9 @@ final class Listing: NSObject, XMLParserDelegate {
 }
 extension Store {
   func sync() async {
-    guard !busy, ready, book.mode != "本机", conflict == nil else { return }
+    loadIfAvailable()
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      !busy, book.mode != "本机", conflict == nil else { return }
     busy = true
     defer { busy = false }
     status = "正在检查共享数据…"
@@ -161,9 +164,9 @@ extension Store {
     if s.pending == nil && s.acknowledged == book.state {
       answer = try await http.api(path + "state")
     } else {
+      let state = try json(domain.call("validate", capture.state))
       s.pending = capture
       try update { $0.server = s }
-      let state = try json(domain.call("validate", capture.state))
       answer = try await http.api(
         path + "sync",
         [
@@ -201,7 +204,25 @@ extension Store {
     {
       calls += 1
       guard calls <= 512, Date().timeIntervalSince(start) < 90 else { throw Failure("本轮预算已用完") }
-      let r = try await http.request(root + path, method, data: bytes, allow: allow)
+      try Task.checkCancellation()
+      if method == "PUT" {
+        guard total + (bytes?.count ?? 0) <= 64 * 1024 * 1024 else { throw Failure("超过同步字节预算") }
+        d.mark(path)
+        try update { $0.dav = d }
+      }
+      let r: (Data, Int)
+      do {
+        r = try await http.request(root + path, method, data: bytes, allow: allow)
+      } catch let error as URLError where method == "PUT" && DAV.notSent(error.code) {
+        d.reject(path)
+        try update { $0.dav = d }
+        throw error
+      }
+      if method == "PUT", DAV.rejected(r.1) {
+        d.reject(path)
+        try update { $0.dav = d }
+        throw Failure("HTTP \(r.1) 拒绝写入，修复连接后可重试")
+      }
       total += r.0.count + (bytes?.count ?? 0)
       guard total <= 64 * 1024 * 1024 else { throw Failure("超过同步字节预算") }
       return r
@@ -251,7 +272,12 @@ extension Store {
     }
     guard let pending = d.pending else { return }
     let plan = try json(pending)
-    for object in plan.list("objects") {
+    let objects = plan.list("objects")
+    // Older plans stored only the last path. Earlier objects were already verified.
+    if let last = d.attempted, let index = objects.firstIndex(where: { $0.str("path") == last }) {
+      for object in objects.prefix(index) { d.mark(object.str("path")) }
+    }
+    for object in objects {
       let path = object.str("path")
       guard let data = Data(base64Encoded: object.str("bytes")) else { throw Failure("本机候选损坏") }
       if d.create || plan.list("objects").count > 1 {
@@ -263,13 +289,17 @@ extension Store {
       }
       let old = try await send(path, "GET", nil, [200, 404])
       if old.1 == 404 {
-        guard d.attempted != path else { throw Failure("上传结果不确定，暂时无法回读。保留本机候选，禁止再次上传同一路径。") }
-        d.attempted = path
-        try update { $0.dav = d }
-        _ = try await send(path, "PUT", data, [200, 201, 204, 412])
+        guard d.canCreate(path) else { throw Failure("上传结果不确定，暂时无法回读。保留本机候选，禁止再次上传同一路径。") }
+        _ = try await send(path, "PUT", data, [200, 201, 204, 412] + DAV.refusals)
       }
-      guard try await send(path, "GET", nil, [200]).0 == data else {
+      let verified = old.1 == 200 ? old.0 : try await send(path, "GET", nil, [200]).0
+      guard verified == data else {
         throw Failure("共享对象回读不一致，已停止")
+      }
+      if d.canCreate(path) {
+        // A previous GET may have found an existing matching immutable object.
+        d.mark(path)
+        try update { $0.dav = d }
       }
     }
     guard var state = plan["state"] as? JSON, !plan.str("baseline").isEmpty else {
@@ -277,8 +307,7 @@ extension Store {
     }
     if d.format == 3 { state["sharedRecords"] = try json(book.state)["sharedRecords"] ?? [] }
     let next = try domain.call("validate", encode(state))
-    d.pending = nil
-    d.attempted = nil
+    d.finish()
     d.baseline = plan.str("baseline")
     d.create = false
     try update {

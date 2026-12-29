@@ -49,7 +49,9 @@ struct Root: View {
   }
   var body: some View {
     Group {
-      if lock && !unlocked {
+      if !store.ready {
+        Button("解锁设备后重新读取课表") { store.loadIfAvailable() }
+      } else if lock && !unlocked {
         Button("解锁 DormPanel", systemImage: "lock", action: authenticate)
       } else {
         GeometryReader { g in
@@ -118,7 +120,7 @@ struct Root: View {
     }
     .task(id: store.book.state + store.book.id.uuidString) {
       try? await Task.sleep(for: .milliseconds(400))
-      if !Task.isCancelled { AppleServices.refresh(store) }
+      if !Task.isCancelled && store.ready { AppleServices.refresh(store) }
     }
     .task(id: "\(phase)-\(store.book.id)-\(store.book.mode)-\(store.book.server?.secret ?? "")") {
       if phase == .active { await store.listen() }
@@ -129,9 +131,13 @@ struct Root: View {
         store.scheduleRefresh()
       }
       if p == .active {
+        store.loadIfAvailable()
         store.auto("foreground")
         reload()
       }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+      store.loadIfAvailable()
     }
     .onChange(of: stamp) { reload() }
     .onReceive(store.$library.dropFirst()) { _ in Task { @MainActor in reload() } }
@@ -152,7 +158,7 @@ extension Store {
   func scheduleRefresh() {
     let id = "com.dormpanel.timetable.refresh"
     BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
-    guard book.mode != "本机", UserDefaults.standard.object(forKey: "background") as? Bool != false
+    guard !ready || book.mode != "本机", UserDefaults.standard.object(forKey: "background") as? Bool != false
     else { return }
     let r = BGAppRefreshTaskRequest(identifier: id)
     r.earliestBeginDate = Date(timeIntervalSinceNow: 1800)
@@ -161,6 +167,7 @@ extension Store {
   func backgroundRefresh() async {
     guard UserDefaults.standard.object(forKey: "background") as? Bool != false else { return }
     scheduleRefresh()
+    guard UIApplication.shared.isProtectedDataAvailable else { return }
     await sync()
   }
 }
