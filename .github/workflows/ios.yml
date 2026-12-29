@@ -1,0 +1,52 @@
+name: DormPanel iOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['ios-app/**', '.github/workflows/ios.yml', 'fnos-app/src/**', 'sync-server/src/**']
+  pull_request:
+    paths: ['ios-app/**', '.github/workflows/ios.yml', 'fnos-app/src/**', 'sync-server/src/**']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: ios-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test domain and layout
+        run: |
+          npm ci
+          node Bridge/build.mjs
+          node Bridge/rotation.mjs
+          npm ci --prefix ../fnos-app --ignore-scripts
+          npm ci --prefix ../sync-server --ignore-scripts
+          node Bridge/server-test.mjs
+          swift test --package-path Core
+      - name: Generate project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -version
+      - name: Build simulator
+        run: |
+          xcodebuild -scheme DormPanel -project DormPanel.xcodeproj -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+      - name: Build device
+        run: |
+          xcodebuild -scheme DormPanel -project DormPanel.xcodeproj -configuration Release -destination 'generic/platform=iOS' -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R DerivedData/Build/Products/Release-iphoneos/DormPanel.app Payload/
+          ditto -c -k --keepParent Payload DormPanel-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DormPanel-iOS-unsigned
+          path: |
+            ios-app/DormPanel-unsigned.ipa
+            ios-app/DerivedData/Build/Products/Debug-iphonesimulator/DormPanel.app
+          if-no-files-found: error
