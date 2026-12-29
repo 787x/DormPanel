@@ -109,7 +109,7 @@ test('FPK 协同服务器模式：内置服务端开关启停 + FPK 作为客户
       csrf,
       body: { enabled: true, host: '127.0.0.1', port, publicUrl: serverUrl, secureCookie: false },
     });
-    assert.equal(enabled.status, 200);
+    assert.equal(enabled.status, 200, JSON.stringify(enabled.json));
     assert.equal(enabled.json.host.running, true);
     assert.equal(enabled.json.host.needsSetup, true);
 
