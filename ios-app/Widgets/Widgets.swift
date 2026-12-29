@@ -25,6 +25,10 @@ struct Provider: AppIntentTimelineProvider {
 }
 struct AgendaWidget: Widget {
   let mode: String
+
+  init() { self.init(mode: "下一节课") }
+  init(mode: String) { self.mode = mode }
+
   var body: some WidgetConfiguration {
     AppIntentConfiguration(kind: "Dorm." + mode, intent: BookIntent.self, provider: Provider()) {
       entry in
@@ -101,7 +105,7 @@ struct LiveView: Widget {
 }
 @main struct DormWidgets: WidgetBundle {
   var body: some Widget {
-    AgendaWidget(mode: "下一节课")
+    AgendaWidget()
     AgendaWidget(mode: "今日课程")
     AgendaWidget(mode: "周课表")
     AgendaWidget(mode: "待办")

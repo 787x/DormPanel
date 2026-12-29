@@ -164,7 +164,7 @@ struct SettingsPage: View {
               let left = x + width * Double(s.lane)
               let h = Double(max(16, s.end - s.start))
               let top = 160 + Double(s.start)
-              UIColor(tint(r["sharedRgb"] as? Int ?? palette[0], false)).setFill()
+              UIColor(courseTint(r["sharedRgb"] as? Int ?? palette[0], false)).setFill()
               ctx.fill(CGRect(x: left, y: top, width: width - 2, height: h - 1))
               label(
                 r.str("title") + "\n" + r.str("location") + " " + clock(s.start), left + 3, top + 2,

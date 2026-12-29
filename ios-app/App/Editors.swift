@@ -67,7 +67,7 @@ struct CourseModal: View {
                 Button {
                   rgb = value
                 } label: {
-                  Circle().fill(tint(value)).frame(width: 30, height: 30).overlay {
+                  Circle().fill(courseTint(value)).frame(width: 30, height: 30).overlay {
                     if rgb == value {
                       Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, .black)
                     }
@@ -333,7 +333,9 @@ struct RecordForm: View {
       }.navigationTitle(page.title)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-          Button("保存") { save() }.disabled(title.isEmpty)
+          ToolbarItem(placement: .confirmationAction) {
+            Button("保存") { save() }.disabled(title.isEmpty)
+          }
         }
         .onAppear {
           version = store.book.state

@@ -4,6 +4,7 @@ import CoreSpotlight
 import DormCore
 import EventKit
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 import WidgetKit
 

@@ -5,7 +5,7 @@ let palette = [
   0x0040ff, 0xbfff00, 0xff0040, 0x4000ff, 0xffbf00, 0x00ffff, 0xff4000, 0x59acff, 0x802d2d,
   0x2d806b, 0x806000, 0x00ff80, 0xff00ff, 0x00ff00, 0x008000, 0xbf43bf,
 ]
-func tint(_ rgb: Int, _ dark: Bool? = nil) -> Color {
+func courseTint(_ rgb: Int, _ dark: Bool? = nil) -> Color {
   func channel(_ shift: Int) -> Double {
     let c = Double(rgb >> shift & 255)
     guard let dark else { return c / 255 }
@@ -318,6 +318,6 @@ struct Timetable: View {
       theme == .dark ? Color(white: 0.96) : Color(red: 0.11, green: 0.14, blue: 0.165)
     )
     .padding(3).frame(width: w, height: h, alignment: .topLeading)
-    .background(tint(rgb, theme == .dark)).clipShape(RoundedRectangle(cornerRadius: 6))
+    .background(courseTint(rgb, theme == .dark)).clipShape(RoundedRectangle(cornerRadius: 6))
   }
 }
