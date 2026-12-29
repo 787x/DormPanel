@@ -170,7 +170,7 @@ export function createSyncServerPanel({ container, base, getWorkspaceId, post, o
       el(
         'p',
         { class: 'hint' },
-        '开启后，本机 fnOS 将独立提供多用户协同同步服务（含面向 iOS/手机/桌面的响应式课表 Web UI 与 WebSocket 实时推送），无需额外部署外部 ECS。',
+        '开启后，本机 fnOS 将独立提供多用户协同同步服务（含面向 iOS/手机/桌面的响应式课表 Web UI 与 WebSocket 实时推送），无需额外部署外部 ECS。内置服务端数据库独立保存在应用数据目录 sync-server-data/dormpanel-sync.sqlite 中，不随常规 FPK 加密备份导出，如需备份请单独妥善留存或导出 ICS。',
       ),
     );
 

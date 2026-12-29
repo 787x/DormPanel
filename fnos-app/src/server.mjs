@@ -130,7 +130,7 @@ export async function createApp({
   const hubObservation = hub && new HubObservation(hub);
   const workflows = hub && new AgentWorkflows(hub);
   let catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots });
-  const syncServerClient = await new SyncServerClientManager({ store, catalog }).init();
+  const syncServerClient = await new SyncServerClientManager({ store, getCatalog: () => catalog }).init();
   const syncServerHost = await new SyncServerHostManager({ store, dataDir }).init();
   async function verifyTodo(link, context) {
     const currentCatalog = catalog;
@@ -148,6 +148,7 @@ export async function createApp({
   if (hub) hub.validateTodo = verifyTodo;
   const backups = new BackupManager({ catalog, configPath, reopen: async () => {
     catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots }); backups.catalog = catalog;
+    await syncServerClient.reloadBindings();
     previews.clear(); tokens.clear(); history.tokens.clear();
   } });
   await backups.cleanupStages();
@@ -352,12 +353,14 @@ export async function createApp({
           return;
         }
         if (path === '/api/sync-server/client/pair') {
+          ensure(!internal, '仅管理员页面可连接协同服务器');
           const targetWs = input.workspaceId ?? catalog.manifest.activeId;
           const result = await syncServerClient.connectByPairing(targetWs, input);
           send(200, { ok: true, workspaceId: targetWs, ...result });
           return;
         }
         if (path === '/api/sync-server/client/login') {
+          ensure(!internal, '仅管理员页面可登录连接协同服务器');
           const targetWs = input.workspaceId ?? catalog.manifest.activeId;
           const result = await syncServerClient.connectByLogin(targetWs, input);
           send(200, { ok: true, workspaceId: targetWs, ...result });
@@ -370,6 +373,7 @@ export async function createApp({
           return;
         }
         if (path === '/api/sync-server/client/disconnect') {
+          ensure(!internal, '仅管理员页面可断开协同服务器连接');
           const targetWs = input.workspaceId ?? catalog.manifest.activeId;
           const result = await syncServerClient.disconnectWorkspace(targetWs);
           send(200, { ok: true, workspaceId: targetWs, ...result });
@@ -516,6 +520,7 @@ export async function createApp({
             productivityPersistenceStarted = true;
             await db.saveProductivity(edit, { datasetId:input.datasetId, revision:input.version }, validateContext);
           }
+          syncServerClient.scheduleAutoSync(workspaceId);
           send(200, { ...productivityStatus(catalog, db, workspaceId), localSaved:true, writeApplied:true }); return;
         }
         else if (path.startsWith('/api/courses/')) {
@@ -524,9 +529,13 @@ export async function createApp({
           if(path.endsWith('/preview')){send(200,preview);return;}
           ensure(input.previewHash===preview.businessHash,'课程预览过期');
           coursePersistenceStarted=true;const result=await db.saveCourseEdit(edit,input.version,validateCourseContext);
+          syncServerClient.scheduleAutoSync(workspaceId);
           send(200,{businessHash:result.businessHash,version:db.frame.revision,localSaved:true,dirty:db.dirty(),pending:!!db.frame.pending,receipt:db.frame.receipt,otherDevicesReceived:'unknown'});return;
         }
-        else if (path === "/api/edit") await db.edit(input.operation, input.version);
+        else if (path === "/api/edit") {
+          await db.edit(input.operation, input.version);
+          syncServerClient.scheduleAutoSync(workspaceId);
+        }
         else if (path === "/api/refresh" || path === "/api/sync") {
           if (
             syncServerClient.getBinding(workspaceId) &&
@@ -614,10 +623,12 @@ export async function createApp({
             input.version,
           );
           previews.delete(input.id);
+          syncServerClient.scheduleAutoSync(workspaceId);
         } else if (path === "/api/connections/test") {
           send(200, await catalog.test(input)); return;
         } else if (path === "/api/manage") {
           const result = await catalog.manage(input);
+          if (catalog.manifest?.activeId) syncServerClient.ensureSocket(catalog.manifest.activeId);
           send(200, { ok: true, ...result, catalogVersion: catalog.manifest.revision }); return;
         }
         send(200, { ok: true, version: db.frame.revision });

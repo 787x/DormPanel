@@ -1,4 +1,7 @@
 import WebSocket from 'ws';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { ensure } from './protocol.mjs';
 import { canonical } from './workspace.mjs';
@@ -6,6 +9,26 @@ import { emptyState } from './merge.mjs';
 import { businessHash } from './v3-protocol.mjs';
 
 const BINDINGS_FILE = 'sync-server-client.json';
+const __dirname = dirname(fileURLToPath(import.meta.url));
+let cachedFieldMerge = null;
+
+async function getFieldMerge() {
+  if (cachedFieldMerge) return cachedFieldMerge;
+  const candidates = [
+    resolve(__dirname, '../sync-server/src/field-merge.mjs'),
+    resolve(__dirname, '../../sync-server/src/field-merge.mjs'),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      const mod = await import(pathToFileURL(p).href);
+      if (typeof mod.fieldMerge === 'function') {
+        cachedFieldMerge = mod.fieldMerge;
+        return cachedFieldMerge;
+      }
+    }
+  }
+  return null;
+}
 
 function normalizeUrl(raw) {
   ensure(typeof raw === 'string' && raw.trim().length > 0, '请填写协同服务器地址');
@@ -111,25 +134,52 @@ async function fetchJson(url, { method = 'GET', bearer = null, body = undefined,
  * 按工作区保存独立绑定（不覆盖原 WebDAV / NAS 本地连接与数据），所有本地写入均通过 Workspace.tx 事务保护。
  */
 export class SyncServerClientManager {
-  constructor({ store, catalog }) {
+  constructor({ store, catalog = null, getCatalog = null }) {
     this.store = store;
-    this.catalog = catalog;
+    this._catalog = catalog;
+    this._getCatalog = getCatalog;
     this.bindings = {};
     this.sockets = new Map(); // workspaceId -> { ws, online, timer }
+    this.autoTimers = new Map(); // workspaceId -> Timeout
     this.syncing = new Map(); // workspaceId -> Promise
     this.closed = false;
   }
 
+  get catalog() {
+    return this._getCatalog ? this._getCatalog() : this._catalog;
+  }
+
   async init() {
+    await this.reloadBindings();
+    return this;
+  }
+
+  async reloadBindings() {
+    for (const id of [...this.sockets.keys()]) this._closeSocket(id);
+    for (const timer of this.autoTimers.values()) clearTimeout(timer);
+    this.autoTimers.clear();
+    this.bindings = {};
     const saved = await this.store.read(BINDINGS_FILE);
     if (saved && saved.schema === 1 && saved.bindings && typeof saved.bindings === 'object') {
       this.bindings = saved.bindings;
     }
-    const activeId = this.catalog.manifest?.activeId;
+    const activeId = this.catalog?.manifest?.activeId;
     if (activeId && this.bindings[activeId]) {
       this.ensureSocket(activeId);
     }
-    return this;
+  }
+
+  scheduleAutoSync(workspaceId, delayMs = 600) {
+    if (this.closed || !workspaceId || !this.bindings[workspaceId]) return;
+    const prev = this.autoTimers.get(workspaceId);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      this.autoTimers.delete(workspaceId);
+      if (this.closed || !this.bindings[workspaceId]) return;
+      this.syncWorkspace(workspaceId, 'fnOS 自动同步').catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    this.autoTimers.set(workspaceId, timer);
   }
 
   async _persist() {
@@ -223,6 +273,8 @@ export class SyncServerClientManager {
 
   close() {
     this.closed = true;
+    for (const timer of this.autoTimers.values()) clearTimeout(timer);
+    this.autoTimers.clear();
     for (const id of [...this.sockets.keys()]) {
       this._closeSocket(id);
     }
@@ -275,6 +327,8 @@ export class SyncServerClientManager {
     const db = await this.catalog.load(workspaceId);
     let targetSpace = null;
     const newName = String(createSpaceName || '').trim();
+    const hasExistingSpaces = Array.isArray(login.spaces) && login.spaces.length > 0;
+    const createdNew = Boolean(newName) || !hasExistingSpaces;
     if (newName) {
       const created = await fetchJson(`${base}/api/spaces`, {
         method: 'POST',
@@ -282,7 +336,7 @@ export class SyncServerClientManager {
         body: { name: newName, initialState: serializeForServer(db.snapshot().local) },
       });
       targetSpace = created.space;
-    } else if (Array.isArray(login.spaces) && login.spaces.length > 0) {
+    } else if (hasExistingSpaces) {
       targetSpace = login.spaces[0];
     } else {
       const created = await fetchJson(`${base}/api/spaces`, {
@@ -300,9 +354,9 @@ export class SyncServerClientManager {
       username: login.user.username,
       deviceId: login.device.id,
       deviceToken: login.deviceToken,
-      baseRevision: newName ? Number(targetSpace.currentRevision || 1) : uploadLocalFirst ? 0 : Number(targetSpace.currentRevision || 0),
+      baseRevision: createdNew ? Number(targetSpace.currentRevision || 1) : uploadLocalFirst ? 0 : Number(targetSpace.currentRevision || 0),
       businessHash: targetSpace.businessHash || '',
-      lastSyncAt: newName ? Date.now() : 0,
+      lastSyncAt: createdNew ? Date.now() : 0,
       lastMergeNote: '',
       lastError: '',
       pendingMutationId: null,
@@ -310,7 +364,7 @@ export class SyncServerClientManager {
     this.bindings[workspaceId] = binding;
     await this._persist();
 
-    const result = newName
+    const result = createdNew
       ? { status: this.publicStatus(workspaceId), revision: binding.baseRevision, merged: false, mergeNote: '' }
       : uploadLocalFirst
         ? await this.syncWorkspace(workspaceId, 'fnOS 登录上传并合并')
@@ -370,9 +424,19 @@ export class SyncServerClientManager {
           if (pulled.state) {
             const preserveShared = snap.version === 2 || snap.local.sharedRecords !== undefined;
             const nextLocal = deserializeFromServer(pulled.state, preserveShared);
+            const mergeFn = await getFieldMerge();
+            let stillDirty = false;
             await db.tx((frame) => {
               if (businessHash(frame.local) === capturedHash) {
                 frame.local = nextLocal;
+              } else {
+                stillDirty = true;
+                if (mergeFn) {
+                  const replayed = mergeFn(capturedState, frame.local, nextLocal).state;
+                  frame.local = preserveShared || replayed.sharedRecords?.length
+                    ? replayed
+                    : canonical({ ...replayed, sharedRecords: undefined });
+                }
               }
             });
             b.baseRevision = Number(pulled.revision ?? b.baseRevision);
@@ -380,6 +444,7 @@ export class SyncServerClientManager {
             b.lastSyncAt = Date.now();
             b.lastError = '';
             await this._persist();
+            if (stillDirty) this.scheduleAutoSync(workspaceId, 250);
             return { status: this.publicStatus(workspaceId), revision: b.baseRevision, merged: false, mergeNote: '' };
           }
         }
@@ -398,12 +463,23 @@ export class SyncServerClientManager {
             state: serializeForServer(capturedState),
           },
         });
+        let stillDirty = false;
         if (res.state) {
           const preserveShared = snap.version === 2 || snap.local.sharedRecords !== undefined;
           const nextLocal = deserializeFromServer(res.state, preserveShared);
+          const mergeFn = await getFieldMerge();
           await db.tx((frame) => {
             if (businessHash(frame.local) === capturedHash) {
               frame.local = nextLocal;
+            } else {
+              // 上传期间本地产生了新编辑：将 (captured -> frame.local) 无损重放到服务端结果上，随后自动续传
+              stillDirty = true;
+              if (mergeFn) {
+                const replayed = mergeFn(capturedState, frame.local, nextLocal).state;
+                frame.local = preserveShared || replayed.sharedRecords?.length
+                  ? replayed
+                  : canonical({ ...replayed, sharedRecords: undefined });
+              }
             }
           });
         }
@@ -415,6 +491,7 @@ export class SyncServerClientManager {
         b.pendingMutationId = null;
         await this._persist();
         this.ensureSocket(workspaceId);
+        if (stillDirty) this.scheduleAutoSync(workspaceId, 250);
         return {
           status: this.publicStatus(workspaceId),
           revision: b.baseRevision,
@@ -434,6 +511,11 @@ export class SyncServerClientManager {
   }
 
   async disconnectWorkspace(workspaceId) {
+    const timer = this.autoTimers.get(workspaceId);
+    if (timer) {
+      clearTimeout(timer);
+      this.autoTimers.delete(workspaceId);
+    }
     this._closeSocket(workspaceId);
     delete this.bindings[workspaceId];
     await this._persist();

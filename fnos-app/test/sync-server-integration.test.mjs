@@ -202,3 +202,163 @@ test('FPK 协同服务器模式：内置服务端开关启停 + FPK 作为客户
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('FPK 协同服务器安全边界与自动推送：拒绝内部 Agent 通道改绑 + 本地编辑自动防抖推送 + 上传期并发重放', async () => {
+  const dir = makeTempDir('dp-fnos-sync-auto-');
+  const app = await createApp({
+    dataDir: join(dir, 'var'),
+    configPath: join(dir, 'etc', 'webdav.json'),
+  });
+  try {
+    const initSchedule = await callApp(app.server, 'GET', '/api/schedule?origin=http://fnos.local');
+    const csrf = initSchedule.json.csrf;
+    const wsId = initSchedule.json.workspaceId;
+
+    // 1. 内部 Agent/CLI 通道严禁绕过管理员审批调用 client/pair, client/login, client/disconnect 与 host/config
+    for (const blockedPath of [
+      '/api/sync-server/client/pair',
+      '/api/sync-server/client/login',
+      '/api/sync-server/client/disconnect',
+      '/api/sync-server/host/config',
+    ]) {
+      const res = await app.agents.dispatch('POST', blockedPath, {
+        serverUrl: 'http://127.0.0.1:9999',
+        code: 'ABC234',
+      });
+      assert.ok([400, 403].includes(res.status), `${blockedPath} should reject internal channel, got ${res.status}`);
+    }
+
+    // 2. 启动内置协同服务器并用账号密码登录连接（创建新空间不产生多余空合并）
+    const port = 19800 + Math.floor(Math.random() * 1000);
+    const serverUrl = `http://127.0.0.1:${port}`;
+    await callApp(app.server, 'POST', '/api/sync-server/host/config', {
+      csrf,
+      body: { enabled: true, host: '127.0.0.1', port, publicUrl: serverUrl, secureCookie: false },
+    });
+    const setupRes = await callApp(app.server, 'POST', '/api/sync-server/host/setup', {
+      csrf,
+      body: { username: 'nasuser', password: 'password123', displayName: 'NAS User' },
+    });
+    assert.equal(setupRes.status, 200);
+
+    const loginConn = await callApp(app.server, 'POST', '/api/sync-server/client/login', {
+      csrf,
+      body: {
+        serverUrl,
+        username: 'nasuser',
+        password: 'password123',
+        createSpaceName: '自动推送空间',
+      },
+    });
+    assert.equal(loginConn.status, 200, JSON.stringify(loginConn.json));
+    assert.equal(loginConn.json.revision, 1);
+    const spaceId = loginConn.json.status.spaceId;
+
+    // 3. 在 FPK 通过标准 /api/edit 新增课程，验证无需手动同步，自动防抖推送至协同服务器
+    const editRes = await callApp(app.server, 'POST', '/api/edit', {
+      csrf,
+      body: {
+        workspaceId: wsId,
+        version: app.db.frame.revision,
+        operation: {
+          kind: 'entry',
+          action: 'upsert',
+          value: {
+            id: 'auto-c1',
+            title: '自动推送测试课',
+            day: 2,
+            startMinute: 540,
+            endMinute: 630,
+            location: '主楼 108',
+          },
+        },
+      },
+    });
+    assert.equal(editRes.status, 200, JSON.stringify(editRes.json));
+
+    // 等待防抖自动同步落地到服务端（最多等 3s）
+    let syncedOnServer = false;
+    for (let i = 0; i < 30; i++) {
+      const sp = app.syncServerHost.instance.db.getSpace(spaceId);
+      if (sp.currentRevision >= 2 && sp.state.entries.some((e) => e.id === 'auto-c1')) {
+        syncedOnServer = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(syncedOnServer, true, 'FPK 本地编辑后应自动防抖推送至协同服务器');
+
+    // 4. 模拟上传期间的并发本地编辑：远端先有新课 remote-c2，同时本地在 sync 飞行期间又新增 local-c3
+    const pair2 = await callApp(app.server, 'POST', '/api/sync-server/host/pairing', {
+      csrf,
+      body: { spaceId },
+    });
+    const ex2 = await fetch(`${serverUrl}/api/pair/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: pair2.json.pairing.code, deviceName: 'Phone', platform: 'phone' }),
+    }).then((r) => r.json());
+    const spBefore = app.syncServerHost.instance.db.getSpace(spaceId);
+    const remoteState = structuredClone(spBefore.state);
+    remoteState.entries.push({
+      id: 'remote-c2',
+      title: '手机端新增课',
+      day: 4,
+      startMinute: 600,
+      endMinute: 690,
+      location: '教三 302',
+    });
+    await fetch(`${serverUrl}/api/spaces/${spaceId}/sync`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ex2.deviceToken}` },
+      body: JSON.stringify({
+        baseRevision: spBefore.currentRevision,
+        clientMutationId: 'mut-phone-c2',
+        summary: 'Phone 新增',
+        state: JSON.parse(JSON.stringify(remoteState, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))),
+      }),
+    });
+
+    // 先在本地加一门课触发上传，在 syncWorkspace 发出瞬间再并发修改本地加第二门课
+    await app.db.tx((f) => {
+      f.local.entries.push({
+        id: 'local-c3',
+        title: '本地并发课A',
+        day: 5,
+        startMinute: 480,
+        endMinute: 570,
+        location: '教一 101',
+      });
+    });
+    const syncPromise = app.syncServerClient.syncWorkspace(wsId, '并发测试');
+    // 在同步在途时立即再写入一门本地新课
+    await app.db.tx((f) => {
+      f.local.entries.push({
+        id: 'local-c4',
+        title: '上传期间本地新课B',
+        day: 5,
+        startMinute: 600,
+        endMinute: 690,
+        location: '教一 102',
+      });
+    });
+    await syncPromise;
+
+    // 等待自动续传完成，验证服务端与本地均同时保留 auto-c1、remote-c2、local-c3、local-c4 四门课（零丢失）
+    let allFourPresent = false;
+    for (let i = 0; i < 30; i++) {
+      const sp = app.syncServerHost.instance.db.getSpace(spaceId);
+      const ids = new Set(sp.state.entries.map((e) => e.id));
+      if (ids.has('auto-c1') && ids.has('remote-c2') && ids.has('local-c3') && ids.has('local-c4')) {
+        allFourPresent = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(allFourPresent, true, '上传期间并发本地编辑与远端修改应通过三方重放全部保留');
+  } finally {
+    await new Promise((resolve) => app.server.close(resolve));
+    await app.syncServerHost.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
