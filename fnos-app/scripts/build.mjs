@@ -4,6 +4,10 @@ const root = new URL('../', import.meta.url), build = new URL('../build/dormpane
 await mkdir(build, { recursive: true });
 for (const folder of ['cmd', 'config', 'wizard', 'app/ui/images', 'app/server', 'app/bin']) await mkdir(new URL(folder + '/', build), { recursive: true });
 for (const name of ['src', 'web']) await cp(new URL(name, root), new URL('app/server/' + name, build), { recursive: true });
+const syncServerSrc = new URL('../sync-server/', root);
+for (const name of ['src', 'web']) {
+  await cp(new URL(name, syncServerSrc), new URL('app/server/sync-server/' + name, build), { recursive: true });
+}
 for (const name of ['package.json', 'package-lock.json']) await cp(new URL(name, root), new URL('app/server/' + name, build));
 // npm ci 的运行依赖是纯 JS；不打包开发机二进制、缓存或开发依赖。
 if (!process.env.npm_execpath) throw Error('请使用 npm run build');

@@ -1,3 +1,4 @@
+import { createSyncServerPanel } from './sync-server.js';
 import {installCourseManagement} from './course-management.js';
 import {installProductivity} from './productivity.js';
 import { scheduleStatus } from './sync-status.js';
@@ -78,10 +79,10 @@ function navigate(page) {
   currentPage = page;
   productivity.leave();
   if (['todo','memo','academic'].includes(page)) void productivity.open(page, workspaceId);
-  for (const id of ['dashboard','dataSources','history','backups']) $(id).hidden = id !== page;
+  for (const id of ['dashboard','dataSources','history','backups','syncServer']) $(id).hidden = id !== page;
   $('dashboardActions').hidden = page !== 'dashboard';
-  $('pageTitle').textContent = {dashboard:'课程表',dataSources:'课程表与共享',history:'历史版本',backups:'备份与维护',todo:'Todo',memo:'备忘',academic:'作业／考试'}[page];
-  for (const [id,target] of [['schedulePage','dashboard'],['sourcesPage','dataSources'],['historyPage','history'],['backupsPage','backups'],['todoPage','todo'],['memoPage','memo'],['academicPage','academic']]) {
+  $('pageTitle').textContent = {dashboard:'课程表',dataSources:'课程表与共享',history:'历史版本',backups:'备份与维护',syncServer:'协同服务器',todo:'Todo',memo:'备忘',academic:'作业／考试'}[page];
+  for (const [id,target] of [['schedulePage','dashboard'],['sourcesPage','dataSources'],['historyPage','history'],['backupsPage','backups'],['syncServerPage','syncServer'],['todoPage','todo'],['memoPage','memo'],['academicPage','academic']]) {
     $(id).setAttribute('aria-current', target === page ? 'page' : 'false');
   }
   window.scrollTo(0,0);
@@ -1258,7 +1259,7 @@ async function switchWorkspace(id) {
   }
   switching = true; isolateEditing();invalidateHistory(); invalidateBackup(); ++viewEpoch; $('workspaceSelect').disabled = true;
   productivity.leave();
-  for (const id of ['dashboard', 'dashboardActions', 'dataSources','history','backups']) $(id).inert = true;
+  for (const id of ['dashboard', 'dashboardActions', 'dataSources','history','backups','syncServer']) $(id).inert = true;
   $('editor').close();
   try {
     await post('/api/manage', { action: 'workspace.switch', targetId: id });
@@ -1266,7 +1267,7 @@ async function switchWorkspace(id) {
   } catch (e) { if(e instanceof DetachedWriteResult)return;await notifyUser(e.message); await load(); }
   finally {
     switching = false; $('workspaceSelect').disabled = false;
-    for (const id of ['dashboard', 'dashboardActions', 'dataSources','history','backups']) $(id).inert = false;
+    for (const id of ['dashboard', 'dashboardActions', 'dataSources','history','backups','syncServer']) $(id).inert = false;
   }
 }
 function chooseEndpoint(w) {
@@ -1436,7 +1437,15 @@ function connectionDialog(type, c = null) {
 }
 $('workspaceSelect').onchange = () => switchWorkspace($('workspaceSelect').value);
 function showSources(open) { navigate(open ? 'dataSources' : 'dashboard'); }
+const syncServerPanel = createSyncServerPanel({
+  container: $('syncServer'),
+  base,
+  getWorkspaceId: () => workspaceId,
+  post,
+  onSynced: () => load(),
+});
 $('sourcesPage').onclick = () => showSources(true);
+$('syncServerPage').onclick = () => { navigate('syncServer'); void syncServerPanel.open(); };
 $('todoPage').onclick = () => navigate('todo');
 $('memoPage').onclick = () => navigate('memo');
 $('academicPage').onclick = () => navigate('academic');

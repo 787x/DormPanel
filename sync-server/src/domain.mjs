@@ -4,8 +4,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const vendorDir = join(here, 'vendor-core');
+const fpkEmbeddedDir = join(here, '../../src');
 const fnosDir = join(here, '../../fnos-app/src');
-const coreRoot = existsSync(join(vendorDir, 'protocol.mjs')) ? vendorDir : fnosDir;
+const coreRoot = existsSync(join(vendorDir, 'protocol.mjs'))
+  ? vendorDir
+  : existsSync(join(fpkEmbeddedDir, 'protocol.mjs'))
+    ? fpkEmbeddedDir
+    : fnosDir;
 
 async function loadCore(name) {
   return import(pathToFileURL(join(coreRoot, name)).href);
