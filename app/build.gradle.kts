@@ -30,8 +30,8 @@ android {
         applicationId = "com.dormpanel.app"
         minSdk = 28
         targetSdk = 37
-        versionCode = 25
-        versionName = "0.3.0"
+        versionCode = 28
+        versionName = "0.3.1-rc.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
