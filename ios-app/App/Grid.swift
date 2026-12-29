@@ -62,9 +62,9 @@ struct Timetable: View {
       mode: store.book.days,
       weekend: rows.contains { $0.str("date") >= Week.key(Week.add(first, 5)) })
   }
-  func axis(_ dates: [Date]) -> Axis {
+  func axis(_ dates: [Date]) -> DormCore.Axis {
     guard store.book.periods, let p = profile, p.str("timezone") == TimeZone.current.identifier
-    else { return Axis([]) }
+    else { return DormCore.Axis([]) }
     let all = dates.map { date in
       p.list("phases").filter { $0.str("effectiveFrom") <= Week.key(date) }.max {
         $0.str("effectiveFrom") < $1.str("effectiveFrom")
@@ -74,7 +74,7 @@ struct Timetable: View {
         return b > a ? a..<b : nil
       } ?? []
     }
-    return Axis(all.allSatisfy { $0 == all.first } ? all.first ?? [] : [])
+    return DormCore.Axis(all.allSatisfy { $0 == all.first } ? all.first ?? [] : [])
   }
   var body: some View {
     GeometryReader { g in
