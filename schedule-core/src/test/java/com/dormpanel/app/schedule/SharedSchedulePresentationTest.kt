@@ -7,8 +7,12 @@ class SharedSchedulePresentationTest {
     private fun state(mode: SharedMode) = SharedSchedulePresentation(mode = mode, ready = true)
     @Test fun protocolActionMatrix() {
         val expected = mapOf(
-            SharedMode.UNCONFIGURED to emptySet(), SharedMode.UNBOUND to setOf(SharedAction.CREATE, SharedAction.JOIN),
-            SharedMode.V1 to emptySet(), SharedMode.V2 to setOf(SharedAction.SYNC), SharedMode.V3 to setOf(SharedAction.SYNC))
+            SharedMode.UNCONFIGURED to setOf(SharedAction.SERVER_CONNECT),
+            SharedMode.UNBOUND to setOf(SharedAction.SERVER_CONNECT, SharedAction.CREATE, SharedAction.JOIN),
+            SharedMode.V1 to emptySet(),
+            SharedMode.V2 to setOf(SharedAction.SYNC, SharedAction.SERVER_CONNECT),
+            SharedMode.V3 to setOf(SharedAction.SYNC, SharedAction.SERVER_CONNECT),
+            SharedMode.SERVER to setOf(SharedAction.SYNC, SharedAction.SERVER_DISCONNECT))
         for ((mode, primary) in expected) assertEquals(mode.name, primary, state(mode).primary)
         assertTrue(SharedAction.CREATE_V2 in state(SharedMode.UNBOUND).actions)
         assertTrue(SharedAction.MIGRATE_V1 in state(SharedMode.V1).actions)
