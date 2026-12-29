@@ -1,10 +1,11 @@
 package com.dormpanel.app.schedule
 
 /** User-facing facts, independent of diagnostic prose and protocol implementation. */
-enum class SharedMode { UNKNOWN, UNCONFIGURED, UNBOUND, V1, V2, V3 }
+enum class SharedMode { UNKNOWN, UNCONFIGURED, UNBOUND, V1, V2, V3, SERVER }
 enum class SharedLocalRead { LOADING, LOADED, FAILED }
 enum class SharedAction(val group: String) {
     SYNC("日常"), CREATE("日常"), JOIN("日常"), CONFLICT("日常"),
+    SERVER_CONNECT("日常"), SERVER_DISCONNECT("日常"),
     ENDPOINT("连接与位置"), CERTIFICATE("连接与位置"),
     MIGRATE_V1("旧版兼容与升级"), MIGRATE_V3("旧版兼容与升级"), JOIN_MIGRATED("旧版兼容与升级"),
     CREATE_V2("旧版兼容与升级"), JOIN_V2("旧版兼容与升级"), SWITCH("更换课表与恢复"),
@@ -22,7 +23,7 @@ data class SharedSchedulePresentation(
     val bindingId: String? = null, val confirmationRejected: Boolean = false,
     val revision: String? = null, val writeBlocked: Boolean = false
 ) {
-    val bound get() = mode in setOf(SharedMode.V1, SharedMode.V2, SharedMode.V3)
+    val bound get() = mode in setOf(SharedMode.V1, SharedMode.V2, SharedMode.V3, SharedMode.SERVER)
     val actions: Set<SharedAction> get() = buildSet {
         add(SharedAction.DETAILS)
         if (localRead == SharedLocalRead.FAILED) { if (recovery && mode == SharedMode.V3) add(SharedAction.RECOVER); return@buildSet }
@@ -35,11 +36,12 @@ data class SharedSchedulePresentation(
             return@buildSet
         }
         when (mode) {
-            SharedMode.UNBOUND -> addAll(listOf(SharedAction.CREATE, SharedAction.JOIN, SharedAction.CREATE_V2, SharedAction.JOIN_V2, SharedAction.CERTIFICATE, SharedAction.DIAGNOSE))
+            SharedMode.UNBOUND -> addAll(listOf(SharedAction.SERVER_CONNECT, SharedAction.CREATE, SharedAction.JOIN, SharedAction.CREATE_V2, SharedAction.JOIN_V2, SharedAction.CERTIFICATE, SharedAction.DIAGNOSE))
             SharedMode.V1 -> addAll(listOf(SharedAction.MIGRATE_V1, SharedAction.CERTIFICATE))
-            SharedMode.V2 -> addAll(listOf(SharedAction.SYNC, SharedAction.MIGRATE_V3, SharedAction.JOIN_MIGRATED, SharedAction.SWITCH, SharedAction.CERTIFICATE, SharedAction.DIAGNOSE, SharedAction.INSPECT_V2))
-            SharedMode.V3 -> { addAll(listOf(SharedAction.SYNC, SharedAction.ENDPOINT)); if (migrated) add(SharedAction.AUDIT) }
-            SharedMode.UNCONFIGURED -> add(SharedAction.CERTIFICATE)
+            SharedMode.V2 -> addAll(listOf(SharedAction.SYNC, SharedAction.SERVER_CONNECT, SharedAction.MIGRATE_V3, SharedAction.JOIN_MIGRATED, SharedAction.SWITCH, SharedAction.CERTIFICATE, SharedAction.DIAGNOSE, SharedAction.INSPECT_V2))
+            SharedMode.V3 -> { addAll(listOf(SharedAction.SYNC, SharedAction.SERVER_CONNECT, SharedAction.ENDPOINT)); if (migrated) add(SharedAction.AUDIT) }
+            SharedMode.SERVER -> addAll(listOf(SharedAction.SYNC, SharedAction.SERVER_DISCONNECT))
+            SharedMode.UNCONFIGURED -> addAll(listOf(SharedAction.SERVER_CONNECT, SharedAction.CERTIFICATE))
             else -> Unit
         }
     }
@@ -52,8 +54,9 @@ data class SharedSchedulePresentation(
             mode == SharedMode.UNKNOWN -> "无法安全确定共享状态，请查看诊断；暂不创建或切换课表"
             transition -> "有未完成的课表变更，请继续处理；原数据和恢复记录保留"
             conflict -> "有修改冲突，请查看并处理；双方内容已保留"
-            mode == SharedMode.UNCONFIGURED -> "尚未开启共享；请先设置连接"
+            mode == SharedMode.UNCONFIGURED -> "尚未开启共享；请先连接协同服务器或设置 WebDAV"
             mode == SharedMode.UNBOUND -> "连接已配置，尚未加入或创建共享课表"
+            mode == SharedMode.SERVER -> "已连接协同服务器 · 自动合并同步"
             mode == SharedMode.V1 -> "已开启旧版共享；请在管理中查看兼容升级步骤"
             else -> "已开启共享"
         })

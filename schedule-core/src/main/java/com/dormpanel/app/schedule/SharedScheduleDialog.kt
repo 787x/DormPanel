@@ -70,6 +70,8 @@ object SharedScheduleDialog {
                 view.isEnabled = if (id == SharedAction.SYNC) sync.canSync else
                     id in ui.actions && !sync.busy && (id in setOf(SharedAction.DETAILS, SharedAction.RECOVER) || source.ready && !source.applyingSnapshot && !source.error)
                 if (id == SharedAction.SYNC) view.text = if (ui.transition) "继续处理未完成操作" else "立即同步"
+                if (id == SharedAction.SERVER_CONNECT) view.text = if (ui.mode in setOf(SharedMode.V2, SharedMode.V3)) "切换到协同服务器（保留 WebDAV 绑定）" else "连接协同服务器（推荐 · 免冲突）"
+                if (id == SharedAction.SERVER_DISCONNECT) view.text = if (source.syncStore?.isV3() == true || sync.settings.folder.isNotBlank()) "切回 WebDAV 模式（断开协同服务器）" else "断开协同服务器连接（保留本机数据）"
             }
             for (view in connectionViews) view.visibility = if (connectionVisible && !bound()) android.view.View.VISIBLE else android.view.View.GONE
             folderLabel.visibility = android.view.View.VISIBLE
@@ -106,6 +108,60 @@ object SharedScheduleDialog {
                 registered[id] = this
                 fields.addView(this)
             }
+        }
+        button(SharedAction.SERVER_CONNECT, "连接协同服务器（推荐 · 免冲突）", false) {
+            val form = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+            fun entry(hint: String, value: String = "", secret: Boolean = false) = EditText(context).apply {
+                this.hint = hint; contentDescription = hint; setText(value); setSingleLine()
+                if (secret) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                form.addView(this)
+            }
+            form.addView(TextView(context).apply {
+                text = "连接 ECS 协同服务器后，所有设备实时同步并自动字段级合并，无需人工处理冲突弹窗。推荐在网页「管理」页生成 6 位配对码直连，或直接使用账号密码登录。"
+            })
+            val serverIn = entry("服务器地址", ServerSyncConfig.DEFAULT_SERVER_URL)
+            val pairCodeIn = entry("6 位配对码（填此项可免输账号密码）")
+            val uploadLocalCheck = CheckBox(context).apply { text = "连接时保留并自动合并本机现有课表"; isChecked = true; form.addView(this) }
+            val userIn = entry("或：账号用户名")
+            val passIn = entry("账号密码", secret = true)
+            val newSpaceIn = entry("可选：新建课表空间名称（留空加入默认空间）")
+            val platform = if (publisher) "x08e" else "phone"
+            val devName = if (publisher) "DormPanel X08E" else "DormPanel Phone"
+
+            AlertDialog.Builder(context)
+                .setTitle("连接协同服务器")
+                .setView(ScrollView(context).apply { addView(form) })
+                .setNegativeButton("取消", null)
+                .setPositiveButton("立即连接") { _, _ ->
+                    val urlStr = serverIn.text.toString().trim()
+                    val codeStr = pairCodeIn.text.toString().trim()
+                    if (codeStr.isNotEmpty()) {
+                        sync.connectServerByPairing(urlStr, codeStr, devName, platform, uploadLocalCheck.isChecked)
+                    } else {
+                        sync.connectServerByLogin(
+                            urlStr,
+                            userIn.text.toString().trim(),
+                            passIn.text.toString(),
+                            devName,
+                            platform,
+                            newSpaceIn.text.toString().trim().ifBlank { null },
+                            uploadLocalCheck.isChecked,
+                        )
+                    }
+                }
+                .show()
+        }
+        button(SharedAction.SERVER_DISCONNECT, "切回 WebDAV / 断开协同服务器", false) {
+            val b = sync.serverConfig.binding()
+            val hasWebDav = source.syncStore?.isV3() == true || sync.settings.folder.isNotBlank()
+            AlertDialog.Builder(context)
+                .setTitle(if (hasWebDav) "切回 WebDAV 模式？" else "断开协同服务器？")
+                .setMessage("服务器：${b?.serverUrl.orEmpty()}\n空间：${b?.spaceName.orEmpty()}\n\n" +
+                    if (hasWebDav) "将断开协同服务器并无缝恢复原有 WebDAV 绑定；期间在本机和服务器同步的最新数据全部保留，切回后点一次同步即可合回 WebDAV。"
+                    else "断开后本机课表和效率数据全部保留，随时可重新连接。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton(if (hasWebDav) "确认切回 WebDAV" else "确认断开") { _, _ -> sync.disconnectServer() }
+                .show()
         }
         button(SharedAction.ENDPOINT, "安全更换服务器或访问账号",false) {
             if(source.syncStore?.isV3()!=true)status.text="需要已绑定的活动 v3 数据集"

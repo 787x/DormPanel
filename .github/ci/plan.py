@@ -2,8 +2,8 @@
 import os
 import subprocess
 
-ALL = set("android fnos bridge ha sync room panel phone security".split())
-SYNC = {"sync", "android", "fnos", "room"}
+ALL = set("android fnos sync_server bridge ha sync room panel phone security".split())
+SYNC = {"sync", "android", "fnos", "sync_server", "room"}
 
 
 def is_document(path):
@@ -34,6 +34,8 @@ def select(paths):
             jobs.add("fnos")
             if not path.startswith(("fnos-app/web/", "fnos-app/browser-test/")):
                 jobs.update(SYNC)
+        elif root == "sync-server":
+            jobs.add("sync_server")
         elif root == "homeassistant":
             jobs.add("ha")
         elif root == "agent-bridge":

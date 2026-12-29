@@ -22,8 +22,24 @@ internal class CourseManagement(
     override fun read(): JSONObject {
         val state = shared.presentation
         val sources = if (!schedule.ready || schedule.error) emptyList() else schedule.state.sources
+        val serverBinding = if (shared.serverConfig.isActive()) shared.serverConfig.binding() else null
+        val hasWebDav = schedule.syncStore?.isV3() == true || shared.settings.folder.isNotBlank()
+        val serverSync = JSONObject()
+            .put("active", serverBinding != null)
+            .put("canConnect", SharedAction.SERVER_CONNECT in state.actions && !shared.busy)
+            .put("canDisconnect", SharedAction.SERVER_DISCONNECT in state.actions && !shared.busy)
+            .put("defaultUrl", ServerSyncConfig.DEFAULT_SERVER_URL)
+            .put("hasWebDav", hasWebDav)
+            .put("realtimeOnline", shared.serverRealtimeOnline)
+        if (serverBinding != null) {
+            serverSync.put("serverUrl", serverBinding.serverUrl)
+                .put("spaceName", serverBinding.spaceName)
+                .put("username", serverBinding.username)
+                .put("revision", serverBinding.baseRevision)
+        }
         return JSONObject().put("coursesPanel", true).put("version", version())
             .put("detail", state.summary()).put("canSync", shared.canSync).put("webDavConfigured", webDav.settings.account() != null)
+            .put("serverSync", serverSync)
             .put("editable", schedule.editable && profiles.editable()).put("sources", JSONArray(sources.map {
                 val binding = webDav.binding(it.id)
                 JSONObject().put("id", it.id).put("title", it.displayName).put("managed", binding != null)
@@ -37,6 +53,35 @@ internal class CourseManagement(
     override fun prepare(version: String, key: String, value: String): ReviewedPortalOperations.Operation {
         portalRequire(version == version(), "课程或同步状态已变化，请重新读取")
         return when (key) {
+            "serverConnect" -> {
+                portalRequire(SharedAction.SERVER_CONNECT in shared.presentation.actions && !shared.busy, "当前状态暂不可连接协同服务器")
+                val input = checkedInput { parseServerConnectInput(value) }.getOrThrow()
+                val hasWebDav = schedule.syncStore?.isV3() == true || shared.settings.folder.isNotBlank()
+                val detail = serverConnectSummary(input, hasWebDav)
+                ReviewedPortalOperations.Operation("连接协同服务器", detail, unknownOnNull = true) { done ->
+                    portalRequire(version == version() && SharedAction.SERVER_CONNECT in shared.presentation.actions && !shared.busy, "同步状态已变化，请重新读取")
+                    if (input.code.isNotEmpty()) {
+                        shared.connectServerByPairing(input.serverUrl, input.code, "DormPanel X08E", "x08e", input.uploadLocal) { ok, msg -> done(ok, msg) }
+                    } else {
+                        shared.connectServerByLogin(input.serverUrl, input.username, input.password, "DormPanel X08E", "x08e", input.newSpaceName, input.uploadLocal) { ok, msg -> done(ok, msg) }
+                    }
+                    null
+                }
+            }
+            "serverDisconnect" -> {
+                portalRequire(SharedAction.SERVER_DISCONNECT in shared.presentation.actions && !shared.busy, "当前未连接协同服务器")
+                portalRequire(value.isEmpty(), "操作格式无效")
+                val hasWebDav = schedule.syncStore?.isV3() == true || shared.settings.folder.isNotBlank()
+                val binding = shared.serverConfig.binding()
+                val title = if (hasWebDav) "切回 WebDAV 模式" else "断开协同服务器"
+                val detail = "服务器：${binding?.serverUrl.orEmpty()}\n空间：${binding?.spaceName.orEmpty()}\n" +
+                    if (hasWebDav) "将恢复原有 WebDAV 绑定，本机最新课表与共享记录全部保留。" else "本机课表与共享记录全部保留。"
+                ReviewedPortalOperations.Operation(title, detail, unknownOnNull = true) { done ->
+                    portalRequire(version == version() && SharedAction.SERVER_DISCONNECT in shared.presentation.actions && !shared.busy, "同步状态已变化，请重新读取")
+                    shared.disconnectServer { ok, msg -> done(ok, msg) }
+                    null
+                }
+            }
             "testImportAccount" -> {
                 val account = webDav.settings.account() ?: throw SettingsEntryError("", "WebDAV 导入账号不可用")
                 portalRequire(value.isEmpty(), "操作格式无效")
@@ -124,4 +169,38 @@ internal class CourseManagement(
             else -> throw SettingsEntryError("", "课程操作无效")
         }
     }
+}
+
+internal data class ServerConnectInput(
+    val serverUrl: String,
+    val code: String,
+    val username: String,
+    val password: String,
+    val newSpaceName: String?,
+    val uploadLocal: Boolean,
+)
+
+internal fun parseServerConnectInput(value: String): ServerConnectInput {
+    val data = JSONObject(value)
+    val serverUrl = data.optString("serverUrl", "").trim()
+    val code = data.optString("code", "").trim().uppercase()
+    val username = data.optString("username", "").trim()
+    val password = data.optString("password", "")
+    val newSpaceName = data.optString("newSpaceName", "").trim().ifBlank { null }
+    val uploadLocal = data.optBoolean("uploadLocal", true)
+    portalRequire(serverUrl.length in 10..256 && (serverUrl.startsWith("http://") || serverUrl.startsWith("https://")), "服务器地址需以 http:// 或 https:// 开头")
+    if (code.isNotEmpty()) {
+        portalRequire(code.matches(Regex("[A-Z0-9]{6}")), "配对码需为 6 位字母或数字")
+    } else {
+        portalRequire(username.length in 1..64 && password.length in 6..128, "请填写 6 位配对码，或有效的用户名和密码")
+    }
+    portalRequire(newSpaceName == null || newSpaceName.length <= 64, "空间名称过长")
+    return ServerConnectInput(serverUrl, code, username, password, newSpaceName, uploadLocal)
+}
+
+internal fun serverConnectSummary(input: ServerConnectInput, hasWebDav: Boolean): String {
+    val modeDesc = if (input.code.isNotEmpty()) "6 位配对码直连" else "账号 ${input.username} 登录" + (input.newSpaceName?.let { "（新建空间：$it）" } ?: "")
+    val mergeDesc = if (input.uploadLocal) "保留并自动合并本机现有课表与共享记录" else "拉取服务器课表覆盖本机视图"
+    return "服务器：${input.serverUrl}\n方式：$modeDesc\n数据：$mergeDesc" +
+        if (hasWebDav) "\n原 WebDAV 绑定将完整保留，随时可一键切回。" else ""
 }

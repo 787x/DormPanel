@@ -276,6 +276,88 @@ class RoomScheduleStore(private var database: ScheduleDatabase,
         catch (error: java.util.concurrent.ExecutionException) { throw (error.cause ?: error) }
     }
     fun isV3(): Boolean = workerCall { ActiveScheduleV3.active(database) }
+
+    companion object {
+        private const val SERVER_SHARED_RECORDS_KEY = 207
+    }
+
+    private fun readPersistedServerSharedRecords(): List<SharedRecord>? {
+        val row = database.dao().syncRecord(SERVER_SHARED_RECORDS_KEY) ?: return null
+        return runCatching {
+            ServerStateJson.decodeSharedRecords(row.payload.toString(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    /** 读取当前完整本地业务状态（用于服务器协同模式推送或初始化上传）。 */
+    fun readServerState(): ScheduleState = workerCall {
+        val base = readState()
+        val withProfiles = if (base.profiles.isEmpty() && profiles != null) {
+            val (catalog, custom) = profiles!!.snapshotCatalog()
+            base.copy(profiles = catalog, customProfileKeys = custom)
+        } else base
+        val effectiveShared = if (ActiveScheduleV3.active(database)) {
+            withProfiles.sharedRecords
+        } else {
+            withProfiles.sharedRecords ?: readPersistedServerSharedRecords()
+        }
+        withProfiles.copy(sync = null, sharedRecords = effectiveShared)
+    }
+
+    /**
+     * 将服务器自动合并后的状态事务化写入本机 Room 与学期配置。
+     * - 若本机已激活 Sync v3（DPV3/3 或 DPV3/4），直接通过 v3().engine.edit(...) 事务更新，
+     *   完整保留 sharedRecords（课程颜色、Todo、备忘、作业）以及原有 WebDAV v3 绑定与基线，
+     *   支持随时无损切回 WebDAV 模式。
+     * - 若本机未激活 Sync v3，同样在 Room 事务内持久化服务端下发的 sharedRecords 镜像，
+     *   防止下次同步时误清空服务端的 Todo、备忘、作业与课程颜色。
+     * - 若上传期间本机产生了新的未提交编辑，使用 ServerFieldMerge.replay 无损保留新编辑，
+     *   返回 true 表示本地仍有待继续推送的新增量。
+     */
+    fun applyServerSyncedState(captured: ScheduleState?, serverMerged: ScheduleState): Boolean = workerCall {
+        if (ActiveScheduleV3.active(database)) {
+            var hasNewLocalEdits = false
+            v3().engine.edit { before ->
+                val effective = if (captured != null) ServerFieldMerge.replay(captured, before, serverMerged) else serverMerged
+                hasNewLocalEdits = captured != null && !ScheduleMerge.same(captured, before)
+                val nextShared = if (before.sharedRecords != null) (effective.sharedRecords ?: emptyList()) else effective.sharedRecords?.takeIf { it.isNotEmpty() }
+                effective.copy(sync = null, sharedRecords = nextShared)
+            }
+            ScheduleCommitSignals.notifyChanged()
+            return@workerCall hasNewLocalEdits
+        }
+        replacedBusinessState = false
+        try {
+            database.runInTransaction<Boolean> {
+                val (catalog, custom) = profiles?.snapshotCatalog() ?: (emptyMap<String, TermScheduleProfile>() to emptySet())
+                val persistedShared = readPersistedServerSharedRecords()
+                val current = readRows().copy(profiles = catalog, customProfileKeys = custom, sharedRecords = persistedShared)
+                val effective = if (captured != null) ServerFieldMerge.replay(captured, current, serverMerged) else serverMerged
+                val hasNewLocalEdits = captured != null && !ScheduleMerge.same(captured.copy(sharedRecords = null), current.copy(sharedRecords = null))
+                mirrorV3(effective)
+                val nextShared = effective.sharedRecords ?: emptyList()
+                database.dao().checkpoint(
+                    ScheduleSyncCheckpoint(
+                        SERVER_SHARED_RECORDS_KEY,
+                        ServerStateJson.encodeSharedRecords(nextShared).toByteArray(Charsets.UTF_8),
+                    ),
+                )
+                profiles?.let { store ->
+                    val currentKeys = store.preferenceCatalog().second
+                    val nextCustom = effective.customProfileKeys
+                    for (removed in currentKeys - nextCustom) store.changePreference(null, removed)
+                    for ((key, p) in effective.profiles) {
+                        if (key in nextCustom) store.changePreference(p, key)
+                    }
+                }
+                replacedBusinessState = true
+                hasNewLocalEdits
+            }.also {
+                if (replacedBusinessState) ScheduleCommitSignals.notifyChanged()
+            }
+        } finally {
+            replacedBusinessState = false
+        }
+    }
     /** Read-only UI projection; unlike v2Frame this must never allocate a Writer. */
     fun sharedPresentation(configured: Boolean): SharedSchedulePresentation = workerCall {
         val dao = database.dao()

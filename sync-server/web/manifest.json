@@ -1,0 +1,9 @@
+{
+  "name": "DormPanel 协同课表",
+  "short_name": "DormPanel",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1419",
+  "theme_color": "#2563eb",
+  "lang": "zh-CN"
+}

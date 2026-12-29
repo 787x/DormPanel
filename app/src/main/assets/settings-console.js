@@ -74,7 +74,8 @@ function openTab(id, historyMode = "push") {
     button.setAttribute("aria-pressed", button.dataset.tab === id);
   });
   for (const pane of ["home","ha","dav","calendar","qw","places","layout","files","diagnostics", ...extraPages()]) {
-    $(pane).hidden = pane !== (id === "weather" ? weatherPage : id);
+    const section = document.querySelector("section#" + pane) || $(pane);
+    if (section) section.hidden = pane !== (id === "weather" ? weatherPage : id);
   }
   $("nav").hidden = id === "home";
   $("page_title").textContent = pages[id];

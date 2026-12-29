@@ -1,0 +1,20 @@
+services:
+  dormpanel-sync:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: dormpanel-sync
+    restart: unless-stopped
+    ports:
+      - "8780:8780"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8780"
+      DATA_DIR: "/data"
+      PUBLIC_URL: "http://100.93.75.119:8780"
+      SECURE_COOKIE: "false"
+    volumes:
+      - dormpanel_sync_data:/data
+
+volumes:
+  dormpanel_sync_data:

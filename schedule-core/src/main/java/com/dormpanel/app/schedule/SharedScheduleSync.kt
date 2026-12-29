@@ -146,11 +146,15 @@ class SharedScheduleSettings(context: Context) {
 /** UI lifecycle adapter. Durable jobs handle retry and process restarts. */
 class SharedScheduleController(context: Context, private val source: ScheduleSource,
     val accounts: WebDavSettings = WebDavSettings(context), val settings: SharedScheduleSettings = SharedScheduleSettings(context),
-    private val transport: SharedScheduleTransport = SharedScheduleTransport()) {
+    private val transport: SharedScheduleTransport = SharedScheduleTransport(),
+    val serverConfig: ServerSyncConfig = ServerSyncConfig(context),
+    private val serverClient: ServerSyncClient = ServerSyncClient()) {
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private var closed = false
+    private var serverWs: okhttp3.WebSocket? = null
+    @Volatile var serverRealtimeOnline = false; private set
     var busy = false; private set
     var status = settings.lastResult
         get() = if (!busy && !savedConflict && source.state.sync?.pending == true && field.startsWith("已")) "本地已保存 · 待发布" else field
@@ -167,7 +171,7 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
     val syncing get() = foregroundSync != null || ScheduleSyncJobs.latestRunning != null
     // SYNC can recheck a conflict. Publication is still governed by the merge and receipt rules.
     val canSync get() = !closed && !busy && !syncing && syncConnectionAvailable && source.syncStore != null &&
-        (presentation.mode == SharedMode.V3 || settings.folder.isNotBlank()) &&
+        (presentation.mode in setOf(SharedMode.V3, SharedMode.SERVER) || settings.folder.isNotBlank()) &&
         source.ready && !source.error && !source.applyingSnapshot &&
         SharedAction.SYNC in presentation.actions
 
@@ -192,6 +196,10 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
     private var inspectingJoin = false
     private var confirmationRejected = false
     private fun checkScope(): String? {
+        if (serverConfig.isActive()) {
+            val b = serverConfig.binding() ?: return null
+            return digest("SERVER\n${b.serverUrl}\n${b.spaceId}".toByteArray(Charsets.UTF_8))
+        }
         val store = source.syncStore
         if (store?.isV3() == true) return sharedCheckScope(store.v3Account(accounts), store.v3SyncFolder())
         val folder = settings.folder
@@ -199,6 +207,17 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         return sharedCheckScope(accounts.account() ?: return null, folder)
     }
     private fun actionState(): SharedSchedulePresentation {
+        if (serverConfig.isActive()) {
+            val b = serverConfig.binding()
+            return SharedSchedulePresentation(
+                mode = SharedMode.SERVER,
+                ready = source.ready,
+                localRead = source.loadState,
+                bindingId = b?.spaceId,
+                revision = b?.baseRevision?.toString(),
+                lastSuccess = b?.lastSyncAt ?: 0L,
+            )
+        }
         val facts = requireNotNull(source.syncStore).sharedPresentation(settings.folder.isNotBlank() && accounts.account() != null)
         return facts.copy(localRead = source.loadState, mode = if (facts.mode in setOf(SharedMode.UNBOUND, SharedMode.UNCONFIGURED) &&
             (settings.publishedRevision != null || settings.pendingRevision != null)) SharedMode.V1 else facts.mode)
@@ -228,7 +247,17 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         val pending = source.state.sync?.pending == true
         worker.execute {
             val facts = runCatching {
-                if (!source.ready && !source.error) SharedSchedulePresentation() else {
+                if (!source.ready && !source.error) SharedSchedulePresentation()
+                else if (serverConfig.isActive()) {
+                    val b = serverConfig.binding()
+                    SharedSchedulePresentation(
+                        mode = SharedMode.SERVER,
+                        ready = true,
+                        bindingId = b?.spaceId,
+                        revision = b?.baseRevision?.toString(),
+                        lastSuccess = b?.lastSyncAt ?: 0L,
+                    )
+                } else {
                     val configured = settings.folder.isNotBlank() && accounts.account() != null
                     source.syncStore?.sharedPresentation(configured) ?: SharedSchedulePresentation(mode = SharedMode.UNKNOWN, ready = true)
                 }
@@ -258,14 +287,14 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
     }
     private val localListener: () -> Unit = {
         source.markLocalPending()
-        if (settings.folder.isNotBlank() && (presentation.bound || source.state.sync != null)) {
+        if (serverConfig.isActive() || (settings.folder.isNotBlank() && (presentation.bound || source.state.sync != null))) {
             status = if (savedConflict) "存在冲突 · 本地修改已保存" else "本地已保存 · 待发布"
             settings.resetRetries(); settings.result(status); notifyChanged()
             ScheduleSyncJobs.schedule(this.context)
-            main.removeCallbacks(automatic); main.postDelayed(automatic, 1500)
+            main.removeCallbacks(automatic); main.postDelayed(automatic, 1200)
         }
     }
-    private val automatic = Runnable { if (source.state.sync != null && canSync) synchronize(false) }
+    private val automatic = Runnable { if ((serverConfig.isActive() || source.state.sync != null) && canSync) synchronize(false) }
     private var initialChecked = false
     private val readyListener: () -> Unit = {
         if (!closed && source.retryingLocalRead) {
@@ -328,8 +357,11 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         notifyChanged()
         if (presentation.bound && settings.retryAllowed()) ScheduleSyncJobs.schedule(context, 30_000)
     }
-    private fun <T> run(task: () -> T, joinInspection: Boolean = false, syncing: Boolean = false, done: (T) -> Unit) {
-        if (busy || closed) return
+    private fun <T> run(task: () -> T, joinInspection: Boolean = false, syncing: Boolean = false, onError: ((Throwable) -> Unit)? = null, done: (T) -> Unit) {
+        if (busy || closed) {
+            onError?.invoke(IllegalStateException("同步任务正在进行中，请稍候重试"))
+            return
+        }
         confirmationRejected = false
         inspectingJoin = joinInspection
         foregroundSync = if (syncing) ScheduleSyncJobs.nextRunId() else null
@@ -338,7 +370,7 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         notifyChanged()
         worker.execute {
             operationScope = runCatching { checkScope() }.getOrNull()
-            val result = runCatching(task); main.post { if (!closed) result.onSuccess(done).onFailure(::failure) }
+            val result = runCatching(task); main.post { if (!closed) result.onSuccess(done).onFailure { err -> failure(err); onError?.invoke(err) } }
         }
     }
     private fun complete(message: String, verified: Boolean = true, syncResult: SharedSyncResult? = null) {
@@ -550,7 +582,172 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
             outcome to v2Local().v2Frame().baseline?.state
         }
     }) { (outcome, baseline) -> finishV2(outcome, baseline) }
+    private fun ensureServerSocket() {
+        if (closed || !serverConfig.isActive()) {
+            serverWs?.close(1000, "closed")
+            serverWs = null
+            serverRealtimeOnline = false
+            return
+        }
+        if (serverWs != null) return
+        val binding = serverConfig.binding() ?: return
+        serverWs = serverClient.connectWebSocket(
+            binding = binding,
+            onRevisionUpdated = { rev ->
+                val current = serverConfig.binding()?.baseRevision ?: 0L
+                if (rev > current) {
+                    main.post { if (!closed && canSync) synchronize(false) }
+                }
+            },
+            onStatusChanged = { online ->
+                serverRealtimeOnline = online
+                if (!online) serverWs = null
+                main.post { if (!closed) dispatchSyncUpdate() }
+            },
+        )
+    }
+
+    fun connectServerByPairing(
+        serverUrl: String,
+        code: String,
+        deviceName: String,
+        platform: String,
+        uploadLocalFirst: Boolean = true,
+        onFinished: ((Boolean, String) -> Unit)? = null,
+    ) = run({
+        synchronized(SharedScheduleRunLock) {
+            val pair = serverClient.exchangePairing(serverUrl, code, deviceName, platform)
+            val binding = ServerSyncBinding(
+                serverUrl = pair.serverUrl,
+                spaceId = pair.space.id,
+                spaceName = pair.space.name,
+                username = pair.username,
+                deviceId = pair.deviceId,
+                deviceToken = pair.deviceToken,
+                baseRevision = if (uploadLocalFirst) 0L else pair.space.currentRevision,
+                businessHash = pair.space.businessHash,
+            )
+            serverConfig.saveBinding(binding)
+            val store = requireNotNull(source.syncStore)
+            if (uploadLocalFirst) {
+                val local = store.readServerState()
+                val res = serverClient.pushSync(binding, 0L, serverConfig.getOrCreateMutationId(), local, "首次上传本机课表")
+                res.state?.let { store.applyServerSyncedState(local, it) }
+                serverConfig.updateSyncProgress(res.revision, res.businessHash)
+                "已连接「${pair.space.name}」并自动合并本机课表 (#${res.revision})"
+            } else {
+                val pulled = serverClient.pullState(binding)
+                pulled.state?.let { store.applyServerSyncedState(null, it) }
+                serverConfig.updateSyncProgress(pulled.revision, pulled.businessHash)
+                "已连接协同服务器「${pair.space.name}」(#${pulled.revision})"
+            }
+        }
+    }, onError = { err -> onFinished?.invoke(false, err.message ?: "连接协同服务器失败") }) { msg ->
+        ensureServerSocket()
+        source.reload { complete(msg, true); onFinished?.invoke(true, msg) }
+    }
+
+    fun connectServerByLogin(
+        serverUrl: String,
+        username: String,
+        password: String,
+        deviceName: String,
+        platform: String,
+        createNewSpaceName: String? = null,
+        uploadLocalFirst: Boolean = true,
+        onFinished: ((Boolean, String) -> Unit)? = null,
+    ) = run({
+        synchronized(SharedScheduleRunLock) {
+            val login = serverClient.loginDevice(serverUrl, username, password, deviceName, platform)
+            val store = requireNotNull(source.syncStore)
+            val createdNew = !createNewSpaceName.isNullOrBlank() || login.spaces.isEmpty()
+            val space = if (createdNew) {
+                val targetName = createNewSpaceName?.trim()?.ifBlank { "我的课表" } ?: "我的课表"
+                serverClient.createSpace(login.serverUrl, login.deviceToken, targetName, if (uploadLocalFirst) store.readServerState() else null)
+            } else {
+                login.spaces.first()
+            }
+            val binding = ServerSyncBinding(
+                serverUrl = login.serverUrl,
+                spaceId = space.id,
+                spaceName = space.name,
+                username = login.username,
+                deviceId = login.deviceId,
+                deviceToken = login.deviceToken,
+                baseRevision = if (!createdNew && uploadLocalFirst) 0L else space.currentRevision,
+                businessHash = space.businessHash,
+            )
+            serverConfig.saveBinding(binding)
+            if (createdNew) {
+                serverConfig.updateSyncProgress(space.currentRevision, space.businessHash)
+                "已登录并创建空间「${space.name}」(#${space.currentRevision})"
+            } else if (uploadLocalFirst) {
+                val local = store.readServerState()
+                val res = serverClient.pushSync(binding, 0L, serverConfig.getOrCreateMutationId(), local, "首次登录上传合并本机课表")
+                res.state?.let { store.applyServerSyncedState(local, it) }
+                serverConfig.updateSyncProgress(res.revision, res.businessHash)
+                "已登录连接「${space.name}」并自动合并本机课表 (#${res.revision})"
+            } else {
+                val pulled = serverClient.pullState(binding)
+                pulled.state?.let { store.applyServerSyncedState(null, it) }
+                serverConfig.updateSyncProgress(pulled.revision, pulled.businessHash)
+                "已登录并连接「${space.name}」(#${pulled.revision})"
+            }
+        }
+    }, onError = { err -> onFinished?.invoke(false, err.message ?: "登录连接协同服务器失败") }) { msg ->
+        ensureServerSocket()
+        source.reload { complete(msg, true); onFinished?.invoke(true, msg) }
+    }
+
+    fun disconnectServer(onFinished: ((Boolean, String) -> Unit)? = null) = run({
+        synchronized(SharedScheduleRunLock) {
+            serverWs?.close(1000, "disconnect")
+            serverWs = null
+            serverRealtimeOnline = false
+            serverConfig.clear()
+            source.syncStore?.isV3() == true || settings.folder.isNotBlank()
+        }
+    }, onError = { err -> onFinished?.invoke(false, err.message ?: "断开连接失败") }) { hasWebDav ->
+        val msg = if (hasWebDav) "已切回 WebDAV 模式；原绑定与最新本机数据均完整保留" else "已断开协同服务器连接；本机课表与数据已完整保留"
+        source.reload { complete(msg, false); onFinished?.invoke(true, msg) }
+    }
+
     private fun synchronize(create: Boolean, confirmed: SharedConfirmation? = null, resetRetries: Boolean = false) {
+        if (!create && serverConfig.isActive()) {
+            if (resetRetries) settings.resetRetries()
+            run({
+                synchronized(SharedScheduleRunLock) {
+                    val binding = requireNotNull(serverConfig.binding()) { "服务器连接配置缺失" }
+                    val store = requireNotNull(source.syncStore)
+                    operationScope = checkScope()
+                    val captured = store.readServerState()
+                    val mutationId = serverConfig.getOrCreateMutationId()
+                    val res = serverClient.pushSync(binding, binding.baseRevision, mutationId, captured, "Android 同步")
+                    val stillDirty = res.state?.let { store.applyServerSyncedState(captured, it) } ?: false
+                    serverConfig.updateSyncProgress(res.revision, res.businessHash)
+                    Triple(res, stillDirty, binding.spaceName)
+                }
+            }, syncing = true) { (res, stillDirty, spaceName) ->
+                ensureServerSocket()
+                SharedScheduleViews.reloaded(except = source)
+                savedConflict = false
+                source.reload { loaded ->
+                    loaded.onSuccess {
+                        val msg = buildString {
+                            append("已同步「$spaceName」#${res.revision}")
+                            if (res.mergeNote.isNotBlank()) append(" · ${res.mergeNote}")
+                        }
+                        settings.recordCheck(operationScope, "PUBLISHED", true)
+                        complete(msg, true, SharedSyncResult.SUCCEEDED)
+                        if (stillDirty) {
+                            main.removeCallbacks(automatic)
+                            main.postDelayed(automatic, 600)
+                        }
+                    }.onFailure(::failure)
+                }
+            }
+            return
+        }
         if (!create && source.syncStore!!.isV3()) {
             if (resetRetries) settings.resetRetries()
             run({ synchronized(SharedScheduleRunLock) {
@@ -657,6 +854,7 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         closed = true; changed = null; source.localCommitted = null; source.unsubscribe(readyListener); source.unsubscribeSyncReload(syncReloadListener)
         ScheduleSyncJobs.removeListener(backgroundSyncChanged); syncListeners.clear()
         SharedScheduleViews.remove(source)
+        serverWs?.close(1000, "close"); serverWs = null; serverRealtimeOnline = false
         main.removeCallbacks(automatic); worker.shutdown()
     }
 }

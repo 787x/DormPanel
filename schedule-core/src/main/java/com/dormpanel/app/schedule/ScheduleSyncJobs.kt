@@ -23,8 +23,8 @@ object ScheduleSyncJobs {
 
     fun schedule(context: Context, delay: Long = 1500) {
         // Test namespaces must never schedule a service against the real application database.
-        if (SharedScheduleSettings.overrideNamespace != null || ScheduleStores.overrideFactory != null) return
-        if (SharedScheduleSettings(context).folder.isBlank()) return
+        if (SharedScheduleSettings.overrideNamespace != null || ServerSyncConfig.overrideNamespace != null || ScheduleStores.overrideFactory != null) return
+        if (!ServerSyncConfig(context).isActive() && SharedScheduleSettings(context).folder.isBlank()) return
         val scheduler = context.getSystemService(JobScheduler::class.java)
         val job = JobInfo.Builder(ID, ComponentName(context, ScheduleSyncJobService::class.java))
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true)
@@ -78,6 +78,32 @@ class ScheduleSyncJobService : JobService() {
             if (invocation.stopped) return
             val store = ScheduleStores.create(this).also { openedStore = it }
             val settings = SharedScheduleSettings(this)
+            val serverConfig = ServerSyncConfig(this)
+            if (serverConfig.isActive() && store is RoomScheduleStore) {
+                val synced = synchronized(SharedScheduleRunLock) {
+                    if (invocation.stopped) return
+                    val binding = serverConfig.binding() ?: return
+                    checkScope = digest("SERVER\n${binding.serverUrl}\n${binding.spaceId}".toByteArray(Charsets.UTF_8))
+                    val captured = store.readServerState()
+                    val mutationId = serverConfig.getOrCreateMutationId()
+                    if (invocation.stopped) return
+                    val res = ServerSyncClient().pushSync(binding, binding.baseRevision, mutationId, captured, "后台自动同步")
+                    val stillDirty = res.state?.let { store.applyServerSyncedState(captured, it) } ?: false
+                    serverConfig.updateSyncProgress(res.revision, res.businessHash)
+                    outcome = SharedSyncResult.SUCCEEDED
+                    Triple(res, stillDirty, binding.spaceName)
+                }
+                if (invocation.stopped) return
+                val (res, stillDirty, spaceName) = synced
+                val msg = buildString {
+                    append("已同步「$spaceName」#${res.revision}")
+                    if (res.mergeNote.isNotBlank()) append(" · ${res.mergeNote}")
+                }
+                settings.recordCheck(checkScope, "PUBLISHED", true)
+                settings.result(msg, true)
+                retry = stillDirty && settings.retryAllowed()
+                return
+            }
             if (store is RoomScheduleStore && store.isV3()) {
                 val result = synchronized(SharedScheduleRunLock) {
                     if (invocation.stopped) return
