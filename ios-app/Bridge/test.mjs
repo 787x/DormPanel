@@ -9,6 +9,7 @@ let state=run('course',{}, {title:'数学',day:6,startMinute:480,endMinute:540,t
 const row=run('view',state,week).rows[0]
 assert.equal(row.sharedRgb,123)
 assert.equal(row.teacher,'陈')
+for(const key of ['title','location','startMinute','endMinute'])assert.equal(state.classOverrides[0][key],null)
 assert.equal(row.date,'2026-03-07')
 state=run('edit',state,{edits:[{action:'create',value:{typeId:'todo.task',text:'复习',position:0,completed:false}}]})
 assert.equal(run('view',state,week).tasks[0].text,'复习')
@@ -69,10 +70,21 @@ console.log('Kotlin and Node fixtures OK')
 {
  const slot={ownerSeries:state.entries[0].id,week1:week.first,weeks:[1,3],weekday:3,startMinute:600,endMinute:645,replace:true,title:'单周数学'}
  const updated=run('slot',state,slot)
+ assert.equal(run('view',updated,week).rows[0].startMinute,600)
  assert.equal(run('view',updated,week).rows[0].date,'2026-03-04')
  assert.equal(run('view',updated,{...week,first:'2026-03-09'}).rows.length,0)
  const twice=run('slot',updated,{...slot,replace:false,weekday:5})
  assert.equal(run('view',twice,week).rows.length,2)
+ const independent=run('view',twice,week).rows.find(r=>r.replacesSeries===null)
+ assert.equal(independent.id,independent.seriesId)
+ const edit={...slot,id:independent.id,replace:false,weekday:5,title:'独立时段'}
+ const renamed=run('slot',twice,edit)
+ const rows=run('view',renamed,week).rows
+ assert.equal(rows.find(r=>r.id===independent.id).title,'独立时段')
+ assert.equal(rows.find(r=>r.id!==independent.id).title,slot.title)
+ const removed=run('slot',renamed,{id:independent.id,remove:true})
+ assert.deepEqual(removed,updated)
+ assert.throws(()=>run('slot',removed,edit),/时段已变化/)
  assert.equal(run('remove',twice,{id:slot.ownerSeries}).entries.length,0)
 }
 console.log('Multi-slot OK')

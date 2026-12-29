@@ -41,7 +41,9 @@ struct CourseModal: View {
   var new: Bool { row.str("seriesId").isEmpty }
   var body: some View {
     Group {
-      if editing || item.edit {
+      if (editing || item.edit) && !row.str("ownerSeries").isEmpty && row["replacesSeries"] is NSNull {
+        Slots(row: row)
+      } else if editing || item.edit {
         Form {
           Section("课程信息") {
             TextField("课程名称", text: $title)

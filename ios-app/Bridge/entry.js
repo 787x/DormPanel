@@ -30,6 +30,7 @@ function execute({op,state={},arg:a={}}){
  case 'slot':{
   const slots=scheduleSlots(s)
   const existing=slots.find(x=>x.id===a.id)
+  d.ensure(!a.id||existing,'时段已变化，请重新打开')
   const id=existing?.id??nativeUUID()
   const records=d.wireRecords(s.sharedRecords)
   if(a.remove){
@@ -53,7 +54,10 @@ function execute({op,state={},arg:a={}}){
   if(a.anchorDate&&a.date)d.ensure(d.monday(a.anchorDate)===d.monday(a.date),'单次调课需在同一周内')
   if((a.seriesId&&Object.keys(a).some(k=>!['sourceId','seriesId','colorSeriesId','rgb','anchorDate','reset'].includes(k)))||a.reset||a.teacher||a.note){
    const old=s.classOverrides.find(x=>x.seriesId===id&&x.sourceId===(a.sourceId??null)&&x.anchorDate===(a.anchorDate??null))
-   s=ops.upsertOverride(s,{...old,...a,seriesId:id})
+   // New entries already own their title, room and times. Duplicating them
+   // in an all-weeks override would mask subsequent schedule changes.
+   const changes=a.seriesId?a:{teacher:a.teacher,note:a.note}
+   s=ops.upsertOverride(s,{...old,...changes,seriesId:id})
   }
   return a.rgb===undefined?s:ops.setCourseColor(s,{seriesId:a.colorSeriesId??id,sourceId:a.sourceId,rgb:a.rgb})
  }

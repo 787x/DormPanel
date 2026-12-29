@@ -3,6 +3,7 @@ import SwiftUI
 
 struct Slots: View {
   @EnvironmentObject var store: Store
+  @Environment(\.dismiss) var dismiss
   let row: JSON
   @State var existing = [JSON]()
   @State var id = ""
@@ -81,15 +82,22 @@ struct Slots: View {
             "id": id, "ownerSeries": owner, "week1": Week.key(Week.monday(first)),
             "weeks": weeks.sorted(), "weekday": day, "replace": replace, "title": title,
             "location": room, "teacher": teacher, "note": note, "startMinute": minute(start),
-            "endMinute": minute(end), "periodStart": 0, "periodEnd": 0,
+            "endMinute": minute(end),
           ]
+          if let original = existing.first(where: { $0.str("id") == id }),
+            original.num("startMinute") != minute(start) || original.num("endMinute") != minute(end)
+          {
+            args["periodStart"] = 0
+            args["periodEnd"] = 0
+          }
           args["sourceId"] = row["sourceId"]
           commit(args)
         }.disabled(weeks.isEmpty || (weeks.max() ?? 0) > count)
       }
     }.navigationTitle("周次与多时段").onAppear { refresh() }.editorError(store)
   }
-  func refresh() {
+  func refresh(created: Bool = false) {
+    let previous = Set(existing.map { $0.str("id") })
     version = store.book.state
     let data = try? store.view(.now)
     existing =
@@ -100,7 +108,21 @@ struct Slots: View {
       Week.date(
         data?.list("profiles").first { $0.str("termKey") == store.book.term }?.str("week1Monday")
           ?? "") ?? Week.date(row.str("date")) ?? .now
-    load(existing.first ?? row)
+    let target = id.isEmpty ? row.str("id") : id
+    if created, let added = existing.first(where: { !previous.contains($0.str("id")) }) {
+      load(added)
+    } else if let selected = existing.first(where: { $0.str("id") == target }) {
+      load(selected)
+    } else if !row.str("ownerSeries").isEmpty {
+      guard let original = existing.first(where: { $0.str("id") == row.str("id") }) else {
+        store.message = "时段已变化，请重新打开"
+        dismiss()
+        return
+      }
+      load(original)
+    } else {
+      load(existing.first ?? row)
+    }
   }
   func load(_ v: JSON) {
     id = v["weeks"] == nil ? "" : v.str("id")
@@ -123,6 +145,11 @@ struct Slots: View {
       store.message = "内容已变化，请重新打开"
       return
     }
-    if store.edit("slot", args) { refresh() }
+    guard store.edit("slot", args) else { return }
+    if args["remove"] as? Bool == true && args.str("id") == row.str("id") {
+      dismiss()
+    } else {
+      refresh(created: args.str("id").isEmpty)
+    }
   }
 }
