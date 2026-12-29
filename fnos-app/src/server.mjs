@@ -31,6 +31,8 @@ import { editProductivity } from './productivity.mjs';
 import { productivityRoute, productivityEditRoute, productivityCheckRoute, parseProductivityRead, parseProductivityWrite,
   productivityStatus, readProductivity, validateProductivityContext, productivityEdit,
   productivityExpectation, parseProductivityCheck, checkProductivityExpectation, validateSharedDecision } from './productivity-api.mjs';
+import { SyncServerClientManager } from './sync-server-client.mjs';
+import { SyncServerHostManager } from './sync-server-host.mjs';
 
 export const PREFIX = "/app/dormpanel-schedule-manager";
 export function validatePageOrigin(req, value) {
@@ -128,6 +130,8 @@ export async function createApp({
   const hubObservation = hub && new HubObservation(hub);
   const workflows = hub && new AgentWorkflows(hub);
   let catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots });
+  const syncServerClient = await new SyncServerClientManager({ store, getCatalog: () => catalog }).init();
+  const syncServerHost = await new SyncServerHostManager({ store, dataDir }).init();
   async function verifyTodo(link, context) {
     const currentCatalog = catalog;
     const workspaceId = context?.workspaceId ?? currentCatalog.manifest.activeId;
@@ -144,6 +148,7 @@ export async function createApp({
   if (hub) hub.validateTodo = verifyTodo;
   const backups = new BackupManager({ catalog, configPath, reopen: async () => {
     catalog = await Catalog.open({ store, configPath, remoteFactory, v3RemoteFactory, authorizedRoots }); backups.catalog = catalog;
+    await syncServerClient.reloadBindings();
     previews.clear(); tokens.clear(); history.tokens.clear();
   } });
   await backups.cleanupStages();
@@ -211,6 +216,15 @@ export async function createApp({
           "/api/manage",
           "/api/connections/test",
           '/api/connections/browse',
+          '/api/sync-server/client/pair',
+          '/api/sync-server/client/login',
+          '/api/sync-server/client/sync',
+          '/api/sync-server/client/disconnect',
+          '/api/sync-server/host/config',
+          '/api/sync-server/host/setup',
+          '/api/sync-server/host/settings',
+          '/api/sync-server/host/pairing',
+          '/api/sync-server/host/revoke-device',
         ];
         if (!routes.includes(path)) {
           send(405, { error: "不支持的写入路由" });
@@ -308,6 +322,63 @@ export async function createApp({
           return;
         }
         if (path === '/api/agent') { ensure(!internal, 'Agent 不能批准自身'); send(200, await agents.admin(input, user)); return; }
+        if (path === '/api/sync-server/host/config') {
+          ensure(!internal, '仅管理员页面可启停内置协同服务器');
+          const hostStatus = await syncServerHost.configure(input);
+          send(200, { ok: true, host: hostStatus });
+          return;
+        }
+        if (path === '/api/sync-server/host/setup') {
+          ensure(!internal, '仅管理员页面可初始化内置协同服务器');
+          const result = await syncServerHost.setupAdmin(input);
+          send(200, { ok: true, ...result });
+          return;
+        }
+        if (path === '/api/sync-server/host/settings') {
+          ensure(!internal, '仅管理员页面可修改内置协同服务器设置');
+          const hostStatus = await syncServerHost.updateSettings(input);
+          send(200, { ok: true, host: hostStatus });
+          return;
+        }
+        if (path === '/api/sync-server/host/pairing') {
+          ensure(!internal, '仅管理员页面可生成设备配对码');
+          const pairing = await syncServerHost.createPairing(input);
+          send(200, { ok: true, pairing });
+          return;
+        }
+        if (path === '/api/sync-server/host/revoke-device') {
+          ensure(!internal, '仅管理员页面可吊销设备');
+          const hostStatus = await syncServerHost.revokeDevice(String(input.deviceId || ''));
+          send(200, { ok: true, host: hostStatus });
+          return;
+        }
+        if (path === '/api/sync-server/client/pair') {
+          ensure(!internal, '仅管理员页面可连接协同服务器');
+          const targetWs = input.workspaceId ?? catalog.manifest.activeId;
+          const result = await syncServerClient.connectByPairing(targetWs, input);
+          send(200, { ok: true, workspaceId: targetWs, ...result });
+          return;
+        }
+        if (path === '/api/sync-server/client/login') {
+          ensure(!internal, '仅管理员页面可登录连接协同服务器');
+          const targetWs = input.workspaceId ?? catalog.manifest.activeId;
+          const result = await syncServerClient.connectByLogin(targetWs, input);
+          send(200, { ok: true, workspaceId: targetWs, ...result });
+          return;
+        }
+        if (path === '/api/sync-server/client/sync') {
+          const targetWs = input.workspaceId ?? catalog.manifest.activeId;
+          const result = await syncServerClient.syncWorkspace(targetWs, 'fnOS 手动同步');
+          send(200, { ok: true, workspaceId: targetWs, ...result });
+          return;
+        }
+        if (path === '/api/sync-server/client/disconnect') {
+          ensure(!internal, '仅管理员页面可断开协同服务器连接');
+          const targetWs = input.workspaceId ?? catalog.manifest.activeId;
+          const result = await syncServerClient.disconnectWorkspace(targetWs);
+          send(200, { ok: true, workspaceId: targetWs, ...result });
+          return;
+        }
         if (path === '/api/endpoint') {
           ensure(!catalog.maintenance && !catalog.configuring && !catalog.invalidated && !writes && !historyLock && !catalog.busy.size,'存在并发操作或恢复保护');
           const db=await catalog.load(input.workspaceId);await db.queue;
@@ -449,6 +520,7 @@ export async function createApp({
             productivityPersistenceStarted = true;
             await db.saveProductivity(edit, { datasetId:input.datasetId, revision:input.version }, validateContext);
           }
+          syncServerClient.scheduleAutoSync(workspaceId);
           send(200, { ...productivityStatus(catalog, db, workspaceId), localSaved:true, writeApplied:true }); return;
         }
         else if (path.startsWith('/api/courses/')) {
@@ -457,10 +529,25 @@ export async function createApp({
           if(path.endsWith('/preview')){send(200,preview);return;}
           ensure(input.previewHash===preview.businessHash,'课程预览过期');
           coursePersistenceStarted=true;const result=await db.saveCourseEdit(edit,input.version,validateCourseContext);
+          syncServerClient.scheduleAutoSync(workspaceId);
           send(200,{businessHash:result.businessHash,version:db.frame.revision,localSaved:true,dirty:db.dirty(),pending:!!db.frame.pending,receipt:db.frame.receipt,otherDevicesReceived:'unknown'});return;
         }
-        else if (path === "/api/edit") await db.edit(input.operation, input.version);
+        else if (path === "/api/edit") {
+          await db.edit(input.operation, input.version);
+          syncServerClient.scheduleAutoSync(workspaceId);
+        }
         else if (path === "/api/refresh" || path === "/api/sync") {
+          if (
+            syncServerClient.getBinding(workspaceId) &&
+            !input.bind &&
+            !input.create &&
+            !input.discover &&
+            input.createShared !== true
+          ) {
+            const result = await syncServerClient.syncWorkspace(workspaceId, 'fnOS 同步');
+            send(200, { ok: true, mode: 'sync-server', workspaceId, version: db.frame.revision, ...result });
+            return;
+          }
           if (input.createShared === true) {
             ensure(path === '/api/sync' && db.activeV3 && workspaceId === catalog.manifest.activeId &&
               input.catalogVersion === catalog.manifest.revision && input.datasetId === null && !db.frame.datasetId &&
@@ -536,10 +623,12 @@ export async function createApp({
             input.version,
           );
           previews.delete(input.id);
+          syncServerClient.scheduleAutoSync(workspaceId);
         } else if (path === "/api/connections/test") {
           send(200, await catalog.test(input)); return;
         } else if (path === "/api/manage") {
           const result = await catalog.manage(input);
+          if (catalog.manifest?.activeId) syncServerClient.ensureSocket(catalog.manifest.activeId);
           send(200, { ok: true, ...result, catalogVersion: catalog.manifest.revision }); return;
         }
         send(200, { ok: true, version: db.frame.revision });
@@ -561,12 +650,12 @@ export async function createApp({
         send(200, { ...(input.scope === 'all' ? publicValue(result) : result), writeInFlight: writes > 0 || db.writing > 0 });
         return;
       }
-      if (path.startsWith('/api/') && !['/api/export/ics', '/api/courses', '/api/maintenance', '/api/agent', '/api/import/rows', '/api/schedule/range', '/api/migration', '/api/history', '/api/history/space', '/api/history/eligibility', '/api/history/snapshot', '/api/history/diff', '/api/history/preview-diff', '/api/schedule', '/api/state', '/api/conflicts', '/api/manage', '/api/directories'].includes(path)) {
+      if (path.startsWith('/api/') && !['/api/sync-server/status', '/api/export/ics', '/api/courses', '/api/maintenance', '/api/agent', '/api/import/rows', '/api/schedule/range', '/api/migration', '/api/history', '/api/history/space', '/api/history/eligibility', '/api/history/snapshot', '/api/history/diff', '/api/history/preview-diff', '/api/schedule', '/api/state', '/api/conflicts', '/api/manage', '/api/directories'].includes(path)) {
         send(404, { error: '不存在' }); return;
       }
       ensure(!catalog.maintenance, '正在备份恢复；请稍后重试');
       const workspaceId = u.searchParams.get("workspaceId") ??
-        (path === "/api/schedule" ? catalog.manifest.activeId : null);
+        (path === "/api/schedule" || path === "/api/sync-server/status" ? catalog.manifest.activeId : null);
       const db = path.startsWith('/api/') && !['/api/agent', '/api/manage', '/api/directories'].includes(path) ? await catalog.load(workspaceId) : null;
       if (path === '/api/agent') { ensure(!internal, 'Agent 不能读取管理员审批通道'); send(200, agents.adminSummary()); return; }
       if (path === '/api/export/ics') {
@@ -626,6 +715,15 @@ export async function createApp({
           result = { table, total: state[table].length, rows: state[table].slice(offset, offset + 40), next: offset + 40 < state[table].length ? offset + 40 : null };
         }
         send(200, publicValue({ ...result, version: db.frame.revision })); return;
+      }
+      if (path === '/api/sync-server/status') {
+        send(200, {
+          workspaceId,
+          workspaceName: catalog.row(workspaceId).name,
+          client: syncServerClient.publicStatus(workspaceId),
+          host: syncServerHost.status(),
+        });
+        return;
       }
       if (path === "/api/manage") { send(200, await catalog.summary()); return; }
       if (path === "/api/directories") {
@@ -727,6 +825,7 @@ export async function createApp({
             sources: state.sources,
             courses: projectWeek(state, first, z),
             events: state.events,
+            syncServer: syncServerClient.publicStatus(workspaceId),
           }),
         );
         return;
@@ -736,6 +835,7 @@ export async function createApp({
         "/": ["index.html", "text/html; charset=utf-8"],
         "/course-management.js": ["course-management.js", "text/javascript; charset=utf-8"],
         "/productivity.js": ["productivity.js", "text/javascript; charset=utf-8"],
+        "/sync-server.js": ["sync-server.js", "text/javascript; charset=utf-8"],
         "/app.js": ["app.js", "text/javascript; charset=utf-8"],
         "/agent-hub.html": ["agent-hub.html", "text/html; charset=utf-8"],
         "/agent-receipts.js": ["agent-receipts.js", "text/javascript; charset=utf-8"],
@@ -830,6 +930,8 @@ export async function createApp({
     workflows?.start();
   });
   server.once('close', () => {
+    syncServerClient.close();
+    void syncServerHost.close().catch(() => {});
     hub?.mobileListener?.close();
     hubObservation?.stop();
     workflows?.stop();
@@ -837,7 +939,7 @@ export async function createApp({
   });
   server.requestTimeout = 65000;
   server.headersTimeout = 10000;
-  return { server, agentServer, agents, hub, refresh, store, backups, get catalog() { return catalog; }, get db() { return catalog.db(catalog.manifest.activeId); } };
+  return { server, agentServer, agents, hub, refresh, store, backups, syncServerClient, syncServerHost, get catalog() { return catalog; }, get db() { return catalog.db(catalog.manifest.activeId); } };
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   process.umask(0o077);

@@ -4,6 +4,21 @@ const root = new URL('../', import.meta.url), build = new URL('../build/dormpane
 await mkdir(build, { recursive: true });
 for (const folder of ['cmd', 'config', 'wizard', 'app/ui/images', 'app/server', 'app/bin']) await mkdir(new URL(folder + '/', build), { recursive: true });
 for (const name of ['src', 'web']) await cp(new URL(name, root), new URL('app/server/' + name, build), { recursive: true });
+const syncServerSrc = new URL('../sync-server/', root);
+const fnosPkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
+const syncServerPkg = JSON.parse(await readFile(new URL('package.json', syncServerSrc), 'utf8'));
+for (const dep of Object.keys(syncServerPkg.dependencies ?? {})) {
+  if (!fnosPkg.dependencies?.[dep]) {
+    throw Error(`fnos-app/package.json 缺少内置 sync-server 依赖：${dep}`);
+  }
+}
+await rm(new URL('app/server/sync-server', build), { recursive: true, force: true });
+for (const name of ['src', 'web']) {
+  await cp(new URL(name, syncServerSrc), new URL('app/server/sync-server/' + name, build), {
+    recursive: true,
+    filter: (src) => !/[\\/]vendor-core([\\/]|$)/.test(src),
+  });
+}
 for (const name of ['package.json', 'package-lock.json']) await cp(new URL(name, root), new URL('app/server/' + name, build));
 // npm ci 的运行依赖是纯 JS；不打包开发机二进制、缓存或开发依赖。
 if (!process.env.npm_execpath) throw Error('请使用 npm run build');

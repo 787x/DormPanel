@@ -153,7 +153,9 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: fnos-app/package-lock.json
-      - run: npm ci --ignore-scripts
+      - run: |
+          npm ci --ignore-scripts
+          npm --prefix ../sync-server ci --omit=dev --ignore-scripts
       - run: npm run check
       - id: backend
         run: node --test test/*.test.mjs
@@ -162,6 +164,17 @@ jobs:
           npx playwright install --with-deps chromium
           node --test --test-concurrency=1 browser-test/*.browser.mjs
       - run: npm run build
+      - name: Verify embedded sync-server inside FPK build output
+        run: |
+          node --input-type=module -e '
+            import { existsSync } from "node:fs";
+            import assert from "node:assert/strict";
+            assert.equal(existsSync("build/dormpanel-schedule-manager/app/server/sync-server/src/vendor-core"), false, "vendor-core must not be bundled into FPK");
+            const mod = await import("./build/dormpanel-schedule-manager/app/server/sync-server/src/server.mjs");
+            assert.equal(typeof mod.createSyncServer, "function");
+            const fm = await import("./build/dormpanel-schedule-manager/app/server/sync-server/src/field-merge.mjs");
+            assert.equal(typeof fm.fieldMerge, "function");
+          '
       - if: github.ref_type == 'tag' || inputs.suite == 'all' || inputs.suite == 'fnos'
         run: |
           curl -fsSL --retry 3 https://static2.fnnas.com/fnpack/fnpack-1.2.1-linux-amd64 -o fnpack
