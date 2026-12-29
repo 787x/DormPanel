@@ -232,6 +232,16 @@ fnOS FPK ──┘  （可选：网页管理、备份、历史、CLI/MCP）
 
 技术细节见 [Sync v3 扩展格式](docs/sync-v3-shared-state.md)、[课程安排语义](docs/pr70-course-schedule.md)、[同步发布与迁移](docs/RELEASE-sync-v3.md)。
 
+### 可选的服务器协同模式（免冲突弹窗 + 多端 Web UI）
+
+如果你有自己的 Linux 服务器或 ECS，也可以启用并列的 **服务器协同模式**（`sync-server/`，基于 Node.js 22+ 与内置 SQLite）：
+
+- **复用 DPV3/4 内核，免人工冲突弹窗**：服务端串行定序并执行字段级三方自动合并（不同字段无损合并；同字段冲突按最新提交采纳且保留完整历史快照可一键回退；备忘录正文冲突自动生成冲突副本），配合 WebSocket 实时推送。
+- **全尺寸响应式 Web 端（PWA 友好）**：支持多用户与独立课表空间，手机端（含 iOS Safari / 添加到主屏幕）采用类 Android Phone 版的周/日课表网格与底部 5-Tab 导航（课表 / Todo / 备忘 / 作业 / 管理），平板与桌面端自适应多栏布局。
+- **X08E 扫码免敲字配置与 WebDAV 无损双向切换**：在 X08E 原有扫码配置页的「课程与同步」中即可用手机填入服务器地址与 6 位配对码（或账号密码）一键连接并自动合并本机数据；已绑定 WebDAV v2/v3 的设备保留原绑定与基线，随时可一键切回 WebDAV 模式。
+
+部署与使用说明见 [服务器协同模式与部署指南](docs/sync-server-mode.md)。
+
 ## fnOS：可选的 NAS 课程管理器
 
 [fnOS Schedule Manager 0.9.0](https://github.com/787x/DormPanel/releases/tag/fpk-v0.9.0) 提供适合浏览器的课程管理界面，并需要 fnOS 官方 **Node.js 22** 运行环境。可在管理页启用 Agent Hub，集中查看多台主机、处理审批，并编排跨主机工作流。
@@ -303,6 +313,7 @@ X08E 的 HA、WebDAV 和和风天气可在同一个限时手机网页会话中�
 | `agent-bridge/` | Agent Bridge、Provider 观察、可选的托管会话和任务调度 |
 | `agent-core/` | 双 Android 端共用的 Agent 配对、状态、历史和统计客户端 |
 | `fnos-app/` | fnOS 网页、Workspace、CLI/MCP、FPK 构建与测试 |
+| `sync-server/` | 可选的多用户协同同步服务器、响应式 Web 应用（含类 Phone 移动端 UI）与部署脚本 |
 | `homeassistant/custom_components/dormpanel/` | 可选的 Home Assistant 自定义集成 |
 | `tools/` | 构建、发布、签名和设备验证脚本 |
 | `docs/` | 功能说明、协议、设计与验收记录 |
@@ -329,6 +340,7 @@ X08E 支持多主机 AI 监控、灵动岛、实时任务提醒、桌面卡片�
 - [扫码配置 HA / WebDAV / 和风天气](docs/PR26-settings-phone-entry.md)
 - [Phone 课程通知与 Live Updates 边界](docs/phone-course-notifications.md)
 - [Sync v3 通用共享记录与兼容性](docs/sync-v3-shared-state.md)
+- [服务器协同模式与部署指南](docs/sync-server-mode.md)
 - [课程安排与多时段编辑](docs/pr70-course-schedule.md)
 - [fnOS 课程管理与 CLI/MCP](docs/pr71-course-management.md)
 - [ICS 导出说明与限制](docs/ics-export.md)

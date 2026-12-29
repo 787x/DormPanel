@@ -223,3 +223,7 @@ fnOS 的只读 Descriptor 发现不进入 Workspace 网络写事务。历史回�
 ## PR69 通用共享状态扩展
 
 本文件中 DPV3/3 与八集合 RAW 的规则继续冻结。显式选择的新共享数据集使用独立目录、DPV3/4 与 DPXS/1；规范、类型注册、兼容保护和安全迁移边界见 [通用共享状态规范](sync-v3-shared-state.md)。不能仅因客户端升级而自动切换既有数据集。
+
+## PR140 可选服务器协同模式
+
+在保持纯 WebDAV DPV3/3 与 DPV3/4 不可变对象和保守合并契约不变的前提下，仓库新增了并列的轻量多用户协同服务器模式（`sync-server/`，Android 端为 `SharedMode.SERVER`）。它复用 DPV3/4 的业务数据模型、领域校验、投影与业务哈希，用服务端 SQLite 事务定序、字段级自动合并和 WebSocket 实时推送替代纯 WebDAV 的去中心化 DAG，并支持在已绑定 WebDAV v2/v3 与协同服务器之间无损双向切换。详见 [服务器协同模式说明](sync-server-mode.md)。

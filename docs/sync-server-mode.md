@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-1. **多用户与独立课表空间**：支持多用户账号密码登录，每位用户可拥有多个独立课表空间；首次打开网页创建管理员账号，默认关闭自助注册（管理员可在「管理」页创建用户或开关自助注册）。
+1. **多用户与独立课表空间**：支持多用户账号密码登录（支持单字母及任意 1–64 位非空用户名），每位用户可拥有多个独立课表空间；首次打开网页创建管理员账号，默认关闭自助注册（管理员可在「管理」页创建用户或开关自助注册）。
 2. **字段级自动合并（免人工冲突弹窗）**：
    - 服务端在 SQLite 写事务内串行定序并递增 `revision`；
    - 离线并发修改不同字段时自动无损合并（例如 A 端改课程标题/任务正文，B 端改教室/勾完成）；
@@ -54,3 +54,11 @@ sudo journalctl -u dormpanel-sync -f
 # 备份 SQLite 数据库（WAL 安全）
 sqlite3 /opt/dormpanel-sync/data/dormpanel-sync.sqlite ".backup /tmp/dormpanel-sync-backup.sqlite"
 ```
+
+## 测试与 CI（已合入 PR #140）
+
+- 服务端打包与单测：`cd sync-server && npm run prepare:deploy && npm test`
+- Web UI（4 视口）与 X08E 扫码配置网页真实浏览器 E2E：`cd sync-server && npm run test:e2e`
+- Android 单元测试（含 Kotlin 直连真实 Node 服务联调与扫码配置校验）：
+  `.\gradlew.bat :schedule-core:testDebugUnitTest :app:testDebugUnitTest`
+- GitHub Actions 已通过 `.github/ci/plan.py` 与 `.github/workflows/ci.yml` 的 `sync_server` 套件自动运行打包、单测与 Playwright E2E。

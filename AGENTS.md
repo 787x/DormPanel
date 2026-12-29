@@ -13,7 +13,7 @@ DormPanel 是面向 Xiaomi Redmi 小爱触屏音箱 Pro 8（X08E）的轻量 And
 ## 仓库与现有能力
 
 - 根据任务按需阅读根目录 `AGENTS.md`、相关文档和测试；实际目录、构建命令、版本及发布状态以当前仓库为准，不沿用旧 PR 的假设。
-- 课程业务与同步主要涉及 `schedule-core/`、Android App/Phone、`fnos-app/`。fnOS FPK 是独立、可选的课程编辑 Writer；不安装 FPK 时，Android 客户端也应能通过普通 WebDAV 共享课表。
+- 课程业务与同步主要涉及 `schedule-core/`、Android App/Phone、`fnos-app/` 以及可选的 `sync-server/`。fnOS FPK 与 `sync-server/` 均为可选组件；不部署它们时，Android 客户端也应能通过普通 WebDAV 共享课表。`sync-server/` 复用 DPV3/4 领域校验与投影规则，提供多用户服务端定序、字段级自动合并、响应式 Web UI 及与 WebDAV 的无损双向切换（见 `docs/sync-server-mode.md`）。
 - fnOS 的网页、CLI/MCP 必须复用后端业务规则、同一 Writer/事务保护和现有管理员权限边界；不得新建绕过 revision、鉴权、目录授权、迁移保护或冲突决策的写入通道。
 - 本地课表包含事件、本地课程、导入来源与实例、课程覆盖、日期调整及学期配置。稳定业务身份、`null` 与空字符串的差别、原始导入和人工覆盖的分层语义必须保留；不按课程名称、时间戳或文件名猜测是否为同一记录。
 - Sync v2 已投入使用。`docs/sync-v2-protocol.md`、`ScheduleCommit.kt`、`AppendOnlyScheduleSync.kt`、`ScheduleMerge.kt`、fnOS `protocol.mjs` / `graph.mjs` / `sync.mjs` 及历史、迁移文档是核对现有行为的主要入口。Sync v3（DPV3/3）已在 PR53–57 实现并完成专项验证；PR58 准备统一发布候选，候选验收和公开稳定发布须分别记录，不能将已实现等同于已发布。
