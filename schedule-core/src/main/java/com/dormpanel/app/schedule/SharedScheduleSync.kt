@@ -357,8 +357,11 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         notifyChanged()
         if (presentation.bound && settings.retryAllowed()) ScheduleSyncJobs.schedule(context, 30_000)
     }
-    private fun <T> run(task: () -> T, joinInspection: Boolean = false, syncing: Boolean = false, done: (T) -> Unit) {
-        if (busy || closed) return
+    private fun <T> run(task: () -> T, joinInspection: Boolean = false, syncing: Boolean = false, onError: ((Throwable) -> Unit)? = null, done: (T) -> Unit) {
+        if (busy || closed) {
+            onError?.invoke(IllegalStateException("同步任务正在进行中，请稍候重试"))
+            return
+        }
         confirmationRejected = false
         inspectingJoin = joinInspection
         foregroundSync = if (syncing) ScheduleSyncJobs.nextRunId() else null
@@ -367,7 +370,7 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         notifyChanged()
         worker.execute {
             operationScope = runCatching { checkScope() }.getOrNull()
-            val result = runCatching(task); main.post { if (!closed) result.onSuccess(done).onFailure(::failure) }
+            val result = runCatching(task); main.post { if (!closed) result.onSuccess(done).onFailure { err -> failure(err); onError?.invoke(err) } }
         }
     }
     private fun complete(message: String, verified: Boolean = true, syncResult: SharedSyncResult? = null) {
@@ -604,7 +607,14 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
         )
     }
 
-    fun connectServerByPairing(serverUrl: String, code: String, deviceName: String, platform: String, uploadLocalFirst: Boolean = false) = run({
+    fun connectServerByPairing(
+        serverUrl: String,
+        code: String,
+        deviceName: String,
+        platform: String,
+        uploadLocalFirst: Boolean = true,
+        onFinished: ((Boolean, String) -> Unit)? = null,
+    ) = run({
         synchronized(SharedScheduleRunLock) {
             val pair = serverClient.exchangePairing(serverUrl, code, deviceName, platform)
             val binding = ServerSyncBinding(
@@ -632,19 +642,30 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
                 "已连接协同服务器「${pair.space.name}」(#${pulled.revision})"
             }
         }
-    }) { msg ->
+    }, onError = { err -> onFinished?.invoke(false, err.message ?: "连接协同服务器失败") }) { msg ->
         ensureServerSocket()
-        source.reload { complete(msg, true) }
+        source.reload { complete(msg, true); onFinished?.invoke(true, msg) }
     }
 
-    fun connectServerByLogin(serverUrl: String, username: String, password: String, deviceName: String, platform: String, createNewSpaceName: String? = null) = run({
+    fun connectServerByLogin(
+        serverUrl: String,
+        username: String,
+        password: String,
+        deviceName: String,
+        platform: String,
+        createNewSpaceName: String? = null,
+        uploadLocalFirst: Boolean = true,
+        onFinished: ((Boolean, String) -> Unit)? = null,
+    ) = run({
         synchronized(SharedScheduleRunLock) {
             val login = serverClient.loginDevice(serverUrl, username, password, deviceName, platform)
             val store = requireNotNull(source.syncStore)
-            val space = if (!createNewSpaceName.isNullOrBlank()) {
-                serverClient.createSpace(login.serverUrl, login.deviceToken, createNewSpaceName.trim(), store.readServerState())
+            val createdNew = !createNewSpaceName.isNullOrBlank() || login.spaces.isEmpty()
+            val space = if (createdNew) {
+                val targetName = createNewSpaceName?.trim()?.ifBlank { "我的课表" } ?: "我的课表"
+                serverClient.createSpace(login.serverUrl, login.deviceToken, targetName, if (uploadLocalFirst) store.readServerState() else null)
             } else {
-                login.spaces.firstOrNull() ?: serverClient.createSpace(login.serverUrl, login.deviceToken, "我的课表", store.readServerState())
+                login.spaces.first()
             }
             val binding = ServerSyncBinding(
                 serverUrl = login.serverUrl,
@@ -653,25 +674,32 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
                 username = login.username,
                 deviceId = login.deviceId,
                 deviceToken = login.deviceToken,
-                baseRevision = space.currentRevision,
+                baseRevision = if (!createdNew && uploadLocalFirst) 0L else space.currentRevision,
                 businessHash = space.businessHash,
             )
             serverConfig.saveBinding(binding)
-            if (createNewSpaceName.isNullOrBlank()) {
+            if (createdNew) {
+                serverConfig.updateSyncProgress(space.currentRevision, space.businessHash)
+                "已登录并创建空间「${space.name}」(#${space.currentRevision})"
+            } else if (uploadLocalFirst) {
+                val local = store.readServerState()
+                val res = serverClient.pushSync(binding, 0L, serverConfig.getOrCreateMutationId(), local, "首次登录上传合并本机课表")
+                res.state?.let { store.applyServerSyncedState(local, it) }
+                serverConfig.updateSyncProgress(res.revision, res.businessHash)
+                "已登录连接「${space.name}」并自动合并本机课表 (#${res.revision})"
+            } else {
                 val pulled = serverClient.pullState(binding)
                 pulled.state?.let { store.applyServerSyncedState(null, it) }
                 serverConfig.updateSyncProgress(pulled.revision, pulled.businessHash)
-            } else {
-                serverConfig.updateSyncProgress(space.currentRevision, space.businessHash)
+                "已登录并连接「${space.name}」(#${pulled.revision})"
             }
-            "已登录并连接「${space.name}」(#${serverConfig.binding()?.baseRevision ?: space.currentRevision})"
         }
-    }) { msg ->
+    }, onError = { err -> onFinished?.invoke(false, err.message ?: "登录连接协同服务器失败") }) { msg ->
         ensureServerSocket()
-        source.reload { complete(msg, true) }
+        source.reload { complete(msg, true); onFinished?.invoke(true, msg) }
     }
 
-    fun disconnectServer() = run({
+    fun disconnectServer(onFinished: ((Boolean, String) -> Unit)? = null) = run({
         synchronized(SharedScheduleRunLock) {
             serverWs?.close(1000, "disconnect")
             serverWs = null
@@ -679,9 +707,9 @@ class SharedScheduleController(context: Context, private val source: ScheduleSou
             serverConfig.clear()
             source.syncStore?.isV3() == true || settings.folder.isNotBlank()
         }
-    }) { hasWebDav ->
+    }, onError = { err -> onFinished?.invoke(false, err.message ?: "断开连接失败") }) { hasWebDav ->
         val msg = if (hasWebDav) "已切回 WebDAV 模式；原绑定与最新本机数据均完整保留" else "已断开协同服务器连接；本机课表与数据已完整保留"
-        source.reload { complete(msg, false) }
+        source.reload { complete(msg, false); onFinished?.invoke(true, msg) }
     }
 
     private fun synchronize(create: Boolean, confirmed: SharedConfirmation? = null, resetRetries: Boolean = false) {

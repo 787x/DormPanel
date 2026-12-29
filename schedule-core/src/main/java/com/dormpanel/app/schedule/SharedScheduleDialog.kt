@@ -145,6 +145,7 @@ object SharedScheduleDialog {
                             devName,
                             platform,
                             newSpaceIn.text.toString().trim().ifBlank { null },
+                            uploadLocalCheck.isChecked,
                         )
                     }
                 }
