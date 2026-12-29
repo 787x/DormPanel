@@ -72,5 +72,15 @@ class CourseManagementServerSyncTest {
         assertTrue(text.contains("serverConnect"))
         assertTrue(text.contains("serverDisconnect"))
         assertTrue(text.contains("100.93.75.119:8780"))
+
+        val consoleAsset = listOf(
+            File("src/main/assets/settings-console.js"),
+            File("app/src/main/assets/settings-console.js"),
+        ).firstOrNull { it.isFile }
+        assertTrue("settings-console.js should exist", consoleAsset != null)
+        assertTrue(
+            "openTab must target section#<pane> so duplicate checkbox id='courses' does not hide courses section",
+            consoleAsset!!.readText().contains("section#"),
+        )
     }
 }
