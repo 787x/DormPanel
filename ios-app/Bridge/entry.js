@@ -4,15 +4,19 @@ import {scheduleRecord,scheduleSlots} from '../../fnos-app/src/shared-course-sch
 import * as d from '../../sync-server/src/domain.mjs'
 import * as ops from '../../sync-server/src/state-ops.mjs'
 import {fieldMerge} from '../../sync-server/src/field-merge.mjs'
-import {dav} from './dav.js'
+import {dav,davInspectObject,davVerifyObject,davPlanIncremental,davReplayReceipt} from './dav.js'
 import {decode,sha,businessHash} from "../../fnos-app/src/v3-protocol.mjs"
 function execute({op,state={},arg:a={}}){
+ if(op==='davInspect')return davInspectObject(a)
+ if(op==='davVerify')return davVerifyObject(a)
  let s=d.parseAndValidateState(state)
  switch(op){
  case 'inspect':{const b=Buffer.from(a.bytes,'base64'),o=decode(b);return {hash:sha(b),business:o.state?businessHash(o.state):null}}
  case 'validate':return s
  case 'replay':return fieldMerge(d.parseAndValidateState(a.base),s,d.parseAndValidateState(a.remote)).state
  case 'dav':return dav(s,a)
+ case 'davPlan':return davPlanIncremental(s,a)
+ case 'davReplay':return davReplayReceipt(s,a)
  case 'view':{
   const rows=d.projectWeek(s,a.first,a.zone)
   if(s.sharedRecords===undefined)assignColors(s,rows)

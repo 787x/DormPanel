@@ -6,7 +6,8 @@ import UIKit
 enum Vault {
   static func query(_ id: String) -> JSON {
     [
-      kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "DormPanel.iOS",
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "DormPanel.iOS",
       kSecAttrAccount as String: id,
     ]
   }
@@ -27,7 +28,11 @@ enum Vault {
     else { throw Failure("请解锁设备或重新配置连接") }
     return String(decoding: data, as: UTF8.self)
   }
+  static func delete(_ id: String) {
+    SecItemDelete(query(id) as CFDictionary)
+  }
 }
+
 final class NoRedirect: NSObject, URLSessionTaskDelegate {
   func urlSession(
     _ session: URLSession, task: URLSessionTask,
@@ -35,48 +40,212 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
     completionHandler: @escaping @Sendable (URLRequest?) -> Void
   ) { completionHandler(nil) }
 }
+
+struct ConnectionTestResult: Equatable {
+  let ok: Bool
+  let latencyMs: Int
+  let isHTTPS: Bool
+  let isPrivateOrLocal: Bool
+  let serverVersion: String
+  let needsSetup: Bool
+  let allowRegistration: Bool
+  let diagnostic: NetworkDiagnostic?
+}
+
+struct ServerAdminSession {
+  let baseURL: String
+  let allowInsecureHTTP: Bool
+  let cookie: String
+  let csrfToken: String
+  let username: String
+}
+
 struct HTTP {
   static let session = URLSession(
     configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
   let base: URL
   let auth: String
-  init(_ raw: String, _ auth: String = "") throws {
-    guard let url = URL(string: raw), url.host != nil, url.user == nil, url.password == nil,
-      url.query == nil, url.fragment == nil,
-      url.scheme == "https" || (url.scheme == "http" && url.host == "100.93.75.119")
-    else { throw Failure("请使用 HTTPS 地址或内网协同服务器地址") }
-    self.base = url
+  let endpoint: ValidatedEndpoint
+
+  init(_ raw: String, _ auth: String = "", allowInsecureHTTP: Bool = false) throws {
+    let validated = try EndpointPolicy.validate(raw, allowInsecureLocalHTTP: allowInsecureHTTP)
+    self.endpoint = validated
+    self.base = validated.url
     self.auth = auth
   }
-  func request(_ path: String, _ method: String = "GET", data: Data? = nil, allow: [Int] = [200])
-    async throws -> (Data, Int)
-  {
-    let url = base.appendingPathComponent(path)
+
+  func requestRaw(
+    _ path: String,
+    _ method: String = "GET",
+    data: Data? = nil,
+    allow: [Int] = [200],
+    extraHeaders: [String: String] = [:],
+    queryItems: [URLQueryItem]? = nil
+  ) async throws -> (Data, HTTPURLResponse) {
+    let url: URL
+    if let queryItems, !queryItems.isEmpty,
+      var comps = URLComponents(
+        url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+    {
+      comps.queryItems = queryItems
+      url = comps.url ?? base.appendingPathComponent(path)
+    } else {
+      url = base.appendingPathComponent(path)
+    }
     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
     req.httpMethod = method
     req.httpBody = data
     if !auth.isEmpty { req.setValue(auth, forHTTPHeaderField: "Authorization") }
-    if method == "POST" { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+    if ["POST", "PATCH"].contains(method) && data != nil {
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
     if method == "PROPFIND" {
       req.setValue("1", forHTTPHeaderField: "Depth")
       req.setValue("application/xml", forHTTPHeaderField: "Content-Type")
     }
     if method == "PUT" { req.setValue("*", forHTTPHeaderField: "If-None-Match") }
+    for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+
     let (bytes, response) = try await Self.session.data(for: req)
     guard let http = response as? HTTPURLResponse, bytes.count <= 48 * 1024 * 1024 else {
       throw Failure("响应过大或无效")
     }
     guard allow.contains(http.statusCode) else {
-      let error = (try? json(String(decoding: bytes, as: UTF8.self)).str("error")) ?? ""
-      throw Failure("HTTP \(http.statusCode) " + error)
+      let errMsg = (try? json(String(decoding: bytes, as: UTF8.self)).str("error")) ?? ""
+      let diag = NetworkDiagnostic.diagnoseHTTPStatus(http.statusCode, serverMessage: errMsg)
+      throw Failure("\(diag.category)：\(diag.summary)")
     }
+    return (bytes, http)
+  }
+
+  func request(
+    _ path: String,
+    _ method: String = "GET",
+    data: Data? = nil,
+    allow: [Int] = [200],
+    extraHeaders: [String: String] = [:]
+  ) async throws -> (Data, Int) {
+    let (bytes, http) = try await requestRaw(
+      path, method, data: data, allow: allow, extraHeaders: extraHeaders)
     return (bytes, http.statusCode)
   }
-  func api(_ path: String, _ body: JSON? = nil) async throws -> JSON {
+
+  func api(
+    _ path: String,
+    _ body: JSON? = nil,
+    method: String? = nil,
+    extraHeaders: [String: String] = [:],
+    queryItems: [URLQueryItem]? = nil
+  ) async throws -> JSON {
+    let httpMethod = method ?? (body == nil ? "GET" : "POST")
     let data = try body.map { Data(try encode($0).utf8) }
-    let (bytes, _) = try await request(
-      "api/" + path, body == nil ? "GET" : "POST", data: data, allow: [200, 201])
+    let (bytes, _) = try await requestRaw(
+      "api/" + path, httpMethod, data: data, allow: [200, 201], extraHeaders: extraHeaders,
+      queryItems: queryItems)
     return try json(String(decoding: bytes, as: UTF8.self))
+  }
+
+  static func testServerConnection(_ raw: String, allowInsecureHTTP: Bool) async
+    -> ConnectionTestResult
+  {
+    let start = Date()
+    do {
+      let client = try HTTP(raw, "", allowInsecureHTTP: allowInsecureHTTP)
+      let health = try await client.api("health")
+      let boot = try await client.api("bootstrap")
+      let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+      return ConnectionTestResult(
+        ok: health["ok"] as? Bool == true,
+        latencyMs: ms,
+        isHTTPS: client.endpoint.isHTTPS,
+        isPrivateOrLocal: client.endpoint.isPrivateOrLocal,
+        serverVersion: health.str("version"),
+        needsSetup: boot["needsSetup"] as? Bool == true,
+        allowRegistration: boot["allowRegistration"] as? Bool == true,
+        diagnostic: nil
+      )
+    } catch {
+      let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+      return ConnectionTestResult(
+        ok: false,
+        latencyMs: ms,
+        isHTTPS: raw.lowercased().hasPrefix("https://"),
+        isPrivateOrLocal: false,
+        serverVersion: "",
+        needsSetup: false,
+        allowRegistration: false,
+        diagnostic: NetworkDiagnostic.diagnose(error: error)
+      )
+    }
+  }
+
+  func createSpace(name: String, initialState: JSON? = nil) async throws -> JSON {
+    var body: JSON = ["name": name]
+    if let initialState { body["initialState"] = initialState }
+    return try await api("spaces", body)
+  }
+
+  func listRevisions(spaceId: String, limit: Int = 50, before: Int? = nil) async throws -> [JSON] {
+    var items = [URLQueryItem(name: "limit", value: String(limit))]
+    if let before { items.append(URLQueryItem(name: "before", value: String(before))) }
+    let res = try await api("spaces/\(spaceId)/revisions", queryItems: items)
+    return res.list("revisions")
+  }
+
+  func getRevisionDetail(spaceId: String, revision: Int) async throws -> JSON {
+    try await api("spaces/\(spaceId)/revisions/\(revision)")
+  }
+
+  func revertSpace(spaceId: String, revision: Int) async throws -> JSON {
+    try await api("spaces/\(spaceId)/revert", ["revision": revision])
+  }
+
+  /// Obtains a short-lived in-memory Web session cookie + CSRF token for sessionOnly management
+  /// endpoints (device list/revoke, pairing code generation, space rename). Password is never stored.
+  func sessionLogin(username: String, password: String) async throws -> ServerAdminSession {
+    let data = try Data(encode(["username": username, "password": password] as JSON).utf8)
+    let (bytes, http) = try await requestRaw("api/auth/login", "POST", data: data, allow: [200])
+    let parsed = try json(String(decoding: bytes, as: UTF8.self))
+    let userObj = parsed["user"] as? JSON ?? [:]
+    let csrf = userObj.str("csrfToken")
+    let setCookie =
+      http.value(forHTTPHeaderField: "Set-Cookie")
+      ?? (http.allHeaderFields["Set-Cookie"] as? String) ?? ""
+    let cookiePair = setCookie.split(separator: ";").first.map(String.init) ?? ""
+    guard !cookiePair.isEmpty, !csrf.isEmpty else {
+      throw Failure("服务端未返回有效管理会话")
+    }
+    return ServerAdminSession(
+      baseURL: base.absoluteString,
+      allowInsecureHTTP: !endpoint.isHTTPS,
+      cookie: cookiePair,
+      csrfToken: csrf,
+      username: userObj.str("username").isEmpty ? username : userObj.str("username")
+    )
+  }
+
+  func listDevices(session: ServerAdminSession) async throws -> [JSON] {
+    let res = try await api("devices", extraHeaders: ["Cookie": session.cookie])
+    return res.list("devices")
+  }
+
+  func revokeDevice(id: String, session: ServerAdminSession) async throws {
+    _ = try await api(
+      "devices/\(id)", method: "DELETE",
+      extraHeaders: ["Cookie": session.cookie, "X-CSRF-Token": session.csrfToken])
+  }
+
+  func generatePairingCode(spaceId: String, session: ServerAdminSession) async throws -> JSON {
+    try await api(
+      "spaces/\(spaceId)/pairing", [:], method: "POST",
+      extraHeaders: ["Cookie": session.cookie, "X-CSRF-Token": session.csrfToken])
+  }
+
+  func renameSpace(spaceId: String, name: String, session: ServerAdminSession) async throws -> JSON
+  {
+    try await api(
+      "spaces/\(spaceId)", ["name": name], method: "PATCH",
+      extraHeaders: ["Cookie": session.cookie, "X-CSRF-Token": session.csrfToken])
   }
 }
 
@@ -126,7 +295,7 @@ final class Listing: NSObject, XMLParserDelegate {
         continue
       }
       let name = u.lastPathComponent
-      guard path == root + "/" + name, seen.insert(name).inserted,
+      guard path == (root.isEmpty ? name : root + "/" + name), seen.insert(name).inserted,
         href.hasSuffix(name + (href.hasSuffix("/") ? "/" : "")),
         name.range(of: "^[a-z0-9.-]+$", options: .regularExpression) != nil, name != ".",
         name != ".."
@@ -137,193 +306,906 @@ final class Listing: NSObject, XMLParserDelegate {
     return result
   }
 }
+
+private struct V3BudgetReached: Error {
+  let reason: String
+}
+
+private final class V3RoundBudget {
+  let maxCalls = 512
+  let maxBytes = 64 * 1024 * 1024
+  let maxSeconds: TimeInterval = 90
+  let start = Date()
+  var calls = 0
+  var bytes = 0
+
+  func chargeCall() throws {
+    calls += 1
+    if calls > maxCalls {
+      throw V3BudgetReached(reason: "本轮请求次数达到 512 次上限，已保存进度")
+    }
+    if Date().timeIntervalSince(start) >= maxSeconds {
+      throw V3BudgetReached(reason: "本轮耗时达到 90 秒上限，已保存进度")
+    }
+  }
+
+  func chargeBytes(_ delta: Int) throws {
+    bytes += delta
+    if bytes > maxBytes {
+      throw V3BudgetReached(reason: "本轮传输字节达到 64 MiB 上限，已保存进度")
+    }
+  }
+}
+
 extension Store {
   func sync() async {
     loadIfAvailable()
     guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
-      !busy, book.mode != "本机", conflict == nil else { return }
+      !busy, book.mode != "本机", conflict == nil
+    else { return }
+    if !isOnline {
+      phase = .offline
+      status = "当前离线 · 本机数据已保留"
+      return
+    }
+    let targetWorkspaceId = book.id
+    let targetMode = book.mode
+    let targetServer = book.server
+    let targetDav = book.dav
+
     busy = true
-    defer { busy = false }
+    phase = .syncing
+    lastDiagnostic = nil
     status = "正在检查共享数据…"
+    defer { busy = false }
+
     do {
-      if book.mode == "协同服务器", let s = book.server {
-        try await serverSync(s)
-      } else if let d = book.dav {
-        try await davSync(d)
+      if targetMode == "协同服务器", let s = targetServer {
+        try await serverSync(s, workspaceId: targetWorkspaceId)
+      } else if let d = targetDav {
+        try await davSync(d, workspaceId: targetWorkspaceId, auditObjects: 0)
       } else {
         throw Failure("未配置连接")
       }
-    } catch { status = "本机数据保留 · " + error.localizedDescription }
+    } catch let budget as V3BudgetReached {
+      phase = .partialBudget
+      status = budget.reason
+      logSync(workspaceId: targetWorkspaceId, mode: targetMode, phase: "budget", detail: budget.reason)
+    } catch {
+      let diag = NetworkDiagnostic.diagnose(error: error)
+      lastDiagnostic = diag
+      phase = .error
+      status = "本机数据保留 · " + error.localizedDescription
+      logSync(
+        workspaceId: targetWorkspaceId, mode: targetMode, phase: "error",
+        detail: error.localizedDescription)
+      if targetMode == "协同服务器" {
+        _ = try? updateWorkspace(id: targetWorkspaceId) { $0.server?.lastError = error.localizedDescription }
+      } else if targetMode == "WebDAV" {
+        _ = try? updateWorkspace(id: targetWorkspaceId) { $0.dav?.lastError = error.localizedDescription }
+      }
+    }
   }
-  private func serverSync(_ binding: Server) async throws {
+
+  /// Manually runs an incremental WebDAV v3 object readback audit round.
+  func auditV3History() async {
+    loadIfAvailable()
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      !busy, book.mode == "WebDAV", let d = book.dav, conflict == nil
+    else { return }
+    let targetWorkspaceId = book.id
+    busy = true
+    phase = .syncing
+    status = "正在审计历史对象完整性…"
+    defer { busy = false }
+    do {
+      try await davSync(d, workspaceId: targetWorkspaceId, auditObjects: 16)
+    } catch let budget as V3BudgetReached {
+      phase = .partialBudget
+      status = budget.reason
+    } catch {
+      lastDiagnostic = NetworkDiagnostic.diagnose(error: error)
+      phase = .error
+      status = "历史审计中止 · " + error.localizedDescription
+    }
+  }
+
+  private func serverSync(_ binding: Server, workspaceId: UUID) async throws {
     var s = binding
-    let http = try HTTP(s.url, "Bearer " + Vault.read(s.secret))
+    let http = try HTTP(
+      s.url, "Bearer " + Vault.read(s.secret), allowInsecureHTTP: s.allowInsecureHTTP)
     let path = "spaces/" + s.space + "/"
-    let capture = s.pending ?? Capture(state: book.state, revision: s.revision)
+    guard let currentBook = (try? sqlite?.loadWorkspace(id: workspaceId)) ?? (book.id == workspaceId ? book : nil)
+    else { throw Failure("目标工作区不存在") }
+
+    let capture = s.pending ?? Capture(state: currentBook.state, revision: s.revision)
     let answer: JSON
-    if s.pending == nil && s.acknowledged == book.state {
+    if s.pending == nil && s.acknowledged == currentBook.state {
       answer = try await http.api(path + "state")
     } else {
-      let state = try json(domain.call("validate", capture.state))
+      let validated = try await domain.run("validate", capture.state)
+      let stateObj = try json(validated)
       s.pending = capture
-      try update { $0.server = s }
+      _ = try updateWorkspace(id: workspaceId) { $0.server = s }
+      logSync(
+        workspaceId: workspaceId, mode: "协同服务器", phase: "stage",
+        detail: "提交本地修改（基线 r\(capture.revision)）")
       answer = try await http.api(
         path + "sync",
         [
-          "baseRevision": capture.revision, "clientMutationId": capture.id.uuidString,
-          "summary": "iOS 设备同步", "state": state,
+          "baseRevision": capture.revision,
+          "clientMutationId": capture.id.uuidString,
+          "summary": "iOS 设备同步",
+          "state": stateObj,
         ])
     }
-    guard answer.str("spaceId") == s.space, answer.num("revision") >= s.revision,
-      let remote = answer["state"] as? JSON, remote["entries"] != nil
-    else { throw Failure("服务器回执异常") }
-    let reply = try domain.call("validate", encode(remote))
-    let local = try capture.receipt(current: book.state, response: reply) { old, now, new in
+
+    guard answer.str("spaceId") == s.space, answer.num("revision") >= s.revision else {
+      throw Failure("服务器回执异常")
+    }
+
+    // Re-read latest local state in case user edited while request was in flight
+    let latestBook = (try? sqlite?.loadWorkspace(id: workspaceId)) ?? currentBook
+    let reply: String
+    if answer["upToDate"] as? Bool == true, let ack = s.acknowledged {
+      reply = ack
+    } else {
+      guard let remote = answer["state"] as? JSON, remote["entries"] != nil else {
+        throw Failure("服务器回执缺少状态")
+      }
+      reply = try await domain.run("validate", encode(remote))
+    }
+
+    let local = try capture.receipt(current: latestBook.state, response: reply) { old, now, new in
       try domain.call("replay", now, ["base": try json(old), "remote": try json(new)])
     }
     s.revision = answer.num("revision")
+    if !answer.str("spaceName").isEmpty { s.spaceName = answer.str("spaceName") }
     s.pending = nil
     s.acknowledged = reply
-    try update {
+    s.lastSyncAt = Date()
+    s.lastError = nil
+    _ = try updateWorkspace(id: workspaceId, bumpRevision: local != latestBook.state) {
       $0.server = s
       $0.state = local
     }
-    status = "服务器已确认版本 \(s.revision) " + answer.str("mergeNote")
+    let mergeNote = answer.str("mergeNote")
+    evidence = .serverConfirmed
+    phase = local != reply ? .pendingUpload : .idle
+    status = "服务器已确认版本 r\(s.revision)" + (mergeNote.isEmpty ? "" : " · " + mergeNote)
+    logSync(
+      workspaceId: workspaceId, mode: "协同服务器", phase: "confirmed",
+      detail: "r\(s.revision) \(mergeNote)")
     if local != reply { auto("edit") }
   }
 
-  func davSync(_ binding: DAV) async throws {
+  // MARK: - Incremental WebDAV Sync v3
+
+  func davSync(_ binding: DAV, workspaceId: UUID, auditObjects: Int) async throws {
+    guard let db = sqlite else { throw Failure("本机数据库未就绪") }
     var d = binding
-    let http = try HTTP(d.url, "Basic " + Vault.read(d.secret))
+    let http = try HTTP(
+      d.url, "Basic " + Vault.read(d.secret), allowInsecureHTTP: d.allowInsecureHTTP)
     let root = d.format == 4 ? "dormpanel-sync-v3-shared/" : "dormpanel-sync-v3/"
-    var calls = 0
-    var total = 0
-    let start = Date()
-    func send(_ path: String, _ method: String, _ bytes: Data? = nil, _ allow: [Int]) async throws
-      -> (Data, Int)
-    {
-      calls += 1
-      guard calls <= 512, Date().timeIntervalSince(start) < 90 else { throw Failure("本轮预算已用完") }
+    let budget = V3RoundBudget()
+    let engine = V3IndexEngine(store: db, connId: d.id.uuidString)
+
+    func send(
+      _ path: String, _ method: String, _ bytes: Data? = nil, _ allow: [Int]
+    ) async throws -> (Data, Int) {
+      try budget.chargeCall()
       try Task.checkCancellation()
       if method == "PUT" {
-        guard total + (bytes?.count ?? 0) <= 64 * 1024 * 1024 else { throw Failure("超过同步字节预算") }
+        try budget.chargeBytes(bytes?.count ?? 0)
         d.mark(path)
-        try update { $0.dav = d }
+        _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
       }
       let r: (Data, Int)
       do {
         r = try await http.request(root + path, method, data: bytes, allow: allow)
       } catch let error as URLError where method == "PUT" && DAV.notSent(error.code) {
         d.reject(path)
-        try update { $0.dav = d }
+        _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
         throw error
       }
       if method == "PUT", DAV.rejected(r.1) {
         d.reject(path)
-        try update { $0.dav = d }
+        _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
         throw Failure("HTTP \(r.1) 拒绝写入，修复连接后可重试")
       }
-      total += r.0.count + (bytes?.count ?? 0)
-      guard total <= 64 * 1024 * 1024 else { throw Failure("超过同步字节预算") }
+      try budget.chargeBytes(r.0.count)
       return r
     }
-    if d.pending == nil {
-      if d.create { _ = try await send("", "MKCOL", nil, [201, 405]) }
-      var files = [String: String]()
-      var dirs = [""]
-      while let dir = dirs.popLast() {
-        let xml = Data("<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>".utf8)
-        let result = try await send(dir, "PROPFIND", xml, [207])
-        let children = try Listing().read(
-          result.0, at: http.base.appendingPathComponent(root + dir))
-        if d.create && !children.isEmpty { throw Failure("新建共享需要空目录") }
-        for (name, isDir) in children {
-          let path = dir + name
-          if isDir {
-            let depth = dir.split(separator: "/").count
-            let pattern =
-              depth == 0 ? "^dataset-[a-f0-9-]{36}$" : depth == 1 ? "^epochs$" : "^[0-9a-f]{2}$"
-            guard depth < 18, name.range(of: pattern, options: .regularExpression) != nil else {
-              throw Failure("未知 v3 目录")
-            }
-            dirs.append(path + "/")
-          } else {
-            guard name.hasSuffix(".dpv"), files.count < 481 else { throw Failure("目录过大或存在未知对象") }
-            files[path] = try await send(path, "GET", nil, [200]).0.base64EncodedString()
-          }
+
+    func propfind(_ dir: String) async throws -> [(String, Bool)] {
+      let xml = Data("<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>".utf8)
+      let res = try await send(dir, "PROPFIND", xml, [207])
+      return try Listing().read(res.0, at: http.base.appendingPathComponent(root + dir))
+    }
+
+    func loadObjectBytes(_ path: String, expectedHash: String? = nil) async throws -> Data {
+      if let cached = try db.getV3Object(connId: d.id.uuidString, path: path) {
+        let inspected = try json(
+          await domain.run(
+            "davInspect", "{}",
+            [
+              "path": path, "bytes": cached.rawBytes.base64EncodedString(),
+              "expectedFormat": d.format,
+            ]))
+        let actualHash = inspected.str("hash")
+        if actualHash == cached.hash && (expectedHash == nil || actualHash == expectedHash) {
+          return cached.rawBytes
         }
+        // Local cache corrupted: quarantine blob and re-fetch from remote verifying witness hash
+        try db.quarantineDamagedV3Object(connId: d.id.uuidString, path: path)
+        logSync(
+          workspaceId: workspaceId, mode: "WebDAV", phase: "cache-quarantine", targetPath: path,
+          hash: cached.hash, detail: "本地缓存哈希损坏，已隔离并从远端重新拉取")
       }
-      var args: JSON = [
-        "files": files, "writerId": d.writer, "create": d.create, "format": d.format,
-      ]
-      args["baseline"] = d.baseline
-      let plan = try domain.call("dav", book.state, args)
-      if !(try json(plan)).list("conflicts").isEmpty {
-        conflict = try encode(
+      let fetched = try await send(path, "GET", nil, [200]).0
+      let inspected = try json(
+        await domain.run(
+          "davInspect", "{}",
+          ["path": path, "bytes": fetched.base64EncodedString(), "expectedFormat": d.format]))
+      let actualHash = inspected.str("hash")
+      if let expectedHash, actualHash != expectedHash {
+        throw Failure("远端对象哈希与引用不匹配：\(path)")
+      }
+      return fetched
+    }
+
+    func loadObjectState(_ path: String, expectedHash: String? = nil) async throws -> JSON {
+      let bytes = try await loadObjectBytes(path, expectedHash: expectedHash)
+      let inspected = try json(
+        await domain.run(
+          "davInspect", "{}",
+          ["path": path, "bytes": bytes.base64EncodedString(), "expectedFormat": d.format]))
+      guard let state = inspected["state"] as? JSON else {
+        throw Failure("对象缺少状态载荷：\(path)")
+      }
+      return state
+    }
+
+    func decodeNodeMeta(_ obj: JSON) throws -> V3NodeMeta {
+      let refs = obj.list("refs").map { r in
+        V3NodeRef(
+          role: r.num("role"), type: r.num("type"), epochId: r.str("epochId"),
+          epochNumber: r.num("epochNumber"), objectId: r.str("objectId"), hash: r.str("hash"))
+      }
+      return V3NodeMeta(
+        path: obj.str("path"),
+        objectId: obj.str("objectId"),
+        hash: obj.str("hash"),
+        type: obj.num("type"),
+        format: obj.num("format"),
+        datasetId: obj.str("datasetId"),
+        epochId: obj.str("epochId"),
+        epochNumber: obj.num("epochNumber"),
+        descriptorHash: obj.str("descriptorHash"),
+        refs: refs,
+        businessHash: obj["businessHash"] as? String,
+        size: obj.num("size"),
+        root: obj["root"] as? String,
+        depth: obj.num("depth"),
+        jumps: obj["jumps"] as? [String] ?? []
+      )
+    }
+
+    func nodeToJSON(_ n: V3NodeMeta) -> JSON {
+      var dict: JSON = [
+        "path": n.path, "objectId": n.objectId, "hash": n.hash, "type": n.type,
+        "format": n.format, "datasetId": n.datasetId, "epochId": n.epochId,
+        "epochNumber": n.epochNumber, "descriptorHash": n.descriptorHash,
+        "size": n.size, "depth": n.depth, "jumps": n.jumps,
+        "refs": n.refs.map { r -> JSON in
           [
-            "args": args, "state": book.state, "book": book.id.uuidString,
-            "groups": try json(plan).list("conflicts"),
-          ] as JSON)
-        status = "存在冲突，请在我的页面处理"
+            "role": r.role, "type": r.type, "epochId": r.epochId,
+            "epochNumber": r.epochNumber, "objectId": r.objectId, "hash": r.hash,
+          ]
+        },
+      ]
+      if let bh = n.businessHash { dict["businessHash"] = bh }
+      if let rt = n.root { dict["root"] = rt }
+      return dict
+    }
+
+    /// Recursively verifies `path` and its unverified causal ancestors using persistent SQLite cache.
+    func verifyPath(_ targetPath: String, expectedHash: String? = nil) async throws {
+      guard let dsId = d.datasetId, let descHash = d.descriptorHash else {
+        throw Failure("缺少数据集描述身份")
+      }
+      if let existing = try engine.node(targetPath) {
+        if let expectedHash, existing.hash != expectedHash {
+          throw Failure("对象哈希与引用不匹配：\(targetPath)")
+        }
+        try db.indexRemove(connId: d.id.uuidString, ns: "todo", key: targetPath)
         return
       }
-      d.pending = plan
-      try update { $0.dav = d }
-    }
-    guard let pending = d.pending else { return }
-    let plan = try json(pending)
-    let objects = plan.list("objects")
-    // Older plans stored only the last path. Earlier objects were already verified.
-    if let last = d.attempted, let index = objects.firstIndex(where: { $0.str("path") == last }) {
-      for object in objects.prefix(index) { d.mark(object.str("path")) }
-    }
-    for object in objects {
-      let path = object.str("path")
-      guard let data = Data(base64Encoded: object.str("bytes")) else { throw Failure("本机候选损坏") }
-      if d.create || plan.list("objects").count > 1 {
-        var dir = ""
-        for name in path.split(separator: "/").dropLast() {
-          dir += name + "/"
-          _ = try await send(dir, "MKCOL", nil, [201, 405])
+
+      var stack: [(path: String, expectedHash: String?, bytes: Data?, inspected: JSON?)] = [
+        (targetPath, expectedHash, nil, nil)
+      ]
+      var visiting = Set<String>()
+
+      while let top = stack.last {
+        if let existing = try engine.node(top.path) {
+          if let exp = top.expectedHash, existing.hash != exp {
+            throw Failure("对象哈希与引用不匹配：\(top.path)")
+          }
+          stack.removeLast()
+          visiting.remove(top.path)
+          continue
         }
-      }
-      let old = try await send(path, "GET", nil, [200, 404])
-      if old.1 == 404 {
-        guard d.canCreate(path) else { throw Failure("上传结果不确定，暂时无法回读。保留本机候选，禁止再次上传同一路径。") }
-        _ = try await send(path, "PUT", data, [200, 201, 204, 412] + DAV.refusals)
-      }
-      let verified = old.1 == 200 ? old.0 : try await send(path, "GET", nil, [200]).0
-      guard verified == data else {
-        throw Failure("共享对象回读不一致，已停止")
-      }
-      if d.canCreate(path) {
-        // A previous GET may have found an existing matching immutable object.
-        d.mark(path)
-        try update { $0.dav = d }
+        let bytes: Data
+        let inspected: JSON
+        if let b = top.bytes, let ins = top.inspected {
+          bytes = b
+          inspected = ins
+        } else {
+          bytes = try await loadObjectBytes(top.path, expectedHash: top.expectedHash)
+          inspected = try json(
+            await domain.run(
+              "davInspect", "{}",
+              [
+                "path": top.path, "bytes": bytes.base64EncodedString(),
+                "expectedFormat": d.format,
+              ]))
+          stack[stack.count - 1].bytes = bytes
+          stack[stack.count - 1].inspected = inspected
+          visiting.insert(top.path)
+        }
+
+        if inspected.num("type") == 1 {
+          let meta = try decodeNodeMeta(inspected)
+          try engine.recordVerifiedNode(meta, rawBytes: bytes)
+          stack.removeLast()
+          visiting.remove(top.path)
+          continue
+        }
+
+        let refPaths = inspected.list("refPaths")
+        if let missing = refPaths.first(where: { (try? engine.node($0.str("path"))) == nil }) {
+          let childPath = missing.str("path")
+          guard !visiting.contains(childPath) else { throw Failure("检测到历史循环引用") }
+          stack.append((childPath, missing.str("hash"), nil, nil))
+          continue
+        }
+
+        // All references are verified in SQLite index. Prepare verification payload.
+        var refNodes = JSON()
+        var refStates = JSON()
+        var checkpointCommonState: JSON? = nil
+        var redundantCheckpoint = false
+        var lateCommonCandidates = [String]()
+
+        for r in refPaths {
+          let rp = r.str("path")
+          guard let rn = try engine.node(rp) else { throw Failure("缺少父节点元数据：\(rp)") }
+          refNodes[rp] = nodeToJSON(rn)
+        }
+
+        let type = inspected.num("type")
+        if type == 2 && inspected.num("epochNumber") > 1 {
+          let sourcePaths = refPaths.filter { $0.num("role") == 2 }.map { $0.str("path") }
+          for a in sourcePaths {
+            for b in sourcePaths where a != b {
+              if try engine.isAncestor(a, b) { redundantCheckpoint = true }
+            }
+          }
+          for sp in sourcePaths {
+            refStates[sp] = try await loadObjectState(sp)
+          }
+          if sourcePaths.count > 1 {
+            let commonP = try engine.common(sourcePaths)
+            checkpointCommonState = try await loadObjectState(commonP)
+          }
+        }
+        if type == 3 {
+          let latePaths = refPaths.filter { $0.num("role") == 3 }.map { $0.str("path") }
+          if !latePaths.isEmpty {
+            let parentPaths = refPaths.filter { $0.num("role") == 1 }.map { $0.str("path") }
+            lateCommonCandidates = try engine.commonCandidates(parentPaths + latePaths)
+          }
+        }
+
+        let causalRefPaths = refPaths.filter { $0.num("role") >= 1 && $0.num("role") <= 3 }
+        let primaryPath = causalRefPaths.first?.str("path")
+        let jumps = try engine.computePrimaryJumps(primaryPath: primaryPath)
+        let memberCount = try engine.epochMemberCount(inspected.str("epochId"))
+
+        var verifyArg: JSON = [
+          "path": top.path,
+          "bytes": bytes.base64EncodedString(),
+          "descriptor": ["datasetId": dsId, "hash": descHash],
+          "refNodes": refNodes,
+          "refStates": refStates,
+          "redundantCheckpointSource": redundantCheckpoint,
+          "lateCommonCandidates": lateCommonCandidates,
+          "memberCount": memberCount,
+          "primaryJumps": jumps,
+          "expectedFormat": d.format,
+        ]
+        if let cc = checkpointCommonState { verifyArg["checkpointCommonState"] = cc }
+
+        let verifiedJSON = try json(await domain.run("davVerify", "{}", verifyArg))
+        let meta = try decodeNodeMeta(verifiedJSON)
+        try engine.recordVerifiedNode(meta, rawBytes: bytes)
+        stack.removeLast()
+        visiting.remove(top.path)
       }
     }
-    guard var state = plan["state"] as? JSON, !plan.str("baseline").isEmpty else {
-      throw Failure("同步结果无效")
+
+    func executePendingPublication() async throws -> Bool {
+      guard let pending = d.pending else { return false }
+      let plan = try json(pending)
+      let objects = plan.list("objects")
+      let planStatus = plan.str("status")
+
+      // Backward compatibility for plans that only stored legacy `attempted`.
+      if let last = d.attempted, let index = objects.firstIndex(where: { $0.str("path") == last }) {
+        for object in objects.prefix(index) { d.mark(object.str("path")) }
+      }
+
+      for object in objects {
+        let path = object.str("path")
+        guard let data = Data(base64Encoded: object.str("bytes")) else {
+          throw Failure("本机候选损坏")
+        }
+        if d.create || objects.count > 1 {
+          var dir = ""
+          for name in path.split(separator: "/").dropLast() {
+            dir += name + "/"
+            _ = try await send(dir, "MKCOL", nil, [201, 405])
+          }
+        }
+        let old = try await send(path, "GET", nil, [200, 404])
+        if old.1 == 404 {
+          guard d.canCreate(path) else {
+            throw Failure("上传结果不确定，暂时无法回读。保留本机候选，禁止再次上传同一路径。")
+          }
+          _ = try await send(path, "PUT", data, [200, 201, 204, 412] + DAV.refusals)
+        }
+        let verified = old.1 == 200 ? old.0 : try await send(path, "GET", nil, [200]).0
+        guard verified == data else {
+          throw Failure("共享对象回读不一致，已停止")
+        }
+        if d.canCreate(path) {
+          d.mark(path)
+          _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
+        }
+
+        // Persist confirmed immutable object into SQLite cache immediately
+        let inspected = try json(
+          await domain.run(
+            "davInspect", "{}",
+            ["path": path, "bytes": data.base64EncodedString(), "expectedFormat": d.format]))
+        if inspected.num("type") == 1 {
+          d.datasetId = inspected.str("datasetId")
+          d.descriptorPath = path
+          d.descriptorHash = inspected.str("hash")
+          try engine.recordVerifiedNode(try decodeNodeMeta(inspected), rawBytes: data)
+        } else {
+          try await verifyPath(path, expectedHash: inspected.str("hash"))
+        }
+        logSync(
+          workspaceId: workspaceId, mode: "WebDAV", phase: "readback-confirmed", targetPath: path,
+          hash: inspected.str("hash"), detail: "远端回读校验通过")
+      }
+      try engine.drainActivation()
+
+      // Handle ROTATE candidate: advance active epoch and trigger follow-up publish round
+      if planStatus == "ROTATE" {
+        let targetEpoch = plan.str("targetEpoch")
+        if !targetEpoch.isEmpty { d.activeEpoch = targetEpoch }
+        if plan["isConvergence"] as? Bool == true { d.convergenceRotations += 1 }
+        d.pending = nil
+        d.pendingCapture = nil
+        d.attempted = nil
+        d.lastSyncAt = Date()
+        d.lastError = nil
+        _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
+        evidence = .remoteReadbackConfirmed
+        status = "已完成分代换代，正在继续合并…"
+        return true
+      }
+
+      // Handle CREATE or PUBLISH candidate: replay any concurrent edits made while uploading
+      guard var publishedState = plan["state"] as? JSON, !plan.str("baseline").isEmpty else {
+        throw Failure("同步结果无效")
+      }
+      let latestBook = try db.loadWorkspace(id: workspaceId) ?? book
+      if d.format == 3 {
+        publishedState["sharedRecords"] = try json(latestBook.state)["sharedRecords"] ?? []
+      }
+      let publishedStateJSON = try await domain.run("validate", encode(publishedState))
+
+      let captureLocal = d.pendingCapture?.capturedLocal ?? latestBook.state
+      let replayRes = try json(
+        await domain.run(
+          "davReplay", latestBook.state,
+          [
+            "capturedLocal": try json(captureLocal),
+            "publishedState": try json(publishedStateJSON),
+            "format": d.format,
+          ]))
+
+      d.finish()
+      d.baseline = plan.str("baseline")
+      if !plan.str("baselinePath").isEmpty { d.baselinePath = plan.str("baselinePath") }
+      if !plan.str("activeEpoch").isEmpty { d.activeEpoch = plan.str("activeEpoch") }
+      d.create = false
+      d.lastSyncAt = Date()
+      d.lastError = nil
+
+      if replayRes["hasConflict"] as? Bool == true {
+        let conflictPayload = try encode(
+          [
+            "kind": "dav-receipt-replay",
+            "book": workspaceId.uuidString,
+            "revision": latestBook.localRevision,
+            "state": latestBook.state,
+            "groups": replayRes.list("conflicts"),
+            "base": replayRes["base"] ?? [:],
+            "remote": replayRes["remote"] ?? [:],
+          ] as JSON)
+        try db.saveConflict(
+          StoredConflict(
+            id: UUID().uuidString,
+            workspaceId: workspaceId.uuidString,
+            kind: "dav-receipt-replay",
+            payloadJson: conflictPayload,
+            localRevision: latestBook.localRevision,
+            createdAt: Date()
+          ))
+        _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
+        refreshConflictState()
+        phase = .conflict
+        evidence = .remoteReadbackConfirmed
+        status = "远端发布已确认，但上传期间的新编辑存在冲突，请处理"
+        return false
+      }
+
+      var mergedState = replayRes["state"] as? JSON ?? publishedState
+      if d.format == 3 {
+        mergedState["sharedRecords"] = try json(latestBook.state)["sharedRecords"] ?? []
+      }
+      let finalState = try await domain.run("validate", encode(mergedState))
+      let needsFollowUp = replayRes["needsFollowUpSync"] as? Bool == true
+
+      _ = try updateWorkspace(id: workspaceId, bumpRevision: finalState != latestBook.state) {
+        $0.state = finalState
+        $0.dav = d
+      }
+      evidence = .remoteReadbackConfirmed
+      phase = needsFollowUp ? .pendingUpload : .idle
+      status =
+        needsFollowUp
+        ? "远端回读已确认，上传期间的新修改待继续同步"
+        : "远端回读已确认（已检查本轮可见历史）"
+      if needsFollowUp { auto("edit") }
+      return false
     }
-    if d.format == 3 { state["sharedRecords"] = try json(book.state)["sharedRecords"] ?? [] }
-    let next = try domain.call("validate", encode(state))
-    d.finish()
-    d.baseline = plan.str("baseline")
-    d.create = false
-    try update {
-      $0.state = next
-      $0.dav = d
+
+    // Step 1: Resume any persisted pending candidate first.
+    if d.pending != nil {
+      let rotated = try await executePendingPublication()
+      if !rotated { return }
     }
-    status = "已核对本轮可见的 WebDAV 版本"
+
+    // Step 2: Create new shared dataset if requested.
+    if d.create {
+      _ = try await send("", "MKCOL", nil, [201, 405])
+      let children = try await propfind("")
+      guard children.isEmpty else { throw Failure("新建共享需要空目录") }
+      let currentBook = try db.loadWorkspace(id: workspaceId) ?? book
+      let planText = try await domain.run(
+        "davPlan", currentBook.state,
+        ["writerId": d.writer, "format": d.format, "create": true])
+      d.pending = planText
+      d.pendingCapture = DAVCapture(
+        capturedLocal: currentBook.state, capturedRevision: currentBook.localRevision)
+      _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
+      _ = try await executePendingPublication()
+      return
+    }
+
+    // Step 3: Ensure dataset descriptor is discovered & cached in SQLite.
+    if d.datasetId == nil || d.descriptorPath == nil || d.descriptorHash == nil {
+      let rootChildren = try await propfind("")
+      let datasetDirs = rootChildren.filter {
+        $0.1 && $0.0.range(of: "^dataset-[a-f0-9-]{36}$", options: .regularExpression) != nil
+      }
+      guard datasetDirs.count == 1 else {
+        throw Failure(datasetDirs.isEmpty ? "共享目录中未找到 v3 数据集" : "检测到多个数据集目录，请选择单一数据集")
+      }
+      let dsDir = datasetDirs[0].0 + "/"
+      let dsChildren = try await propfind(dsDir)
+      let descFiles = dsChildren.filter {
+        !$0.1 && $0.0.hasPrefix("descriptor-") && $0.0.hasSuffix(".dpv")
+      }
+      guard descFiles.count == 1 else { throw Failure("数据集缺少唯一 descriptor 对象") }
+      let descPath = dsDir + descFiles[0].0
+      let descBytes = try await loadObjectBytes(descPath)
+      let descObj = try json(
+        await domain.run(
+          "davInspect", "{}",
+          [
+            "path": descPath, "bytes": descBytes.base64EncodedString(),
+            "expectedFormat": d.format,
+          ]))
+      guard descObj.num("type") == 1 else { throw Failure("descriptor 对象类型错误") }
+      d.datasetId = descObj.str("datasetId")
+      d.descriptorPath = descPath
+      d.descriptorHash = descObj.str("hash")
+      try engine.recordVerifiedNode(try decodeNodeMeta(descObj), rawBytes: descBytes)
+      try engine.ensureRootScope(dsDir)
+      try engine.observe(
+        scope: dsDir,
+        children: dsChildren.map { dsDir + $0.0 + ($0.1 ? "/" : "") })
+      _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
+    }
+
+    guard let dsId = d.datasetId, let descHash = d.descriptorHash else {
+      throw Failure("数据集描述未就绪")
+    }
+    try engine.ensureRootScope("dataset-\(dsId)/")
+
+    // Step 4: Dual-lane incremental directory discovery (bounded per round, resumable on restart).
+    for _ in 0..<16 {
+      guard let task = try engine.nextScanTask() else { break }
+      let depth = task.scope.split(separator: "/").count
+      guard depth < 18 else { continue }
+      do {
+        let items = try await propfind(task.scope)
+        var observedPaths = [String]()
+        for (name, isDir) in items {
+          if isDir {
+            let pattern = depth == 1 ? "^epochs$" : "^[0-9a-f]{2}$"
+            guard name.range(of: pattern, options: .regularExpression) != nil else {
+              throw Failure("未知 v3 目录：\(name)")
+            }
+            observedPaths.append(task.scope + name + "/")
+          } else {
+            guard name.hasSuffix(".dpv") else { continue }
+            observedPaths.append(task.scope + name)
+          }
+        }
+        try engine.observe(scope: task.scope, children: observedPaths, task: task)
+      } catch let b as V3BudgetReached {
+        throw b
+      } catch {
+        try engine.recordObservedError(key: task.scope, reason: error.localizedDescription)
+        throw error
+      }
+    }
+
+    // Step 5: Always refresh active epochs (up to 8 most recent) so fresh commits are observed promptly.
+    let activeEpochs = try engine.activeEpochs()
+    for ep in activeEpochs.suffix(8) {
+      let scope = engine.epochScope(datasetId: dsId, epochId: ep)
+      let items = try await propfind(scope)
+      let observedPaths = items.compactMap { name, isDir -> String? in
+        (!isDir && name.hasSuffix(".dpv")) ? scope + name : nil
+      }
+      try engine.observe(scope: scope, children: observedPaths)
+    }
+
+    // Step 6: Incrementally verify pending `todo` objects (up to 64 per round, cache-first).
+    let todos = try engine.nextTodoPaths(limit: 64)
+    for todoPath in todos {
+      try await verifyPath(todoPath)
+    }
+    try engine.drainActivation()
+
+    // Step 7: Optional old-history object readback audit (when requested).
+    if auditObjects > 0 {
+      var cursor: V3AuditCursor
+      if let raw = try db.indexGet(connId: d.id.uuidString, ns: "control", key: "objectAudit"),
+        let decoded = try? JSONDecoder().decode(V3AuditCursor.self, from: Data(raw.utf8))
+      {
+        cursor = decoded
+      } else {
+        cursor = V3AuditCursor(
+          seq: 0, ceiling: try db.indexLastSeq(connId: d.id.uuidString, ns: "node"))
+      }
+      var completedFullPass = false
+      for _ in 0..<auditObjects {
+        let rows = try db.indexPage(
+          connId: d.id.uuidString, ns: "node", afterSeq: cursor.seq, limit: 1,
+          ceiling: cursor.ceiling)
+        guard let row = rows.first else {
+          completedFullPass = true
+          cursor = V3AuditCursor(
+            seq: 0, ceiling: try db.indexLastSeq(connId: d.id.uuidString, ns: "node"))
+          break
+        }
+        guard let meta = try engine.node(row.key) else { continue }
+        let remoteBytes = try await send(row.key, "GET", nil, [200]).0
+        let inspected = try json(
+          await domain.run(
+            "davInspect", "{}",
+            [
+              "path": row.key, "bytes": remoteBytes.base64EncodedString(),
+              "expectedFormat": d.format,
+            ]))
+        guard inspected.str("hash") == meta.hash else {
+          throw Failure("旧历史审计发现远端对象损坏：\(row.key)")
+        }
+        cursor.seq = row.seq
+        let cursorData = try JSONEncoder().encode(cursor)
+        try db.indexPut(
+          connId: d.id.uuidString, ns: "control", key: "objectAudit",
+          valueJson: String(decoding: cursorData, as: UTF8.self))
+      }
+      if completedFullPass {
+        d.oldHistoryAuditComplete = true
+        _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
+      }
+    }
+
+    // Check if initial discovery/verification still has remaining work.
+    let diag = try db.v3Diagnostics(connId: d.id.uuidString)
+    if !diag.initialComplete || diag.pendingTodos > 0 {
+      phase = .partialBudget
+      status =
+        "分轮检查推进中（待扫描目录 \(diag.pendingScans)，待验证对象 \(diag.pendingTodos)，已缓存 \(diag.cachedObjects)）"
+      return
+    }
+    guard diag.observedErrors == 0 else {
+      throw Failure("存在 \(diag.observedErrors) 项历史检查异常，已暂停发布以保护数据")
+    }
+
+    // Step 8: Frontier-only incremental planning (loads ONLY frontier + baseline + common states).
+    let tips = try engine.tips()
+    guard !tips.isEmpty else { throw Failure("未发现已激活的共享历史前沿") }
+
+    var tipNodes = JSON()
+    var tipStates = JSON()
+    var epochCounts = [String: Int]()
+    for p in tips {
+      guard let n = try engine.node(p) else { throw Failure("前沿节点元数据缺失：\(p)") }
+      tipNodes[p] = nodeToJSON(n)
+      tipStates[p] = try await loadObjectState(p, expectedHash: n.hash)
+      if epochCounts[n.epochId] == nil {
+        epochCounts[n.epochId] = try engine.epochMemberCount(n.epochId)
+      }
+    }
+
+    // Resolve baselinePath if legacy binding only had baseline hash.
+    if d.baselinePath == nil, let baseHash = d.baseline {
+      var after: Int64 = 0
+      while true {
+        let rows = try db.indexPage(connId: d.id.uuidString, ns: "node", afterSeq: after, limit: 64)
+        if rows.isEmpty { break }
+        for r in rows {
+          if let n = try engine.node(r.key), n.hash == baseHash {
+            d.baselinePath = r.key
+            break
+          }
+        }
+        if d.baselinePath != nil { break }
+        after = rows.last!.seq
+      }
+    }
+
+    var tipCommonState: JSON? = nil
+    if tips.count > 1 {
+      let cPath = try engine.common(tips)
+      tipCommonState = try await loadObjectState(cPath)
+      if let cn = try engine.node(cPath) { tipNodes[cPath] = nodeToJSON(cn) }
+    }
+
+    var localBaseState: JSON? = nil
+    if let bp = d.baselinePath {
+      let lbPath = try engine.common(tips + [bp])
+      localBaseState = try await loadObjectState(lbPath)
+    }
+
+    var lateCommonPath: String? = nil
+    if tips.count > 1 {
+      let cPath = try engine.common(tips)
+      lateCommonPath = cPath
+      if let cn = try engine.node(cPath) { tipNodes[cPath] = nodeToJSON(cn) }
+    }
+
+    let currentBook = try db.loadWorkspace(id: workspaceId) ?? book
+    var planArgs: JSON = [
+      "writerId": d.writer,
+      "format": d.format,
+      "create": false,
+      "descriptor": ["datasetId": dsId, "hash": descHash],
+      "tips": tips,
+      "tipNodes": tipNodes,
+      "tipStates": tipStates,
+      "epochCounts": epochCounts,
+      "convergenceRotations": d.convergenceRotations,
+    ]
+    if let ae = d.activeEpoch { planArgs["activeEpoch"] = ae }
+    if let bp = d.baselinePath { planArgs["baselinePath"] = bp }
+    if let tcs = tipCommonState { planArgs["tipCommonState"] = tcs }
+    if let lbs = localBaseState { planArgs["localBaseState"] = lbs }
+    if let lcp = lateCommonPath { planArgs["lateCommonPath"] = lcp }
+
+    let planText = try await domain.run("davPlan", currentBook.state, planArgs)
+    let planObj = try json(planText)
+    let planStatus = planObj.str("status")
+
+    if planStatus == "CONFLICT" {
+      let conflictPayload = try encode(
+        [
+          "kind": "dav-merge",
+          "args": planArgs,
+          "book": workspaceId.uuidString,
+          "revision": currentBook.localRevision,
+          "state": currentBook.state,
+          "groups": planObj.list("conflicts"),
+        ] as JSON)
+      try db.saveConflict(
+        StoredConflict(
+          id: UUID().uuidString,
+          workspaceId: workspaceId.uuidString,
+          kind: "dav-merge",
+          payloadJson: conflictPayload,
+          localRevision: currentBook.localRevision,
+          createdAt: Date()
+        ))
+      refreshConflictState()
+      phase = .conflict
+      status = "存在关联记录冲突，请在同步中心逐组选择"
+      return
+    }
+
+    if planStatus == "OBSERVED" || planStatus == "EQUIVALENT_FRONTIERS" {
+      guard var remoteState = planObj["state"] as? JSON else { throw Failure("远端状态无效") }
+      if d.format == 3 {
+        remoteState["sharedRecords"] = try json(currentBook.state)["sharedRecords"] ?? []
+      }
+      let nextState = try await domain.run("validate", encode(remoteState))
+      d.baseline = planObj.str("baseline")
+      d.baselinePath = planObj.str("baselinePath")
+      d.activeEpoch = planObj.str("activeEpoch")
+      d.lastSyncAt = Date()
+      d.lastError = nil
+      _ = try updateWorkspace(id: workspaceId, bumpRevision: nextState != currentBook.state) {
+        $0.state = nextState
+        $0.dav = d
+      }
+      evidence = d.oldHistoryAuditComplete ? .oldHistoryAuditComplete : .visibleHistoryChecked
+      phase = .idle
+      status =
+        d.oldHistoryAuditComplete
+        ? "已核对可见历史 · 旧历史审计已完成"
+        : "已核对本轮可见的 WebDAV 历史（其他设备接收状态未知）"
+      return
+    }
+
+    // ROTATE or PUBLISH: persist candidate + capture BEFORE any network write!
+    d.pending = planText
+    d.pendingCapture = DAVCapture(
+      capturedLocal: currentBook.state, capturedRevision: currentBook.localRevision)
+    _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
+
+    let rotated = try await executePendingPublication()
+    if rotated {
+      // One follow-up pass to publish local changes on the newly activated epoch.
+      if let refreshed = try db.loadWorkspace(id: workspaceId)?.dav {
+        try await davSync(refreshed, workspaceId: workspaceId, auditObjects: 0)
+      }
+    }
   }
 }
+
 extension Store {
   func listen() async {
     guard book.mode == "协同服务器", let s = book.server,
-      let http = try? HTTP(s.url), let token = try? Vault.read(s.secret),
+      let http = try? HTTP(s.url, "", allowInsecureHTTP: s.allowInsecureHTTP),
+      let token = try? Vault.read(s.secret),
       var c = URLComponents(
         url: http.base.appendingPathComponent("api/ws"), resolvingAgainstBaseURL: false)
-    else { return }
+    else {
+      wsConnected = false
+      return
+    }
     c.scheme = c.scheme == "https" ? "wss" : "ws"
     c.queryItems = [URLQueryItem(name: "spaceId", value: s.space)]
     guard let url = c.url else { return }
@@ -333,6 +1215,7 @@ extension Store {
     while !Task.isCancelled && book.server?.secret == s.secret && book.mode == "协同服务器" {
       let socket = HTTP.session.webSocketTask(with: req)
       socket.resume()
+      wsConnected = true
       await withTaskCancellationHandler {
         do {
           while !Task.isCancelled {
@@ -343,12 +1226,16 @@ extension Store {
             delay = 2
             if obj.num("revision") > (book.server?.revision ?? 0) { auto("push") }
           }
-        } catch { socket.cancel(with: .goingAway, reason: nil) }
+        } catch {
+          socket.cancel(with: .goingAway, reason: nil)
+        }
       } onCancel: {
         socket.cancel(with: .goingAway, reason: nil)
       }
+      wsConnected = false
       try? await Task.sleep(for: .seconds(delay))
       delay = min(60, delay * 2)
     }
+    wsConnected = false
   }
 }

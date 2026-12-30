@@ -140,6 +140,7 @@ npm ci --prefix sync-server --ignore-scripts
   cd ios-app
   node Bridge/build.mjs
   node Bridge/rotation.mjs
+  node Bridge/v3-scale-test.mjs
   node Bridge/server-test.mjs
   swift test --package-path Core
 )
