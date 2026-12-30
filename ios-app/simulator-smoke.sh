@@ -4,12 +4,31 @@ set -euo pipefail
 app=DerivedData/Build/Products/Debug-iphonesimulator/DormPanel.app
 bundle=com.dormpanel.timetable
 mkdir -p Screenshots
-runtime=$(xcrun simctl list runtimes -j | python3 -c '
-import json,sys
-ios=[r for r in json.load(sys.stdin)["runtimes"] if ".iOS-" in r["identifier"] and r["isAvailable"]]
-print(max(ios,key=lambda r:tuple(map(int,r["version"].split("."))))["identifier"])')
+# Use a device/runtime pair known to this Xcode installation. Model identifiers
+# (especially iPad variants) differ across SDKs. Never boot a user's device.
+select_pair() {
+  xcrun simctl list devices available -j | python3 -c '
+import json, sys
+family = sys.argv[1]
+pairs = []
+for runtime, devices in json.load(sys.stdin)["devices"].items():
+    if ".iOS-" not in runtime:
+        continue
+    version = tuple(map(int, runtime.split(".iOS-")[-1].split("-")))
+    for device in devices:
+        model = device.get("deviceTypeIdentifier", "")
+        if version >= (18,) and model.startswith("com.apple.CoreSimulator.SimDeviceType." + family + "-"):
+            preferred = "13-inch" in model if family == "iPad" else model.endswith("iPhone-16")
+            pairs.append((version, preferred, model, runtime))
+if not pairs:
+    sys.exit(f"No available {family} simulator with iOS 18 or newer")
+print(*max(pairs)[2:])' "$1"
+}
 capture() (
-  model=$1
+  family=$1
+  pair=$(select_pair "$family")
+  read -r model runtime <<< "$pair"
+  echo "Testing $model on $runtime"
   id=$(xcrun simctl create "DormPanel Demo" "$model" "$runtime")
   trap 'xcrun simctl delete "$id"' EXIT
   xcrun simctl boot "$id"
@@ -18,7 +37,7 @@ capture() (
   launch() {
     result=$(xcrun simctl launch --terminate-running-process "$id" "$bundle" -DormPanelDemo -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
     pid=${result##* }
-    sleep 5
+    sleep 12
     kill -0 "$pid"
   }
   launch
@@ -31,5 +50,5 @@ capture() (
   launch
   xcrun simctl io "$id" screenshot "Screenshots/$model-large.png"
 )
-capture 'com.apple.CoreSimulator.SimDeviceType.iPhone-16'
-capture 'com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4'
+capture iPhone
+capture iPad
