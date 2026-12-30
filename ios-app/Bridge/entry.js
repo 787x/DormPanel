@@ -1,3 +1,4 @@
+import {assignColors,segments} from './grid.js'
 import './runtime.js'
 import {scheduleRecord,scheduleSlots} from '../../fnos-app/src/shared-course-schedule.mjs'
 import * as d from '../../sync-server/src/domain.mjs'
@@ -14,7 +15,8 @@ function execute({op,state={},arg:a={}}){
  case 'dav':return dav(s,a)
  case 'view':{
   const rows=d.projectWeek(s,a.first,a.zone)
-  return {rows,slots:scheduleSlots(s),...ops.readProductivityData(s),profiles:s.profiles,sources:s.sources,entries:s.entries,adjustments:s.dayAdjustments}
+  if(s.sharedRecords===undefined)assignColors(s,rows)
+  return {rows,segments:segments(rows,a.first,a.zone),slots:scheduleSlots(s),...ops.readProductivityData(s),profiles:s.profiles,sources:s.sources,entries:s.entries,adjustments:s.dayAdjustments}
  }
  case 'ics':return d.exportIcs(s,a).bytes.toString()
  case 'preview':case 'import':{
