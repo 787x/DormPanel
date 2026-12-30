@@ -7,6 +7,15 @@ struct SettingsPage: View {
   @EnvironmentObject var store: Store
   let data: JSON, date: Date
   @AppStorage("nav") var nav = 0
+  @AppStorage("wideNav") var wideNav = 0
+  @AppStorage("startHour") var startHour = 8
+  @AppStorage("endHour") var endHour = 22
+  @AppStorage("countdown") var countdown = true
+  @AppStorage("fontSize") var fontSize = 11.0
+  @AppStorage("gap") var gap = 2.0
+  @AppStorage("radius") var radius = 6.0
+  @AppStorage("zoom") var zoom = 1.25
+  @AppStorage("labels") var labels = true
   @AppStorage("threshold") var threshold = 900.0
   @AppStorage("panel") var panel = 305.0
   @AppStorage("wideInfo") var wideInfo = true
@@ -45,12 +54,27 @@ struct SettingsPage: View {
         }
       }
       Section("显示") {
-        Picker("导航", selection: $nav) {
+        Picker("紧凑窗口导航", selection: $nav) {
           Text("按窗口自动切换").tag(0)
           Text("系统原生").tag(1)
           Text("固定底栏").tag(2)
           Text("分栏导航").tag(3)
         }
+        Picker("宽窗口导航", selection: $wideNav) {
+          Text("自动").tag(0)
+          Text("系统原生").tag(1)
+          Text("固定底栏").tag(2)
+          Text("分栏导航").tag(3)
+        }
+        Toggle("今日课程倒计时", isOn: $countdown)
+        Stepper("开始 · \(startHour) 时", value: $startHour, in: 0...(endHour - 1))
+        Stepper("结束 · \(endHour) 时", value: $endHour, in: (startHour + 1)...24)
+        Stepper("字号 · \(Int(fontSize))", value: $fontSize, in: 9...20)
+        Stepper("间距 · \(Int(gap))", value: $gap, in: 0...6)
+        Stepper("圆角 · \(Int(radius))", value: $radius, in: 0...16)
+        Text("纵向缩放 · \(Int(zoom*100))%")
+        Slider(value: $zoom, in: 0.6...3)
+        Toggle("显示节次", isOn: $labels)
         Picker(
           "每周天数",
           selection: Binding(get: { store.book.days }, set: { n in store.change { $0.days = n } })
@@ -70,6 +94,24 @@ struct SettingsPage: View {
         Slider(value: $threshold, in: 700...1400, step: 10)
         Text("信息栏宽度 · \(Int(panel)) pt")
         Slider(value: $panel, in: 240...380, step: 5)
+        Button("恢复显示默认值") {
+          nav = 0
+          wideNav = 0
+          threshold = 900
+          panel = 305
+          wideInfo = true
+          compactInfo = false
+          zoom = 1.25
+          gap = 2
+          radius = 6
+          fontSize = 11
+          startHour = 8
+          endHour = 22
+          countdown = true
+          labels = true
+          teacher = true
+          times = true
+        }
       }
       Section("系统服务") {
         NavigationLink("通知与实时活动") { ReminderSettings() }

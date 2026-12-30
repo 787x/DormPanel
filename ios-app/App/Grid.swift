@@ -34,7 +34,54 @@ struct Timetable: View {
   @AppStorage("times") var times = true
   @AppStorage("zoom") var zoom = 1.25
   @GestureState var scale = 1.0
-  @State var day = false
+  @SceneStorage("day") var day = false
+  @SceneStorage("scrollMinute") var scrollMinute = -1
+  @AppStorage("startHour") var startHour = 8
+  @AppStorage("endHour") var endHour = 22
+  @AppStorage("countdown") var countdown = true
+  @AppStorage("fontSize") var fontSize = 11.0
+  @AppStorage("gap") var gap = 2.0
+  @AppStorage("radius") var radius = 6.0
+  @AppStorage("labels") var labels = true
+  @ScaledMetric var factor = 1.0
+  @Environment(\.colorSchemeContrast) var contrast
+  @State var position = ScrollPosition(edge: .top)
+  @State var overlaps = [JSON]()
+  @State var onboarding = false
+  @State var todayData: JSON = [:]
+  @State var todayKey = ""
+  @State var now = Date.now
+  var pieces: [JSON] { data.list("segments") }
+  func original(_ piece: JSON) -> JSON { rows[piece.num("index")] }
+  func cancelled(_ d: Date, _ source: JSON) -> Bool {
+    source.list("adjustments").contains {
+      $0.str("date") == Week.key(d) && $0.str("mode") == "none"
+    }
+  }
+  var today: JSON { Week.monday(now) == first ? data : todayData }
+  func refreshToday() {
+    todayKey = Week.key(now)
+    if Week.monday(now) != first { todayData = (try? store.view(now)) ?? [:] }
+  }
+  var statusLine: some View {
+    let list = today.list("rows")
+    let intervals = list.map { r in
+      DateInterval(
+        start: Date(timeIntervalSince1970: Double(r.num("start")) / 1000),
+        end: Date(timeIntervalSince1970: Double(r.num("end")) / 1000))
+    }
+    let status = CourseStatus(intervals, zone: .current, now: now, cancelled: cancelled(now, today))
+    let names = (status.current.isEmpty ? status.next : status.current).map {
+      list[$0].str("title")
+    }
+    return HStack {
+      Text(status.phase.rawValue).bold()
+      if !names.isEmpty {
+        Text(names.joined(separator: "、")).lineLimit(1)
+        Text("· \(max(1,Int(ceil(status.change.timeIntervalSince(now)/60)))) 分钟")
+      }
+    }.font(.caption).accessibilityElement(children: .combine)
+  }
   @State var showDate = false
   @State var selection: CourseSheet?
   @State var detail: CourseSheet?
@@ -60,7 +107,7 @@ struct Timetable: View {
   var days: Int {
     Week.count(
       mode: store.book.days,
-      weekend: rows.contains { $0.str("date") >= Week.key(Week.add(first, 5)) })
+      weekend: pieces.contains { $0.str("date") >= Week.key(Week.add(first, 5)) })
   }
   func axis(_ dates: [Date]) -> DormCore.Axis {
     guard store.book.periods, let p = profile, p.str("timezone") == TimeZone.current.identifier
@@ -78,11 +125,27 @@ struct Timetable: View {
   }
   var body: some View {
     GeometryReader { g in
-      let info = g.size.width > 650 && (g.size.width >= threshold ? wideInfo : compactInfo)
+      let info = GridLayout.showsPanel(
+        width: g.size.width, height: g.size.height,
+        panel: panel, scale: max(1, factor), threshold: threshold, compact: compactInfo,
+        wide: wideInfo)
       HStack(spacing: 0) {
         VStack(spacing: 5) {
           controls
-          if day { agenda(date) } else { week(max(260, g.size.width - (info ? panel : 0)), info) }
+          if countdown { statusLine }
+          if rows.isEmpty && store.book.state == "{}" {
+            Button("开始使用 · 新建、导入或连接", action: { onboarding = true })
+          }
+          if day {
+            agenda(date, info).simultaneousGesture(
+              DragGesture(minimumDistance: 45).onEnded { v in
+                if abs(v.translation.width) > max(70, abs(v.translation.height) * 2) {
+                  shift(v.translation.width < 0 ? 1 : -1)
+                }
+              })
+          } else {
+            week(max(260, g.size.width - (info ? panel : 0)), info)
+          }
         }
         if info {
           Divider()
@@ -94,14 +157,45 @@ struct Timetable: View {
               Button("返回今日安排") { detail = nil }
             } else {
               Text("今日安排").font(.headline)
-              agenda(.now)
+              agenda(now, true, sidebar: true)
             }
           }.frame(width: panel)
         }
       }
     }
+    .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { instant in
+      now = instant
+      if Week.key(instant) != todayKey { refreshToday() }
+    }
+    .onAppear {
+      now = .now
+      refreshToday()
+    }
+    .onChange(of: stamp) {
+      refreshToday()
+      detail = nil
+    }
+    .sheet(isPresented: $onboarding) { Welcome() }
+    .confirmationDialog(
+      "同一时段的课程", isPresented: Binding(get: { !overlaps.isEmpty }, set: { if !$0 { overlaps = [] } })
+    ) {
+      ForEach(overlaps.indices, id: \.self) { i in
+        let r = overlaps[i]
+        Button(r.str("title") + " · " + clock(r.num("startMinute"))) {
+          selection = CourseSheet(row: r)
+        }
+      }
+    }
     .navigationTitle(store.book.name).navigationBarTitleDisplayMode(.inline)
     .toolbar {
+      ToolbarItem(placement: .principal) {
+        Menu(store.book.name + " ▾") {
+          ForEach(store.library.books.indices, id: \.self) { i in
+            Button(store.library.books[i].name) { store.select(i) }
+          }
+          Button("新建或导入") { onboarding = true }
+        }.disabled(store.busy)
+      }
       ToolbarItem(placement: .topBarLeading) {
         Menu {
           Button(day ? "周视图" : "日视图") { day.toggle() }
@@ -114,6 +208,13 @@ struct Timetable: View {
             Text("七天").tag(7)
           }
           Button(store.book.periods ? "按实际时间" : "按节次") { store.change { $0.periods.toggle() } }
+          if let start = Week.date(profile?.str("week1Monday") ?? "") {
+            Menu("选择教学周") {
+              ForEach(1...30, id: \.self) { n in
+                Button("第 \(n) 周") { stamp = Week.add(start, (n - 1) * 7).timeIntervalSince1970 }
+              }
+            }
+          }
           Button("立即同步") { Task { await store.sync() } }
         } label: {
           Image(systemName: "calendar.day.timeline.left")
@@ -121,6 +222,7 @@ struct Timetable: View {
       }
       ToolbarItemGroup(placement: .topBarTrailing) {
         Button("今天") {
+          scrollMinute = -1
           stamp = Date.now.timeIntervalSince1970
           if days == 5 && Week.key(.now) >= Week.key(Week.add(Week.monday(.now), 5)) { day = true }
         }
@@ -144,7 +246,10 @@ struct Timetable: View {
       )
       .datePickerStyle(.graphical).padding().presentationDetents([.medium, .large])
     }
-    .onChange(of: store.book.state) { detail = nil }
+    .onChange(of: store.book.state) {
+      detail = nil
+      refreshToday()
+    }
   }
   var controls: some View {
     HStack {
@@ -169,16 +274,34 @@ struct Timetable: View {
     stamp = Week.add(date, n * (day ? 1 : 7)).timeIntervalSince1970
     detail = nil
   }
-  func agenda(_ d: Date) -> some View {
-    let items = (Week.monday(d) == first ? rows : (try? store.view(d).list("rows")) ?? []).filter {
-      $0.str("date") == Week.key(d)
+  func agenda(_ d: Date, _ info: Bool, sidebar: Bool = false) -> some View {
+    let source = sidebar ? today : data
+    let all = source.list("rows")
+    let items = source.list("segments").filter { $0.str("date") == Week.key(d) }.map {
+      all[$0.num("index")]
+    }
+    let tasks = source.list("tasks").filter {
+      ($0["due"] as? JSON)?.str("date") == Week.key(d) && $0["completed"] as? Bool != true
     }
     return List {
-      if items.isEmpty { ContentUnavailableView("当天没有课程", systemImage: "sun.max") }
+      if sidebar {
+        if let next = items.first(where: {
+          Double($0.num("start")) > now.timeIntervalSince1970 * 1000
+        }) {
+          Text("下一节 · " + clock(next.num("startMinute")) + " " + next.str("title")).bold()
+        }
+        Section("今日待办") {
+          if tasks.isEmpty { Text("暂无待办").foregroundStyle(.secondary) }
+          ForEach(tasks.indices, id: \.self) { i in Text(tasks[i].str("text")) }
+        }
+      }
+      if items.isEmpty {
+        ContentUnavailableView(cancelled(d, source) ? "当天停课" : "当天没有课程", systemImage: "sun.max")
+      }
       ForEach(items.indices, id: \.self) { i in
         let r = items[i]
         Button {
-          selection = CourseSheet(row: r)
+          if info { detail = CourseSheet(row: r) } else { selection = CourseSheet(row: r) }
         } label: {
           VStack(alignment: .leading) {
             Text(r.str("title")).font(.headline)
@@ -195,14 +318,15 @@ struct Timetable: View {
   func week(_ width: Double, _ info: Bool) -> some View {
     let dates = (0..<days).map { Week.add(first, $0) }
     let axis = axis(dates)
-    let start = min(480, (rows.map { $0.num("startMinute") }.min() ?? 480) / 60 * 60)
-    let end = max(1320, rows.map { $0.num("endMinute") }.max() ?? 1320)
+    let start = min(
+      startHour * 60, (pieces.map { $0.num("startMinute") }.min() ?? startHour * 60) / 60 * 60)
+    let end = max(endHour * 60, pieces.map { $0.num("endMinute") }.max() ?? endHour * 60)
     let unit = max(0.6, min(3, zoom * scale))
     let y: (Int) -> Double = { (axis.y($0) - axis.y(start)) * unit }
-    let w = max(44, (width - 38) / Double(days))
+    let w = max(44 * max(1, factor), (width - 38) / Double(days))
     return VStack(spacing: 0) {
       if store.book.periods && axis.periods.isEmpty {
-        Text("本周作息不统一或未设置，按实际时间显示").font(.caption2).foregroundStyle(.secondary)
+        Text(fallbackReason + "，按实际时间显示").font(.caption2).foregroundStyle(.secondary)
       }
       ScrollView(.horizontal) {
         VStack(spacing: 0) {
@@ -215,7 +339,8 @@ struct Timetable: View {
               } label: {
                 VStack(spacing: 2) {
                   Text(d.formatted(.dateTime.weekday(.abbreviated))).font(.caption2)
-                  Text(d.formatted(.dateTime.day())).font(.subheadline.bold())
+                  Text(cancelled(d, data) ? "停课" : d.formatted(.dateTime.day())).font(
+                    .subheadline.bold())
                 }.frame(width: w, height: 46)
                   .background(
                     Week.calendar.isDateInToday(d) ? Color.accentColor.opacity(0.16) : .clear,
@@ -231,13 +356,17 @@ struct Timetable: View {
                 id: \.self
               ) { m in
                 HStack(spacing: 0) {
-                  Text(clock(m)).font(.system(size: 10).monospacedDigit()).frame(width: 36)
+                  Text(axisLabel(m, axis)).multilineTextAlignment(.center).font(
+                    .system(size: 10).monospacedDigit()
+                  ).frame(width: 36)
                   Rectangle().fill(.secondary.opacity(0.18)).frame(height: 0.6)
                 }.offset(y: y(m))
               }
               ForEach(dates.indices, id: \.self) { i in
-                column(dates[i], w, y, info).frame(width: w, height: y(end), alignment: .topLeading)
-                  .offset(x: 36 + Double(i) * w)
+                column(dates[i], w, y, info) { axis.minute(at: axis.y(start) + $0 / unit) }.frame(
+                  width: w, height: y(end), alignment: .topLeading
+                )
+                .offset(x: 36 + Double(i) * w)
               }
               TimelineView(.everyMinute) { context in
                 let c = Week.calendar.dateComponents([.hour, .minute], from: context.date)
@@ -251,7 +380,16 @@ struct Timetable: View {
                 }
               }
             }.frame(width: w * Double(days) + 36, height: y(end) + 25, alignment: .topLeading)
-          }.refreshable { await store.sync() }
+          }
+          .scrollPosition($position)
+          .onScrollGeometryChange(for: Int.self) { geometry in
+            axis.minute(at: axis.y(start) + max(0, geometry.contentOffset.y) / unit)
+          } action: { _, value in
+            if position.isPositionedByUser { scrollMinute = value }
+          }
+          .onAppear { locate(start, end, y) }
+          .onChange(of: stamp) { if scrollMinute < 0 { locate(start, end, y) } }
+          .refreshable { await store.sync() }
         }
       }
       .simultaneousGesture(
@@ -269,10 +407,31 @@ struct Timetable: View {
         })
     }
   }
-  func column(_ date: Date, _ width: Double, _ y: @escaping (Int) -> Double, _ info: Bool)
+  func locate(_ start: Int, _ end: Int, _ y: (Int) -> Double) {
+    let c = Week.calendar.dateComponents([.hour, .minute], from: .now)
+    let minute = (c.hour ?? 0) * 60 + (c.minute ?? 0)
+    let target =
+      scrollMinute >= 0 ? scrollMinute : (Week.monday(.now) == first ? minute - 45 : start)
+    position.scrollTo(y: y(max(start, min(end, target))))
+  }
+  var fallbackReason: String {
+    guard let p = profile else { return "未设置学期" }
+    if p.str("timezone") != TimeZone.current.identifier { return "时区不同" }
+    return "作息缺失、节次重叠或各日不一致"
+  }
+  func axisLabel(_ minute: Int, _ axis: DormCore.Axis) -> String {
+    guard let i = axis.periods.firstIndex(where: { $0.lowerBound == minute }) else {
+      return clock(minute)
+    }
+    return "第\(i+1)节\n" + clock(minute) + "\n" + clock(axis.periods[i].upperBound)
+  }
+  func column(
+    _ date: Date, _ width: Double, _ y: @escaping (Int) -> Double, _ info: Bool,
+    _ inverse: @escaping (Double) -> Int
+  )
     -> some View
   {
-    let items = rows.filter { $0.str("date") == Week.key(date) }
+    let items = pieces.filter { $0.str("date") == Week.key(date) }
     let slots = Slot.arrange(
       items.enumerated().map { index, r in
         let a = r.num("startMinute")
@@ -283,41 +442,66 @@ struct Timetable: View {
       Rectangle().fill(
         Week.calendar.isDateInToday(date) ? Color.accentColor.opacity(0.035) : Color.clear
       )
-      .contentShape(Rectangle()).onLongPressGesture {
-        selection = CourseSheet(row: ["date": Week.key(date)], edit: true)
-      }
+      .contentShape(Rectangle())
+      .simultaneousGesture(
+        LongPressGesture().sequenced(before: DragGesture(minimumDistance: 0)).onEnded { value in
+          guard case .second(true, let drag?) = value else { return }
+          let m = min(1438, inverse(drag.startLocation.y))
+          selection = CourseSheet(
+            row: ["date": Week.key(date), "startMinute": m, "endMinute": min(1439, m + 45)],
+            edit: true)
+        })
       ForEach(slots) { s in
-        let r = items[s.id]
+        let r = original(items[s.id])
         let w = width / Double(s.lanes)
-        let h = max(15, y(s.end) - y(s.start) - 2)
+        let h = max(15, y(s.end) - y(s.start) - gap)
         Button {
-          if info { detail = CourseSheet(row: r) } else { selection = CourseSheet(row: r) }
+          if s.lanes > 1 && w < 44 {
+            overlaps = slots.filter { $0.start < s.end && $0.end > s.start }.map {
+              original(items[$0.id])
+            }
+          } else if info {
+            detail = CourseSheet(row: r)
+          } else {
+            selection = CourseSheet(row: r)
+          }
         } label: {
-          card(r, max(8, w - 2), h)
+          card(r, max(8, w - gap), h)
         }
         .buttonStyle(.plain)
         .contextMenu { Button("编辑课程") { selection = CourseSheet(row: r, edit: true) } }
-        .offset(x: Double(s.lane) * w + 1, y: y(s.start))
+        .offset(x: Double(s.lane) * w + gap / 2, y: y(s.start))
       }
     }
   }
   func card(_ r: JSON, _ w: Double, _ h: Double) -> some View {
     let rgb =
       r["sharedRgb"] as? Int
-      ?? palette[r.str("seriesId").utf8.reduce(0) { ($0 + Int($1)) % palette.count }]
+      ?? palette[r.num("paletteIndex")]
     return VStack(alignment: .leading, spacing: 2) {
-      Text(r.str("title")).font(.system(size: w < 60 ? 11 : 13, weight: .semibold)).lineLimit(
+      Text(courseMark(r) + r.str("title")).font(
+        .system(size: factor * (fontSize + (w < 60 ? 0 : 2)), weight: .semibold)
+      ).lineLimit(
         h > 76 ? 3 : 2)
       if h > 38 { Text(r.str("location")).lineLimit(2) }
+      if labels && h > 110 && !r.str("periodLabel").isEmpty {
+        Text(r.str("periodLabel")).lineLimit(1)
+      }
       if h > 80 && teacher { Text(r.str("teacher")).lineLimit(1) }
       if h > 90 && w > 74 && times {
         Text(clock(r.num("startMinute")) + "–" + clock(r.num("endMinute"))).minimumScaleFactor(0.7)
           .lineLimit(1)
       }
-    }.font(.system(size: 11)).foregroundStyle(
+    }.font(.system(size: fontSize * factor)).foregroundStyle(
       theme == .dark ? Color(white: 0.96) : Color(red: 0.11, green: 0.14, blue: 0.165)
     )
     .padding(3).frame(width: w, height: h, alignment: .topLeading)
-    .background(courseTint(rgb, theme == .dark)).clipShape(RoundedRectangle(cornerRadius: 6))
+    .background(courseTint(rgb, theme == .dark)).clipShape(RoundedRectangle(cornerRadius: radius))
+    .overlay {
+      if contrast == .increased { RoundedRectangle(cornerRadius: radius).stroke(.primary) }
+    }
+    .accessibilityLabel(
+      courseMark(r) + r.str("title") + " " + r.str("location") + " " + clock(r.num("startMinute"))
+        + " 至 " + clock(r.num("endMinute")))
   }
 }

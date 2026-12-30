@@ -75,7 +75,14 @@ struct Library: Codable {
 @MainActor final class Store: ObservableObject {
   @Published private(set) var library = Library()
   @Published var status = "本机数据"
-  @Published var busy = false
+  // All windows commit on MainActor. Publish durable snapshots synchronously,
+  // retaining each window's selection and serializing network operations.
+  private static let windows = NSHashTable<Store>.weakObjects()
+  @Published private var running = false
+  var busy: Bool {
+    get { running }
+    set { for window in Self.windows.allObjects { window.running = newValue } }
+  }
   @Published var message: String?
   @Published var conflict: String?
   let domain = Domain()
@@ -84,7 +91,16 @@ struct Library: Codable {
   var debounce: Task<Void, Never>?
   private let file = FileManager.default.urls(
     for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "DormPanel.json")
-  init() { loadIfAvailable() }
+  init() {
+    running = Self.windows.allObjects.contains { $0.running }
+    Self.windows.add(self)
+    loadIfAvailable()
+  }
+  func restore(_ id: String) {
+    if let index = library.books.firstIndex(where: { $0.id.uuidString == id }) {
+      library.index = index
+    }
+  }
   func loadIfAvailable() {
     guard !ready, UIApplication.shared.isProtectedDataAvailable else { return }
     do {
@@ -104,8 +120,15 @@ struct Library: Codable {
     }
   }
   func persist(_ next: Library) throws {
-    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable) else { throw Failure("存储只读") }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable) else {
+      throw Failure("存储只读")
+    }
     try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtection])
+    for window in Self.windows.allObjects where window !== self && window.ready {
+      var snapshot = next
+      snapshot.index = next.books.firstIndex { $0.id == window.book.id } ?? next.index
+      window.library = snapshot
+    }
     library = next
   }
   func update(_ edit: (inout Book) -> Void) throws {
@@ -123,7 +146,7 @@ struct Library: Codable {
     }
   }
   func change(_ edit: (inout Book) -> Void) { attempt { try update(edit) } }
-  func select(_ index: Int?, name: String = "") {
+  func select(_ index: Int?, name: String = "", sample: Bool = false) {
     guard !busy, conflict == nil else { return }
     var next = library
     if let index {
@@ -133,6 +156,18 @@ struct Library: Codable {
       next.books.append(Book(name: name))
     }
     attempt {
+      if sample && index == nil {
+        var state = "{}"
+        for (day, title) in [(1, "高等数学"), (3, "大学英语"), (6, "实验课")] {
+          state = try domain.call(
+            "course", state,
+            [
+              "title": title, "day": day,
+              "location": "示例楼 201", "startMinute": 480 + day * 30, "endMinute": 570 + day * 30,
+            ])
+        }
+        next.books[next.index].state = state
+      }
       try persist(next)
       status = "本机数据"
       auto("foreground")

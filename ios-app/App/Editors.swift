@@ -1,13 +1,21 @@
 import DormCore
 import SwiftUI
 
+func courseMark(_ row: JSON) -> String {
+  var label = row.str("copiedFrom").isEmpty ? "" : "补课 · "
+  if row["thisWeekEdited"] as? Bool == true || row["allWeeksEdited"] as? Bool == true {
+    label += "已调整 · "
+  }
+  return label
+}
+
 struct CourseDetail: View {
   let row: JSON
   let edit: () -> Void
   var body: some View {
     List {
       Section {
-        Text(row.str("title")).font(.title2.bold())
+        Text(courseMark(row) + row.str("title")).font(.title2.bold())
         Text(
           row.str("date") + "  " + clock(row.num("startMinute")) + " – "
             + clock(row.num("endMinute")))
@@ -15,7 +23,14 @@ struct CourseDetail: View {
           if !row.str(key).isEmpty { Text(row.str(key)) }
         }
       }
-      Button("编辑课程", systemImage: "pencil", action: edit)
+      Button("编辑或调课", systemImage: "pencil", action: edit)
+      Button("复制课程信息", systemImage: "doc.on.doc") {
+        UIPasteboard.general.string = [
+          row.str("title"), row.str("date"),
+          clock(row.num("startMinute")) + "–" + clock(row.num("endMinute")),
+          row.str("location"), row.str("teacher"), row.str("note"),
+        ].filter { !$0.isEmpty }.joined(separator: " ")
+      }
       Button("加入系统日历", systemImage: "calendar.badge.plus") { AppleServices.calendar(row) }
     }.presentationDetents([.medium, .large])
   }
@@ -41,7 +56,9 @@ struct CourseModal: View {
   var new: Bool { row.str("seriesId").isEmpty }
   var body: some View {
     Group {
-      if (editing || item.edit) && !row.str("ownerSeries").isEmpty && row["replacesSeries"] is NSNull {
+      if (editing || item.edit) && !row.str("ownerSeries").isEmpty
+        && row["replacesSeries"] is NSNull
+      {
         Slots(row: row)
       } else if editing || item.edit {
         Form {
@@ -108,13 +125,14 @@ struct CourseModal: View {
     }
     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
     .onAppear {
+      guard version.isEmpty else { return }
       version = store.book.state
       title = row.str("title")
       location = row.str("location")
       teacher = row.str("teacher")
       note = row.str("note")
       date = Week.date(row.str("date")) ?? .now
-      if !new {
+      if row["startMinute"] != nil {
         start = row.num("startMinute")
         end = row.num("endMinute")
       }
