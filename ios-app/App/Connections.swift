@@ -22,7 +22,7 @@ struct Connections: View {
   @AppStorage("background") var background = true
   @AppStorage("push") var push = true
   var blocked: Bool {
-    store.busy || store.book.server?.pending != nil || store.book.dav?.pending != nil
+    store.preview || store.busy || store.book.server?.pending != nil || store.book.dav?.pending != nil
       || store.conflict != nil
   }
   var body: some View {

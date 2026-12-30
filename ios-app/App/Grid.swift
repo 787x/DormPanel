@@ -83,7 +83,7 @@ struct Timetable: View {
     }.font(.caption).accessibilityElement(children: .combine)
   }
   @State var showDate = false
-  @State var selection: CourseSheet?
+  @Binding var selection: CourseSheet?
   @State var detail: CourseSheet?
   let data: JSON
   @Binding var stamp: Double
@@ -231,9 +231,7 @@ struct Timetable: View {
         }
       }
     }
-    .sheet(item: $selection) { s in
-      NavigationStack { CourseModal(item: s) }
-    }
+
     .sheet(isPresented: $showDate) {
       DatePicker(
         "跳转日期",
@@ -254,7 +252,8 @@ struct Timetable: View {
   var controls: some View {
     HStack {
       Button("上一个", systemImage: "chevron.left") { shift(-1) }.labelStyle(.iconOnly).frame(
-        width: 44, height: 44)
+        width: 44, height: 44
+      ).keyboardShortcut(.leftArrow, modifiers: .command)
       Spacer()
       Button {
         showDate = true
@@ -267,7 +266,8 @@ struct Timetable: View {
       }
       Spacer()
       Button("下一个", systemImage: "chevron.right") { shift(1) }.labelStyle(.iconOnly).frame(
-        width: 44, height: 44)
+        width: 44, height: 44
+      ).keyboardShortcut(.rightArrow, modifiers: .command)
     }.padding(.horizontal, 8)
   }
   func shift(_ n: Int) {
@@ -411,7 +411,9 @@ struct Timetable: View {
     let c = Week.calendar.dateComponents([.hour, .minute], from: .now)
     let minute = (c.hour ?? 0) * 60 + (c.minute ?? 0)
     let target =
-      scrollMinute >= 0 ? scrollMinute : (Week.monday(.now) == first ? minute - 45 : start)
+      store.preview && scrollMinute < 0
+      ? start
+      : scrollMinute >= 0 ? scrollMinute : (Week.monday(.now) == first ? minute - 45 : start)
     position.scrollTo(y: y(max(start, min(end, target))))
   }
   var fallbackReason: String {

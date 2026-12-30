@@ -202,6 +202,9 @@ extension View {
   }
 }
 struct RecordSheet: Identifiable {
+  let page: Page
+  let list: String
+  let count: Int
   let id = UUID()
   let row: JSON
 }
@@ -212,7 +215,13 @@ struct Records: View {
   @State var search = ""
   @State var list = ""
   @State var name = ""
-  @State var sheet: RecordSheet?
+  @Binding var sheet: RecordSheet?
+  @SceneStorage("todoTop") var todoTop: String?
+  @SceneStorage("memoTop") var memoTop: String?
+  @SceneStorage("academicTop") var academicTop: String?
+  var top: Binding<String?> {
+    page == .todo ? $todoTop : page == .memo ? $memoTop : $academicTop
+  }
   @State var creating = false
   var items: [JSON] {
     data.list(page == .todo ? "tasks" : page == .memo ? "memos" : "academics").filter { r in
@@ -251,7 +260,7 @@ struct Records: View {
             }.buttonStyle(.borderless)
           }
           Button {
-            sheet = RecordSheet(row: r)
+            sheet = RecordSheet(page: page, list: list, count: items.count, row: r)
           } label: {
             VStack(alignment: .leading, spacing: 5) {
               Text(page == .todo ? r.str("text") : r.str("title")).font(.headline)
@@ -263,7 +272,7 @@ struct Records: View {
               if page == .memo { Text(r.str("body")).foregroundStyle(.secondary).lineLimit(2) }
             }
           }.foregroundStyle(.primary)
-        }.swipeActions {
+        }.id(r.str("id")).swipeActions {
           Button("删除", role: .destructive) {
             let verb =
               page == .memo ? "deleteMemo" : page == .todo ? "deleteTask" : "deleteAcademic"
@@ -272,10 +281,13 @@ struct Records: View {
         }
       }
     }.navigationTitle(page.title).searchable(text: $search)
+      .scrollPosition(id: top, anchor: .top)
       .refreshable { await store.sync() }
       .toolbar {
         if page == .todo { Button("新清单", systemImage: "folder.badge.plus") { creating = true } }
-        Button("新增", systemImage: "plus") { sheet = RecordSheet(row: [:]) }
+        Button("新增", systemImage: "plus") {
+          sheet = RecordSheet(page: page, list: list, count: items.count, row: [:])
+        }
       }
       .alert("新清单", isPresented: $creating) {
         TextField("名称", text: $name)
@@ -290,8 +302,6 @@ struct Records: View {
             ])
           name = ""
         }
-      }
-      .sheet(item: $sheet) { s in RecordForm(row: s.row, page: page, list: list, count: items.count)
       }
   }
   func toggle(_ r: JSON) {

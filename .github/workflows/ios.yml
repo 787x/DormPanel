@@ -50,3 +50,12 @@ jobs:
             ios-app/DormPanel-unsigned.ipa
             ios-app/DerivedData/Build/Products/Debug-iphonesimulator/DormPanel.app
           if-no-files-found: error
+      - name: Capture demo on disposable iPhone and iPad simulators
+        if: github.event_name == 'pull_request'
+        run: bash simulator-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: DormPanel-iOS-screenshots
+          path: ios-app/Screenshots/*.png
+          if-no-files-found: warn

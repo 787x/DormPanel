@@ -7,10 +7,20 @@ import SwiftUI
 @main struct DormPanelApp: App {
 
   var body: some Scene {
-    WindowGroup { SceneRoot() }
-      .backgroundTask(.appRefresh("com.dormpanel.timetable.refresh")) {
-        await Store().backgroundRefresh()
-      }
+    WindowGroup {
+      #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-DormPanelDemo") {
+          InteractivePreview()
+        } else {
+          SceneRoot()
+        }
+      #else
+        SceneRoot()
+      #endif
+    }
+    .backgroundTask(.appRefresh("com.dormpanel.timetable.refresh")) {
+      await Store().backgroundRefresh()
+    }
   }
 }
 struct SceneRoot: View {
@@ -53,6 +63,12 @@ struct Root: View {
   @State var snapshot: JSON = [:]
   @State var monitor = NWPathMonitor()
   @State var file: URL?
+  @State var course: CourseSheet?
+  @State var record: RecordSheet?
+  @SceneStorage("settingsRoute") var route = ""
+  var settingsPath: Binding<[String]> {
+    Binding(get: { route.isEmpty ? [] : [route] }, set: { route = $0.last ?? "" })
+  }
   var date: Date { Date(timeIntervalSince1970: stamp) }
   func reload() {
     do { snapshot = try store.view(date) } catch {
@@ -121,6 +137,12 @@ struct Root: View {
             }
           }
         }
+        .sheet(item: $course) { item in
+          NavigationStack { CourseModal(item: item) }
+        }
+        .sheet(item: $record) { item in
+          RecordForm(row: item.row, page: item.page, list: item.list, count: item.count)
+        }
         .sheet(item: $file) { url in ImportReview(url: url) }
         .onOpenURL { file = $0 }
         .alert(
@@ -149,7 +171,7 @@ struct Root: View {
     }
     .task(id: store.book.state + store.book.id.uuidString) {
       try? await Task.sleep(for: .milliseconds(400))
-      if !Task.isCancelled && store.ready { AppleServices.refresh(store) }
+      if !Task.isCancelled && store.ready && !store.preview { AppleServices.refresh(store) }
     }
     .task(id: "\(phase)-\(store.book.id)-\(store.book.mode)-\(store.book.server?.secret ?? "")") {
       if phase == .active { await store.listen() }
@@ -171,7 +193,10 @@ struct Root: View {
     ) { _ in
       store.loadIfAvailable()
     }
-    .onChange(of: store.book.id) { reload() }
+    .onChange(of: store.book.id) {
+      route = ""
+      reload()
+    }
     .onChange(of: stamp) { reload() }
     .onReceive(store.$library.dropFirst()) { _ in Task { @MainActor in reload() } }
   }
@@ -185,11 +210,11 @@ struct Root: View {
     }
   }
   @ViewBuilder func content(_ p: Page, _ wide: Bool) -> some View {
-    NavigationStack {
+    NavigationStack(path: p == .settings ? settingsPath : .constant([String]())) {
       switch p {
-      case .grid: Timetable(data: snapshot, stamp: $stamp)
+      case .grid: Timetable(selection: $course, data: snapshot, stamp: $stamp)
       case .settings: SettingsPage(data: snapshot, date: date)
-      default: Records(page: p, data: snapshot)
+      default: Records(page: p, data: snapshot, sheet: $record)
       }
     }.id("\(store.book.id)-\(p.id)")
   }
@@ -214,3 +239,21 @@ extension Store {
     await sync()
   }
 }
+
+#if DEBUG
+  private struct InteractivePreview: View {
+    @StateObject private var store = Store(preview: true)
+    var body: some View {
+      Root().environmentObject(store).defaultAppStorage(
+        UserDefaults(suiteName: "DormPanelPreview")!)
+    }
+  }
+
+  #Preview("课表 · 浅色") {
+    InteractivePreview().preferredColorScheme(.light)
+  }
+
+  #Preview("课表 · 深色") {
+    InteractivePreview().preferredColorScheme(.dark)
+  }
+#endif

@@ -81,7 +81,13 @@ struct Library: Codable {
   @Published private var running = false
   var busy: Bool {
     get { running }
-    set { for window in Self.windows.allObjects { window.running = newValue } }
+    set {
+      if preview {
+        running = newValue
+        return
+      }
+      for window in Self.windows.allObjects { window.running = newValue }
+    }
   }
   @Published var message: String?
   @Published var conflict: String?
@@ -91,7 +97,14 @@ struct Library: Codable {
   var debounce: Task<Void, Never>?
   private let file = FileManager.default.urls(
     for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "DormPanel.json")
-  init() {
+  let preview: Bool
+  init(preview: Bool = false) {
+    self.preview = preview
+    if preview {
+      ready = true
+      select(nil, name: "示例课表", sample: true)
+      return
+    }
     running = Self.windows.allObjects.contains { $0.running }
     Self.windows.add(self)
     loadIfAvailable()
@@ -120,6 +133,10 @@ struct Library: Codable {
     }
   }
   func persist(_ next: Library) throws {
+    if preview {
+      library = next
+      return
+    }
     guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable) else {
       throw Failure("存储只读")
     }

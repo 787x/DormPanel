@@ -39,13 +39,13 @@ struct SettingsPage: View {
           }
         }.disabled(store.busy)
         Button("新建独立课表", systemImage: "plus") { adding = true }.disabled(store.busy)
-        NavigationLink("同步与连接") { Connections() }
+        NavigationLink("同步与连接", value: "同步与连接")
         Text(store.status).font(.footnote).foregroundStyle(.secondary)
       }
       Section("课程管理") {
-        NavigationLink("本地课程与导入来源") { CourseList(data: data, date: date) }
-        NavigationLink("学期与作息") { Terms(data: data, date: date) }
-        NavigationLink("停课与补课") { Adjustments(data: data) }
+        NavigationLink("本地课程与导入来源", value: "本地课程与导入来源")
+        NavigationLink("学期与作息", value: "学期与作息")
+        NavigationLink("停课与补课", value: "停课与补课")
         Button("从文件导入 ICS、CSV、XLS 或备份", systemImage: "square.and.arrow.down") { importing = true }
         Menu("导出与备份", systemImage: "square.and.arrow.up") {
           ForEach(["ics", "png", "pdf", "dormpanel"], id: \.self) { ext in
@@ -114,7 +114,7 @@ struct SettingsPage: View {
         }
       }
       Section("系统服务") {
-        NavigationLink("通知与实时活动") { ReminderSettings() }
+        NavigationLink("通知与实时活动", value: "通知与实时活动")
         Toggle(
           "设备解锁验证",
           isOn: Binding(
@@ -132,6 +132,16 @@ struct SettingsPage: View {
         Text("启用应用锁时清除小组件和搜索快照。导出文件可能包含私人信息，请妥善保存。").font(.caption)
       }
     }.navigationTitle("我的")
+      .navigationDestination(for: String.self) { route in
+        switch route {
+        case "同步与连接": Connections()
+        case "本地课程与导入来源": CourseList(data: data, date: date)
+        case "学期与作息": Terms(data: data, date: date)
+        case "停课与补课": Adjustments(data: data)
+        case "通知与实时活动": ReminderSettings()
+        default: EmptyView()
+        }
+      }
       .alert("新建课表", isPresented: $adding) {
         TextField("课表名称", text: $name)
         Button("取消", role: .cancel) {}

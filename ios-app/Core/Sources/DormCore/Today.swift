@@ -2,8 +2,12 @@ import Foundation
 
 public struct CourseStatus {
   public enum Phase: String {
-    case empty = "今日无课", cancelled = "今日停课", before = "课前", active = "上课中"
-    case recess = "课间", finished = "今日课程已结束"
+    case empty = "今日无课"
+    case cancelled = "今日停课"
+    case before = "课前"
+    case active = "上课中"
+    case recess = "课间"
+    case finished = "今日课程已结束"
   }
   public let phase: Phase
   public let current, next: [Int]
@@ -22,16 +26,22 @@ public struct CourseStatus {
     current = live
     next = today.filter { classes[$0].start == upcoming }
     change = min(day.end, upcoming ?? day.end, live.map { classes[$0].end }.min() ?? day.end)
-    if !live.isEmpty { phase = .active }
-    else if today.isEmpty { phase = cancelled ? .cancelled : .empty }
-    else if upcoming == nil { phase = .finished }
-    else { phase = today.contains { classes[$0].end <= now } ? .recess : .before }
+    if !live.isEmpty {
+      phase = .active
+    } else if today.isEmpty {
+      phase = cancelled ? .cancelled : .empty
+    } else if upcoming == nil {
+      phase = .finished
+    } else {
+      phase = today.contains { classes[$0].end <= now } ? .recess : .before
+    }
   }
 }
 
 extension Axis {
   public func minute(at coordinate: Double) -> Int {
-    var low = 0, high = 1440
+    var low = 0
+    var high = 1440
     while low < high {
       let mid = (low + high + 1) / 2
       if y(mid) <= coordinate { low = mid } else { high = mid - 1 }
@@ -41,8 +51,10 @@ extension Axis {
 }
 
 public enum GridLayout {
-  public static func showsPanel(width: Double, height: Double, panel: Double, scale: Double,
-                                threshold: Double, compact: Bool, wide: Bool) -> Bool {
+  public static func showsPanel(
+    width: Double, height: Double, panel: Double, scale: Double,
+    threshold: Double, compact: Bool, wide: Bool
+  ) -> Bool {
     width >= 600 && width - panel >= 356 * scale && height >= 360 * scale
       && (width >= threshold ? wide : compact)
   }
