@@ -44,7 +44,7 @@ struct Timetable: View {
   @AppStorage("gap") var gap = 2.0
   @AppStorage("radius") var radius = 6.0
   @AppStorage("labels") var labels = true
-  @ScaledMetric var factor: CGFloat = 1.0
+  @ScaledMetric var factor: Double = 1.0
   @Environment(\.colorSchemeContrast) var contrast
   @State var position = ScrollPosition(edge: .top)
   @State var overlaps = [JSON]()
@@ -214,63 +214,7 @@ struct Timetable: View {
       }
     }
     .navigationTitle(store.book.name).navigationBarTitleDisplayMode(.inline)
-    .toolbar {
-      ToolbarItem(placement: .principal) {
-        Menu(store.book.name + " ▾") {
-          ForEach(store.library.books.indices, id: \.self) { i in
-            Button(store.library.books[i].name) { store.select(i) }
-          }
-          Button("新建或导入") { onboarding = true }
-        }.disabled(store.busy)
-      }
-      ToolbarItem(placement: .topBarLeading) {
-        Menu {
-          Button(day ? "周视图" : "日视图") { day.toggle() }
-          Picker(
-            "显示天数",
-            selection: Binding(get: { store.book.days }, set: { v in store.change { $0.days = v } })
-          ) {
-            Text("周末有课显示七天").tag(0)
-            Text("五天").tag(5)
-            Text("七天").tag(7)
-          }
-          Button(store.book.periods ? "按实际时间" : "按节次") { store.change { $0.periods.toggle() } }
-          if !data.list("profiles").isEmpty {
-            Menu("跳转学期") {
-              ForEach(data.list("profiles").indices, id: \.self) { i in
-                let term = data.list("profiles")[i]
-                if let monday = Week.date(term.str("week1Monday")) {
-                  Button(term.str("termKey")) {
-                    stamp = monday.timeIntervalSince1970
-                  }
-                }
-              }
-            }
-          }
-          if let start = Week.date(profile?.str("week1Monday") ?? "") {
-            Menu("选择教学周") {
-              ForEach(1...30, id: \.self) { n in
-                Button("第 \(n) 周") { stamp = Week.add(start, (n - 1) * 7).timeIntervalSince1970 }
-              }
-            }
-          }
-          Button("立即同步") { Task { await store.sync() } }
-        } label: {
-          Image(systemName: "calendar.day.timeline.left")
-        }
-      }
-      ToolbarItemGroup(placement: .topBarTrailing) {
-        Button("今天") {
-          scrollMinute = -1
-          stamp = Date.now.timeIntervalSince1970
-          if days == 5 && Week.key(.now) >= Week.key(Week.add(Week.monday(.now), 5)) { day = true }
-        }
-        Button("新增", systemImage: "plus") {
-          selection = CourseSheet(row: ["date": Week.key(date)], edit: true)
-        }
-      }
-    }
-
+    .toolbar { timetableToolbar }
     .sheet(isPresented: $showDate) {
       DatePicker(
         "跳转日期",
@@ -288,6 +232,64 @@ struct Timetable: View {
       refreshToday()
     }
   }
+  @ToolbarContentBuilder
+  private var timetableToolbar: some ToolbarContent {
+    ToolbarItem(placement: .principal) {
+      Menu(store.book.name + " ▾") {
+        ForEach(store.library.books.indices, id: \.self) { i in
+          Button(store.library.books[i].name) { store.select(i) }
+        }
+        Button("新建或导入") { onboarding = true }
+      }.disabled(store.busy)
+    }
+    ToolbarItem(placement: .topBarLeading) {
+      Menu {
+        Button(day ? "周视图" : "日视图") { day.toggle() }
+        Picker(
+          "显示天数",
+          selection: Binding(get: { store.book.days }, set: { v in store.change { $0.days = v } })
+        ) {
+          Text("周末有课显示七天").tag(0)
+          Text("五天").tag(5)
+          Text("七天").tag(7)
+        }
+        Button(store.book.periods ? "按实际时间" : "按节次") { store.change { $0.periods.toggle() } }
+        if !data.list("profiles").isEmpty {
+          Menu("跳转学期") {
+            ForEach(data.list("profiles").indices, id: \.self) { i in
+              let term = data.list("profiles")[i]
+              if let monday = Week.date(term.str("week1Monday")) {
+                Button(term.str("termKey")) {
+                  stamp = monday.timeIntervalSince1970
+                }
+              }
+            }
+          }
+        }
+        if let start = Week.date(profile?.str("week1Monday") ?? "") {
+          Menu("选择教学周") {
+            ForEach(1...30, id: \.self) { n in
+              Button("第 \(n) 周") { stamp = Week.add(start, (n - 1) * 7).timeIntervalSince1970 }
+            }
+          }
+        }
+        Button("立即同步") { Task { await store.sync() } }
+      } label: {
+        Image(systemName: "calendar.day.timeline.left")
+      }
+    }
+    ToolbarItemGroup(placement: .topBarTrailing) {
+      Button("今天") {
+        scrollMinute = -1
+        stamp = Date.now.timeIntervalSince1970
+        if days == 5 && Week.key(.now) >= Week.key(Week.add(Week.monday(.now), 5)) { day = true }
+      }
+      Button("新增", systemImage: "plus") {
+        selection = CourseSheet(row: ["date": Week.key(date)], edit: true)
+      }
+    }
+  }
+
   var weekSidebar: some View {
     List {
       Section("跳转日期") {
