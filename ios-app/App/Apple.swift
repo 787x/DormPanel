@@ -54,6 +54,7 @@ extension Lesson {
   }
   static let reminders = ["课前提醒", "下课提醒", "下一节教室", "考试倒计时", "作业截止", "待办到期", "每日概览", "调课停课"]
   static func refresh(_ store: Store) {
+    guard !store.preview else { return }
     let defaults = UserDefaults.standard
     let center = UNUserNotificationCenter.current()
     center.removeAllPendingNotificationRequests()

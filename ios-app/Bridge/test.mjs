@@ -97,3 +97,30 @@ console.log('Multi-slot OK')
  assert.equal(run('view',edited,week).academics[0].completed,true)
 }
 console.log('Homework and memo OK')
+
+{
+ const {segments,assignColors}=await import('./grid.js')
+ const rows=[{start:Date.parse('2026-03-06T15:30Z'),end:Date.parse('2026-03-06T16:30Z'),startMinute:1410,endMinute:30}]
+ assert.deepEqual(segments(rows,week.first,week.zone),[
+   {index:0,date:'2026-03-06',startMinute:1410,endMinute:1440},
+   {index:0,date:'2026-03-07',startMinute:0,endMinute:30}])
+ const colors=[{seriesId:'a'},{seriesId:'q'}]
+ assignColors({entries:[{id:'q'},{id:'a'}],imported:[]},colors)
+ assert.equal(colors[1].paletteIndex,(colors[0].paletteIndex+1)%16)
+}
+
+{
+ const local=run('course',{}, {title:'示例',day:5,startMinute:480,endMinute:540})
+ const original=run('view',local,week).rows[0]
+ const moved=run('course',local,{sourceId:null,seriesId:original.seriesId,anchorDate:original.anchorDate,date:'2026-03-07'})
+ const view=run('view',moved,week)
+ assert.equal(view.rows[0].thisWeekEdited,true)
+ assert.equal(view.segments[0].date,'2026-03-07')
+ assert.equal(run('view',moved,{...week,first:'2026-03-09'}).segments[0].date,'2026-03-13')
+ const course={seriesId:original.seriesId,sourceId:null}
+ const homework={typeId:'academic.item',kind:'HOMEWORK',due:{date:'2026-03-08',time:null,offset:null},completed:false,note:null,course,title:'作业'}
+ const linked=run('edit',moved,{edits:[{action:'create',value:homework}]})
+ assert.deepEqual(run('view',linked,week).academics[0].course,course)
+ const cancelled=run('adjust',linked,{date:'2026-03-07',mode:'none',weekday:0})
+ assert.equal(run('view',cancelled,week).segments.length,0)
+}

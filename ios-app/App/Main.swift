@@ -5,14 +5,43 @@ import Network
 import SwiftUI
 
 @main struct DormPanelApp: App {
-  @StateObject private var store = Store()
+
   var body: some Scene {
-    WindowGroup { Root().environmentObject(store) }
-      .backgroundTask(.appRefresh("com.dormpanel.timetable.refresh")) {
-        await store.backgroundRefresh()
-      }
+    WindowGroup {
+      #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-DormPanelDemo") {
+          InteractivePreview()
+        } else {
+          SceneRoot()
+        }
+      #else
+        SceneRoot()
+      #endif
+    }
+    .backgroundTask(.appRefresh("com.dormpanel.timetable.refresh")) {
+      await Store().backgroundRefresh()
+    }
   }
 }
+struct SceneRoot: View {
+  @StateObject private var store = Store()
+  @State private var restored = false
+  @SceneStorage("workspace") private var workspace = ""
+  var body: some View {
+    Group {
+      if restored || !store.ready { Root().environmentObject(store) } else { ProgressView("打开课表") }
+    }
+    .onChange(of: store.ready, initial: true) {
+      if store.ready {
+        store.restore(workspace)
+        restored = true
+        workspace = store.book.id.uuidString
+      }
+    }
+    .onChange(of: store.book.id) { workspace = store.book.id.uuidString }
+  }
+}
+
 enum Page: Int, CaseIterable, Identifiable {
   case grid, todo, memo, academic, settings
   var id: Int { rawValue }
@@ -28,11 +57,18 @@ struct Root: View {
   @SceneStorage("date") var stamp = Date.now.timeIntervalSince1970
   @AppStorage("lock") var lock = false
   @AppStorage("nav") var nav = 0
+  @AppStorage("wideNav") var wideNav = 0
   @AppStorage("threshold") var threshold = 900.0
   @State var unlocked = false
   @State var snapshot: JSON = [:]
   @State var monitor = NWPathMonitor()
   @State var file: URL?
+  @State var course: CourseSheet?
+  @State var record: RecordSheet?
+  @SceneStorage("settingsRoute") var route = ""
+  var settingsPath: Binding<[String]> {
+    Binding(get: { route.isEmpty ? [] : [route] }, set: { route = $0.last ?? "" })
+  }
   var date: Date { Date(timeIntervalSince1970: stamp) }
   func reload() {
     do { snapshot = try store.view(date) } catch {
@@ -56,41 +92,56 @@ struct Root: View {
       } else {
         GeometryReader { g in
           let wide = g.size.width >= threshold
-          if nav == 1 || (nav == 0 && wide) {
-            TabView(selection: $page) {
-              ForEach(Page.allCases) { p in
-                Tab(p.title, systemImage: p.icon, value: p.id) { content(p, wide) }
-              }
-            }.tabViewStyle(.sidebarAdaptable)
-          } else if nav == 3 && wide {
-            NavigationSplitView {
-              List(
-                Page.allCases, selection: Binding<Int?>(get: { page }, set: { page = $0 ?? page })
-              ) { p in
-                Label(p.title, systemImage: p.icon).tag(p.id)
-              }.navigationTitle("DormPanel")
-            } detail: {
-              content(Page(rawValue: page) ?? .grid, wide)
-            }
-          } else {
-            content(Page(rawValue: page) ?? .grid, wide)
-              .safeAreaInset(edge: .bottom, spacing: 0) {
-                HStack(spacing: 0) {
-                  ForEach(Page.allCases) { p in
-                    Button {
-                      page = p.id
-                    } label: {
-                      VStack(spacing: 3) {
-                        Image(systemName: p.icon).font(.title3)
-                        Text(p.title).font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
-                      }
-                      .frame(maxWidth: .infinity, minHeight: 50)
-                      .foregroundStyle(page == p.id ? Color.accentColor : Color.secondary)
-                    }.accessibilityAddTraits(page == p.id ? .isSelected : [])
+          let mode = wide ? wideNav : nav
+          let system = mode == 1 || (mode == 0 && wide)
+          let split = mode == 3 && g.size.width >= 600
+          Group {
+            if split {
+              NavigationSplitView {
+                List(store.library.books) { book in
+                  Button {
+                    if let index = store.library.books.firstIndex(where: { $0.id == book.id }) {
+                      store.select(index)
+                    }
+                  } label: {
+                    Label(
+                      book.name,
+                      systemImage: store.book.id == book.id ? "checkmark.circle.fill" : "calendar")
                   }
-                }.background(.regularMaterial)
+                }.navigationTitle("课表空间").disabled(store.busy)
+              } detail: {
+                tabs(wide, hidden: false).tabViewStyle(.tabBarOnly)
               }
+            } else if system {
+              tabs(wide, hidden: false).tabViewStyle(.sidebarAdaptable)
+            } else {
+              tabs(wide, hidden: true).tabViewStyle(.tabBarOnly)
+            }
           }
+          .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !system && !split {
+              HStack(spacing: 0) {
+                ForEach(Page.allCases) { p in
+                  Button {
+                    page = p.id
+                  } label: {
+                    VStack(spacing: 3) {
+                      Image(systemName: p.icon).font(.title3)
+                      Text(p.title).font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .foregroundStyle(page == p.id ? Color.accentColor : Color.secondary)
+                  }.accessibilityAddTraits(page == p.id ? .isSelected : [])
+                }
+              }.background(.regularMaterial)
+            }
+          }
+        }
+        .sheet(item: $course) { item in
+          NavigationStack { CourseModal(item: item) }
+        }
+        .sheet(item: $record) { item in
+          RecordForm(row: item.row, page: item.page, list: item.list, count: item.count)
         }
         .sheet(item: $file) { url in ImportReview(url: url) }
         .onOpenURL { file = $0 }
@@ -120,7 +171,7 @@ struct Root: View {
     }
     .task(id: store.book.state + store.book.id.uuidString) {
       try? await Task.sleep(for: .milliseconds(400))
-      if !Task.isCancelled && store.ready { AppleServices.refresh(store) }
+      if !Task.isCancelled && store.ready && !store.preview { AppleServices.refresh(store) }
     }
     .task(id: "\(phase)-\(store.book.id)-\(store.book.mode)-\(store.book.server?.secret ?? "")") {
       if phase == .active { await store.listen() }
@@ -136,18 +187,34 @@ struct Root: View {
         reload()
       }
     }
-    .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+    .onReceive(
+      NotificationCenter.default.publisher(
+        for: UIApplication.protectedDataDidBecomeAvailableNotification)
+    ) { _ in
       store.loadIfAvailable()
+    }
+    .onChange(of: store.book.id) {
+      route = ""
+      reload()
     }
     .onChange(of: stamp) { reload() }
     .onReceive(store.$library.dropFirst()) { _ in Task { @MainActor in reload() } }
   }
+  func tabs(_ wide: Bool, hidden: Bool) -> some View {
+    TabView(selection: $page) {
+      ForEach(Page.allCases) { p in
+        Tab(p.title, systemImage: p.icon, value: p.id) {
+          content(p, wide).toolbar(hidden ? .hidden : .visible, for: .tabBar)
+        }
+      }
+    }
+  }
   @ViewBuilder func content(_ p: Page, _ wide: Bool) -> some View {
-    NavigationStack {
+    NavigationStack(path: p == .settings ? settingsPath : .constant([String]())) {
       switch p {
-      case .grid: Timetable(data: snapshot, stamp: $stamp)
+      case .grid: Timetable(selection: $course, data: snapshot, stamp: $stamp)
       case .settings: SettingsPage(data: snapshot, date: date)
-      default: Records(page: p, data: snapshot)
+      default: Records(page: p, data: snapshot, sheet: $record)
       }
     }.id("\(store.book.id)-\(p.id)")
   }
@@ -158,7 +225,8 @@ extension Store {
   func scheduleRefresh() {
     let id = "com.dormpanel.timetable.refresh"
     BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
-    guard !ready || book.mode != "本机", UserDefaults.standard.object(forKey: "background") as? Bool != false
+    guard !ready || book.mode != "本机",
+      UserDefaults.standard.object(forKey: "background") as? Bool != false
     else { return }
     let r = BGAppRefreshTaskRequest(identifier: id)
     r.earliestBeginDate = Date(timeIntervalSinceNow: 1800)
@@ -171,3 +239,21 @@ extension Store {
     await sync()
   }
 }
+
+#if DEBUG
+  private struct InteractivePreview: View {
+    @StateObject private var store = Store(preview: true)
+    var body: some View {
+      Root().environmentObject(store).defaultAppStorage(
+        UserDefaults(suiteName: "DormPanelPreview")!)
+    }
+  }
+
+  #Preview("课表 · 浅色") {
+    InteractivePreview().preferredColorScheme(.light)
+  }
+
+  #Preview("课表 · 深色") {
+    InteractivePreview().preferredColorScheme(.dark)
+  }
+#endif

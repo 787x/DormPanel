@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 35
     defaults:
       run:
@@ -31,8 +31,11 @@ jobs:
           swift test --package-path Core
       - name: Generate project
         run: |
-          brew install xcodegen
-          xcodegen generate
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 --check
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
           xcodebuild -version
       - name: Build simulator
         run: |
@@ -50,3 +53,12 @@ jobs:
             ios-app/DormPanel-unsigned.ipa
             ios-app/DerivedData/Build/Products/Debug-iphonesimulator/DormPanel.app
           if-no-files-found: error
+      - name: Capture demo on disposable iPhone and iPad simulators
+        if: github.event_name == 'pull_request'
+        run: bash simulator-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'pull_request'
+        with:
+          name: DormPanel-iOS-screenshots
+          path: ios-app/Screenshots/*.png
+          if-no-files-found: warn

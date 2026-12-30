@@ -7,8 +7,18 @@ struct SettingsPage: View {
   @EnvironmentObject var store: Store
   let data: JSON, date: Date
   @AppStorage("nav") var nav = 0
+  @AppStorage("wideNav") var wideNav = 0
+  @AppStorage("startHour") var startHour = 8
+  @AppStorage("endHour") var endHour = 22
+  @AppStorage("countdown") var countdown = true
+  @AppStorage("fontSize") var fontSize = 11.0
+  @AppStorage("gap") var gap = 2.0
+  @AppStorage("radius") var radius = 6.0
+  @AppStorage("zoom") var zoom = 1.25
+  @AppStorage("labels") var labels = true
   @AppStorage("threshold") var threshold = 900.0
   @AppStorage("panel") var panel = 305.0
+  @AppStorage("gridSidebar") var gridSidebar = false
   @AppStorage("wideInfo") var wideInfo = true
   @AppStorage("compactInfo") var compactInfo = false
   @AppStorage("teacher") var teacher = true
@@ -30,13 +40,13 @@ struct SettingsPage: View {
           }
         }.disabled(store.busy)
         Button("新建独立课表", systemImage: "plus") { adding = true }.disabled(store.busy)
-        NavigationLink("同步与连接") { Connections() }
+        NavigationLink("同步与连接", value: "同步与连接")
         Text(store.status).font(.footnote).foregroundStyle(.secondary)
       }
       Section("课程管理") {
-        NavigationLink("本地课程与导入来源") { CourseList(data: data, date: date) }
-        NavigationLink("学期与作息") { Terms(data: data, date: date) }
-        NavigationLink("停课与补课") { Adjustments(data: data) }
+        NavigationLink("本地课程与导入来源", value: "本地课程与导入来源")
+        NavigationLink("学期与作息", value: "学期与作息")
+        NavigationLink("停课与补课", value: "停课与补课")
         Button("从文件导入 ICS、CSV、XLS 或备份", systemImage: "square.and.arrow.down") { importing = true }
         Menu("导出与备份", systemImage: "square.and.arrow.up") {
           ForEach(["ics", "png", "pdf", "dormpanel"], id: \.self) { ext in
@@ -45,12 +55,27 @@ struct SettingsPage: View {
         }
       }
       Section("显示") {
-        Picker("导航", selection: $nav) {
+        Picker("紧凑窗口导航", selection: $nav) {
           Text("按窗口自动切换").tag(0)
           Text("系统原生").tag(1)
           Text("固定底栏").tag(2)
           Text("分栏导航").tag(3)
         }
+        Picker("宽窗口导航", selection: $wideNav) {
+          Text("自动").tag(0)
+          Text("系统原生").tag(1)
+          Text("固定底栏").tag(2)
+          Text("分栏导航").tag(3)
+        }
+        Toggle("今日课程倒计时", isOn: $countdown)
+        Stepper("开始 · \(startHour) 时", value: $startHour, in: 0...(endHour - 1))
+        Stepper("结束 · \(endHour) 时", value: $endHour, in: (startHour + 1)...24)
+        Stepper("字号 · \(Int(fontSize))", value: $fontSize, in: 9...20)
+        Stepper("间距 · \(Int(gap))", value: $gap, in: 0...6)
+        Stepper("圆角 · \(Int(radius))", value: $radius, in: 0...16)
+        Text("纵向缩放 · \(Int(zoom*100))%")
+        Slider(value: $zoom, in: 0.6...3)
+        Toggle("显示节次", isOn: $labels)
         Picker(
           "每周天数",
           selection: Binding(get: { store.book.days }, set: { n in store.change { $0.days = n } })
@@ -64,15 +89,46 @@ struct SettingsPage: View {
           isOn: Binding(get: { store.book.periods }, set: { v in store.change { $0.periods = v } }))
         Toggle("显示教师", isOn: $teacher)
         Toggle("显示时间", isOn: $times)
-        Toggle("宽窗口右侧信息栏", isOn: $wideInfo)
+        Picker(
+          "宽窗口课表布局",
+          selection: Binding(
+            get: { wideInfo ? (gridSidebar ? 2 : 1) : 0 },
+            set: { layout in
+              wideInfo = layout != 0
+              gridSidebar = layout == 2
+            })
+        ) {
+          Text("完整课表").tag(0)
+          Text("课表与信息栏").tag(1)
+          Text("周次、课表与详情").tag(2)
+        }
         Toggle("中等窗口右侧信息栏", isOn: $compactInfo)
         Text("宽窗口起点 · \(Int(threshold)) pt")
         Slider(value: $threshold, in: 700...1400, step: 10)
         Text("信息栏宽度 · \(Int(panel)) pt")
         Slider(value: $panel, in: 240...380, step: 5)
+        Button("恢复显示默认值") {
+          nav = 0
+          wideNav = 0
+          threshold = 900
+          panel = 305
+          gridSidebar = false
+          wideInfo = true
+          compactInfo = false
+          zoom = 1.25
+          gap = 2
+          radius = 6
+          fontSize = 11
+          startHour = 8
+          endHour = 22
+          countdown = true
+          labels = true
+          teacher = true
+          times = true
+        }
       }
       Section("系统服务") {
-        NavigationLink("通知与实时活动") { ReminderSettings() }
+        NavigationLink("通知与实时活动", value: "通知与实时活动")
         Toggle(
           "设备解锁验证",
           isOn: Binding(
@@ -90,6 +146,16 @@ struct SettingsPage: View {
         Text("启用应用锁时清除小组件和搜索快照。导出文件可能包含私人信息，请妥善保存。").font(.caption)
       }
     }.navigationTitle("我的")
+      .navigationDestination(for: String.self) { route in
+        switch route {
+        case "同步与连接": Connections()
+        case "本地课程与导入来源": CourseList(data: data, date: date)
+        case "学期与作息": Terms(data: data, date: date)
+        case "停课与补课": Adjustments(data: data)
+        case "通知与实时活动": ReminderSettings()
+        default: EmptyView()
+        }
+      }
       .alert("新建课表", isPresented: $adding) {
         TextField("课表名称", text: $name)
         Button("取消", role: .cancel) {}
