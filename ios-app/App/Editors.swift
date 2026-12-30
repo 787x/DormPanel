@@ -10,6 +10,16 @@ func courseMark(_ row: JSON) -> String {
 }
 
 struct CourseDetail: View {
+  @EnvironmentObject var store: Store
+  @State private var academic = false
+  var assignment: JSON {
+    let owner = row.str("colorSeriesId")
+    let course: JSON = [
+      "seriesId": owner.isEmpty ? row.str("seriesId") : owner,
+      "sourceId": row["sourceId"] ?? NSNull(),
+    ]
+    return ["course": course, "title": row.str("title") + " · "]
+  }
   let row: JSON
   let edit: () -> Void
   var body: some View {
@@ -31,8 +41,13 @@ struct CourseDetail: View {
           row.str("location"), row.str("teacher"), row.str("note"),
         ].filter { !$0.isEmpty }.joined(separator: " ")
       }
+      Button("关联新作业或考试", systemImage: "graduationcap") { academic = true }
       Button("加入系统日历", systemImage: "calendar.badge.plus") { AppleServices.calendar(row) }
+        .disabled(store.preview)
     }.presentationDetents([.medium, .large])
+      .sheet(isPresented: $academic) {
+        RecordForm(row: assignment, page: .academic, list: "", count: 0)
+      }
   }
 }
 struct CourseModal: View {
@@ -368,6 +383,7 @@ struct RecordForm: View {
           }
         }
         .onAppear {
+          guard version.isEmpty else { return }
           version = store.book.state
           title = row.str(page == .todo ? "text" : "title")
           text = row.str(page == .memo ? "body" : "note")

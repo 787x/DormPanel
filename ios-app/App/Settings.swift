@@ -18,6 +18,7 @@ struct SettingsPage: View {
   @AppStorage("labels") var labels = true
   @AppStorage("threshold") var threshold = 900.0
   @AppStorage("panel") var panel = 305.0
+  @AppStorage("gridSidebar") var gridSidebar = false
   @AppStorage("wideInfo") var wideInfo = true
   @AppStorage("compactInfo") var compactInfo = false
   @AppStorage("teacher") var teacher = true
@@ -88,7 +89,19 @@ struct SettingsPage: View {
           isOn: Binding(get: { store.book.periods }, set: { v in store.change { $0.periods = v } }))
         Toggle("显示教师", isOn: $teacher)
         Toggle("显示时间", isOn: $times)
-        Toggle("宽窗口右侧信息栏", isOn: $wideInfo)
+        Picker(
+          "宽窗口课表布局",
+          selection: Binding(
+            get: { wideInfo ? (gridSidebar ? 2 : 1) : 0 },
+            set: { layout in
+              wideInfo = layout != 0
+              gridSidebar = layout == 2
+            })
+        ) {
+          Text("完整课表").tag(0)
+          Text("课表与信息栏").tag(1)
+          Text("周次、课表与详情").tag(2)
+        }
         Toggle("中等窗口右侧信息栏", isOn: $compactInfo)
         Text("宽窗口起点 · \(Int(threshold)) pt")
         Slider(value: $threshold, in: 700...1400, step: 10)
@@ -99,6 +112,7 @@ struct SettingsPage: View {
           wideNav = 0
           threshold = 900
           panel = 305
+          gridSidebar = false
           wideInfo = true
           compactInfo = false
           zoom = 1.25

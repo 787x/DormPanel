@@ -28,6 +28,7 @@ struct Timetable: View {
   @Environment(\.colorScheme) var theme
   @AppStorage("threshold") var threshold = 900.0
   @AppStorage("panel") var panel = 305.0
+  @AppStorage("gridSidebar") var gridSidebar = false
   @AppStorage("wideInfo") var wideInfo = true
   @AppStorage("compactInfo") var compactInfo = false
   @AppStorage("teacher") var teacher = true
@@ -43,7 +44,7 @@ struct Timetable: View {
   @AppStorage("gap") var gap = 2.0
   @AppStorage("radius") var radius = 6.0
   @AppStorage("labels") var labels = true
-  @ScaledMetric var factor = 1.0
+  @ScaledMetric var factor: CGFloat = 1.0
   @Environment(\.colorSchemeContrast) var contrast
   @State var position = ScrollPosition(edge: .top)
   @State var overlaps = [JSON]()
@@ -92,10 +93,12 @@ struct Timetable: View {
   var rows: [JSON] { data.list("rows") }
   var profile: JSON? {
     let profiles = data.list("profiles")
-    return profiles.first { $0.str("termKey") == store.book.term }
-      ?? profiles.filter { $0.str("week1Monday") <= Week.key(first) }.max {
-        $0.str("week1Monday") < $1.str("week1Monday")
+    return profiles.filter { $0.str("week1Monday") <= Week.key(first) }.max {
+      if $0.str("week1Monday") == $1.str("week1Monday") {
+        return $1.str("termKey") == store.book.term && $0.str("termKey") != store.book.term
       }
+      return $0.str("week1Monday") < $1.str("week1Monday")
+    }
   }
   var title: String {
     guard let d = Week.date(profile?.str("week1Monday") ?? "") else {
@@ -109,19 +112,32 @@ struct Timetable: View {
       mode: store.book.days,
       weekend: pieces.contains { $0.str("date") >= Week.key(Week.add(first, 5)) })
   }
+  func periods(_ date: Date) -> [JSON] {
+    profile?.list("phases").filter { $0.str("effectiveFrom") <= Week.key(date) }.max {
+      $0.str("effectiveFrom") < $1.str("effectiveFrom")
+    }?.list("periods") ?? []
+  }
   func axis(_ dates: [Date]) -> DormCore.Axis {
     guard store.book.periods, let p = profile, p.str("timezone") == TimeZone.current.identifier
     else { return DormCore.Axis([]) }
-    let all = dates.map { date in
-      p.list("phases").filter { $0.str("effectiveFrom") <= Week.key(date) }.max {
-        $0.str("effectiveFrom") < $1.str("effectiveFrom")
-      }?.list("periods").compactMap { row -> Range<Int>? in
-        let a = minute(row.str("start"))
-        let b = minute(row.str("end"))
-        return b > a ? a..<b : nil
-      } ?? []
+    let all = dates.map { periods($0) }
+    guard let base = all.first, !base.isEmpty else { return DormCore.Axis([]) }
+    for rows in all {
+      guard rows.count == base.count else { return DormCore.Axis([]) }
+      for (a, b) in zip(rows, base) {
+        if a.num("periodNumber") != b.num("periodNumber") || a.str("start") != b.str("start")
+          || a.str("end") != b.str("end")
+        {
+          return DormCore.Axis([])
+        }
+      }
     }
-    return DormCore.Axis(all.allSatisfy { $0 == all.first } ? all.first ?? [] : [])
+    let ranges = base.compactMap { row -> Range<Int>? in
+      let start = minute(row.str("start"))
+      let end = minute(row.str("end"))
+      return end > start ? start..<end : nil
+    }
+    return DormCore.Axis(ranges.count == base.count ? ranges : [])
   }
   var body: some View {
     GeometryReader { g in
@@ -129,7 +145,12 @@ struct Timetable: View {
         width: g.size.width, height: g.size.height,
         panel: panel, scale: max(1, factor), threshold: threshold, compact: compactInfo,
         wide: wideInfo)
+      let sidebar = info && gridSidebar && g.size.width >= max(1200, threshold + 240)
       HStack(spacing: 0) {
+        if sidebar {
+          weekSidebar.frame(width: 220)
+          Divider()
+        }
         VStack(spacing: 5) {
           controls
           if countdown { statusLine }
@@ -144,7 +165,7 @@ struct Timetable: View {
                 }
               })
           } else {
-            week(max(260, g.size.width - (info ? panel : 0)), info)
+            week(max(260, g.size.width - (info ? panel + 1 : 0) - (sidebar ? 221 : 0)), info)
           }
         }
         if info {
@@ -163,9 +184,15 @@ struct Timetable: View {
         }
       }
     }
-    .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { instant in
-      now = instant
-      if Week.key(instant) != todayKey { refreshToday() }
+    .task {
+      while !Task.isCancelled {
+        let next = (floor(Date.now.timeIntervalSince1970 / 60) + 1) * 60
+        do {
+          try await Task.sleep(for: .seconds(max(0.1, next - Date.now.timeIntervalSince1970)))
+        } catch { return }
+        now = .now
+        if Week.key(now) != todayKey { refreshToday() }
+      }
     }
     .onAppear {
       now = .now
@@ -208,6 +235,18 @@ struct Timetable: View {
             Text("七天").tag(7)
           }
           Button(store.book.periods ? "按实际时间" : "按节次") { store.change { $0.periods.toggle() } }
+          if !data.list("profiles").isEmpty {
+            Menu("跳转学期") {
+              ForEach(data.list("profiles").indices, id: \.self) { i in
+                let term = data.list("profiles")[i]
+                if let monday = Week.date(term.str("week1Monday")) {
+                  Button(term.str("termKey")) {
+                    stamp = monday.timeIntervalSince1970
+                  }
+                }
+              }
+            }
+          }
           if let start = Week.date(profile?.str("week1Monday") ?? "") {
             Menu("选择教学周") {
               ForEach(1...30, id: \.self) { n in
@@ -248,6 +287,40 @@ struct Timetable: View {
       detail = nil
       refreshToday()
     }
+  }
+  var weekSidebar: some View {
+    List {
+      Section("跳转日期") {
+        DatePicker(
+          "日期", selection: Binding(get: { date }, set: { stamp = $0.timeIntervalSince1970 }),
+          displayedComponents: .date
+        ).labelsHidden()
+      }
+      if let d = Week.date(profile?.str("week1Monday") ?? "") {
+        Section("教学周") {
+          ForEach(1...30, id: \.self) { n in
+            let monday = Week.add(d, (n - 1) * 7)
+            Button {
+              stamp = monday.timeIntervalSince1970
+            } label: {
+              HStack {
+                Text("第 \(n) 周")
+                Spacer()
+                Text(monday.formatted(.dateTime.month().day())).font(.caption)
+                if first == monday { Image(systemName: "checkmark") }
+              }
+            }
+          }
+        }
+      } else {
+        Section("附近周次") {
+          ForEach(-4...4, id: \.self) { n in
+            let monday = Week.add(Week.monday(now), n * 7)
+            Button(Week.key(monday)) { stamp = monday.timeIntervalSince1970 }
+          }
+        }
+      }
+    }.listStyle(.sidebar)
   }
   var controls: some View {
     HStack {
@@ -352,7 +425,8 @@ struct Timetable: View {
             ZStack(alignment: .topLeading) {
               ForEach(
                 axis.periods.isEmpty
-                  ? Array(stride(from: start, to: end, by: 60)) : axis.periods.map(\.lowerBound),
+                  ? Array(stride(from: start, to: end, by: 60))
+                  : axis.periods.map(\.lowerBound).filter { $0 >= start && $0 < end },
                 id: \.self
               ) { m in
                 HStack(spacing: 0) {
@@ -425,7 +499,8 @@ struct Timetable: View {
     guard let i = axis.periods.firstIndex(where: { $0.lowerBound == minute }) else {
       return clock(minute)
     }
-    return "第\(i+1)节\n" + clock(minute) + "\n" + clock(axis.periods[i].upperBound)
+    let number = periods(first)[i].num("periodNumber")
+    return "第\(number)节\n" + clock(minute) + "\n" + clock(axis.periods[i].upperBound)
   }
   func column(
     _ date: Date, _ width: Double, _ y: @escaping (Int) -> Double, _ info: Bool,
