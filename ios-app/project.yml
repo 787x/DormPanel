@@ -1,0 +1,82 @@
+name: DormPanel
+options:
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+packages:
+  DormCore:
+    path: Core
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: YES
+    GROUP_ID: group.com.dormpanel.timetable
+targets:
+  DormPanel:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+      - path: Generated/Domain.js
+        buildPhase: resources
+    dependencies:
+      - package: DormCore
+      - target: DormWidgets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dormpanel.timetable
+        CODE_SIGN_ENTITLEMENTS: Shared/Groups.entitlements
+    info:
+      path: Generated/App.plist
+      properties:
+        CFBundleDisplayName: DormPanel
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: 课表
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.calendar-event, public.comma-separated-values-text, com.microsoft.excel.xls, com.apple.ical.ics]
+        NSFaceIDUsageDescription: 使用面容 ID 解锁本机课表
+        NSCalendarsWriteOnlyAccessUsageDescription: 将选中的课程添加到系统日历
+        NSLocalNetworkUsageDescription: 连接你设置的内网课表服务器
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            100.93.75.119:
+              NSExceptionAllowsInsecureHTTPLoads: true
+        NSSupportsLiveActivities: true
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [com.dormpanel.timetable.refresh]
+  DormWidgets:
+    type: app-extension
+    platform: iOS
+    sources: [Widgets, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dormpanel.timetable.widgets
+        CODE_SIGN_ENTITLEMENTS: Shared/Groups.entitlements
+        SKIP_INSTALL: YES
+    info:
+      path: Generated/Widgets.plist
+      properties:
+        CFBundleDisplayName: 课程与提醒
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+schemes:
+  DormPanel:
+    build:
+      targets:
+        DormPanel: all
+    run:
+      config: Debug

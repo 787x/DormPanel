@@ -160,7 +160,9 @@ export function merge(base, local, remote, choice = null, forced = new Set(), ad
         local: take(l),
         remote: take(r),
       });
-      selected = choice === "remote" ? r : l;
+      // A native client can confirm each related group independently.
+      const side = typeof choice === "function" ? choice(group[0]) : choice;
+      selected = side === "remote" ? r : l;
     }
     for (const k of group) if (selected.has(k)) merged.set(k, selected.get(k));
   }
