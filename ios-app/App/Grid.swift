@@ -139,13 +139,15 @@ struct Timetable: View {
     }
     return DormCore.Axis(ranges.count == base.count ? ranges : [])
   }
-  var body: some View {
+  private var layout: some View {
     GeometryReader { g in
+      let width = Double(g.size.width)
       let info = GridLayout.showsPanel(
-        width: g.size.width, height: g.size.height,
+        width: width, height: Double(g.size.height),
         panel: panel, scale: max(1, factor), threshold: threshold, compact: compactInfo,
         wide: wideInfo)
-      let sidebar = info && gridSidebar && g.size.width >= max(1200, threshold + 240)
+      let sidebar = info && gridSidebar && width >= max(1200.0, threshold + 240.0)
+      let gridWidth: Double = width - (info ? panel + 1 : 0) - (sidebar ? 221 : 0)
       HStack(spacing: 0) {
         if sidebar {
           weekSidebar.frame(width: 220)
@@ -165,7 +167,7 @@ struct Timetable: View {
                 }
               })
           } else {
-            week(max(260, g.size.width - (info ? panel + 1 : 0) - (sidebar ? 221 : 0)), info)
+            week(max(260.0, gridWidth), info)
           }
         }
         if info {
@@ -184,56 +186,64 @@ struct Timetable: View {
         }
       }
     }
-    .task {
-      while !Task.isCancelled {
-        let next = (floor(Date.now.timeIntervalSince1970 / 60) + 1) * 60
-        do {
-          try await Task.sleep(for: .seconds(max(0.1, next - Date.now.timeIntervalSince1970)))
-        } catch { return }
-        now = .now
-        if Week.key(now) != todayKey { refreshToday() }
-      }
-    }
-    .onAppear {
+  }
+  private func updateClock() async {
+    while !Task.isCancelled {
+      let next = (floor(Date.now.timeIntervalSince1970 / 60) + 1) * 60
+      do {
+        try await Task.sleep(for: .seconds(max(0.1, next - Date.now.timeIntervalSince1970)))
+      } catch { return }
       now = .now
-      refreshToday()
-    }
-    .onChange(of: stamp) {
-      refreshToday()
-      detail = nil
-    }
-    .sheet(isPresented: $onboarding) { Welcome() }
-    .confirmationDialog(
-      "同一时段的课程", isPresented: Binding(get: { !overlaps.isEmpty }, set: { if !$0 { overlaps = [] } })
-    ) {
-      ForEach(overlaps.indices, id: \.self) { i in
-        let r = overlaps[i]
-        Button(r.str("title") + " · " + clock(r.num("startMinute"))) {
-          selection = CourseSheet(row: r)
-        }
-      }
-    }
-    .navigationTitle(store.book.name).navigationBarTitleDisplayMode(.inline)
-    .toolbar { timetableToolbar }
-    .sheet(isPresented: $showDate) {
-      DatePicker(
-        "跳转日期",
-        selection: Binding(
-          get: { date },
-          set: {
-            stamp = $0.timeIntervalSince1970
-            showDate = false
-          }), displayedComponents: .date
-      )
-      .datePickerStyle(.graphical).padding().presentationDetents([.medium, .large])
-    }
-    .onChange(of: store.book.state) {
-      detail = nil
-      refreshToday()
+      if Week.key(now) != todayKey { refreshToday() }
     }
   }
+  private var schedule: some View {
+    layout
+      .task { await updateClock() }
+      .onAppear {
+        now = .now
+        refreshToday()
+      }
+      .onChange(of: stamp) {
+        refreshToday()
+        detail = nil
+      }
+      .sheet(isPresented: $onboarding) { Welcome() }
+      .confirmationDialog(
+        "同一时段的课程",
+        isPresented: Binding(get: { !overlaps.isEmpty }, set: { if !$0 { overlaps = [] } })
+      ) {
+        ForEach(overlaps.indices, id: \.self) { i in
+          let r = overlaps[i]
+          Button(r.str("title") + " · " + clock(r.num("startMinute"))) {
+            selection = CourseSheet(row: r)
+          }
+        }
+      }
+  }
+  var body: some View {
+    schedule
+      .navigationTitle(store.book.name).navigationBarTitleDisplayMode(.inline)
+      .toolbar(content: makeToolbar)
+      .sheet(isPresented: $showDate) {
+        DatePicker(
+          "跳转日期",
+          selection: Binding(
+            get: { date },
+            set: {
+              stamp = $0.timeIntervalSince1970
+              showDate = false
+            }), displayedComponents: .date
+        )
+        .datePickerStyle(.graphical).padding().presentationDetents([.medium, .large])
+      }
+      .onChange(of: store.book.state) {
+        detail = nil
+        refreshToday()
+      }
+  }
   @ToolbarContentBuilder
-  private var timetableToolbar: some ToolbarContent {
+  private func makeToolbar() -> some ToolbarContent {
     ToolbarItem(placement: .principal) {
       Menu(store.book.name + " ▾") {
         ForEach(store.library.books.indices, id: \.self) { i in
