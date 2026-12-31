@@ -180,7 +180,10 @@ struct AcademicView: View {
     let completed = item["completed"] as? Bool == true
     let due = item["due"] as? JSON ?? [:]
     let status = deadlineStatus(item)
-    let parsedNote = isExam ? ExamNoteCodec.split(note: item["note"] as? String) : ("", item.str("note"))
+    let parsedNote: (location: String, body: String) =
+      isExam
+      ? ExamNoteCodec.split(note: item["note"] as? String)
+      : (location: "", body: item.str("note"))
     let cTitle = (item["course"] as? JSON).map { courseTitleMap[courseKey($0)] ?? "已关联课程" }
 
     HStack(alignment: .top, spacing: 10) {
