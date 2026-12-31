@@ -22,6 +22,13 @@
 - Node 24 本地通过领域、阶段 C、阶段 E、换代、1024 提交及协同服务器测试。阶段 E 覆盖两种格式、不同输入顺序、三个远端值及本机值，解码发布字节验证最终字段。服务器用例检查令牌换新后同一 mutation 的幂等回执。
 - `bash stage-e-interop.sh --local` 在临时回环 WebDAV 服务验证 iOS Bridge、fnOS V3Engine 的两种格式及冲突决策。CI 去掉该参数，插入 Android JVM 的 V3WebDavStore、V3Engine 换代和编辑，再投递旧分代离线提交。fnOS 使用测试传输和生产目录解析器，保持正式端点的回环地址限制。此项只覆盖引擎和协议，未运行三台设备 UI。
 
+## 构建与故障复核
+
+- [ed33ff3 的 iOS CI](https://github.com/787x/DormPanel/actions/runs/53005214482) 通过 macOS DormCore、模拟器、设备 Release、组件校验和截图。Xcode 16.4 构建的合并提交为 `ffd87ce`，与 PR 分支提交的 Git 树一致。未签名 IPA 的 SHA-256 为 `ef907881bade559a4168154d097b696346d35c0d57c3ba7aeb598f650b8061af`。该记录仅用于复核此前产物，最终候选需另行记录。
+- 抽查发现同时安装 fnOS 依赖时 esbuild 会重复打包日期库。固定从 iOS 锁文件解析共享依赖后，在隔离目录分别以仅 iOS 依赖、完整工作区依赖构建，两份 Domain.js 与上面 IPA 中的文件逐字节一致。Linux CI 使用 cmp 持续检查。
+- Android 共享模块的中断上传测试先等待 MockWebServer 记录收到的请求，再断言只收到一个带条件头的 PUT。等待有五秒上限，未改变 Android 生产代码或重试策略。
+- 本地额外重复了 20 轮恢复测试、10 轮随机分支决策测试。临时 Linux 程序使用 App 的 Swift davSync 和真实 SQLite，替换钥匙串与 JavaScriptCore，验证两轮远端决策、一轮本机决策和另一客户端回读。该检查未覆盖 SwiftUI。
+
 ## 同一候选提交的放行清单
 
 - [ ] 记录 PR 最终 SHA、iOS 工作流、Android 及 fnOS 检查链接、Xcode 版本、候选包哈希与签名安装结果。不同 SHA 的产物分开记录。

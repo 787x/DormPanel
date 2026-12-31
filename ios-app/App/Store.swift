@@ -250,7 +250,7 @@ private struct ProjectionKey: Hashable {
 
   func auditCurrent(_ dav: DAV) -> Bool {
     guard let db = sqlite, let diag = try? db.v3Diagnostics(connId: dav.id.uuidString),
-      diag.initialComplete, diag.pendingTodos == 0, diag.observedErrors == 0 else { return false }
+      diag.initialComplete, diag.pendingScans == 0, diag.pendingTodos == 0, diag.observedErrors == 0 else { return false }
     return (try? db.auditCurrent(dav.id.uuidString)) == true
   }
 

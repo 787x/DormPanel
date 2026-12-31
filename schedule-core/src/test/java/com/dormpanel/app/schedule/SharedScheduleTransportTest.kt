@@ -110,8 +110,11 @@ class SharedScheduleTransportTest {
             val http = okhttp3.OkHttpClient.Builder().retryOnConnectionFailure(false)
                 .callTimeout(2, java.util.concurrent.TimeUnit.SECONDS).build()
             assertThrows(WebDavException::class.java) { WebDavClient(http).conditionalPut(account, server.url("/dav/snapshot-test.dps").toString(), ByteArray(64 * 1024), null) }
+            // A client-side disconnect may be observed before MockWebServer
+            // records the partial request. Wait for that event, then count.
+            val recorded = requireNotNull(server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("*", recorded.getHeader("If-None-Match"))
             assertEquals(1, server.requestCount)
-            assertEquals("*", server.takeRequest().getHeader("If-None-Match"))
         }
     }
 }
