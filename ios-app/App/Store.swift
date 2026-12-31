@@ -4,51 +4,68 @@ import SwiftUI
 import UIKit
 
 typealias JSON = [String: Any]
+typealias Book = WorkspaceBook
+typealias Library = WorkspaceLibrary
+
 struct Failure: LocalizedError {
   var errorDescription: String?
   init(_ text: String) { errorDescription = text }
 }
+
 func encode(_ obj: Any) throws -> String {
   String(
     decoding: try JSONSerialization.data(
       withJSONObject: obj, options: [.fragmentsAllowed, .sortedKeys]), as: UTF8.self)
 }
+
 func json(_ text: String) throws -> JSON {
   guard let obj = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? JSON else {
     throw Failure("无效数据")
   }
   return obj
 }
+
 extension Dictionary where Key == String, Value == Any {
   func list(_ key: String) -> [JSON] { self[key] as? [JSON] ?? [] }
   func str(_ key: String) -> String { self[key] as? String ?? "" }
   func num(_ key: String) -> Int { self[key] as? Int ?? 0 }
 }
-final class Domain {
-  private let js = JSContext()!
+
+/// Dedicated serial execution environment for JavaScriptCore domain operations.
+/// Guarantees thread-safe JSContext access and keeps heavy merge/projection work isolated.
+final class Domain: @unchecked Sendable {
+  private let queue = DispatchQueue(label: "DormPanel.Domain.Serial", qos: .userInitiated)
+  private var js: JSContext?
   private var startup: String?
+
   init() {
-    let uuid: @convention(block) () -> String = { UUID().uuidString.lowercased() }
-    let gb: @convention(block) (String) -> String? = { raw in
-      guard let data = Data(base64Encoded: raw) else { return nil }
-      return String(
-        data: data,
-        encoding: String.Encoding(
-          rawValue: CFStringConvertEncodingToNSStringEncoding(
-            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
-    }
-    js.setObject(uuid, forKeyedSubscript: "nativeUUID" as NSString)
-    js.setObject(gb, forKeyedSubscript: "nativeGB" as NSString)
-    do {
-      guard let url = Bundle.main.url(forResource: "Domain", withExtension: "js") else {
-        throw Failure("缺少课程组件")
+    queue.sync {
+      let ctx = JSContext()!
+      let uuid: @convention(block) () -> String = { UUID().uuidString.lowercased() }
+      let gb: @convention(block) (String) -> String? = { raw in
+        guard let data = Data(base64Encoded: raw) else { return nil }
+        return String(
+          data: data,
+          encoding: String.Encoding(
+            rawValue: CFStringConvertEncodingToNSStringEncoding(
+              CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
       }
-      js.evaluateScript(try String(contentsOf: url, encoding: .utf8))
-      startup = js.exception?.toString()
-    } catch { startup = error.localizedDescription }
+      ctx.setObject(uuid, forKeyedSubscript: "nativeUUID" as NSString)
+      ctx.setObject(gb, forKeyedSubscript: "nativeGB" as NSString)
+      do {
+        guard let url = Bundle.main.url(forResource: "Domain", withExtension: "js") else {
+          throw Failure("缺少课程组件")
+        }
+        ctx.evaluateScript(try String(contentsOf: url, encoding: .utf8))
+        startup = ctx.exception?.toString()
+      } catch { startup = error.localizedDescription }
+      js = ctx
+    }
   }
-  func call(_ op: String, _ state: String, _ arg: JSON = [:]) throws -> String {
+
+  private func executeOnQueue(_ op: String, _ state: String, _ arg: JSON) throws -> String {
     if let startup { throw Failure(startup) }
+    guard let js else { throw Failure("课程引擎未初始化") }
     let input = try encode(["op": op, "state": try json(state), "arg": arg] as JSON)
     js.exception = nil
     let result = js.objectForKeyedSubscript("runDomain")?.call(withArguments: [input])
@@ -56,28 +73,52 @@ final class Domain {
     guard let text = result?.toString(), text != "undefined" else { throw Failure("课程处理失败") }
     return text
   }
+
+  func call(_ op: String, _ state: String, _ arg: JSON = [:]) throws -> String {
+    try queue.sync { try executeOnQueue(op, state, arg) }
+  }
+
+  func run(_ op: String, _ state: String, _ arg: JSON = [:]) async throws -> String {
+    let encodedArg = try encode(arg)
+    return try await withCheckedThrowingContinuation { cont in
+      queue.async {
+        do {
+          let parsedArg = try json(encodedArg)
+          let out = try self.executeOnQueue(op, state, parsedArg)
+          cont.resume(returning: out)
+        } catch {
+          cont.resume(throwing: error)
+        }
+      }
+    }
+  }
 }
-struct Book: Codable, Identifiable {
-  var id = UUID()
-  var name = "我的课表"
-  var state = "{}"
-  var mode = "本机"
-  var server: Server?
-  var dav: DAV?
-  var days = 0
-  var periods = false
-  var term = ""
+
+private struct ProjectionKey: Hashable {
+  let workspaceId: UUID
+  let revision: Int
+  let stateHash: Int
+  let weekStart: String
+  let timeZone: String
 }
-struct Library: Codable {
-  var books = [Book()]
-  var index = 0
-}
+
 @MainActor final class Store: ObservableObject {
   @Published private(set) var library = Library()
   @Published var status = "本机数据"
-  // All windows commit on MainActor. Publish durable snapshots synchronously,
-  // retaining each window's selection and serializing network operations.
+  @Published var phase: SyncPhase = .idle
+  @Published var evidence: SyncEvidenceLevel = .localOnly
+  @Published var isOnline = true
+  @Published var wsConnected = false
+  @Published var lastDiagnostic: NetworkDiagnostic?
+  @Published var message: String?
+  @Published var conflict: String?
+  @Published private(set) var ready = false
+
+  // Shared across all windows so writes serialize through one SQLite transaction entry.
   private static let windows = NSHashTable<Store>.weakObjects()
+  private static var sharedSQLite: SQLiteStore?
+  private static let sharedDomain = Domain()
+
   @Published private var running = false
   var busy: Bool {
     get { running }
@@ -89,15 +130,30 @@ struct Library: Codable {
       for window in Self.windows.allObjects { window.running = newValue }
     }
   }
-  @Published var message: String?
-  @Published var conflict: String?
-  let domain = Domain()
-  var book: Book { library.books[library.index] }
-  @Published private(set) var ready = false
+
+  var domain: Domain { Self.sharedDomain }
+  var sqlite: SQLiteStore? { preview ? nil : Self.sharedSQLite }
+  var book: Book {
+    guard library.books.indices.contains(library.index) else { return Book() }
+    return library.books[library.index]
+  }
   var debounce: Task<Void, Never>?
-  private let file = FileManager.default.urls(
-    for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "DormPanel.json")
+
+  private var projectionCache = [ProjectionKey: JSON]()
+  private var projectionOrder = [ProjectionKey]()
+
+  private static var supportDirectory: URL {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+  }
+  private static var legacyJSONURL: URL {
+    supportDirectory.appending(path: "DormPanel.json")
+  }
+  private static var databaseURL: URL {
+    supportDirectory.appending(path: "DormPanel.sqlite")
+  }
+
   let preview: Bool
+
   init(preview: Bool = false) {
     self.preview = preview
     if preview {
@@ -109,50 +165,220 @@ struct Library: Codable {
     Self.windows.add(self)
     loadIfAvailable()
   }
+
+  var hasPendingLocalChanges: Bool {
+    if book.mode == "协同服务器", let s = book.server {
+      return s.pending != nil || s.acknowledged != book.state
+    }
+    if book.mode == "WebDAV", let d = book.dav {
+      return d.pending != nil || d.baseline == nil || d.syncedLocalRevision != book.localRevision
+    }
+    return false
+  }
+
   func restore(_ id: String) {
     if let index = library.books.firstIndex(where: { $0.id.uuidString == id }) {
       library.index = index
+      refreshConflictState()
+      refreshSyncIndicators()
     }
   }
+
+  func setOnline(_ online: Bool) {
+    let wasOffline = !isOnline
+    isOnline = online
+    if !online && !busy {
+      phase = .offline
+    } else if online && wasOffline {
+      refreshSyncIndicators()
+      auto("network")
+    }
+  }
+
+  private static func protectDatabaseFiles(at dbURL: URL) {
+    let fm = FileManager.default
+    let paths = [dbURL.path, dbURL.path + "-wal", dbURL.path + "-shm"]
+    for p in paths where fm.fileExists(atPath: p) {
+      try? fm.setAttributes(
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+        ofItemAtPath: p)
+    }
+  }
+
   func loadIfAvailable() {
     guard !ready, UIApplication.shared.isProtectedDataAvailable else { return }
     do {
       try FileManager.default.createDirectory(
-        at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-      do {
-        let loaded = try JSONDecoder().decode(Library.self, from: Data(contentsOf: file))
-        guard loaded.books.indices.contains(loaded.index) else { throw Failure("索引损坏") }
-        library = loaded
-      } catch CocoaError.fileReadNoSuchFile {
-        // Only a missing file permits starting a new library.
+        at: Self.supportDirectory, withIntermediateDirectories: true)
+      let db: SQLiteStore
+      if let existing = Self.sharedSQLite {
+        db = existing
+      } else {
+        db = try SQLiteStore(url: Self.databaseURL)
+        Self.protectDatabaseFiles(at: Self.databaseURL)
+        Self.sharedSQLite = db
       }
+      _ = try db.migrateFromLegacyJSONIfNeeded(
+        jsonURL: Self.legacyJSONURL, isUnlocked: UIApplication.shared.isProtectedDataAvailable)
+      Self.protectDatabaseFiles(at: Self.databaseURL)
+      library = try db.loadLibrary()
       ready = true
+      refreshConflictState()
+      refreshSyncIndicators()
     } catch {
       ready = false
       message = "本机数据无法读取，已阻止覆盖。" + error.localizedDescription
     }
   }
+
+  func refreshConflictState() {
+    guard !preview, let db = sqlite else { return }
+    if let stored = try? db.activeConflict(workspaceId: book.id.uuidString) {
+      conflict = stored.payloadJson
+    } else {
+      conflict = nil
+    }
+  }
+
+  func refreshSyncIndicators() {
+    if !isOnline && book.mode != "本机" {
+      phase = .offline
+      return
+    }
+    if conflict != nil {
+      phase = .conflict
+      return
+    }
+    if book.mode == "本机" {
+      phase = .idle
+      evidence = .localOnly
+      return
+    }
+    if book.mode == "协同服务器", let s = book.server {
+      if s.pending != nil {
+        phase = .pendingReceipt
+        evidence = .pendingCandidate
+      } else if s.acknowledged != book.state {
+        phase = .pendingUpload
+        evidence = .localOnly
+      } else if s.revision > 0 {
+        phase = .idle
+        evidence = .serverConfirmed
+      } else {
+        phase = .idle
+        evidence = .localOnly
+      }
+      return
+    }
+    if book.mode == "WebDAV", let d = book.dav {
+      if d.pending != nil {
+        phase = .pendingReceipt
+        evidence = .pendingCandidate
+      } else if d.baseline != nil && d.syncedLocalRevision != book.localRevision {
+        phase = .pendingUpload
+        evidence = .localOnly
+      } else if d.oldHistoryAuditComplete {
+        phase = .idle
+        evidence = .oldHistoryAuditComplete
+      } else if d.baseline != nil {
+        phase = .idle
+        evidence = .visibleHistoryChecked
+      } else {
+        phase = .idle
+        evidence = .localOnly
+      }
+    }
+  }
+
+  private func broadcastLibrary(_ next: Library) {
+    for window in Self.windows.allObjects where window !== self && window.ready {
+      var snapshot = next
+      snapshot.index = next.books.firstIndex { $0.id == window.book.id } ?? next.index
+      window.library = snapshot
+      window.refreshConflictState()
+      window.refreshSyncIndicators()
+    }
+    library = next
+    refreshConflictState()
+    refreshSyncIndicators()
+  }
+
   func persist(_ next: Library) throws {
     if preview {
       library = next
       return
     }
-    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable) else {
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      let db = sqlite
+    else {
       throw Failure("存储只读")
     }
-    try JSONEncoder().encode(next).write(to: file, options: [.atomic, .completeFileProtection])
-    for window in Self.windows.allObjects where window !== self && window.ready {
-      var snapshot = next
-      snapshot.index = next.books.firstIndex { $0.id == window.book.id } ?? next.index
-      window.library = snapshot
+    try db.inTransaction {
+      let existing = try db.loadLibrary()
+      let existingIds = Set(existing.books.map(\.id))
+      for book in next.books {
+        if existingIds.contains(book.id) {
+          try db.commitWorkspaceEdit(workspaceId: book.id, expectedRevision: nil, bumpRevision: false)
+          { current in
+            current = book
+          }
+        } else {
+          _ = try db.createWorkspace(book, select: false)
+        }
+      }
+      try db.setActiveIndex(next.index)
     }
-    library = next
+    let reloaded = try db.loadLibrary()
+    var synced = reloaded
+    if next.books.indices.contains(next.index) {
+      let targetId = next.books[next.index].id
+      synced.index = reloaded.books.firstIndex { $0.id == targetId } ?? reloaded.index
+    }
+    broadcastLibrary(synced)
   }
+
+  /// Atomically updates a specific workspace by ID, preventing cross-window selection changes
+  /// from redirecting in-flight sync receipts or concurrent edits.
+  @discardableResult
+  func updateWorkspace(
+    id: UUID,
+    expectedRevision: Int? = nil,
+    bumpRevision: Bool = false,
+    _ edit: (inout Book) throws -> Void
+  ) throws -> Book {
+    if preview {
+      var next = library
+      guard let idx = next.books.firstIndex(where: { $0.id == id }) else {
+        throw Failure("目标课表空间不存在")
+      }
+      if let expected = expectedRevision, next.books[idx].localRevision != expected {
+        throw SQLiteStoreError.staleRevision(expected: expected, actual: next.books[idx].localRevision)
+      }
+      try edit(&next.books[idx])
+      if bumpRevision { next.books[idx].localRevision += 1 }
+      next.books[idx].syncSavedConnections()
+      library = next
+      return next.books[idx]
+    }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      let db = sqlite
+    else {
+      throw Failure("存储只读")
+    }
+    let updated = try db.commitWorkspaceEdit(
+      workspaceId: id, expectedRevision: expectedRevision, bumpRevision: bumpRevision,
+      transform: edit)
+    var reloaded = try db.loadLibrary()
+    let currentSelectedId = book.id
+    reloaded.index = reloaded.books.firstIndex { $0.id == currentSelectedId } ?? reloaded.index
+    broadcastLibrary(reloaded)
+    return updated
+  }
+
   func update(_ edit: (inout Book) -> Void) throws {
-    var next = library
-    edit(&next.books[library.index])
-    try persist(next)
+    _ = try updateWorkspace(id: book.id, expectedRevision: nil, bumpRevision: false, edit)
   }
+
   @discardableResult func attempt(_ action: () throws -> Void) -> Bool {
     do {
       try action()
@@ -162,18 +388,29 @@ struct Library: Codable {
       return false
     }
   }
+
   func change(_ edit: (inout Book) -> Void) { attempt { try update(edit) } }
+
   func select(_ index: Int?, name: String = "", sample: Bool = false) {
-    guard !busy, conflict == nil else { return }
+    guard conflict == nil else { return }
     var next = library
     if let index {
       next.index = index
-    } else {
-      next.index = next.books.count
-      next.books.append(Book(name: name))
+      if !preview, let db = sqlite {
+        try? db.setActiveIndex(index)
+      }
+      library = next
+      refreshConflictState()
+      refreshSyncIndicators()
+      status = book.mode == "本机" ? "本机数据" : status
+      auto("foreground")
+      return
     }
+    guard !busy else { return }
+    next.index = next.books.count
+    next.books.append(Book(name: name))
     attempt {
-      if sample && index == nil {
+      if sample {
         var state = "{}"
         for (day, title) in [(1, "高等数学"), (3, "大学英语"), (6, "实验课")] {
           state = try domain.call(
@@ -190,25 +427,100 @@ struct Library: Codable {
       auto("foreground")
     }
   }
+
   func view(_ date: Date) throws -> JSON {
-    try json(
-      domain.call(
-        "view", book.state,
-        ["first": Week.key(Week.monday(date)), "zone": TimeZone.current.identifier]))
+    let weekKey = Week.key(Week.monday(date))
+    let zone = TimeZone.current.identifier
+    let cacheKey = ProjectionKey(
+      workspaceId: book.id,
+      revision: book.localRevision,
+      stateHash: book.state.hashValue,
+      weekStart: weekKey,
+      timeZone: zone
+    )
+    if let cached = projectionCache[cacheKey] {
+      return cached
+    }
+    let result = try json(
+      domain.call("view", book.state, ["first": weekKey, "zone": zone]))
+    projectionCache[cacheKey] = result
+    projectionOrder.append(cacheKey)
+    if projectionOrder.count > 32 {
+      let oldest = projectionOrder.removeFirst()
+      projectionCache.removeValue(forKey: oldest)
+    }
+    return result
   }
-  @discardableResult func edit(_ op: String, _ arg: JSON) -> Bool {
+
+  /// Throwing edit variant allowing editors to catch `SQLiteStoreError.staleRevision`,
+  /// preserve the user's draft, and show version-change diagnostics.
+  func tryEdit(
+    _ op: String,
+    _ arg: JSON,
+    workspaceId: UUID? = nil,
+    expectedRevision: Int? = nil
+  ) throws {
+    let targetId = workspaceId ?? book.id
+    guard let targetBook = library.books.first(where: { $0.id == targetId }) else {
+      throw SQLiteStoreError.workspaceNotFound(targetId)
+    }
+    let rev = expectedRevision ?? targetBook.localRevision
+    let result = try domain.call(op, targetBook.state, arg)
+    _ = try updateWorkspace(id: targetId, expectedRevision: rev, bumpRevision: true) {
+      $0.state = result
+    }
+    status = book.mode == "本机" ? "已保存到本机" : "已保存到本机 · 待上传"
+    evidence = .localOnly
+    if book.mode != "本机" && isOnline {
+      phase = .pendingUpload
+    }
+    auto("edit")
+  }
+
+  /// Commits a local domain edit atomically.
+  /// WebDAV pending publication NO LONGER blocks local editing — edits made while uploading
+  /// are replayed deterministically once readback confirms the published candidate.
+  @discardableResult func edit(
+    _ op: String, _ arg: JSON, workspaceId: UUID? = nil, expectedRevision: Int? = nil
+  ) -> Bool {
     attempt {
-      guard book.dav?.pending == nil || book.mode != "WebDAV" else {
-        throw Failure("请先恢复 WebDAV 发布回执")
-      }
-      let result = try domain.call(op, book.state, arg)
-      try update { $0.state = result }
-      status = "已保存到本机"
-      auto("edit")
+      try tryEdit(op, arg, workspaceId: workspaceId, expectedRevision: expectedRevision)
     }
   }
+
+  func logSync(
+    workspaceId: UUID,
+    mode: String,
+    phase: String,
+    targetPath: String? = nil,
+    hash: String? = nil,
+    detail: String
+  ) {
+    guard !preview, let db = sqlite else { return }
+    try? db.appendPublishLog(
+      workspaceId: workspaceId.uuidString,
+      mode: mode,
+      phase: phase,
+      targetPath: targetPath,
+      hash: hash,
+      detail: detail
+    )
+  }
+
+  func recentLogs(limit: Int = 40) -> [PublishLogEntry] {
+    guard !preview, let db = sqlite else { return [] }
+    return (try? db.recentPublishLogs(workspaceId: book.id.uuidString, limit: limit)) ?? []
+  }
+
+  func v3Diagnostics() -> V3IndexDiagnostics? {
+    guard !preview, let db = sqlite, let dav = book.dav else { return nil }
+    return try? db.v3Diagnostics(connId: dav.id.uuidString)
+  }
+
   func auto(_ key: String) {
-    guard book.mode != "本机", UserDefaults.standard.object(forKey: key) as? Bool != false else {
+    guard book.mode != "本机", isOnline,
+      UserDefaults.standard.object(forKey: key) as? Bool != false
+    else {
       return
     }
     debounce?.cancel()

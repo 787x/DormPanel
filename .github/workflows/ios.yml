@@ -27,6 +27,7 @@ jobs:
           node Bridge/rotation.mjs
           npm ci --prefix ../fnos-app --ignore-scripts
           npm ci --prefix ../sync-server --ignore-scripts
+          node Bridge/v3-scale-test.mjs
           node Bridge/server-test.mjs
           swift test --package-path Core
       - name: Generate project

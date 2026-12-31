@@ -161,7 +161,8 @@ struct Root: View {
       if lock { authenticate() }
       store.auto("launch")
       monitor.pathUpdateHandler = { path in
-        if path.status == .satisfied { Task { @MainActor in store.auto("network") } }
+        let satisfied = path.status == .satisfied
+        Task { @MainActor in store.setOnline(satisfied) }
       }
       monitor.start(queue: DispatchQueue(label: "DormNetwork"))
     }
