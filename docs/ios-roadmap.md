@@ -139,6 +139,8 @@ npm ci --prefix sync-server --ignore-scripts
 (
   cd ios-app
   node Bridge/build.mjs
+  node Bridge/test.mjs
+  node Bridge/stage-c-test.mjs
   node Bridge/rotation.mjs
   node Bridge/v3-scale-test.mjs
   node Bridge/server-test.mjs
