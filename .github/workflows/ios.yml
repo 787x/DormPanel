@@ -9,9 +9,9 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
-    runs-on: macos-15-intel
-    timeout-minutes: 35
+  bridge-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: ios-app
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Test domain and layout
+      - name: Run iOS Bridge & Sync Domain Tests (Linux)
         run: |
           npm ci
           node Bridge/build.mjs
@@ -31,6 +31,21 @@ jobs:
           npm ci --prefix ../sync-server --ignore-scripts
           node Bridge/v3-scale-test.mjs
           node Bridge/server-test.mjs
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 50
+    defaults:
+      run:
+        working-directory: ios-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build domain bundle and test DormCore
+        run: |
+          npm ci
+          node Bridge/build.mjs
           swift test --package-path Core
       - name: Generate project
         run: |
