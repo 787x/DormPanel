@@ -28,11 +28,11 @@
 - `node Bridge/build.mjs`：通过。
 - `node Bridge/test.mjs`：领域逻辑、DPV3/3 + DPV3/4、Kotlin/Node 固定向量、多时段、作业与备忘全部通过。
 - `node Bridge/rotation.mjs`：分代换代与旧分代迟到提交整合通过。
-- `node Bridge/v3-scale-test.mjs`：**累计 1024 次发布（共 1038 个不可变对象，跨越 7 个 Epoch）**，稳态单轮最高 3 次请求 / 978 字节；覆盖冷启动分轮预算打断续传、目录漏列不丢见证、损坏本地缓存自愈、并行同代分代汇聚换代（Epoch 3）、迟到提交整合、上传期间并发编辑无冲突重放与冲突保留。
+- `node Bridge/v3-scale-test.mjs`：**累计 1024 次发布（共 1038 个不可变对象，跨越 7 个 Epoch）**，稳态单轮最高 3 次请求 / 978 字节；覆盖冷启动分轮预算打断续传、目录漏列不丢见证、损坏本地缓存自愈、并行同代分代汇聚换代（Epoch 3）、迟到提交整合、上传期间并发编辑无冲突重放、冲突逐组解决（`davReplay(choice)`）与 3 分支远端并发冲突完整折叠。
 - `node Bridge/server-test.mjs`：真实 `sync-server` 实例端到端验证连接测试、直接创建空间、401 凭据续期与幂等重试、历史版本列表/差异/恢复、设备令牌禁止越权、会话认证生成配对码/配对/重命名/设备列表/撤销设备（撤销后 401）以及协同服务器 ↔ WebDAV 无损往返。
 
 ### macOS GitHub Actions 验证（随 PR 触发）
-- `swift test --package-path Core`（涵盖 `SQLiteStoreTests`、`V3HistoryEngineTests`、`RecoveryTests`、`GridTests`、`TodayTests`）。
+- `swift test --package-path Core`（涵盖 `SQLiteStoreTests` 含不可变 `v3_receipts` 收据存活与 `DAV.quarantinePending`、`V3HistoryEngineTests` 含 18 层完整分片目录发现校验、`RecoveryTests`、`GridTests`、`TodayTests`）。
 - XcodeGen 生成工程、`xcodebuild` 模拟器 Debug 构建、设备 Release 构建与未签名 IPA 打包、临时模拟器截图。
 
 ### 尚需签名真机验收项

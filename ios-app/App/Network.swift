@@ -421,7 +421,9 @@ extension Store {
     let capture = s.pending ?? Capture(state: currentBook.state, revision: s.revision)
     let answer: JSON
     if s.pending == nil && s.acknowledged == currentBook.state {
-      answer = try await http.api(path + "state")
+      let query =
+        s.revision > 0 ? [URLQueryItem(name: "sinceRevision", value: String(s.revision))] : nil
+      answer = try await http.api(path + "state", queryItems: query)
     } else {
       let validated = try await domain.run("validate", capture.state)
       let stateObj = try json(validated)
@@ -1024,9 +1026,15 @@ extension Store {
       d.descriptorHash = descObj.str("hash")
       try engine.recordVerifiedNode(try decodeNodeMeta(descObj), rawBytes: descBytes)
       try engine.ensureRootScope(dsDir)
-      try engine.observe(
-        scope: dsDir,
-        children: dsChildren.map { dsDir + $0.0 + ($0.1 ? "/" : "") })
+      var validDsChildren = [String]()
+      for (name, isDir) in dsChildren {
+        if let validPath = try V3IndexEngine.validateDirectoryEntry(
+          scope: dsDir, name: name, isDir: isDir)
+        {
+          validDsChildren.append(validPath)
+        }
+      }
+      try engine.observe(scope: dsDir, children: validDsChildren)
       _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
     }
 
@@ -1068,8 +1076,13 @@ extension Store {
     for ep in activeEpochs.suffix(8) {
       let scope = engine.epochScope(datasetId: dsId, epochId: ep)
       let items = try await propfind(scope)
-      let observedPaths = items.compactMap { name, isDir -> String? in
-        (!isDir && name.hasSuffix(".dpv")) ? scope + name : nil
+      var observedPaths = [String]()
+      for (name, isDir) in items {
+        if let validPath = try V3IndexEngine.validateDirectoryEntry(
+          scope: scope, name: name, isDir: isDir)
+        {
+          observedPaths.append(validPath)
+        }
       }
       try engine.observe(scope: scope, children: observedPaths)
     }
