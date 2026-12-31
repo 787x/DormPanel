@@ -26,3 +26,9 @@ export function createHash(name){
  const h=sha256.create()
  return {update(v,enc){h.update(Buffer.from(v,enc));return this},digest(enc){const b=Buffer.from(h.digest());return enc?b.toString(enc):b}}
 }
+const unsupportedFS=()=>{throw Error('文件系统操作在浏览器/JSC 运行时不可用')}
+export const stat=unsupportedFS,mkdir=unsupportedFS,readFile=unsupportedFS,rename=unsupportedFS,open=unsupportedFS,unlink=unsupportedFS,realpath=unsupportedFS
+export const join=(...parts)=>parts.filter(Boolean).join('/')
+export const dirname=p=>String(p).split('/').slice(0,-1).join('/')||'.'
+export const resolve=(...parts)=>parts.filter(Boolean).join('/')
+

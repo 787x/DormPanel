@@ -6,6 +6,12 @@ import * as ops from '../../sync-server/src/state-ops.mjs'
 import {fieldMerge} from '../../sync-server/src/field-merge.mjs'
 import {dav,davInspectObject,davVerifyObject,davPlanIncremental,davReplayReceipt} from './dav.js'
 import {decode,sha,businessHash} from "../../fnos-app/src/v3-protocol.mjs"
+import {
+ listCourses,getCourseDetail,previewCourseOp,saveCourseOp,batchCourseOp,duplicateCourseOp,
+ courseDeleteImpact,deleteCourseSafe,sourceDeleteImpact,deleteSourceSafe,coursePatchEdit,
+ previewProfileOp,duplicateProfileOp,previewAdjustmentOp,moveTaskOp,reorderTasksOp,
+ importPreviewDetailed,commitImportSafe,icsPreviewOp,projectRangeOp,listAcademicCourses
+} from './stage-c.js'
 function execute({op,state={},arg:a={}}){
  if(op==='davInspect')return davInspectObject(a)
  if(op==='davVerify')return davVerifyObject(a)
@@ -20,19 +26,48 @@ function execute({op,state={},arg:a={}}){
  case 'view':{
   const rows=d.projectWeek(s,a.first,a.zone)
   if(s.sharedRecords===undefined)assignColors(s,rows)
-  return {rows,segments:segments(rows,a.first,a.zone),slots:scheduleSlots(s),...ops.readProductivityData(s),profiles:s.profiles,sources:s.sources,entries:s.entries,adjustments:s.dayAdjustments}
+  return {
+   rows,segments:segments(rows,a.first,a.zone),slots:scheduleSlots(s),
+   ...ops.readProductivityData(s),
+   academicCourses:listAcademicCourses(s),
+   profiles:s.profiles,sources:s.sources,entries:s.entries,
+   adjustments:s.dayAdjustments,events:s.events,overrides:s.classOverrides,
+   businessHash:businessHash(s)
+  }
  }
  case 'ics':return d.exportIcs(s,a).bytes.toString()
+ case 'icsPreview':return icsPreviewOp(s,a)
+ case 'projectRange':return projectRangeOp(s,a)
  case 'preview':case 'import':{
-  const preview=d.previewImport(Buffer.from(a.bytes,'base64'),a.name,s)
-  if(op==='preview')return preview.occurrences.length
-  d.commitImport(s,preview,a.name,a.target)
-  return d.parseAndValidateState(s)
+  if(op==='preview'){
+   const preview=d.previewImport(Buffer.from(a.bytes,'base64'),a.name,s)
+   return preview.occurrences.length
+  }
+  return commitImportSafe(s,a)
  }
+ case 'importPreview':return importPreviewDetailed(s,a)
+ case 'coursesList':return listCourses(s,a)
+ case 'courseDetail':return getCourseDetail(s,a)
+ case 'coursePreview':return previewCourseOp(s,a)
+ case 'courseSave':return saveCourseOp(s,a)
+ case 'batchCourseEdit':return batchCourseOp(s,a)
+ case 'duplicateCourse':return duplicateCourseOp(s,a)
+ case 'courseDeleteImpact':return courseDeleteImpact(s,a)
+ case 'deleteCourseSafe':return deleteCourseSafe(s,a)
+ case 'sourceDeleteImpact':return sourceDeleteImpact(s,a)
+ case 'deleteSourceSafe':return deleteSourceSafe(s,a)
  case 'deleteSource':return ops.deleteSource(s,a.id)
  case 'profile':return ops.upsertProfile(s,a)
+ case 'profilePreview':return previewProfileOp(s,a)
+ case 'duplicateProfile':return duplicateProfileOp(s,a)
  case 'adjust':return ops.upsertDayAdjustment(s,a)
+ case 'adjustPreview':return previewAdjustmentOp(s,a)
  case 'resetDay':s.dayAdjustments=s.dayAdjustments.filter(x=>x.date!==a.date);return s
+ case 'upsertEvent':return ops.upsertEvent(s,a).state
+ case 'deleteEvent':return ops.deleteEvent(s,a.id)
+ case 'moveTask':return moveTaskOp(s,a)
+ case 'reorderTasks':return reorderTasksOp(s,a)
+ case 'academicCourses':return listAcademicCourses(s)
  case 'slot':{
   const slots=scheduleSlots(s)
   const existing=slots.find(x=>x.id===a.id)
@@ -55,6 +90,7 @@ function execute({op,state={},arg:a={}}){
   s=ops.setCourseColor(s,{seriesId:a.id,rgb:null})
   return ops.deleteLocalEntry(s,a.id)
  case 'course':{
+  if(a.patch)return coursePatchEdit(s,a)
   let id=a.seriesId
   if(!id){const r=ops.upsertLocalEntry(s,a);s=r.state;id=r.id}
   if(a.anchorDate&&a.date)d.ensure(d.monday(a.anchorDate)===d.monday(a.date),'单次调课需在同一周内')
@@ -69,6 +105,8 @@ function execute({op,state={},arg:a={}}){
  }
  case 'edit':{
   for(const edit of a.edits){
+   if(edit.action==='moveTask'){s=moveTaskOp(s,edit);continue}
+   if(edit.action==='reorderTasks'){s=reorderTasksOp(s,edit);continue}
    if(edit.action==='editAcademic'){
     const {action,...value}=edit
     edit.value={...value,typeId:'academic.item'}
