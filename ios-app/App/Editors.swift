@@ -134,7 +134,7 @@ struct CourseDetail: View {
           Text("此 ICS 导入课程的序列标识不支持直接关联作业／考试，可先独立创建事项")
             .font(.caption2).foregroundStyle(.secondary)
         }
-        Button("加入系统日历", systemImage: "calendar.badge.plus") { AppleServices.calendar(row) }
+        NavigationLink("加入系统日历") { CalendarTransfer(rows: [row]) }
           .disabled(store.preview)
       }
     }

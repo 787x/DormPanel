@@ -23,6 +23,26 @@ function execute({op,state={},arg:a={}}){
  case 'dav':return dav(s,a)
  case 'davPlan':return davPlanIncremental(s,a)
  case 'davReplay':return davReplayReceipt(s,a)
+ case 'agenda':{
+  const project=first=>{
+   const rows=d.projectWeek(s,first,a.zone)
+   if(s.sharedRecords===undefined)assignColors(s,rows)
+   return rows.map(({id,seriesId,colorSeriesId,sourceId,anchorDate,academicDate,copiedFrom,date,
+     title,teacher,location,start,end,sharedRgb,paletteIndex})=>({
+     id,seriesId,colorSeriesId,sourceId,anchorDate,academicDate,copiedFrom,date,
+     title,teacher,location,start,end,sharedRgb,paletteIndex
+   }))
+  }
+  const {tasks,academics}=ops.readProductivityData(s)
+  return {
+   rows:[...project(a.first),...project(d.addDays(a.first,7))],
+   tasks:tasks.filter(t=>!t.completed&&!t.plan?.ended).map(({id,text,due,plan})=>({
+    id,text,due,plan:{occurrence:plan?.occurrence??0}
+   })),
+   academics:academics.filter(t=>!t.completed).map(({id,title,kind,due,location})=>({id,title,kind,due,location})),
+   adjustments:s.dayAdjustments.map(({date,mode})=>({date,mode}))
+  }
+ }
  case 'view':{
   const rows=d.projectWeek(s,a.first,a.zone)
   if(s.sharedRecords===undefined)assignColors(s,rows)
