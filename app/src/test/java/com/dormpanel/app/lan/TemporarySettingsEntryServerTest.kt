@@ -90,6 +90,9 @@ class TemporarySettingsEntryServerTest {
                     assertTrue(socket.getInputStream().readBytes().decodeToString().startsWith("HTTP/1.1 $code"))
                 }
             }
+            // Check the independent form limit on an idle receiver. EOF on a truncated
+            // upload does not guarantee its worker is ready for another handoff.
+            post(server.url, "key=" + "x".repeat(17 * 1024)).use { assertEquals(413, it.code) }
             get(download).use { assertEquals(404, it.code) }
             rejectBeforeBody(bytes.size, 403, "https://other.invalid")
             rejectBeforeBody(bytes.size + 1, 413)
@@ -104,7 +107,6 @@ class TemporarySettingsEntryServerTest {
                 assertEquals(-1, socket.getInputStream().read())
             }
             assertNull(stored.get())
-            post(server.url, "key=" + "x".repeat(17 * 1024)).use { assertEquals(413, it.code) }
             repeat(2) { send(upload, bytes).use { assertEquals(200, it.code) } }
             assertArrayEquals(bytes, stored.get())
             approved.set(true)
