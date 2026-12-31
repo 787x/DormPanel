@@ -124,3 +124,22 @@ console.log('Homework and memo OK')
  const cancelled=run('adjust',linked,{date:'2026-03-07',mode:'none',weekday:0})
  assert.equal(run('view',cancelled,week).segments.length,0)
 }
+
+{
+ const privateState=run('edit',state,{edits:[{action:'create',value:{
+  typeId:'memo.text',title:'private',body:'secret-text'
+ }}]})
+ const agenda=run('agenda',privateState,week)
+ assert.deepEqual(Object.keys(agenda).sort(),['academics','adjustments','rows','tasks'])
+ assert.ok(!JSON.stringify(agenda).includes('secret-text'))
+ assert.ok(agenda.tasks.some(t=>t.text==='复习'))
+ const expected=[week.first,'2026-03-09'].flatMap(first=>run('view',privateState,{...week,first}).rows)
+ assert.equal(agenda.rows.length,expected.length)
+ for(const [i,r] of agenda.rows.entries()){
+  for(const k of ['id','sourceId','seriesId','anchorDate','academicDate','title','start','end','sharedRgb','paletteIndex']){
+   assert.equal(r[k],expected[i][k])
+  }
+  assert.ok(!('note' in r))
+ }
+ console.log('Agenda parity and data minimization OK')
+}

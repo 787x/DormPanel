@@ -1,0 +1,61 @@
+name: iOS 签名候选
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: 上传到 TestFlight 内部测试
+        type: boolean
+        default: false
+      build:
+        description: 递增的构建号
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency: ios-release
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    environment: ios-release
+    timeout-minutes: 55
+    defaults:
+      run:
+        working-directory: ios-app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 验证候选并生成工程
+        run: |
+          npm ci
+          npm ci --prefix ../fnos-app --ignore-scripts
+          npm ci --prefix ../sync-server --ignore-scripts
+          for test in build test stage-c-test rotation v3-scale-test server-test; do node Bridge/$test.mjs; done
+          swift test --package-path Core
+          swiftc Shared/Agenda.swift Tests/StageD.swift -o "$RUNNER_TEMP/stage-d"
+          "$RUNNER_TEMP/stage-d"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 --check
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+      - name: 自动签名与可选上传
+        env:
+          ASC_KEY: ${{ secrets.ASC_KEY_BASE64 }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          BUILD_NUMBER: ${{ inputs.build }}
+          UPLOAD: ${{ inputs.upload }}
+        run: bash release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-signed-${{ github.sha }}-${{ inputs.build }}
+          path: |
+            ios-app/export/*.ipa
+            ios-app/export/candidate.txt
+          if-no-files-found: error
+          retention-days: 7

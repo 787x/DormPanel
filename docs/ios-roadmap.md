@@ -13,7 +13,7 @@
 | A | 143 | P0 | 原生课表与全尺寸交互 | 提供窗口状态、时间轴和课程状态计算 | [#143](https://github.com/787x/DormPanel/pull/143) · [验收中](ios-stage-a.md) |
 | B | 144 | P0 | 本机迁移、双模式同步与恢复 | 提供事务、快照、版本和冲突处理 | [#144](https://github.com/787x/DormPanel/pull/144) · [验收中](ios-stage-b.md) |
 | C | 145 | P1 | 课程、效率工具、导入导出与备份 | 提供统一业务操作和稳定目标身份 | [#145](https://github.com/787x/DormPanel/pull/145) · [验收中](ios-stage-c.md) |
-| D | 146 | P1 | Apple 生态、性能与发布验收 | 综合验收 A–C，形成 1.0 RC | 待开发 |
+| D | 146 | P1 | Apple 生态、性能与发布验收 | 综合验收 A–C，形成 1.0 RC | [#146](https://github.com/787x/DormPanel/pull/146) · [验收中](ios-stage-d.md) |
 
 **共同约束**
 
@@ -144,6 +144,7 @@ npm ci --prefix sync-server --ignore-scripts
   node Bridge/rotation.mjs
   node Bridge/v3-scale-test.mjs
   node Bridge/server-test.mjs
+  swiftc Shared/Agenda.swift Tests/StageD.swift -o /tmp/dorm-stage-d && /tmp/dorm-stage-d
   swift test --package-path Core
 )
 ```

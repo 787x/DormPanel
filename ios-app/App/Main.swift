@@ -1,3 +1,6 @@
+import MetricKit
+import CoreSpotlight
+import UserNotifications
 import BackgroundTasks
 import DormCore
 import LocalAuthentication
@@ -5,6 +8,10 @@ import Network
 import SwiftUI
 
 @main struct DormPanelApp: App {
+  init() {
+    MXMetricManager.shared.add(SystemMetrics.shared)
+    UNUserNotificationCenter.current().delegate = RouteInbox.shared
+  }
 
   var body: some Scene {
     WindowGroup {
@@ -63,6 +70,8 @@ struct Root: View {
   @State var snapshot: JSON = [:]
   @State var monitor = NWPathMonitor()
   @State var file: URL?
+  @ObservedObject var inbox = RouteInbox.shared
+  @State var routed: IdentifiableJSON?
   @State var course: CourseSheet?
   @SceneStorage("settingsRoute") var route = ""
   var settingsPath: Binding<[String]> {
@@ -140,7 +149,12 @@ struct Root: View {
           NavigationStack { CourseModal(item: item) }
         }
         .sheet(item: $file) { url in ImportReview(url: url) }
-        .onOpenURL { file = $0 }
+        .sheet(item: $routed) { row in
+          if page == Page.todo.id {
+            TodoTaskFormSheet(task: row.value, defaultListId: row.value.str("listId"),
+              lists: snapshot.list("lists"), defaultDueToday: false, nextPosition: 0)
+          } else { AcademicFormSheet(item: row.value, courses: snapshot.list("academicCourses")) }
+        }
         .alert(
           "DormPanel",
           isPresented: Binding(
@@ -154,6 +168,7 @@ struct Root: View {
     }
     .onAppear {
       reload()
+      if !store.preview { SystemMetrics.shared.appeared() }
       if lock { authenticate() }
       store.auto("launch")
       monitor.pathUpdateHandler = { path in
@@ -162,11 +177,24 @@ struct Root: View {
       }
       monitor.start(queue: DispatchQueue(label: "DormNetwork"))
     }
-    .onDisappear { monitor.cancel() }
-    .onReceive(NotificationCenter.default.publisher(for: .init("CalendarResult"))) { note in
-      store.message = note.object as? String
+    .onOpenURL { inbox.pending = $0 }
+    .onContinueUserActivity(CSSearchableItemActionType) { activity in
+      if let text = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String {
+        inbox.pending = URL(string: text)
+      }
     }
-    .task(id: store.book.state + store.book.id.uuidString) {
+    .onChange(of: inbox.pending, initial: true) { navigate() }
+    .onChange(of: unlocked) { navigate() }
+    .onChange(of: store.ready) { navigate() }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+      reload()
+      AppleServices.refresh(store)
+    }
+    .onDisappear { monitor.cancel() }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+      store.releaseProjections()
+    }
+    .task(id: store.systemRevision) {
       try? await Task.sleep(for: .milliseconds(400))
       if !Task.isCancelled && store.ready && !store.preview { AppleServices.refresh(store) }
     }
@@ -180,6 +208,7 @@ struct Root: View {
       }
       if p == .active {
         store.loadIfAvailable()
+        AppleServices.refresh(store)
         store.auto("foreground")
         reload()
       }
@@ -236,6 +265,8 @@ extension Store {
     scheduleRefresh()
     guard UIApplication.shared.isProtectedDataAvailable else { return }
     await sync()
+    AppleServices.refresh(self)
+    await AppleServices.work?.value
   }
 }
 

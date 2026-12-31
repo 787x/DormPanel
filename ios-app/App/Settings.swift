@@ -138,7 +138,8 @@ struct SettingsPage: View {
       }
 
       Section("系统服务") {
-        NavigationLink("通知与实时活动", value: "通知与实时活动")
+        NavigationLink("通知与实时活动", value: "通知与实时活动").disabled(store.preview)
+        NavigationLink("本周课程写入系统日历") { CalendarTransfer(rows: data.list("rows")) }.disabled(store.preview)
         Toggle(
           "设备解锁验证",
           isOn: Binding(

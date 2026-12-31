@@ -1,3 +1,4 @@
+import os
 import DormCore
 import JavaScriptCore
 import SwiftUI
@@ -552,6 +553,15 @@ private struct ProjectionKey: Hashable {
     change { edit(&$0.displayPrefs) }
   }
 
+  var systemRevision: [String] {
+    library.books.map { "\($0.id)-\($0.localRevision)-\($0.name)-\($0.isDefaultLaunch)-\($0.updatedAt.timeIntervalSince1970)" }
+  }
+
+  func releaseProjections() {
+    projectionCache.removeAll()
+    projectionOrder.removeAll()
+  }
+
   func view(_ date: Date) throws -> JSON {
     let weekKey = Week.key(Week.monday(date))
     let zone = TimeZone.current.identifier
@@ -564,6 +574,14 @@ private struct ProjectionKey: Hashable {
     )
     if let cached = projectionCache[cacheKey] {
       return cached
+    }
+    let start = ProcessInfo.processInfo.systemUptime
+    os_signpost(.begin, log: SystemMetrics.log, name: "Week projection")
+    defer {
+      os_signpost(.end, log: SystemMetrics.log, name: "Week projection")
+      if !preview {
+        UserDefaults.standard.set(Int((ProcessInfo.processInfo.systemUptime - start) * 1000), forKey: "projectionMs")
+      }
     }
     let result = try json(
       domain.call("view", book.state, ["first": weekKey, "zone": zone]))
