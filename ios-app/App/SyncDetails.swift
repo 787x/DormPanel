@@ -269,10 +269,11 @@ struct ServerManagementView: View {
     adminError = ""
     let trimmed = newSpaceName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    let targetId = store.book.id
     do {
       let client = try HTTP(s.url, "", allowInsecureHTTP: s.allowInsecureHTTP)
       _ = try await client.renameSpace(spaceId: s.space, name: trimmed, session: session)
-      store.change { $0.server?.spaceName = trimmed }
+      _ = try store.updateWorkspace(id: targetId) { $0.server?.spaceName = trimmed }
       store.message = "空间已重命名为「\(trimmed)」"
     } catch {
       adminError = error.localizedDescription
@@ -281,15 +282,17 @@ struct ServerManagementView: View {
 
   private func disconnectServer() {
     guard let s = server else { return }
-    Vault.delete(s.secret)
+    let targetId = store.book.id
     store.attempt {
-      try store.update {
+      _ = try store.updateWorkspace(id: targetId) {
         $0.savedServers.removeAll { $0.id == s.id }
         $0.server = $0.savedServers.first
         if $0.mode == "协同服务器" {
           $0.mode = "本机"
         }
       }
+      // Delete Keychain credential only AFTER durable DB commit succeeds.
+      Vault.delete(s.secret)
       store.status = "已安全断开协同服务器，本机数据保留"
     }
   }

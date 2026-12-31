@@ -496,6 +496,84 @@ const replayConflict = run('davReplay', conflictLocal, {capturedLocal: captured,
 assert.equal(replayConflict.hasConflict, true)
 assert.ok(replayConflict.conflicts.length > 0)
 
+// Resolving dav-receipt-replay conflict with explicit per-group choice must succeed for both local and remote
+const chooseLocal = Object.fromEntries(replayConflict.conflicts.map(c => [c.key, 'local']))
+const resolvedLocal = run('davReplay', conflictLocal, {
+ capturedLocal: captured, publishedState: published, format: 4, choice: chooseLocal
+})
+assert.equal(resolvedLocal.hasConflict, false)
+assert.equal(resolvedLocal.needsFollowUpSync, true)
+assert.equal(resolvedLocal.state.entries[0].location, '本机冲突教室')
+
+const chooseRemote = Object.fromEntries(replayConflict.conflicts.map(c => [c.key, 'remote']))
+const resolvedRemote = run('davReplay', conflictLocal, {
+ capturedLocal: captured, publishedState: published, format: 4, choice: chooseRemote
+})
+assert.equal(resolvedRemote.hasConflict, false)
+assert.equal(resolvedRemote.needsFollowUpSync, false)
+assert.equal(resolvedRemote.state.entries[0].location, '远端教室')
+
+// =========================================================================
+// Test 5: 3-Branch Remote Conflict Folding Must Never Drop 3rd Branch
+// =========================================================================
+const dav3 = new FakeWebDAV()
+const c3a = new IncrementalClient(dav3)
+const c3b = new IncrementalClient(dav3)
+const c3c = new IncrementalClient(dav3)
+const base3 = run('course', {}, {title: '概率论', day: 3, startMinute: 480, endMinute: 570, location: 'C101'})
+c3a.sync(base3)
+c3b.sync(base3)
+c3c.sync(base3)
+const rootTip = [...c3a.frontier][0]
+const rootNode = c3a.nodes.get(rootTip)
+
+// Three concurrent branches from the same root:
+// Branch 1 & 2 conflict on entry[0].location; Branch 3 adds a brand-new course (must NOT be dropped!)
+const b1 = structuredClone(base3); b1.entries[0].location = '分支1教室'
+const b2 = structuredClone(base3); b2.entries[0].location = '分支2教室'
+const b3 = structuredClone(base3)
+b3.entries.push(run('course', {}, {title: '第三分支新增课程', day: 5, startMinute: 900, endMinute: 990}).entries[0])
+
+for (const [cl, st] of [[c3a, b1], [c3b, b2], [c3c, b3]]) {
+ const p = run('davPlan', st, {
+  writerId: cl.writerId, format: 4, create: false, descriptor: cl.descriptor,
+  tips: [rootTip], tipNodes: {[rootTip]: rootNode}, tipStates: {[rootTip]: base3},
+  activeEpoch: cl.activeEpoch, epochCounts: {[rootNode.epochId]: 2},
+  baselinePath: rootTip, localBaseState: base3
+ })
+ assert.equal(p.status, 'PUBLISH')
+ for (const o of p.objects) dav3.put(o.path, o.bytes)
+}
+
+const observer3 = new IncrementalClient(dav3)
+observer3.discoverAndVerify(100)
+const tips3 = [...observer3.frontier].sort()
+assert.equal(tips3.length, 3)
+const tipNodes3 = {}
+const tipStates3 = {}
+for (const p of tips3) {
+ tipNodes3[p] = observer3.nodes.get(p)
+ tipStates3[p] = observer3.loadState(p)
+}
+const conflictPlan3 = run('davPlan', base3, {
+ writerId: observer3.writerId, format: 4, create: false, descriptor: observer3.descriptor,
+ tips: tips3, tipNodes: tipNodes3, tipStates: tipStates3,
+ activeEpoch: rootNode.epochId, epochCounts: {[rootNode.epochId]: 4},
+ baselinePath: rootTip, localBaseState: base3, tipCommonState: base3
+})
+assert.equal(conflictPlan3.status, 'CONFLICT')
+assert.ok(conflictPlan3.conflicts.length > 0)
+const choice3 = Object.fromEntries(conflictPlan3.conflicts.map(c => [c.key, 'remote']))
+const resolvedPlan3 = run('davPlan', base3, {
+ writerId: observer3.writerId, format: 4, create: false, descriptor: observer3.descriptor,
+ tips: tips3, tipNodes: tipNodes3, tipStates: tipStates3,
+ activeEpoch: rootNode.epochId, epochCounts: {[rootNode.epochId]: 4},
+ baselinePath: rootTip, localBaseState: base3, tipCommonState: base3, choice: choice3
+})
+assert.equal(resolvedPlan3.status, 'PUBLISH')
+assert.equal(resolvedPlan3.state.entries.length, 2, '3rd concurrent branch addition must be preserved when resolving 3-way remote conflict')
+assert.ok(resolvedPlan3.state.entries.some(e => e.title === '第三分支新增课程'))
+
 console.log(
  `WebDAV v3 scale & fault tests OK (1024 commits, ${dav.files.size} objects, ${clientA.epochs.size} epochs, max ${maxRequestsPerRound} req/round, max ${maxBytesPerRound} bytes/round)`
 )

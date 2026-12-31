@@ -157,6 +157,11 @@ struct Connections: View {
               if active { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
             }
           }.disabled(blocked)
+            .swipeActions(edge: .trailing) {
+              if !active && !blocked {
+                Button("移除", role: .destructive) { removeSavedServer(s) }
+              }
+            }
         }
         ForEach(store.book.savedDavs) { d in
           let active = store.book.mode == "WebDAV" && store.book.dav?.id == d.id
@@ -173,6 +178,11 @@ struct Connections: View {
               if active { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
             }
           }.disabled(blocked)
+            .swipeActions(edge: .trailing) {
+              if !active && !blocked {
+                Button("移除", role: .destructive) { removeSavedDav(d) }
+              }
+            }
         }
         Button {
           if store.book.mode != "本机" { switchPreviewTarget = .local }
@@ -313,9 +323,32 @@ struct Connections: View {
     }
   }
 
-  private func applySwitch(_ target: SwitchTarget) {
+  private func removeSavedServer(_ s: Server) {
+    let targetId = store.book.id
     store.attempt {
-      try store.update { book in
+      _ = try store.updateWorkspace(id: targetId) { book in
+        book.savedServers.removeAll { $0.id == s.id }
+        if book.server?.id == s.id { book.server = book.savedServers.first }
+      }
+      Vault.delete(s.secret)
+    }
+  }
+
+  private func removeSavedDav(_ d: DAV) {
+    let targetId = store.book.id
+    store.attempt {
+      _ = try store.updateWorkspace(id: targetId) { book in
+        book.savedDavs.removeAll { $0.id == d.id }
+        if book.dav?.id == d.id { book.dav = book.savedDavs.first }
+      }
+      Vault.delete(d.secret)
+    }
+  }
+
+  private func applySwitch(_ target: SwitchTarget) {
+    let targetId = store.book.id
+    store.attempt {
+      _ = try store.updateWorkspace(id: targetId) { book in
         switch target {
         case .local:
           book.mode = "本机"
@@ -368,6 +401,7 @@ struct Connections: View {
 
   @MainActor func connect() async {
     guard !blocked else { return }
+    let targetWorkspaceId = store.book.id
     store.busy = true
     defer { store.busy = false }
     do {
@@ -381,7 +415,7 @@ struct Connections: View {
           url: endpoint, secret: secret, format: legacy ? 3 : 4, create: create,
           label: label.trimmingCharacters(in: .whitespacesAndNewlines),
           allowInsecureHTTP: allowHTTP)
-        try store.update {
+        _ = try store.updateWorkspace(id: targetWorkspaceId) {
           $0.dav = dav
           $0.mode = "WebDAV"
         }
@@ -419,7 +453,7 @@ struct Connections: View {
           allowInsecureHTTP: allowHTTP,
           username: type == 1 ? user.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         )
-        try store.update {
+        _ = try store.updateWorkspace(id: targetWorkspaceId) {
           $0.server = server
           $0.mode = "协同服务器"
         }
@@ -480,12 +514,14 @@ struct ConflictReview: View {
   }
 
   func resolve(_ obj: JSON, _ choice: [String: String]) {
-    guard obj.str("book") == store.book.id.uuidString,
-      obj.num("revision") == store.book.localRevision,
+    let targetId = store.book.id
+    let targetRev = store.book.localRevision
+    guard obj.str("book") == targetId.uuidString,
+      obj.num("revision") == targetRev,
       obj.str("state") == store.book.state
     else {
       if let db = store.sqlite {
-        try? db.clearActiveConflicts(workspaceId: store.book.id.uuidString)
+        try? db.clearActiveConflicts(workspaceId: targetId.uuidString)
       }
       store.conflict = nil
       store.message = "课表内容或版本在决策期间已变化，已阻止陈旧决策，请重新同步检查"
@@ -495,47 +531,43 @@ struct ConflictReview: View {
       if obj.str("kind") == "dav-receipt-replay" {
         let base = obj["base"] as? JSON ?? [:]
         let remote = obj["remote"] as? JSON ?? [:]
-        // Apply per-group choice via davReplay or merge
-        let planArgs: JSON = [
-          "writerId": store.book.dav?.writer ?? UUID().uuidString.lowercased(),
-          "format": store.book.dav?.format ?? 4,
-          "create": false,
-          "descriptor": [
-            "datasetId": store.book.dav?.datasetId ?? "",
-            "hash": store.book.dav?.descriptorHash ?? "",
-          ],
-          "tips": ["remote"],
-          "tipNodes": [
-            "remote": [
-              "objectId": "remote", "hash": "remote", "type": 3, "epochId": store.book.dav?.activeEpoch ?? "",
-              "epochNumber": 1, "businessHash": "remote",
-            ]
-          ],
-          "tipStates": ["remote": remote],
-          "baselinePath": "base",
-          "localBaseState": base,
-          "choice": choice,
-        ]
-        let mergedPlan = try json(store.domain.call("davPlan", store.book.state, planArgs))
-        guard var resolvedState = mergedPlan["state"] as? JSON else { throw Failure("冲突解决结果无效") }
-        if store.book.dav?.format == 3 {
+        let format = store.book.dav?.format ?? 4
+        let replayRes = try json(
+          store.domain.call(
+            "davReplay", store.book.state,
+            [
+              "capturedLocal": base,
+              "publishedState": remote,
+              "format": format,
+              "choice": choice,
+            ]))
+        guard var resolvedState = replayRes["state"] as? JSON else {
+          throw Failure("冲突解决结果无效")
+        }
+        if format == 3 {
           resolvedState["sharedRecords"] = try json(store.book.state)["sharedRecords"] ?? []
         }
         let validated = try store.domain.call("validate", encode(resolvedState))
         _ = try store.updateWorkspace(
-          id: store.book.id, expectedRevision: store.book.localRevision, bumpRevision: true
+          id: targetId, expectedRevision: targetRev, bumpRevision: true
         ) { $0.state = validated }
       } else if var args = obj["args"] as? JSON {
         args["choice"] = choice
         let plan = try store.domain.call("davPlan", store.book.state, args)
-        try store.update {
+        let planObj = try json(plan)
+        if planObj.str("status") == "CONFLICT" {
+          throw Failure("仍存在未确认的新冲突项，请重新同步检查")
+        }
+        _ = try store.updateWorkspace(
+          id: targetId, expectedRevision: targetRev, bumpRevision: false
+        ) {
           $0.dav?.pending = plan
           $0.dav?.pendingCapture = DAVCapture(
             capturedLocal: $0.state, capturedRevision: $0.localRevision)
         }
       }
       if let db = store.sqlite {
-        try? db.clearActiveConflicts(workspaceId: store.book.id.uuidString)
+        try? db.clearActiveConflicts(workspaceId: targetId.uuidString)
       }
       store.conflict = nil
       store.refreshSyncIndicators()
@@ -549,6 +581,7 @@ private struct RenewCredentials: View {
   @State private var user = ""
   @State private var password = ""
   @State private var code = ""
+  @State private var confirmQuarantine = false
 
   var body: some View {
     Section("更新当前连接凭据（保留待确认提交）") {
@@ -569,7 +602,10 @@ private struct RenewCredentials: View {
             store.status = "本机副本已创建，原课表继续保留待确认的提交"
           }
         }
-        Text("回读长期失败时，可创建独立本机副本。当前课表在上传期间仍支持直接编辑，新修改会在回读确认后自动重放。")
+        Button("隔离无法回读的旧候选并重新检查", role: .destructive) {
+          confirmQuarantine = true
+        }
+        Text("回读长期失败时，可创建独立本机副本或隔离旧候选。隔离会保留所有历史尝试路径防止重复 PUT，并完整保留本机课表。")
           .font(.caption).foregroundStyle(.secondary)
       }
       TextField("用户名", text: $user).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -577,10 +613,26 @@ private struct RenewCredentials: View {
       Button("更新登录并重试") { Task { await renew(pair: false) } }.disabled(user.isEmpty)
       Text("保留原连接、候选字节和基线，仅更新认证凭据。").font(.caption).foregroundStyle(.secondary)
     }.disabled(store.busy || store.conflict != nil)
+      .confirmationDialog("隔离当前未确认的 WebDAV 候选？", isPresented: $confirmQuarantine) {
+        Button("确认隔离并重新同步", role: .destructive) {
+          let targetId = store.book.id
+          store.attempt {
+            _ = try store.updateWorkspace(id: targetId) { $0.dav?.quarantinePending() }
+            store.logSync(
+              workspaceId: targetId, mode: "WebDAV", phase: "quarantine-pending",
+              detail: "用户手动隔离未确认候选（保留历史尝试路径防重传）")
+            store.refreshSyncIndicators()
+          }
+          Task { await store.sync() }
+        }
+      } message: {
+        Text("本机课表修改会完整保留；已尝试过的不可变路径会继续锁定防重传，随后重新扫描远端并生成新路径提交。")
+      }
   }
 
   @MainActor private func renew(pair: Bool) async {
     guard !store.busy, store.conflict == nil else { return }
+    let targetId = store.book.id
     store.busy = true
     do {
       if var s = store.book.server, s.pending != nil {
@@ -600,10 +652,10 @@ private struct RenewCredentials: View {
         guard !token.isEmpty,
           try s.renew(spaces: spaces.map { $0.str("id") }, save: { try Vault.save(token) })
         else { throw Failure("凭据不属于当前空间") }
-        try store.update { $0.server = s }
+        _ = try store.updateWorkspace(id: targetId) { $0.server = s }
       } else if var d = store.book.dav, d.pending != nil, !pair {
         d.secret = try Vault.save(Data((user + ":" + password).utf8).base64EncodedString())
-        try store.update { $0.dav = d }
+        _ = try store.updateWorkspace(id: targetId) { $0.dav = d }
       }
       password = ""
       code = ""

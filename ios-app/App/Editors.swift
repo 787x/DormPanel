@@ -66,7 +66,9 @@ struct CourseModal: View {
   @State var confirm = false
   @State var remove = false
   @State var rgb: Int?
-  @State var version = ""
+  @State var openWorkspaceId: UUID?
+  @State var openRevision: Int?
+  @State var staleNotice: String?
   var row: JSON { item.row }
   var new: Bool { row.str("seriesId").isEmpty }
   var body: some View {
@@ -77,6 +79,20 @@ struct CourseModal: View {
         Slots(row: row)
       } else if editing || item.edit {
         Form {
+          if let staleNotice {
+            Section("编辑期间收到更新（草稿已保留）") {
+              Text(staleNotice).font(.caption).foregroundStyle(.orange)
+              Button("以当前草稿覆盖最新课表") {
+                if let targetId = openWorkspaceId,
+                  let latest = store.library.books.first(where: { $0.id == targetId })
+                {
+                  openRevision = latest.localRevision
+                  self.staleNotice = nil
+                  save(reset: false)
+                }
+              }
+            }
+          }
           Section("课程信息") {
             TextField("课程名称", text: $title)
             TextField("教室", text: $location)
@@ -131,7 +147,16 @@ struct CourseModal: View {
           }
           .confirmationDialog("删除全部周次？", isPresented: $remove) {
             Button("删除课程", role: .destructive) {
-              if valid && store.edit("remove", ["id": row.str("seriesId")]) { dismiss() }
+              do {
+                try store.tryEdit(
+                  "remove", ["id": row.str("seriesId")],
+                  workspaceId: openWorkspaceId, expectedRevision: openRevision)
+                dismiss()
+              } catch SQLiteStoreError.staleRevision(let expected, let actual) {
+                staleNotice = "课表版本已由 r\(expected) 变为 r\(actual)，已阻止陈旧删除并保留当前页面。"
+              } catch {
+                store.message = error.localizedDescription
+              }
             }
           }
       } else {
@@ -140,8 +165,9 @@ struct CourseModal: View {
     }
     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
     .onAppear {
-      guard version.isEmpty else { return }
-      version = store.book.state
+      guard openWorkspaceId == nil else { return }
+      openWorkspaceId = store.book.id
+      openRevision = store.book.localRevision
       title = row.str("title")
       location = row.str("location")
       teacher = row.str("teacher")
@@ -153,13 +179,6 @@ struct CourseModal: View {
       }
     }
     .editorError(store)
-  }
-  var valid: Bool {
-    if version != store.book.state {
-      store.message = "课表已更新，请重新打开编辑器"
-      return false
-    }
-    return true
   }
   func time(_ label: String, _ value: Binding<Int>) -> some View {
     DatePicker(
@@ -176,7 +195,6 @@ struct CourseModal: View {
         }), displayedComponents: .hourAndMinute)
   }
   func save(reset: Bool) {
-    guard valid else { return }
     let weekday = (Week.calendar.component(.weekday, from: date) + 5) % 7 + 1
     var a: JSON = ["reset": reset]
     if new {
@@ -201,7 +219,15 @@ struct CourseModal: View {
     if teacher != row.str("teacher") { a["teacher"] = teacher }
     if note != row.str("note") { a["note"] = note }
     if let rgb, !reset { if rgb < 0 { a["rgb"] = NSNull() } else { a["rgb"] = rgb } }
-    if store.edit("course", a) { dismiss() }
+    do {
+      try store.tryEdit(
+        "course", a, workspaceId: openWorkspaceId, expectedRevision: openRevision)
+      dismiss()
+    } catch SQLiteStoreError.staleRevision(let expected, let actual) {
+      staleNotice = "其他窗口或同步已在后台将课表从 r\(expected) 更新至 r\(actual)。你的修改草稿已完整保留，请核对后选择是否覆盖保存。"
+    } catch {
+      store.message = error.localizedDescription
+    }
   }
 }
 extension View {
@@ -340,7 +366,9 @@ struct RecordForm: View {
   @State var title = ""
   @State var text = ""
   @State var kind = "HOMEWORK"
-  @State var version = ""
+  @State var openWorkspaceId: UUID?
+  @State var openRevision: Int?
+  @State var staleNotice: String?
   @State var date = Date.now
   @State var due = false
   @State var priority = "NORMAL"
@@ -348,6 +376,20 @@ struct RecordForm: View {
   var body: some View {
     NavigationStack {
       Form {
+        if let staleNotice {
+          Section("编辑期间收到更新（草稿已保留）") {
+            Text(staleNotice).font(.caption).foregroundStyle(.orange)
+            Button("以当前草稿覆盖最新数据") {
+              if let targetId = openWorkspaceId,
+                let latest = store.library.books.first(where: { $0.id == targetId })
+              {
+                openRevision = latest.localRevision
+                self.staleNotice = nil
+                save()
+              }
+            }
+          }
+        }
         TextField("标题", text: $title)
         if page == .academic {
           Picker("类型", selection: $kind) {
@@ -383,8 +425,9 @@ struct RecordForm: View {
           }
         }
         .onAppear {
-          guard version.isEmpty else { return }
-          version = store.book.state
+          guard openWorkspaceId == nil else { return }
+          openWorkspaceId = store.book.id
+          openRevision = store.book.localRevision
           title = row.str(page == .todo ? "text" : "title")
           text = row.str(page == .memo ? "body" : "note")
           if !row.str("kind").isEmpty { kind = row.str("kind") }
@@ -400,10 +443,6 @@ struct RecordForm: View {
     }
   }
   func save() {
-    guard version == store.book.state else {
-      store.message = "内容已变化，请重新打开"
-      return
-    }
     let id = row.str("id")
     var deadline: JSON = ["date": Week.key(date), "time": NSNull(), "offset": NSNull()]
     if let old = row["due"] as? JSON, old.str("date") == Week.key(date) { deadline = old }
@@ -451,6 +490,14 @@ struct RecordForm: View {
       }
     }
     if edits.isEmpty { edits = [["action": "create", "value": value]] }
-    if store.edit("edit", ["edits": edits]) { dismiss() }
+    do {
+      try store.tryEdit(
+        "edit", ["edits": edits], workspaceId: openWorkspaceId, expectedRevision: openRevision)
+      dismiss()
+    } catch SQLiteStoreError.staleRevision(let expected, let actual) {
+      staleNotice = "编辑期间数据已由 r\(expected) 更新至 r\(actual)。你的草稿已保留，可确认后覆盖保存。"
+    } catch {
+      store.message = error.localizedDescription
+    }
   }
 }

@@ -171,7 +171,7 @@ private struct ProjectionKey: Hashable {
       return s.pending != nil || s.acknowledged != book.state
     }
     if book.mode == "WebDAV", let d = book.dav {
-      return d.pending != nil || d.baseline == nil
+      return d.pending != nil || d.baseline == nil || d.syncedLocalRevision != book.localRevision
     }
     return false
   }
@@ -195,6 +195,16 @@ private struct ProjectionKey: Hashable {
     }
   }
 
+  private static func protectDatabaseFiles(at dbURL: URL) {
+    let fm = FileManager.default
+    let paths = [dbURL.path, dbURL.path + "-wal", dbURL.path + "-shm"]
+    for p in paths where fm.fileExists(atPath: p) {
+      try? fm.setAttributes(
+        [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+        ofItemAtPath: p)
+    }
+  }
+
   func loadIfAvailable() {
     guard !ready, UIApplication.shared.isProtectedDataAvailable else { return }
     do {
@@ -205,12 +215,12 @@ private struct ProjectionKey: Hashable {
         db = existing
       } else {
         db = try SQLiteStore(url: Self.databaseURL)
-        try FileManager.default.setAttributes(
-          [.protectionKey: FileProtectionType.complete], ofItemAtPath: Self.databaseURL.path)
+        Self.protectDatabaseFiles(at: Self.databaseURL)
         Self.sharedSQLite = db
       }
       _ = try db.migrateFromLegacyJSONIfNeeded(
         jsonURL: Self.legacyJSONURL, isUnlocked: UIApplication.shared.isProtectedDataAvailable)
+      Self.protectDatabaseFiles(at: Self.databaseURL)
       library = try db.loadLibrary()
       ready = true
       refreshConflictState()
@@ -264,6 +274,9 @@ private struct ProjectionKey: Hashable {
       if d.pending != nil {
         phase = .pendingReceipt
         evidence = .pendingCandidate
+      } else if d.baseline != nil && d.syncedLocalRevision != book.localRevision {
+        phase = .pendingUpload
+        evidence = .localOnly
       } else if d.oldHistoryAuditComplete {
         phase = .idle
         evidence = .oldHistoryAuditComplete
@@ -439,23 +452,39 @@ private struct ProjectionKey: Hashable {
     return result
   }
 
+  /// Throwing edit variant allowing editors to catch `SQLiteStoreError.staleRevision`,
+  /// preserve the user's draft, and show version-change diagnostics.
+  func tryEdit(
+    _ op: String,
+    _ arg: JSON,
+    workspaceId: UUID? = nil,
+    expectedRevision: Int? = nil
+  ) throws {
+    let targetId = workspaceId ?? book.id
+    guard let targetBook = library.books.first(where: { $0.id == targetId }) else {
+      throw SQLiteStoreError.workspaceNotFound(targetId)
+    }
+    let rev = expectedRevision ?? targetBook.localRevision
+    let result = try domain.call(op, targetBook.state, arg)
+    _ = try updateWorkspace(id: targetId, expectedRevision: rev, bumpRevision: true) {
+      $0.state = result
+    }
+    status = book.mode == "本机" ? "已保存到本机" : "已保存到本机 · 待上传"
+    evidence = .localOnly
+    if book.mode != "本机" && isOnline {
+      phase = .pendingUpload
+    }
+    auto("edit")
+  }
+
   /// Commits a local domain edit atomically.
   /// WebDAV pending publication NO LONGER blocks local editing — edits made while uploading
   /// are replayed deterministically once readback confirms the published candidate.
-  @discardableResult func edit(_ op: String, _ arg: JSON, expectedRevision: Int? = nil) -> Bool {
+  @discardableResult func edit(
+    _ op: String, _ arg: JSON, workspaceId: UUID? = nil, expectedRevision: Int? = nil
+  ) -> Bool {
     attempt {
-      let targetId = book.id
-      let rev = expectedRevision ?? book.localRevision
-      let result = try domain.call(op, book.state, arg)
-      _ = try updateWorkspace(id: targetId, expectedRevision: rev, bumpRevision: true) {
-        $0.state = result
-      }
-      status = book.mode == "本机" ? "已保存到本机" : "已保存到本机 · 待上传"
-      evidence = .localOnly
-      if book.mode != "本机" && isOnline {
-        phase = .pendingUpload
-      }
-      auto("edit")
+      try tryEdit(op, arg, workspaceId: workspaceId, expectedRevision: expectedRevision)
     }
   }
 

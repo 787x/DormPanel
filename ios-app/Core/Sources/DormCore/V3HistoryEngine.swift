@@ -194,12 +194,48 @@ public final class V3IndexEngine {
     }
   }
 
+  /// Maximum valid directory depth for a V3 dataset:
+  /// `dataset-<uuid>/` (1) -> `epochs/` (2) -> 16 two-hex-char shards (3..18).
+  public static let maxScopeDepth = 18
+
+  /// Validates a directory entry returned by WebDAV PROPFIND for a given `scope`.
+  /// Returns the normalized relative child path to record, or `nil` if non-.dpv file should be ignored.
+  /// Throws if a directory appears at or beyond leaf depth (18) or violates v3 directory naming.
+  public static func validateDirectoryEntry(
+    scope: String, name: String, isDir: Bool
+  ) throws -> String? {
+    let depth = scope.split(separator: "/").count
+    guard depth >= 1 && depth <= maxScopeDepth else {
+      throw V3IndexError.unverifiedAncestor("目录层级越界：\(scope)")
+    }
+    if isDir {
+      guard depth < maxScopeDepth else {
+        throw V3IndexError.unverifiedAncestor("分代叶子目录不允许包含子目录：\(name)")
+      }
+      let pattern = depth == 1 ? "^epochs$" : "^[0-9a-f]{2}$"
+      guard name.range(of: pattern, options: .regularExpression) != nil else {
+        throw V3IndexError.unverifiedAncestor("未知 v3 目录：\(name)")
+      }
+      return scope + name + "/"
+    } else {
+      guard name.hasSuffix(".dpv") else { return nil }
+      return scope + name
+    }
+  }
+
   /// Picks the next scope to scan, alternating between newly discovered directories (`scan`)
   /// and periodic audit of previously discovered directories (`scope`).
-  public func nextScanTask() throws -> V3ScanTask? {
+  public func nextScanTask(includeAudit: Bool = true) throws -> V3ScanTask? {
     let pending = try store.indexPage(connId: connId, ns: "scan", afterSeq: 0, limit: 1)
     let laneRaw = try store.indexGet(connId: connId, ns: "control", key: "discoveryLane")
     let lane = (laneRaw.flatMap { try? decodeJSON($0, as: [String: Int].self)["value"] }) ?? 0
+
+    if !includeAudit {
+      if let p = pending.first {
+        return V3ScanTask(scope: p.key, isAudit: false, nextLane: 1 - lane, auditCursor: nil)
+      }
+      return nil
+    }
 
     var cursor: V3AuditCursor
     if let raw = try store.indexGet(connId: connId, ns: "control", key: "scopeAudit"),

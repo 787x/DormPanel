@@ -106,4 +106,49 @@ final class V3HistoryEngineTests: XCTestCase {
     XCTAssertTrue(try engine.isAncestor(g1Path, g2Path))
     XCTAssertTrue(try engine.isAncestor(c1Path, g2Path))
   }
+
+  func testFull18LevelEpochDirectoryDiscoveryAndValidation() throws {
+    let (_, engine, dir) = try makeEngine()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let ds = "11111111-1111-1111-1111-111111111111"
+    let ep = "01234567-89ab-cdef-0123-456789abcdef"
+    let leafScope = engine.epochScope(datasetId: ds, epochId: ep)
+    // Verify exact depth is 18: dataset-<uuid> (1) + epochs (2) + 16 hex shards (3..18)
+    XCTAssertEqual(leafScope.split(separator: "/").count, V3IndexEngine.maxScopeDepth)
+
+    // Leaf directory (depth 18) MUST accept .dpv files and reject subdirectories
+    let validFile = try V3IndexEngine.validateDirectoryEntry(
+      scope: leafScope, name: "genesis-22222222-2222-2222-2222-222222222222.dpv", isDir: false)
+    XCTAssertEqual(validFile, leafScope + "genesis-22222222-2222-2222-2222-222222222222.dpv")
+
+    XCTAssertThrowsError(
+      try V3IndexEngine.validateDirectoryEntry(scope: leafScope, name: "aa", isDir: true))
+
+    // Walk full 18 levels through V3IndexEngine scan queue and ensure initialComplete becomes true
+    let rootScope = "dataset-\(ds)/"
+    try engine.ensureRootScope(rootScope)
+    let segments = ["epochs"] + [
+      "01", "23", "45", "67", "89", "ab", "cd", "ef",
+      "01", "23", "45", "67", "89", "ab", "cd", "ef",
+    ]
+    var current = rootScope
+    for seg in segments {
+      let task = try engine.nextScanTask(includeAudit: false)
+      XCTAssertEqual(task?.scope, current)
+      let child = try XCTUnwrap(
+        try V3IndexEngine.validateDirectoryEntry(scope: current, name: seg, isDir: true))
+      try engine.observe(scope: current, children: [child], task: task)
+      current = child
+    }
+    XCTAssertEqual(current, leafScope)
+    let leafTask = try engine.nextScanTask(includeAudit: false)
+    XCTAssertEqual(leafTask?.scope, leafScope)
+    let dpv = try XCTUnwrap(
+      try V3IndexEngine.validateDirectoryEntry(scope: leafScope, name: "genesis-1.dpv", isDir: false))
+    try engine.observe(scope: leafScope, children: [dpv], task: leafTask)
+
+    XCTAssertTrue(try engine.isInitialScanComplete())
+    XCTAssertEqual(try engine.nextTodoPaths(), [dpv])
+  }
 }

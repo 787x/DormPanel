@@ -207,5 +207,34 @@ final class SQLiteStoreTests: XCTestCase {
     XCTAssertEqual(diag.cachedObjects, 1)
     XCTAssertEqual(diag.cachedBytes, 4)
     XCTAssertEqual(diag.pendingScans, 5)
+
+    // Quarantine removes corrupted blob ONLY; immutable receipt survives and blocks tampered re-insert
+    try store.quarantineDamagedV3Object(connId: conn, path: obj.path)
+    XCTAssertFalse(try store.hasV3Object(connId: conn, path: obj.path))
+    XCTAssertEqual(try store.v3ReceiptHash(connId: conn, path: obj.path), "hash-a")
+    XCTAssertThrowsError(try store.putV3Object(connId: conn, object: mutated)) { err in
+      XCTAssertEqual(
+        err as? SQLiteStoreError, .immutableObjectIdentityChanged(path: obj.path))
+    }
+    // Re-inserting verified bytes with matching receipt hash succeeds
+    try store.putV3Object(connId: conn, object: obj)
+    XCTAssertTrue(try store.hasV3Object(connId: conn, path: obj.path))
+  }
+
+  func testDAVQuarantinePendingPreservesAttemptsAndFinishRotationClearsThem() {
+    var dav = DAV(url: "https://dav.example.com", secret: "sec", format: 4, create: false)
+    dav.pending = "{\"status\":\"PUBLISH\"}"
+    dav.pendingCapture = DAVCapture(capturedLocal: "{}", capturedRevision: 1)
+    dav.mark("dataset-1/epochs/aa/commit-1.dpv")
+    XCTAssertFalse(dav.canCreate("dataset-1/epochs/aa/commit-1.dpv"))
+
+    dav.quarantinePending()
+    XCTAssertNil(dav.pending)
+    XCTAssertNil(dav.pendingCapture)
+    // Attempted path MUST remain locked against blind PUT retries
+    XCTAssertFalse(dav.canCreate("dataset-1/epochs/aa/commit-1.dpv"))
+
+    dav.finishRotation()
+    XCTAssertTrue(dav.canCreate("dataset-1/epochs/aa/commit-1.dpv"))
   }
 }

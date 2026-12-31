@@ -224,30 +224,9 @@ export function davPlanIncremental(local,{
  if(format===4)initial.sharedRecords=[]
 
  const select=typeof choice==='object'&&choice!==null ? key=>{
-  ensure(['local','remote'].includes(choice[key]),'请逐项确认冲突')
+  if(!['local','remote'].includes(choice[key]))return null
   return choice[key]
  } : choice
-
- let remoteState
- try{
-  remoteState=orderedTipStates.length===1?orderedTipStates[0]:joinStates(tipCommonState??commonState??initial,orderedTipStates)
- }catch(e){
-  if(!String(e.message).includes('冲突'))throw e
-  // Surface remote branch conflict cleanly if unresolved
-  const bState=tipCommonState??commonState??initial
-  const m=runMerge(bState,orderedTipStates[0],orderedTipStates[1],select)
-  if(m.conflicts.length&&!choice){
-   return {status:'CONFLICT',conflicts:m.conflicts,base:bState,local,remote:orderedTipStates[1],tips:sortedTips}
-  }
-  remoteState=m.state
- }
-
- const mergeBase=baselinePath?(localBaseState??baselineState??commonState??initial):initial
- const result=runMerge(mergeBase,local,remoteState,select)
- if(result.conflicts.length&&!choice){
-  return {status:'CONFLICT',conflicts:result.conflicts,base:mergeBase,local,remote:remoteState,tips:sortedTips}
- }
- const state=result.state
 
  // Choose technical carrier epoch: prefer highest epochNumber; reuse activeEpoch if tied.
  const highest=Math.max(...sortedTips.map(p=>tipNodes[p].epochNumber))
@@ -260,39 +239,36 @@ export function davPlanIncremental(local,{
  ensure(parents.length>0,'活跃分代缺少前沿节点')
 
  const equivalent=sortedTips.every(p=>tipNodes[p].businessHash===tipNodes[sortedTips[0]].businessHash)
- if(other.length&&equivalent&&same(state,remoteState)){
-  return {
-   status:'EQUIVALENT_FRONTIERS',
-   objects:[],
-   baseline:tipNodes[parents[0]].hash,
-   baselinePath:parents[0],
-   activeEpoch:carrier,
-   state:remoteState
-  }
- }
- if(!other.length&&equivalent&&same(state,remoteState)){
-  return {
-   status:'OBSERVED',
-   objects:[],
-   baseline:tipNodes[sortedTips[0]].hash,
-   baselinePath:sortedTips[0],
-   activeEpoch:carrier,
-   state:remoteState
-  }
- }
-
  const count=epochCounts[carrier]??parents.length
- ensure(count<256,'当前分代已满')
  const carrierNode=tipNodes[parents[0]]
  const identity={format,datasetId:descriptor.datasetId,descriptorHash:descriptor.hash}
-
- // Parallel equal-generation branches or epoch reaching 160 members trigger rotation first.
+ const tipBase=tipCommonState??commonState??initial
  const hasParallelEqualGen=other.some(p=>tipNodes[p].epochNumber>=carrierNode.epochNumber)
+
+ // Fast-path for equivalent frontiers when local has no diverging edits.
+ if(equivalent){
+  const mergeBase=baselinePath?(localBaseState??baselineState??commonState??initial):initial
+  const quick=runMerge(mergeBase,local,orderedTipStates[0])
+  if(!quick.conflicts.length&&same(quick.state,orderedTipStates[0])){
+   return {
+    status:other.length?'EQUIVALENT_FRONTIERS':'OBSERVED',
+    objects:[],
+    baseline:tipNodes[parents[0]].hash,
+    baselinePath:parents[0],
+    activeEpoch:carrier,
+    state:orderedTipStates[0]
+   }
+  }
+ }
+
+ // Perform technical rotation (parallel equal-generation convergence or epoch >= 160)
+ // BEFORE prompting for local merge conflicts, so user conflict decisions are never lost across ROTATE.
  if(hasParallelEqualGen||count>=160){
+  ensure(count<256,'当前分代已满')
   ensure(count<255,'当前分代缺少换代证明空间')
   if(other.length)ensure(convergenceRotations<4,'并行分代汇聚重试已达上限，已保留本机候选')
   const parentStates=parents.map(p=>tipStates[p])
-  const carrierMerged=parentStates.length===1?parentStates[0]:joinStates(tipCommonState??commonState??initial,parentStates)
+  const carrierMerged=parentStates.length===1?parentStates[0]:joinStates(tipBase,parentStates)
   const sourceRefs=parents.map(p=>ref(tipNodes[p],2))
   const nextEpochId=randomUUID()
   const checkpointObj={...fresh(),...identity,type:2,epochId:nextEpochId,epochNumber:carrierNode.epochNumber+1,refs:sourceRefs,state:carrierMerged}
@@ -312,6 +288,70 @@ export function davPlanIncremental(local,{
   }
  }
 
+ // Fold ALL remote tips deterministically without ever dropping 3rd+ branches.
+ let remoteState
+ try{
+  remoteState=orderedTipStates.length===1?orderedTipStates[0]:joinStates(tipBase,orderedTipStates)
+ }catch(e){
+  if(!String(e.message).includes('冲突'))throw e
+  let acc=orderedTipStates[0]
+  const unresolved=[]
+  const seenKeys=new Set()
+  for(let i=1;i<orderedTipStates.length;i++){
+   const branch=orderedTipStates[i]
+   const stepSelect=typeof choice==='object'&&choice!==null
+    ? key=>choice[key]
+    : choice
+   const probe=runMerge(tipBase,acc,branch)
+   if(probe.conflicts.length){
+    const allChosen=typeof choice==='object'&&choice!==null
+     ? probe.conflicts.every(c=>['local','remote'].includes(choice[c.key]))
+     : Boolean(choice)
+    if(!allChosen){
+     for(const c of probe.conflicts){
+      if(!seenKeys.has(c.key)){seenKeys.add(c.key);unresolved.push(c)}
+     }
+     continue
+    }
+    acc=runMerge(tipBase,acc,branch,stepSelect).state
+   }else{
+    acc=probe.state
+   }
+  }
+  if(unresolved.length){
+   return {status:'CONFLICT',conflictScope:'remote',conflicts:unresolved,base:tipBase,local:acc,remote:orderedTipStates[orderedTipStates.length-1],tips:sortedTips}
+  }
+  remoteState=acc
+ }
+
+ const mergeBase=baselinePath?(localBaseState??baselineState??commonState??initial):initial
+ const probeLocal=runMerge(mergeBase,local,remoteState)
+ let state
+ if(probeLocal.conflicts.length){
+  const allChosen=typeof choice==='object'&&choice!==null
+   ? probeLocal.conflicts.every(c=>['local','remote'].includes(choice[c.key]))
+   : Boolean(choice)
+  if(!allChosen){
+   return {status:'CONFLICT',conflictScope:'local',conflicts:probeLocal.conflicts,base:mergeBase,local,remote:remoteState,tips:sortedTips}
+  }
+  const resolved=runMerge(mergeBase,local,remoteState,typeof choice==='object'&&choice!==null?k=>choice[k]:choice)
+  state=resolved.state
+ }else{
+  state=probeLocal.state
+ }
+
+ if(!other.length&&equivalent&&same(state,remoteState)){
+  return {
+   status:'OBSERVED',
+   objects:[],
+   baseline:tipNodes[sortedTips[0]].hash,
+   baselinePath:sortedTips[0],
+   activeEpoch:carrier,
+   state:remoteState
+  }
+ }
+
+ ensure(count<256,'当前分代已满')
  ensure(count<192,'分代容量余量不足，需先换代')
  const refs=parents.map(p=>ref(tipNodes[p],1))
  const eligibleLate=other.filter(p=>tipNodes[p].epochNumber<carrierNode.epochNumber)
@@ -334,8 +374,9 @@ export function davPlanIncremental(local,{
 /**
  * Replays local edits made while a WebDAV publication was in flight.
  * Uses the captured pre-upload snapshot as the merge base so subsequent edits are never lost.
+ * Supports explicit per-group `choice` map (`{ [key]: 'local' | 'remote' }`) for conflict resolution.
  */
-export function davReplayReceipt(currentLocal,{capturedLocal,publishedState,format=4}){
+export function davReplayReceipt(currentLocal,{capturedLocal,publishedState,format=4,choice=null}){
  const cur=structuredClone(currentLocal)
  const cap=structuredClone(capturedLocal)
  const pub=structuredClone(publishedState)
@@ -347,8 +388,12 @@ export function davReplayReceipt(currentLocal,{capturedLocal,publishedState,form
  if(same(cur,cap)){
   return {hasConflict:false,state:pub,needsFollowUpSync:false}
  }
- const replay=runMerge(cap,cur,pub)
- if(replay.conflicts.length){
+ const select=typeof choice==='object'&&choice!==null ? key=>{
+  ensure(['local','remote'].includes(choice[key]),'请逐项确认冲突')
+  return choice[key]
+ } : choice
+ const replay=runMerge(cap,cur,pub,select)
+ if(replay.conflicts.length&&!choice){
   return {
    hasConflict:true,
    conflicts:replay.conflicts,

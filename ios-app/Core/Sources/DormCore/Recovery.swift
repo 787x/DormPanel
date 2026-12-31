@@ -132,6 +132,9 @@ public struct DAV: Codable, Equatable, Identifiable {
   public var lastError: String?
   public var oldHistoryAuditComplete: Bool
   public var convergenceRotations: Int
+  public var syncedLocalRevision: Int?
+  public var settledRevision: Int?
+  public var settledTips: [String]?
 
   public init(
     url: String,
@@ -152,13 +155,16 @@ public struct DAV: Codable, Equatable, Identifiable {
     self.allowInsecureHTTP = allowInsecureHTTP
     self.oldHistoryAuditComplete = false
     self.convergenceRotations = 0
+    self.syncedLocalRevision = nil
+    self.settledRevision = nil
+    self.settledTips = nil
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, label, url, secret, format, writer, datasetId, descriptorPath, descriptorHash
     case baseline, baselinePath, activeEpoch, pending, pendingCapture, attempted, attempts
     case create, allowInsecureHTTP, lastSyncAt, lastError, oldHistoryAuditComplete
-    case convergenceRotations
+    case convergenceRotations, syncedLocalRevision, settledRevision, settledTips
   }
 
   public init(from decoder: Decoder) throws {
@@ -185,6 +191,9 @@ public struct DAV: Codable, Equatable, Identifiable {
     lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     oldHistoryAuditComplete = try c.decodeIfPresent(Bool.self, forKey: .oldHistoryAuditComplete) ?? false
     convergenceRotations = try c.decodeIfPresent(Int.self, forKey: .convergenceRotations) ?? 0
+    syncedLocalRevision = try c.decodeIfPresent(Int.self, forKey: .syncedLocalRevision)
+    settledRevision = try c.decodeIfPresent(Int.self, forKey: .settledRevision)
+    settledTips = try c.decodeIfPresent([String].self, forKey: .settledTips)
   }
 
   public var attemptedPaths: Set<String> {
@@ -204,6 +213,21 @@ public struct DAV: Codable, Equatable, Identifiable {
   public mutating func reject(_ path: String) {
     attempts?.remove(path)
     if attempted == path { attempted = nil }
+  }
+
+  public mutating func finishRotation() {
+    pending = nil
+    pendingCapture = nil
+    attempted = nil
+    attempts = nil
+  }
+
+  /// Explicitly quarantines an unconfirmable pending candidate while preserving `attempts`
+  /// so previously attempted immutable paths can never be blind-retried with PUT.
+  public mutating func quarantinePending() {
+    pending = nil
+    pendingCapture = nil
+    lastError = "已隔离未确认的旧候选路径（历史路径已保留防重传），可重新检查同步"
   }
 
   public mutating func finish() {

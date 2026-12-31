@@ -264,6 +264,15 @@ public final class SQLiteStore {
         ON v3_objects(conn_id, object_id);
         """)
       try exec("""
+        CREATE TABLE IF NOT EXISTS v3_receipts (
+          conn_id TEXT NOT NULL,
+          path TEXT NOT NULL,
+          hash TEXT NOT NULL,
+          recorded_at REAL NOT NULL,
+          PRIMARY KEY (conn_id, path)
+        );
+        """)
+      try exec("""
         CREATE TABLE IF NOT EXISTS v3_index (
           conn_id TEXT NOT NULL,
           ns TEXT NOT NULL,
@@ -329,20 +338,36 @@ public final class SQLiteStore {
     txDepth += 1
     do {
       let result = try body()
-      txDepth -= 1
-      if txDepth == 0 {
-        try exec("COMMIT;")
+      if txDepth == 1 {
+        do {
+          try exec("COMMIT;")
+          txDepth = 0
+        } catch {
+          try? exec("ROLLBACK;")
+          txDepth = 0
+          throw error
+        }
       } else {
-        try exec("RELEASE SAVEPOINT \(savepointName);")
+        do {
+          try exec("RELEASE SAVEPOINT \(savepointName);")
+          txDepth -= 1
+        } catch {
+          try? exec("ROLLBACK TO SAVEPOINT \(savepointName);")
+          try? exec("RELEASE SAVEPOINT \(savepointName);")
+          txDepth -= 1
+          throw error
+        }
       }
       return result
     } catch {
-      txDepth -= 1
-      if txDepth == 0 {
-        try? exec("ROLLBACK;")
-      } else {
-        try? exec("ROLLBACK TO SAVEPOINT \(savepointName);")
-        try? exec("RELEASE SAVEPOINT \(savepointName);")
+      if txDepth > 0 {
+        txDepth -= 1
+        if txDepth == 0 {
+          try? exec("ROLLBACK;")
+        } else {
+          try? exec("ROLLBACK TO SAVEPOINT \(savepointName);")
+          try? exec("RELEASE SAVEPOINT \(savepointName);")
+        }
       }
       throw error
     }
@@ -700,10 +725,38 @@ public final class SQLiteStore {
     }
   }
 
-  // MARK: - V3 Immutable Object Cache
+  // MARK: - V3 Immutable Object Cache & Receipts
+
+  public func v3ReceiptHash(connId: String, path: String) throws -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    let stmt = try prepare("SELECT hash FROM v3_receipts WHERE conn_id = ?1 AND path = ?2;")
+    defer { sqlite3_finalize(stmt) }
+    try bindText(stmt, 1, connId)
+    try bindText(stmt, 2, path)
+    return sqlite3_step(stmt) == SQLITE_ROW ? colText(stmt, 0) : nil
+  }
 
   public func putV3Object(connId: String, object: CachedV3Object) throws {
     try inTransaction {
+      // Receipt first (mirrors Android SyncV3Cache .ref): immutable identity survives blob quarantine.
+      if let receiptHash = try v3ReceiptHash(connId: connId, path: object.path) {
+        if receiptHash != object.hash {
+          throw SQLiteStoreError.immutableObjectIdentityChanged(path: object.path)
+        }
+      } else {
+        let receiptStmt = try prepare("""
+          INSERT INTO v3_receipts(conn_id, path, hash, recorded_at)
+          VALUES(?1, ?2, ?3, ?4);
+          """)
+        defer { sqlite3_finalize(receiptStmt) }
+        try bindText(receiptStmt, 1, connId)
+        try bindText(receiptStmt, 2, object.path)
+        try bindText(receiptStmt, 3, object.hash)
+        sqlite3_bind_double(receiptStmt, 4, object.verifiedAt.timeIntervalSince1970)
+        try stepDone(receiptStmt)
+      }
+
       let check = try prepare("SELECT hash FROM v3_objects WHERE conn_id = ?1 AND path = ?2;")
       defer { sqlite3_finalize(check) }
       try bindText(check, 1, connId)
@@ -774,6 +827,8 @@ public final class SQLiteStore {
     return sqlite3_step(stmt) == SQLITE_ROW
   }
 
+  /// Removes only the corrupted raw blob from `v3_objects` while preserving the immutable
+  /// hash receipt in `v3_receipts` so remote re-fetch must match the original verified hash.
   public func quarantineDamagedV3Object(connId: String, path: String) throws {
     try inTransaction {
       let stmt = try prepare("DELETE FROM v3_objects WHERE conn_id = ?1 AND path = ?2;")
