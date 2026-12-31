@@ -784,14 +784,32 @@ test('PR61 真实 v3 多父关系分别比较，分页不解码全部快照，�
     await f.page.setViewportSize({width,height:800});assert(await f.page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     if(process.env.UX_SCREENSHOTS){await f.page.screenshot({path:process.env.UX_SCREENSHOTS+`/pr61-v3-${width}.png`,fullPage:true});await f.page.screenshot({path:process.env.UX_SCREENSHOTS+`/pr61-v3-${width}-viewport.png`});}
     await f.page.locator('#schedulePage').click();await expect(f.page.locator('#week')).toBeVisible();await f.page.locator('#historyPage').click();
+    await expect(row).toContainText("多父合并版本");
   }
   // Same verified metadata API, with a small page limit injected to exercise sparse cursor pages.
   let snapshots=0;await f.page.route('**/api/history/snapshot?*',route=>{snapshots++;return route.continue();});
   await f.page.route('**/api/history?*',route=>{const u=new URL(route.request().url());u.searchParams.set('limit','1');return route.continue({url:u.href});});
-  await f.page.locator('#historyPage').click();let pages=0;
-  while(await f.page.getByRole('button',{name:'继续下一页',exact:true}).count()){
-    assert(++pages<15);const old=await f.page.locator('#historyRows').getAttribute('data-after');await f.page.getByRole('button',{name:'继续下一页',exact:true}).click();await expect(f.page.locator('#historyRows')).not.toHaveAttribute('data-after',old);
-    assert(await f.page.locator('#historyRows article').count()<=1);
+  const nextPage=f.page.getByRole('button',{name:'继续下一页',exact:true});
+  const rows=f.page.locator('#historyRows');
+  async function loadPage(trigger,after){
+    const response=f.page.waitForResponse(r=>{
+      const url=new URL(r.url());
+      return url.pathname.endsWith('/api/history') && url.searchParams.get('after')===String(after);
+    },{timeout:5000});
+    await trigger.click();
+    const page=await (await response).json();
+    await expect(rows).toHaveAttribute('data-after',String(after));
+    assert(page.rows.length<=1);
+    await expect(rows.locator('article')).toHaveCount(page.rows.length);
+    await expect(nextPage).toHaveCount(page.next===null?0:1);
+    return page.next;
+  }
+  let pages=0,after=await loadPage(f.page.locator('#historyPage'),0);
+  while(after!==null){
+    assert(++pages<15);
+    const next=await loadPage(nextPage,after);
+    assert(next===null || next>after);
+    after=next;
   }
   assert(pages>1);assert.equal(snapshots,0);assert.deepEqual(f.errors,[]);
 });
