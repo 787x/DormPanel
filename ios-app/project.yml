@@ -44,10 +44,20 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         CFBundleDocumentTypes:
-          - CFBundleTypeName: 课表
+          - CFBundleTypeName: 课表文件
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes: [public.calendar-event, public.comma-separated-values-text, com.microsoft.excel.xls, com.apple.ical.ics]
+          - CFBundleTypeName: DormPanel 课表备份
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSItemContentTypes: [com.dormpanel.backup]
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.dormpanel.backup
+            UTTypeDescription: DormPanel 课表备份
+            UTTypeConformsTo: [public.data, public.json]
+            UTTypeTagSpecification:
+              public.filename-extension: [dpbk, dormpanel]
         NSFaceIDUsageDescription: 使用面容 ID 解锁本机课表
         NSCalendarsWriteOnlyAccessUsageDescription: 将选中的课程添加到系统日历
         NSLocalNetworkUsageDescription: 连接你设置的内网课表服务器
