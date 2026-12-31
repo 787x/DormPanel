@@ -96,9 +96,8 @@ final class StageCTests: XCTestCase {
 
     // Tampered encrypted archive must be rejected
     var tampered = encData
-    if let range = String(decoding: tampered, as: UTF8.self).range(of: "\"workspaceCount\":2") {
-      let idx = tampered.distance(from: tampered.startIndex, to: range.lowerBound)
-      tampered[idx] ^= 0x01
+    if let range = tampered.range(of: Data("\"workspaceCount\":2".utf8)) {
+      tampered[range.lowerBound] ^= 0x01
     }
     XCTAssertThrowsError(try BackupArchive.open(tampered, password: "StrongPassword!2026"))
   }
