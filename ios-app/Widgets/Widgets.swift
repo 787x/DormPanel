@@ -35,7 +35,8 @@ struct Provider: AppIntentTimelineProvider {
 }
 struct AgendaWidget: Widget {
   let mode: String
-  init(mode: String = "下一节课") { self.mode = mode }
+  init() { self.init(mode: "下一节课") }
+  init(mode: String) { self.mode = mode }
   var families: [WidgetFamily] {
     if mode == "周课表" { return [.systemMedium, .systemLarge, .systemExtraLarge] }
     var sizes: [WidgetFamily] = [
