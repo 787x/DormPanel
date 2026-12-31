@@ -11,6 +11,7 @@ auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKey
 xcodebuild -project DormPanel.xcodeproj -scheme DormPanel -configuration Release \
   -destination generic/platform=iOS -archivePath "$PWD/Candidate.xcarchive" \
   DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="$BUILD_NUMBER" "${auth[@]}" archive
+python3 verify-bundle.py Candidate.xcarchive/Products/Applications/DormPanel.app "$BUILD_NUMBER"
 options="$RUNNER_TEMP/options.plist"
 plutil -create xml1 "$options"
 plutil -insert method -string app-store-connect "$options"

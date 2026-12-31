@@ -1,6 +1,6 @@
 # iOS 阶段 D · 系统入口与 1.0 候选验收
 
-基线为 #145（5efc319）。版本 1.0.0，默认构建号 146，沿用 1024 × 1024 RGB 图标。阶段编号不代表实际 PR。当前为本地开发候选，尚未通过 Xcode 构建、签名安装或发布验收。
+基线为 #145（5efc319）。版本 1.0.0，默认构建号 146，沿用 1024 × 1024 RGB 图标。[PR #146](https://github.com/787x/DormPanel/pull/146) 处于候选验证阶段，尚未签名安装或发布。
 
 ## 安装与升级
 
@@ -23,9 +23,11 @@
 | 环境 | 实际结果 |
 |---|---|
 | Linux Swift 6.1 | App 与 Widget 两目标分别通过前端语法解析。独立 StageD 测试在 Asia/Shanghai 与 America/New_York 通过，含同名/改名/删除、身份编码、路由、版本/时区/过期/损坏、提醒容量和匿名化、待办期次、一万条输入的时间线去重 |
-| Swift 核心 | 原包在 Linux 缺 CommonCrypto。临时副本去掉 BackupArchive.swift 和引用它的 StageCTests.swift，使用临时 SQLite 开发包，余下 19 项通过。4 项 C 阶段测试仍须 macOS 执行 |
+| Swift 核心 | 原包在 Linux 缺 CommonCrypto。临时副本去掉 BackupArchive.swift 和引用它的 StageCTests.swift，使用临时 SQLite 开发包，余下 19 项通过。[0ab8b63 的 macOS CI](https://github.com/787x/DormPanel/actions/runs/52983331179) 完整 23 项通过 |
 | Node | 路线图六个 Bridge 命令通过，含投影对照及隐私字段检查、阶段 C、固定向量、跨代与迟到整合、隔离服务器往返。WebDAV 1024 次发布、1038 对象、7 分代，单轮最多 3 请求、978 字节 |
 | 工作流 | 两份 iOS 工作流通过 actionlint 1.7.9，release.sh 通过 bash -n。未执行签名脚本或外部上传 |
+
+0ab8b63 的 Xcode 16.4 模拟器及设备目标构建通过，iOS 26.2 的 iPhone 16 和 iPad Pro 13 英寸共生成六张截图。抽查未签名 IPA 发现主程序与扩展沿用 XcodeGen 默认版本 1.0 (1)，该包不可作为 1.0.0 (146) 候选。后续构建从工程设置展开两个目标的版本，打包和签名导出前用 verify-bundle.py 核对实际 Info.plist。最终结果以 PR 最新提交的检查为准。
 
 ## 同一候选 SHA 的放行清单
 

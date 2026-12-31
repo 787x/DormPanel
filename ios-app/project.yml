@@ -35,6 +35,8 @@ targets:
     info:
       path: Generated/App.plist
       properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CFBundleDisplayName: DormPanel
         CFBundleURLTypes:
           - CFBundleURLSchemes: [dormpanel]
@@ -87,6 +89,8 @@ targets:
     info:
       path: Generated/Widgets.plist
       properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         CFBundleDisplayName: 课程与提醒
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
