@@ -64,7 +64,6 @@ struct Root: View {
   @State var monitor = NWPathMonitor()
   @State var file: URL?
   @State var course: CourseSheet?
-  @State var record: RecordSheet?
   @SceneStorage("settingsRoute") var route = ""
   var settingsPath: Binding<[String]> {
     Binding(get: { route.isEmpty ? [] : [route] }, set: { route = $0.last ?? "" })
@@ -140,9 +139,6 @@ struct Root: View {
         .sheet(item: $course) { item in
           NavigationStack { CourseModal(item: item) }
         }
-        .sheet(item: $record) { item in
-          RecordForm(row: item.row, page: item.page, list: item.list, count: item.count)
-        }
         .sheet(item: $file) { url in ImportReview(url: url) }
         .onOpenURL { file = $0 }
         .alert(
@@ -214,8 +210,10 @@ struct Root: View {
     NavigationStack(path: p == .settings ? settingsPath : .constant([String]())) {
       switch p {
       case .grid: Timetable(selection: $course, data: snapshot, stamp: $stamp)
+      case .todo: TodoView(data: snapshot)
+      case .memo: MemoView(data: snapshot)
+      case .academic: AcademicView(data: snapshot)
       case .settings: SettingsPage(data: snapshot, date: date)
-      default: Records(page: p, data: snapshot, sheet: $record)
       }
     }.id("\(store.book.id)-\(p.id)")
   }

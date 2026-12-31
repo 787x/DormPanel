@@ -31,19 +31,19 @@ struct Timetable: View {
   @AppStorage("gridSidebar") var gridSidebar = false
   @AppStorage("wideInfo") var wideInfo = true
   @AppStorage("compactInfo") var compactInfo = false
-  @AppStorage("teacher") var teacher = true
-  @AppStorage("times") var times = true
-  @AppStorage("zoom") var zoom = 1.25
   @GestureState var scale = 1.0
   @SceneStorage("day") var day = false
   @SceneStorage("scrollMinute") var scrollMinute = -1
-  @AppStorage("startHour") var startHour = 8
-  @AppStorage("endHour") var endHour = 22
-  @AppStorage("countdown") var countdown = true
-  @AppStorage("fontSize") var fontSize = 11.0
-  @AppStorage("gap") var gap = 2.0
-  @AppStorage("radius") var radius = 6.0
-  @AppStorage("labels") var labels = true
+  var teacher: Bool { store.book.displayPrefs.teacher }
+  var times: Bool { store.book.displayPrefs.times }
+  var zoom: Double { store.book.displayPrefs.zoom }
+  var startHour: Int { store.book.displayPrefs.startHour }
+  var endHour: Int { store.book.displayPrefs.endHour }
+  var countdown: Bool { store.book.displayPrefs.countdown }
+  var fontSize: Double { store.book.displayPrefs.fontSize }
+  var gap: Double { store.book.displayPrefs.gap }
+  var radius: Double { store.book.displayPrefs.radius }
+  var labels: Bool { store.book.displayPrefs.labels }
   @ScaledMetric var factor: Double = 1.0
   @Environment(\.colorSchemeContrast) var contrast
   @State var position = ScrollPosition(edge: .top)
@@ -368,6 +368,11 @@ struct Timetable: View {
     let tasks = source.list("tasks").filter {
       ($0["due"] as? JSON)?.str("date") == Week.key(d) && $0["completed"] as? Bool != true
     }
+    let dayStartMs = Week.calendar.startOfDay(for: d).timeIntervalSince1970 * 1000
+    let dayEndMs = Week.add(Week.calendar.startOfDay(for: d), 1).timeIntervalSince1970 * 1000
+    let dayEvents = source.list("events").filter {
+      Double($0.num("start")) < dayEndMs && Double($0.num("end")) > dayStartMs
+    }
     return List {
       if sidebar {
         if let next = items.first(where: {
@@ -380,7 +385,24 @@ struct Timetable: View {
           ForEach(tasks.indices, id: \.self) { i in Text(tasks[i].str("text")) }
         }
       }
-      if items.isEmpty {
+      if !dayEvents.isEmpty {
+        Section("日历事件") {
+          ForEach(dayEvents.indices, id: \.self) { i in
+            let ev = dayEvents[i]
+            let s = Date(timeIntervalSince1970: Double(ev.num("start")) / 1000)
+            let e = Date(timeIntervalSince1970: Double(ev.num("end")) / 1000)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(ev.str("title")).font(.subheadline.bold())
+              Text("\(s.formatted(date: .omitted, time: .shortened)) – \(e.formatted(date: .omitted, time: .shortened))")
+                .font(.caption).foregroundStyle(.secondary)
+              if !ev.str("note").isEmpty {
+                Text(ev.str("note")).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+              }
+            }
+          }
+        }
+      }
+      if items.isEmpty && dayEvents.isEmpty {
         ContentUnavailableView(cancelled(d, source) ? "当天停课" : "当天没有课程", systemImage: "sun.max")
       }
       ForEach(items.indices, id: \.self) { i in
@@ -479,8 +501,8 @@ struct Timetable: View {
         }
       }
       .simultaneousGesture(
-        MagnifyGesture().updating($scale) { v, s, _ in s = v.magnification }.onEnded {
-          zoom = max(0.6, min(3, zoom * $0.magnification))
+        MagnifyGesture().updating($scale) { v, s, _ in s = v.magnification }.onEnded { value in
+          store.updateDisplayPrefs { $0.zoom = max(0.6, min(3, $0.zoom * value.magnification)) }
         }
       )
       .simultaneousGesture(

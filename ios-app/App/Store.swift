@@ -177,11 +177,16 @@ private struct ProjectionKey: Hashable {
   }
 
   func restore(_ id: String) {
-    if let index = library.books.firstIndex(where: { $0.id.uuidString == id }) {
+    if !id.isEmpty, let index = library.books.firstIndex(where: { $0.id.uuidString == id }) {
       library.index = index
-      refreshConflictState()
-      refreshSyncIndicators()
+    } else if let defIdx = library.books.firstIndex(where: { $0.isDefaultLaunch }) {
+      library.index = defIdx
     }
+    if !preview, let db = sqlite, library.books.indices.contains(library.index) {
+      try? db.touchWorkspaceOpened(id: library.books[library.index].id)
+    }
+    refreshConflictState()
+    refreshSyncIndicators()
   }
 
   func setOnline(_ online: Bool) {
@@ -394,10 +399,12 @@ private struct ProjectionKey: Hashable {
   func select(_ index: Int?, name: String = "", sample: Bool = false) {
     guard conflict == nil else { return }
     var next = library
-    if let index {
+    if let index, next.books.indices.contains(index) {
       next.index = index
+      next.books[index].lastOpenedAt = Date()
       if !preview, let db = sqlite {
         try? db.setActiveIndex(index)
+        try? db.touchWorkspaceOpened(id: next.books[index].id)
       }
       library = next
       refreshConflictState()
@@ -426,6 +433,123 @@ private struct ProjectionKey: Hashable {
       status = "本机数据"
       auto("foreground")
     }
+  }
+
+  func query(_ op: String, _ arg: JSON = [:], workspaceId: UUID? = nil) throws -> JSON {
+    let target = workspaceId.flatMap { id in library.books.first { $0.id == id } } ?? book
+    return try json(domain.call(op, target.state, arg))
+  }
+
+  func queryAsync(_ op: String, _ arg: JSON = [:], workspaceId: UUID? = nil) async throws -> JSON {
+    let target = workspaceId.flatMap { id in library.books.first { $0.id == id } } ?? book
+    return try json(await domain.run(op, target.state, arg))
+  }
+
+  func renameWorkspace(id: UUID, name: String) throws {
+    if preview {
+      _ = try updateWorkspace(id: id) { $0.name = name.trimmingCharacters(in: .whitespacesAndNewlines) }
+      return
+    }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      let db = sqlite
+    else { throw Failure("存储只读") }
+    _ = try db.renameWorkspace(id: id, newName: name)
+    var reloaded = try db.loadLibrary()
+    let currentId = book.id
+    reloaded.index = reloaded.books.firstIndex { $0.id == currentId } ?? reloaded.index
+    broadcastLibrary(reloaded)
+  }
+
+  @discardableResult
+  func duplicateWorkspace(id: UUID, name: String) throws -> Book {
+    if preview {
+      guard let orig = library.books.first(where: { $0.id == id }) else {
+        throw SQLiteStoreError.workspaceNotFound(id)
+      }
+      let copy = orig.duplicatedAsLocalCopy(name: name)
+      var next = library
+      next.books.append(copy)
+      library = next
+      return copy
+    }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      let db = sqlite
+    else { throw Failure("存储只读") }
+    let copy = try db.duplicateWorkspace(id: id, newName: name)
+    var reloaded = try db.loadLibrary()
+    let currentId = book.id
+    reloaded.index = reloaded.books.firstIndex { $0.id == currentId } ?? reloaded.index
+    broadcastLibrary(reloaded)
+    return copy
+  }
+
+  func workspaceDeletionImpact(id: UUID) throws -> WorkspaceDeletionImpact {
+    if preview {
+      guard let b = library.books.first(where: { $0.id == id }) else {
+        throw SQLiteStoreError.workspaceNotFound(id)
+      }
+      return WorkspaceDeletionImpact(
+        workspaceId: id, name: b.name, mode: b.mode,
+        hasUnsyncedLocalChanges: false, hasPendingReceipt: false,
+        hasActiveConflict: false, savedConnectionCount: 0)
+    }
+    guard let db = sqlite else { throw Failure("存储不可用") }
+    return try db.workspaceDeletionImpact(id: id)
+  }
+
+  func deleteWorkspace(id: UUID) throws {
+    guard !busy else { throw Failure("正在同步，请稍后再删除课表空间") }
+    if preview {
+      guard library.books.count > 1 else { throw SQLiteStoreError.cannotDeleteLastWorkspace }
+      var next = library
+      next.books.removeAll { $0.id == id }
+      next.index = min(next.index, next.books.count - 1)
+      library = next
+      return
+    }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      let db = sqlite
+    else { throw Failure("存储只读") }
+    let (reloaded, removedSecrets) = try db.deleteWorkspace(id: id)
+    for secretId in removedSecrets { Vault.delete(secretId) }
+    broadcastLibrary(reloaded)
+  }
+
+  func setDefaultWorkspace(id: UUID) throws {
+    if preview {
+      var next = library
+      for i in next.books.indices { next.books[i].isDefaultLaunch = (next.books[i].id == id) }
+      library = next
+      return
+    }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      let db = sqlite
+    else { throw Failure("存储只读") }
+    try db.setDefaultWorkspace(id: id)
+    var reloaded = try db.loadLibrary()
+    let currentId = book.id
+    reloaded.index = reloaded.books.firstIndex { $0.id == currentId } ?? reloaded.index
+    broadcastLibrary(reloaded)
+  }
+
+  func importRestoredWorkspaces(_ books: [Book]) throws {
+    guard !books.isEmpty else { return }
+    if preview {
+      var next = library
+      next.index = next.books.count
+      next.books.append(contentsOf: books)
+      library = next
+      return
+    }
+    guard canSync(ready: ready, unlocked: UIApplication.shared.isProtectedDataAvailable),
+      let db = sqlite
+    else { throw Failure("存储只读") }
+    let reloaded = try db.importRestoredWorkspaces(books, selectFirst: true)
+    broadcastLibrary(reloaded)
+  }
+
+  func updateDisplayPrefs(_ edit: (inout WorkspaceDisplayPrefs) -> Void) {
+    change { edit(&$0.displayPrefs) }
   }
 
   func view(_ date: Date) throws -> JSON {

@@ -89,7 +89,7 @@ public struct Axis {
   }
 }
 
-public struct Capture: Codable, Equatable {
+public struct Capture: Codable, Equatable, Sendable {
   public let id: UUID
   public let state: String
   public let revision: Int
