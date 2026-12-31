@@ -14,7 +14,7 @@
 | B | 144 | P0 | 本机迁移、双模式同步与恢复 | 提供事务、快照、版本和冲突处理 | [#144](https://github.com/787x/DormPanel/pull/144) · [验收中](ios-stage-b.md) |
 | C | 145 | P1 | 课程、效率工具、导入导出与备份 | 提供统一业务操作和稳定目标身份 | [#145](https://github.com/787x/DormPanel/pull/145) · [验收中](ios-stage-c.md) |
 | D | 146 | P1 | Apple 生态、性能与发布验收 | 综合验收 A–C，形成 1.0 RC | [#146](https://github.com/787x/DormPanel/pull/146) · [验收中](ios-stage-d.md) |
-| E | — | P0 | 同步可靠性与工程化 | 1.0 稳定版发布前验收 | 待实施 |
+| E | 147 | P0 | 同步可靠性与工程化 | 1.0 稳定版发布前验收 | [#147](https://github.com/787x/DormPanel/pull/147) · [验收中](ios-stage-e.md) |
 
 **共同约束**
 
@@ -131,18 +131,18 @@
 
 ## E · 同步可靠性与工程化
 
-以 `4709abb` 为审查基线，对照 Android Phone 和 `schedule-core` 的数据保护与恢复行为。三分支冲突已在 iOS Bridge 复现。回执事务和审计游标问题来自代码审查，需先补失败用例，再修复并记录结果。
+以 `4709abb` 为审查基线，对照 Android Phone 和 `schedule-core` 的数据保护与恢复行为。三分支冲突已在 iOS Bridge 复现。回执事务和审计游标问题来自代码审查。实现、故障注入和待验收范围见[阶段 E 记录](ios-stage-e.md)。以下复选框按完整验收范围标记，签名设备项目保留待验状态。
 
 ### 数据安全与恢复
 
 - [ ] **P0 · 多分支冲突**。三台及以上设备从同一基线离线修改同一课程的教室。逐轮核对界面展示值、用户选择和最终发布值。禁止仅按字段 key 将一次选择套用到未展示的分支或后续本机冲突。变换分支顺序，覆盖保留任一版本、独立新增课程和决策期间再次编辑。
-- [ ] **P1 · 回执原子性**。在同一 SQLite 事务内推进基线、回放上传期间的本地编辑、保存冲突并清理待发布候选及其 capture。提交前中断仍能从原候选恢复，提交后重启能看到完整结果或待处理冲突。PUT 结果不确定时先回读，禁止盲目重传。
+- [x] **P1 · 回执原子性**。在同一 SQLite 事务内推进基线、回放上传期间的本地编辑、保存冲突并清理待发布候选及其 capture。提交前中断仍能从原候选恢复，提交后重启能看到完整结果或待处理冲突。PUT 结果不确定时先回读，禁止盲目重传。
 - [ ] **P1 · 旧历史审计**。持久化每轮审计的游标、范围上限和轮次结束时的重置。新增历史后区分上轮已核验范围和当前待审计范围。连续完成两轮审计，在轮间新增对象、重启并注入旧对象损坏，验证实际回读请求和界面状态。
 - [ ] **P2 · 冲突处理**。解决冲突时原子提交业务修改、待发布计划和冲突清理。取消、重新检查或清理失败时保留可恢复证据，向用户报告写入错误。多窗口同时决策时拒绝过期选择，并刷新各窗口状态。
 
 ### 工程化与发布验收
 
-- [ ] 将同步计划、回执处理和恢复逻辑从 App 层拆入 DormCore，隔离网络、SQLite 和界面状态。使用可替换的传输层驱动生产同步路径，保留 Bridge 固定向量和规模测试。
+- [x] 将同步计划、回执处理和恢复逻辑从 App 层拆入 DormCore，隔离网络、SQLite 和界面状态。使用可替换的传输层驱动生产同步路径，保留 Bridge 固定向量和规模测试。
 - [ ] 在隔离的真实 SQLite 库上注入磁盘满、事务失败、断网、上传超时与进程强杀。重启后核对本地版本、候选字节、基线和冲突记录。覆盖 iPad 多窗口并发编辑及协同服务器重复回执。
 - [ ] 使用 iOS、Android Phone 和 fnOS 在隔离 WebDAV 目录交叉验证 DPV3/3、DPV3/4 的离线编辑、换代、迟到提交和冲突恢复。比较业务记录身份、字段值、覆盖语义及收敛结果，单独验证协同服务器模式。
 - [ ] 将可自动化的回归用例接入 CI。按同一候选 SHA 汇总 A–D 遗留项、自动化结果、跨端日志和签名真机强杀恢复记录，注明设备、系统版本和未验证项。
@@ -151,7 +151,7 @@
 
 ## 每个 PR 的检查和交接
 
-从仓库根目录执行与改动相符的检查。以下命令对应 #142 基线，后续如调整脚本须同步更新本文与 [iOS 工作流](../.github/workflows/ios.yml)。
+从仓库根目录执行与改动相符的检查。以下命令覆盖阶段 E，后续如调整脚本须同步更新本文与 [iOS 工作流](../.github/workflows/ios.yml)。
 
 ```bash
 npm ci --prefix ios-app
@@ -162,11 +162,13 @@ npm ci --prefix sync-server --ignore-scripts
   node Bridge/build.mjs
   node Bridge/test.mjs
   node Bridge/stage-c-test.mjs
+  node Bridge/stage-e-test.mjs
   node Bridge/rotation.mjs
   node Bridge/v3-scale-test.mjs
   node Bridge/server-test.mjs
   swiftc Shared/Agenda.swift Tests/StageD.swift -o /tmp/dorm-stage-d && /tmp/dorm-stage-d
   swift test --package-path Core
+  bash stage-e-interop.sh  # 需要 Android SDK，双端检查可用 --local
 )
 ```
 

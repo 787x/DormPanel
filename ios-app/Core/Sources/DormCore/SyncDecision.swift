@@ -14,37 +14,47 @@ public struct SyncDecision {
   ) throws -> SyncDecision {
     typealias Object = [String: Any]
     func parse(_ raw: String) throws -> Object {
-      guard let value = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? Object else {
+      let parsed = try JSONSerialization.jsonObject(with: Data(raw.utf8))
+      guard let value = parsed as? Object else {
         throw SyncRecoveryError.staleDecision
       }
       return value
     }
     func encode(_ object: Object) throws -> String {
-      String(decoding: try JSONSerialization.data(withJSONObject: object, options: .sortedKeys), as: UTF8.self)
+      String(
+        decoding: try JSONSerialization.data(withJSONObject: object, options: .sortedKeys),
+        as: UTF8.self)
     }
     var payload = try parse(row.payloadJson)
     guard var dav = book.dav, dav.pending == nil, row.workspaceId == book.id.uuidString,
-      payload["book"] as? String == row.workspaceId, payload["kind"] as? String == row.kind else {
+      payload["book"] as? String == row.workspaceId, payload["kind"] as? String == row.kind
+    else {
       throw SyncRecoveryError.staleDecision
     }
     if let choices {
-      guard row.localRevision == book.localRevision, payload["revision"] as? Int == book.localRevision,
+      guard row.localRevision == book.localRevision,
+        payload["revision"] as? Int == book.localRevision,
         payload["state"] as? String == book.state,
         let groups = payload["groups"] as? [Object], !groups.isEmpty,
-        choices.count == groups.count, groups.allSatisfy({ group in
+        choices.count == groups.count,
+        groups.allSatisfy({ group in
           guard let key = group["key"] as? String, let side = choices[key] else { return false }
           return side == "local" || side == "remote"
-        }) else { throw SyncRecoveryError.staleDecision }
+        })
+      else { throw SyncRecoveryError.staleDecision }
     }
 
     var state = book.state
     var next: StoredConflict?
     func review(_ groups: Any?) throws {
-      guard let groups = groups as? [Object], !groups.isEmpty else { throw SyncRecoveryError.staleDecision }
+      guard let groups = groups as? [Object], !groups.isEmpty else {
+        throw SyncRecoveryError.staleDecision
+      }
       payload["groups"] = groups
       payload["revision"] = book.localRevision
       payload["state"] = book.state
-      next = StoredConflict(id: UUID().uuidString, workspaceId: row.workspaceId, kind: row.kind,
+      next = StoredConflict(
+        id: UUID().uuidString, workspaceId: row.workspaceId, kind: row.kind,
         payloadJson: try encode(payload), localRevision: book.localRevision, createdAt: Date())
     }
     switch row.kind {
@@ -60,7 +70,9 @@ public struct SyncDecision {
       if result["hasConflict"] as? Bool == true {
         try review(result["conflicts"])
       } else {
-        guard var resolved = result["state"] as? Object else { throw SyncRecoveryError.staleDecision }
+        guard var resolved = result["state"] as? Object else {
+          throw SyncRecoveryError.staleDecision
+        }
         if dav.format == 3 { resolved["sharedRecords"] = try parse(state)["sharedRecords"] ?? [] }
         state = try run("validate", encode(resolved), [:])
       }
@@ -83,7 +95,8 @@ public struct SyncDecision {
         dav.pendingCapture = DAVCapture(capturedLocal: state, capturedRevision: book.localRevision)
       case "OBSERVED", "EQUIVALENT_FRONTIERS":
         guard var resolved = result["state"] as? Object, let hash = result["baseline"] as? String,
-          let path = result["baselinePath"] as? String else { throw SyncRecoveryError.staleDecision }
+          let path = result["baselinePath"] as? String
+        else { throw SyncRecoveryError.staleDecision }
         if dav.format == 3 { resolved["sharedRecords"] = try parse(state)["sharedRecords"] ?? [] }
         state = try run("validate", encode(resolved), [:])
         dav.baseline = hash
@@ -93,6 +106,7 @@ public struct SyncDecision {
       }
     default: throw SyncRecoveryError.staleDecision
     }
-    return SyncDecision(change: .replace(row.id, next), state: state, dav: dav, needsReview: next != nil)
+    return SyncDecision(
+      change: .replace(row.id, next), state: state, dav: dav, needsReview: next != nil)
   }
 }

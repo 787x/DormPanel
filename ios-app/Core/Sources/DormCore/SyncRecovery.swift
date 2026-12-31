@@ -28,7 +28,9 @@ extension SQLiteStore {
     switch change {
     case .unchanged: return
     case .create(let row):
-      guard try activeConflict(workspaceId: workspace) == nil else { throw SyncRecoveryError.staleDecision }
+      guard try activeConflict(workspaceId: workspace) == nil else {
+        throw SyncRecoveryError.staleDecision
+      }
       next = row
     case .replace(let id, let row):
       guard try activeConflict(workspaceId: workspace)?.id == id, row?.id != id else {
@@ -51,7 +53,9 @@ extension SQLiteStore {
       return V3AuditCursor(seq: 0, ceiling: 0)
     }
     let cursor = try JSONDecoder().decode(V3AuditCursor.self, from: Data(raw.utf8))
-    guard cursor.seq >= 0, cursor.seq <= cursor.ceiling else { throw SyncRecoveryError.invalidAudit }
+    guard cursor.seq >= 0, cursor.seq <= cursor.ceiling else {
+      throw SyncRecoveryError.invalidAudit
+    }
     return cursor
   }
 
@@ -69,7 +73,8 @@ extension SQLiteStore {
     guard limit > 0 else { return }
     var cursor = try auditProgress(connId)
     func save() throws {
-      try indexPut(connId: connId, ns: "control", key: "readbackV2",
+      try indexPut(
+        connId: connId, ns: "control", key: "readbackV2",
         valueJson: String(decoding: try JSONEncoder().encode(cursor), as: UTF8.self))
     }
     if cursor.seq == cursor.ceiling {
@@ -78,8 +83,12 @@ extension SQLiteStore {
     }
     for _ in 0..<limit {
       if cursor.seq == cursor.ceiling { break }
-      guard let row = try indexPage(connId: connId, ns: "node", afterSeq: cursor.seq,
-        limit: 1, ceiling: cursor.ceiling).first else { throw SyncRecoveryError.invalidAudit }
+      guard
+        let row = try indexPage(
+          connId: connId, ns: "node", afterSeq: cursor.seq,
+          limit: 1, ceiling: cursor.ceiling
+        ).first
+      else { throw SyncRecoveryError.invalidAudit }
       try Task.checkCancellation()
       try await verify(row.key)
       cursor.seq = row.seq

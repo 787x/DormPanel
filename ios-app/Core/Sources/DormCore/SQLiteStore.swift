@@ -355,45 +355,26 @@ public final class SQLiteStore {
   public func inTransaction<T>(_ body: () throws -> T) throws -> T {
     lock.lock()
     defer { lock.unlock() }
-    let savepointName = "sp_\(txDepth)"
-    if txDepth == 0 {
-      try exec("BEGIN IMMEDIATE;")
-    } else {
-      try exec("SAVEPOINT \(savepointName);")
+    let outer = txDepth == 0
+    let savepoint = "sp_\(txDepth)"
+    // SQLITE_FULL can automatically roll back the entire transaction. Never
+    // let a nested call accidentally start a new write in that case.
+    if !outer, let db, sqlite3_get_autocommit(db) != 0 {
+      throw SQLiteStoreError.sqliteError(code: SQLITE_ABORT, message: "事务已回滚")
     }
+    try exec(outer ? "BEGIN IMMEDIATE;" : "SAVEPOINT \(savepoint);")
     txDepth += 1
+    defer { txDepth -= 1 }
     do {
       let result = try body()
-      if txDepth == 1 {
-        do {
-          try exec("COMMIT;")
-          txDepth = 0
-        } catch {
-          try? exec("ROLLBACK;")
-          txDepth = 0
-          throw error
-        }
-      } else {
-        do {
-          try exec("RELEASE SAVEPOINT \(savepointName);")
-          txDepth -= 1
-        } catch {
-          try? exec("ROLLBACK TO SAVEPOINT \(savepointName);")
-          try? exec("RELEASE SAVEPOINT \(savepointName);")
-          txDepth -= 1
-          throw error
-        }
-      }
+      try exec(outer ? "COMMIT;" : "RELEASE SAVEPOINT \(savepoint);")
       return result
     } catch {
-      if txDepth > 0 {
-        txDepth -= 1
-        if txDepth == 0 {
-          try? exec("ROLLBACK;")
-        } else {
-          try? exec("ROLLBACK TO SAVEPOINT \(savepointName);")
-          try? exec("RELEASE SAVEPOINT \(savepointName);")
-        }
+      if outer {
+        try? exec("ROLLBACK;")
+      } else {
+        try? exec("ROLLBACK TO SAVEPOINT \(savepoint);")
+        try? exec("RELEASE SAVEPOINT \(savepoint);")
       }
       throw error
     }
@@ -1172,7 +1153,7 @@ public final class SQLiteStore {
     try bindText(objStmt, 1, connId)
     var cachedObjects = 0
     var cachedBytes: Int64 = 0
-    if sqlite3_step(objStmt) == SQLITE_ROW {
+    if try hasRow(objStmt) {
       cachedObjects = Int(sqlite3_column_int64(objStmt, 0))
       cachedBytes = sqlite3_column_int64(objStmt, 1)
     }

@@ -25,6 +25,8 @@ jobs:
             ios-app/package-lock.json
             fnos-app/package-lock.json
             sync-server/package-lock.json
+      - name: Check SQLite recovery and process death
+        run: swift test --package-path Core
       - name: Check system entry contracts
         run: |
           swift --version
@@ -55,17 +57,11 @@ jobs:
           native: 'false'
       - name: Exchange DPV3/3 and DPV3/4 objects across iOS, Android and fnOS
         run: |
-          export IOS_INTEROP_DIR="$(mktemp -d)"
-          (
-            cd ios-app
-            npm ci
-            npm ci --prefix ../fnos-app --ignore-scripts
-            node Bridge/build.mjs
-            node Bridge/stage-e-interop.mjs seed
-          )
-          bash gradlew :schedule-core:testDebugUnitTest --tests '*SyncV3EngineTest.iosStageEExchange' --rerun-tasks
           cd ios-app
-          node Bridge/stage-e-interop.mjs verify
+          npm ci
+          npm ci --prefix ../fnos-app --ignore-scripts
+          node Bridge/build.mjs
+          bash stage-e-interop.sh
   build:
     runs-on: macos-15-intel
     timeout-minutes: 50

@@ -487,7 +487,7 @@ struct ConflictReview: View {
         }
         let isReceiptReplay = obj.str("kind") == "dav-receipt-replay"
         if isReceiptReplay {
-          Text("远端发布已确认，但上传期间你进行了新编辑且与远端状态存在重叠。请选择每组保留本机新编辑还是远端版本。")
+          Text("同步期间的本机新编辑与远端状态存在重叠。请选择每组保留本机新编辑还是远端版本。")
             .font(.caption).foregroundStyle(.orange)
         }
         ForEach(groups.indices, id: \.self) { i in
