@@ -34,7 +34,7 @@ jobs:
           npm ci
           npm ci --prefix ../fnos-app --ignore-scripts
           npm ci --prefix ../sync-server --ignore-scripts
-          for test in build test stage-c-test rotation v3-scale-test server-test; do node Bridge/$test.mjs; done
+          for test in build test stage-c-test stage-e-test rotation v3-scale-test server-test; do node Bridge/$test.mjs; done
           swift test --package-path Core
           swiftc Shared/Agenda.swift Tests/StageD.swift -o "$RUNNER_TEMP/stage-d"
           "$RUNNER_TEMP/stage-d"

@@ -223,10 +223,18 @@ export function davPlanIncremental(local,{
  const initial=emptyState()
  if(format===4)initial.sharedRecords=[]
 
- const select=typeof choice==='object'&&choice!==null ? key=>{
-  if(!['local','remote'].includes(choice[key]))return null
-  return choice[key]
- } : choice
+ // A choice belongs to one comparison in this immutable plan. Stop at the
+ // first unresolved pair: the next pair depends on the user's actual choice.
+ function compare(base,left,right,scope,step){
+  const prefix=scope+':'+step+':'
+  const probe=runMerge(base,left,right)
+  if(!probe.conflicts.length)return probe
+  const conflicts=probe.conflicts.map(c=>({...c,key:prefix+c.key}))
+  if(!conflicts.every(c=>['local','remote'].includes(choice?.[c.key]))){
+   return {status:'CONFLICT',conflictScope:scope,conflicts,tips:sortedTips}
+  }
+  return runMerge(base,left,right,key=>choice[prefix+key])
+ }
 
  // Choose technical carrier epoch: prefer highest epochNumber; reuse activeEpoch if tied.
  const highest=Math.max(...sortedTips.map(p=>tipNodes[p].epochNumber))
@@ -295,50 +303,18 @@ export function davPlanIncremental(local,{
  }catch(e){
   if(!String(e.message).includes('冲突'))throw e
   let acc=orderedTipStates[0]
-  const unresolved=[]
-  const seenKeys=new Set()
   for(let i=1;i<orderedTipStates.length;i++){
-   const branch=orderedTipStates[i]
-   const stepSelect=typeof choice==='object'&&choice!==null
-    ? key=>choice[key]
-    : choice
-   const probe=runMerge(tipBase,acc,branch)
-   if(probe.conflicts.length){
-    const allChosen=typeof choice==='object'&&choice!==null
-     ? probe.conflicts.every(c=>['local','remote'].includes(choice[c.key]))
-     : Boolean(choice)
-    if(!allChosen){
-     for(const c of probe.conflicts){
-      if(!seenKeys.has(c.key)){seenKeys.add(c.key);unresolved.push(c)}
-     }
-     continue
-    }
-    acc=runMerge(tipBase,acc,branch,stepSelect).state
-   }else{
-    acc=probe.state
-   }
-  }
-  if(unresolved.length){
-   return {status:'CONFLICT',conflictScope:'remote',conflicts:unresolved,base:tipBase,local:acc,remote:orderedTipStates[orderedTipStates.length-1],tips:sortedTips}
+   const result=compare(tipBase,acc,orderedTipStates[i],'remote',i)
+   if(result.status==='CONFLICT')return result
+   acc=result.state
   }
   remoteState=acc
  }
 
  const mergeBase=baselinePath?(localBaseState??baselineState??commonState??initial):initial
- const probeLocal=runMerge(mergeBase,local,remoteState)
- let state
- if(probeLocal.conflicts.length){
-  const allChosen=typeof choice==='object'&&choice!==null
-   ? probeLocal.conflicts.every(c=>['local','remote'].includes(choice[c.key]))
-   : Boolean(choice)
-  if(!allChosen){
-   return {status:'CONFLICT',conflictScope:'local',conflicts:probeLocal.conflicts,base:mergeBase,local,remote:remoteState,tips:sortedTips}
-  }
-  const resolved=runMerge(mergeBase,local,remoteState,typeof choice==='object'&&choice!==null?k=>choice[k]:choice)
-  state=resolved.state
- }else{
-  state=probeLocal.state
- }
+ const result=compare(mergeBase,local,remoteState,'local',0)
+ if(result.status==='CONFLICT')return result
+ const state=result.state
 
  if(!other.length&&equivalent&&same(state,remoteState)){
   return {

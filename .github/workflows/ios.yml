@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['ios-app/**', '.github/workflows/ios.yml', 'fnos-app/src/**', 'sync-server/src/**']
+    paths: ['ios-app/**', 'schedule-core/src/**', '.github/workflows/ios.yml', 'fnos-app/src/**', 'sync-server/src/**']
   pull_request:
-    paths: ['ios-app/**', '.github/workflows/ios.yml', 'fnos-app/src/**', 'sync-server/src/**']
+    paths: ['ios-app/**', 'schedule-core/src/**', '.github/workflows/ios.yml', 'fnos-app/src/**', 'sync-server/src/**']
 permissions:
   contents: read
 jobs:
@@ -39,8 +39,33 @@ jobs:
           node Bridge/rotation.mjs
           npm ci --prefix ../fnos-app --ignore-scripts
           npm ci --prefix ../sync-server --ignore-scripts
+          node Bridge/stage-e-test.mjs
           node Bridge/v3-scale-test.mjs
           node Bridge/server-test.mjs
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/android
+        with:
+          native: 'false'
+      - name: Exchange DPV3/3 and DPV3/4 objects across iOS, Android and fnOS
+        run: |
+          export IOS_INTEROP_DIR="$(mktemp -d)"
+          (
+            cd ios-app
+            npm ci
+            npm ci --prefix ../fnos-app --ignore-scripts
+            node Bridge/build.mjs
+            node Bridge/stage-e-interop.mjs seed
+          )
+          bash gradlew :schedule-core:testDebugUnitTest --tests '*SyncV3EngineTest.iosStageEExchange' --rerun-tasks
+          cd ios-app
+          node Bridge/stage-e-interop.mjs verify
   build:
     runs-on: macos-15-intel
     timeout-minutes: 50

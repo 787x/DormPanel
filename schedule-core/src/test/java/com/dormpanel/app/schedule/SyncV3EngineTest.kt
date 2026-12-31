@@ -28,6 +28,37 @@ class SyncV3EngineTest {
         if (binding != null) engine.bind(SyncV3Codec.decode(requireNotNull(remote.read(binding.getString("descriptorPath")))), binding.getString("descriptorHash"))
         return Client(dir, journal, engine, remote)
     }
+    /** CI supplies isolated iOS objects. Only additions are returned to fnOS. */
+    @Test fun iosStageEExchange() {
+        val root = System.getenv("IOS_INTEROP_DIR")
+        org.junit.Assume.assumeTrue("iOS exchange fixture not configured", root != null)
+        for (format in listOf(3, 4)) {
+            val seed = JSONObject(File(root, "$format.json").readText())
+            val files = seed.getJSONObject("files")
+            val remote = Remote()
+            for (path in files.keys()) remote.putOnce(path, java.util.Base64.getDecoder().decode(files.getString(path)))
+            val binding = seed.getJSONObject("root")
+            val android = client(remote, binding, SharedTypes.registry())
+            android.settle(5)
+            val state = android.engine.local()
+            assertEquals("iOS", state.entries.single().title)
+            val budget = V3Budget()
+            val history = V3History(android.journal, V3IndexedCache(android.dir, budget), remote,
+                binding.getString("descriptorPath"), binding.getString("descriptorHash"), budget).open()
+            val baseline = android.journal.snapshot().getString("baselinePath")
+            history.verify(baseline)
+            android.engine.rotate(history, remote, history.objectMetadata(baseline).epochId, listOf(baseline))
+            android.engine.edit(state.copy(entries = listOf(state.entries.single().copy(location = "Android"))))
+            android.settle(5)
+            val additions = JSONObject()
+            for ((path, bytes) in remote.objects) {
+                if (!files.has(path)) additions.put(path, java.util.Base64.getEncoder().encodeToString(bytes))
+            }
+            assertTrue(additions.length() >= 3)
+            File(root, "$format.android.json").writeText(additions.toString())
+        }
+    }
+
     @Test fun independentEditsAndRestartableConflict() {
         val remote = Remote(); val a = client(remote); val binding = a.engine.initialize(remote); a.settle(); val b = client(remote, binding); b.settle()
         a.engine.edit(ScheduleState(entries = listOf(entry("a")))); b.engine.edit(ScheduleState(entries = listOf(entry("b"))))

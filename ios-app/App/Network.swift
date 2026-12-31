@@ -792,6 +792,17 @@ extension Store {
       }
     }
 
+    func commitConflict(_ payload: String, kind: String, snapshot: Book) throws {
+      let row = StoredConflict(id: UUID().uuidString, workspaceId: workspaceId.uuidString,
+        kind: kind, payloadJson: payload, localRevision: snapshot.localRevision, createdAt: Date())
+      _ = try updateWorkspace(id: workspaceId, expectedRevision: snapshot.localRevision,
+        conflictChange: .create(row)) { target in
+          guard target.dav?.id == d.id else { throw SyncRecoveryError.staleDecision }
+          target.dav = d
+        }
+      phase = .conflict
+    }
+
     func executePendingPublication() async throws -> Bool {
       guard let pending = d.pending else { return false }
       let plan = try json(pending)
@@ -815,16 +826,11 @@ extension Store {
             _ = try await send(dir, "MKCOL", nil, [201, 405])
           }
         }
-        let old = try await send(path, "GET", nil, [200, 404])
-        if old.1 == 404 {
-          guard d.canCreate(path) else {
-            throw Failure("上传结果不确定，暂时无法回读。保留本机候选，禁止再次上传同一路径。")
-          }
+        try await ImmutablePublication.confirm(bytes: data, canCreate: d.canCreate(path)) {
+          let response = try await send(path, "GET", nil, [200, 404])
+          return response.1 == 200 ? response.0 : nil
+        } put: {
           _ = try await send(path, "PUT", data, [200, 201, 204, 412] + DAV.refusals)
-        }
-        let verified = old.1 == 200 ? old.0 : try await send(path, "GET", nil, [200]).0
-        guard verified == data else {
-          throw Failure("共享对象回读不一致，已停止")
         }
         if d.canCreate(path) {
           d.mark(path)
@@ -869,8 +875,8 @@ extension Store {
       guard let rawPublishedState = plan["state"] as? JSON, !plan.str("baseline").isEmpty else {
         throw Failure("同步结果无效")
       }
-      let captureSnapshot = d.pendingCapture?.capturedLocal
-      let currentTips = (try? engine.tips()) ?? []
+      guard let captureSnapshot = d.pendingCapture?.capturedLocal else { throw SyncRecoveryError.missingCapture }
+      let currentTips = try engine.tips()
 
       d.finish()
       d.baseline = plan.str("baseline")
@@ -883,13 +889,13 @@ extension Store {
       var finalNeedsFollowUp = false
       var committed = false
       for _ in 0..<4 {
-        let latestBook = try db.loadWorkspace(id: workspaceId) ?? book
+        guard let latestBook = try db.loadWorkspace(id: workspaceId) else { throw SQLiteStoreError.workspaceNotFound(workspaceId) }
         var publishedState = rawPublishedState
         if d.format == 3 {
           publishedState["sharedRecords"] = try json(latestBook.state)["sharedRecords"] ?? []
         }
         let publishedStateJSON = try await domain.run("validate", encode(publishedState))
-        let captureLocal = captureSnapshot ?? latestBook.state
+        let captureLocal = captureSnapshot
         let replayRes = try json(
           await domain.run(
             "davReplay", latestBook.state,
@@ -911,23 +917,10 @@ extension Store {
               "remote": replayRes["remote"] ?? [:],
             ] as JSON)
           do {
-            _ = try updateWorkspace(
-              id: workspaceId, expectedRevision: latestBook.localRevision, bumpRevision: false
-            ) { $0.dav = d }
+            try commitConflict(conflictPayload, kind: "dav-receipt-replay", snapshot: latestBook)
           } catch SQLiteStoreError.staleRevision {
             continue
           }
-          try db.saveConflict(
-            StoredConflict(
-              id: UUID().uuidString,
-              workspaceId: workspaceId.uuidString,
-              kind: "dav-receipt-replay",
-              payloadJson: conflictPayload,
-              localRevision: latestBook.localRevision,
-              createdAt: Date()
-            ))
-          refreshConflictState()
-          phase = .conflict
           evidence = .remoteReadbackConfirmed
           status = "远端发布已确认，但上传期间的新编辑存在冲突，请处理"
           return false
@@ -1096,49 +1089,18 @@ extension Store {
 
     // Step 7: Optional old-history object readback audit (when requested).
     if auditObjects > 0 {
-      var cursor: V3AuditCursor
-      if let raw = try db.indexGet(connId: d.id.uuidString, ns: "control", key: "objectAudit"),
-        let decoded = try? JSONDecoder().decode(V3AuditCursor.self, from: Data(raw.utf8))
-      {
-        cursor = decoded
-      } else {
-        cursor = V3AuditCursor(
-          seq: 0, ceiling: try db.indexLastSeq(connId: d.id.uuidString, ns: "node"))
-      }
-      var completedFullPass = false
-      for _ in 0..<auditObjects {
-        let rows = try db.indexPage(
-          connId: d.id.uuidString, ns: "node", afterSeq: cursor.seq, limit: 1,
-          ceiling: cursor.ceiling)
-        guard let row = rows.first else {
-          completedFullPass = true
-          cursor = V3AuditCursor(
-            seq: 0, ceiling: try db.indexLastSeq(connId: d.id.uuidString, ns: "node"))
-          break
-        }
-        guard let meta = try engine.node(row.key) else { continue }
-        let remoteBytes = try await send(row.key, "GET", nil, [200]).0
-        let inspected = try json(
-          await domain.run(
-            "davInspect", "{}",
-            [
-              "path": row.key, "bytes": remoteBytes.base64EncodedString(),
-              "expectedFormat": d.format,
-            ]))
+      try await db.auditObjects(connId: d.id.uuidString, limit: auditObjects) { path in
+        guard let meta = try engine.node(path) else { throw SyncRecoveryError.invalidAudit }
+        let bytes = try await send(path, "GET", nil, [200]).0
+        let inspected = try json(await domain.run("davInspect", "{}", [
+          "path": path, "bytes": bytes.base64EncodedString(), "expectedFormat": d.format,
+        ]))
         guard inspected.str("hash") == meta.hash else {
-          throw Failure("旧历史审计发现远端对象损坏：\(row.key)")
+          throw Failure("旧历史审计发现远端对象损坏：\(path)")
         }
-        cursor.seq = row.seq
-        let cursorData = try JSONEncoder().encode(cursor)
-        try db.indexPut(
-          connId: d.id.uuidString, ns: "control", key: "objectAudit",
-          valueJson: String(decoding: cursorData, as: UTF8.self))
-      }
-      if completedFullPass {
-        d.oldHistoryAuditComplete = true
-        _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
       }
     }
+    d.oldHistoryAuditComplete = auditCurrent(d)
 
     // Check if initial discovery/verification still has remaining work.
     let diag = try db.v3Diagnostics(connId: d.id.uuidString)
@@ -1257,22 +1219,13 @@ extension Store {
         [
           "kind": "dav-merge",
           "args": planArgs,
+          "scope": planObj.str("conflictScope"),
           "book": workspaceId.uuidString,
           "revision": currentBook.localRevision,
           "state": currentBook.state,
           "groups": planObj.list("conflicts"),
         ] as JSON)
-      try db.saveConflict(
-        StoredConflict(
-          id: UUID().uuidString,
-          workspaceId: workspaceId.uuidString,
-          kind: "dav-merge",
-          payloadJson: conflictPayload,
-          localRevision: currentBook.localRevision,
-          createdAt: Date()
-        ))
-      refreshConflictState()
-      phase = .conflict
+      try commitConflict(conflictPayload, kind: "dav-merge", snapshot: currentBook)
       status = "存在关联记录冲突，请在同步中心逐组选择"
       return
     }
@@ -1321,18 +1274,11 @@ extension Store {
                 "base": replayRes["base"] ?? [:],
                 "remote": replayRes["remote"] ?? [:],
               ] as JSON)
-            try db.saveConflict(
-              StoredConflict(
-                id: UUID().uuidString,
-                workspaceId: workspaceId.uuidString,
-                kind: "dav-receipt-replay",
-                payloadJson: conflictPayload,
-                localRevision: latestBook.localRevision,
-                createdAt: Date()
-              ))
-            _ = try updateWorkspace(id: workspaceId) { $0.dav = d }
-            refreshConflictState()
-            phase = .conflict
+            do {
+              try commitConflict(conflictPayload, kind: "dav-receipt-replay", snapshot: latestBook)
+            } catch SQLiteStoreError.staleRevision {
+              continue
+            }
             status = "同步检查期间的新编辑与远端存在冲突，请处理"
             return
           }

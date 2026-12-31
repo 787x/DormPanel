@@ -132,7 +132,7 @@ struct Connections: View {
       }
 
       // 2. Active Conflict or Pending Recovery
-      if store.conflict != nil { ConflictReview() }
+      if let row = store.activeDecision { ConflictReview(row: row).id(row.id) }
       if store.book.server?.pending != nil || store.book.dav?.pending != nil {
         RenewCredentials()
       }
@@ -472,12 +472,19 @@ struct Connections: View {
 
 struct ConflictReview: View {
   @EnvironmentObject var store: Store
+  let row: StoredConflict
   @State var choices = [String: String]()
 
   var body: some View {
     Section("关联记录冲突 · 请逐组确认") {
-      if let raw = store.conflict, let obj = try? json(raw) {
+      if let obj = try? json(row.payloadJson) {
         let groups = obj.list("groups")
+        let remotePair = obj.str("scope") == "remote"
+        let left = remotePair ? "已合并分支" : "本机"
+        let right = remotePair ? "下一分支" : "远端"
+        if remotePair {
+          Text("正在比较远端分支。确认本轮后，如有其他分支或本机修改冲突，将继续逐轮确认。")
+        }
         let isReceiptReplay = obj.str("kind") == "dav-receipt-replay"
         if isReceiptReplay {
           Text("远端发布已确认，但上传期间你进行了新编辑且与远端状态存在重叠。请选择每组保留本机新编辑还是远端版本。")
@@ -488,7 +495,7 @@ struct ConflictReview: View {
           let key = group.str("key")
           DisclosureGroup("第 \(i+1) 组 · " + key) {
             ForEach(["base", "local", "remote"], id: \.self) { side in
-              Text(side == "base" ? "共同基线" : side == "local" ? "本机" : "远端").bold()
+              Text(side == "base" ? "共同基线" : side == "local" ? left : right).bold()
               Text((try? encode(group[side] ?? NSNull())) ?? "—").font(.caption).textSelection(
                 .enabled)
             }
@@ -496,82 +503,30 @@ struct ConflictReview: View {
           Picker("保留", selection: Binding(get: { choices[key] ?? "" }, set: { choices[key] = $0 }))
           {
             Text("未选").tag("")
-            Text("本机").tag("local")
-            Text("远端").tag("remote")
+            Text(left).tag("local")
+            Text(right).tag("remote")
           }.pickerStyle(.segmented)
         }
-        Button("按选择合并") { resolve(obj, choices) }.disabled(
-          groups.contains { choices[$0.str("key")]?.isEmpty != false })
+        Button("按选择合并") { resolve(choices) }.disabled(
+          groups.isEmpty || groups.contains { choices[$0.str("key")]?.isEmpty != false })
       }
-      Button("取消并重新检查") {
-        if let db = store.sqlite {
-          try? db.clearActiveConflicts(workspaceId: store.book.id.uuidString)
-        }
-        store.conflict = nil
-        store.refreshSyncIndicators()
-      }
-    }
+      Button("重新检查冲突") { resolve(nil) }
+    }.disabled(store.busy || !store.ready)
   }
 
-  func resolve(_ obj: JSON, _ choice: [String: String]) {
-    let targetId = store.book.id
-    let targetRev = store.book.localRevision
-    guard obj.str("book") == targetId.uuidString,
-      obj.num("revision") == targetRev,
-      obj.str("state") == store.book.state
-    else {
-      if let db = store.sqlite {
-        try? db.clearActiveConflicts(workspaceId: targetId.uuidString)
-      }
-      store.conflict = nil
-      store.message = "课表内容或版本在决策期间已变化，已阻止陈旧决策，请重新同步检查"
-      return
-    }
+  func resolve(_ choices: [String: String]?) {
     store.attempt {
-      if obj.str("kind") == "dav-receipt-replay" {
-        let base = obj["base"] as? JSON ?? [:]
-        let remote = obj["remote"] as? JSON ?? [:]
-        let format = store.book.dav?.format ?? 4
-        let replayRes = try json(
-          store.domain.call(
-            "davReplay", store.book.state,
-            [
-              "capturedLocal": base,
-              "publishedState": remote,
-              "format": format,
-              "choice": choice,
-            ]))
-        guard var resolvedState = replayRes["state"] as? JSON else {
-          throw Failure("冲突解决结果无效")
+      let snapshot = store.book
+      let result = try SyncDecision.plan(for: snapshot, row: row, choices: choices, run: store.domain.call)
+      _ = try store.updateWorkspace(id: snapshot.id, expectedRevision: snapshot.localRevision,
+        bumpRevision: result.state != snapshot.state, conflictChange: result.change) { current in
+          guard current.dav?.id == result.dav.id else { throw SyncRecoveryError.staleDecision }
+          current.state = result.state
+          current.dav = result.dav
         }
-        if format == 3 {
-          resolvedState["sharedRecords"] = try json(store.book.state)["sharedRecords"] ?? []
-        }
-        let validated = try store.domain.call("validate", encode(resolvedState))
-        _ = try store.updateWorkspace(
-          id: targetId, expectedRevision: targetRev, bumpRevision: true
-        ) { $0.state = validated }
-      } else if var args = obj["args"] as? JSON {
-        args["choice"] = choice
-        let plan = try store.domain.call("davPlan", store.book.state, args)
-        let planObj = try json(plan)
-        if planObj.str("status") == "CONFLICT" {
-          throw Failure("仍存在未确认的新冲突项，请重新同步检查")
-        }
-        _ = try store.updateWorkspace(
-          id: targetId, expectedRevision: targetRev, bumpRevision: false
-        ) {
-          $0.dav?.pending = plan
-          $0.dav?.pendingCapture = DAVCapture(
-            capturedLocal: $0.state, capturedRevision: $0.localRevision)
-        }
+      if !result.needsReview {
+        Task { if store.book.id == snapshot.id { await store.sync() } }
       }
-      if let db = store.sqlite {
-        try? db.clearActiveConflicts(workspaceId: targetId.uuidString)
-      }
-      store.conflict = nil
-      store.refreshSyncIndicators()
-      Task { await store.sync() }
     }
   }
 }

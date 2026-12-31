@@ -336,7 +336,7 @@ public final class SQLiteStore {
     let stmt = try prepare("PRAGMA table_info(workspaces);")
     defer { sqlite3_finalize(stmt) }
     var columns = Set<String>()
-    while sqlite3_step(stmt) == SQLITE_ROW {
+    while try hasRow(stmt) {
       if let name = colText(stmt, 1) { columns.insert(name) }
     }
     if !columns.contains("display_prefs_json") {
@@ -399,7 +399,7 @@ public final class SQLiteStore {
     }
   }
 
-  private func exec(_ sql: String) throws {
+  func exec(_ sql: String) throws {
     guard let db else { throw SQLiteStoreError.openFailed("closed") }
     var errPtr: UnsafeMutablePointer<CChar>?
     let rc = sqlite3_exec(db, sql, nil, nil, &errPtr)
@@ -454,6 +454,13 @@ public final class SQLiteStore {
     return Data(bytes: ptr, count: count)
   }
 
+  private func hasRow(_ stmt: OpaquePointer) throws -> Bool {
+    let rc = sqlite3_step(stmt)
+    if rc == SQLITE_ROW { return true }
+    if rc == SQLITE_DONE { return false }
+    throw SQLiteStoreError.sqliteError(code: rc, message: db.map { String(cString: sqlite3_errmsg($0)) } ?? "read error")
+  }
+
   private func stepDone(_ stmt: OpaquePointer) throws {
     let rc = sqlite3_step(stmt)
     guard rc == SQLITE_DONE else {
@@ -470,7 +477,7 @@ public final class SQLiteStore {
     let stmt = try prepare("SELECT value FROM meta WHERE key = ?1;")
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, key)
-    if sqlite3_step(stmt) == SQLITE_ROW {
+    if try hasRow(stmt) {
       return colText(stmt, 0)
     }
     return nil
@@ -579,7 +586,7 @@ public final class SQLiteStore {
   private func workspaceCount() throws -> Int {
     let stmt = try prepare("SELECT COUNT(*) FROM workspaces;")
     defer { sqlite3_finalize(stmt) }
-    return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+    return try hasRow(stmt) ? Int(sqlite3_column_int64(stmt, 0)) : 0
   }
 
   private func encodeOptionalJSON<T: Encodable>(_ value: T?) throws -> String? {
@@ -682,7 +689,7 @@ public final class SQLiteStore {
       "SELECT \(Self.workspaceSelectColumns) FROM workspaces ORDER BY sort_order ASC;")
     defer { sqlite3_finalize(stmt) }
     var books = [WorkspaceBook]()
-    while sqlite3_step(stmt) == SQLITE_ROW {
+    while try hasRow(stmt) {
       books.append(try readWorkspaceRow(stmt).book)
     }
     if books.isEmpty {
@@ -702,7 +709,7 @@ public final class SQLiteStore {
       "SELECT \(Self.workspaceSelectColumns) FROM workspaces WHERE id = ?1;")
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, id.uuidString)
-    if sqlite3_step(stmt) == SQLITE_ROW {
+    if try hasRow(stmt) {
       return try readWorkspaceRow(stmt).book
     }
     return nil
@@ -716,6 +723,7 @@ public final class SQLiteStore {
     workspaceId: UUID,
     expectedRevision: Int? = nil,
     bumpRevision: Bool = false,
+    conflictChange: ConflictChange = .unchanged,
     transform: (inout WorkspaceBook) throws -> Void
   ) throws -> WorkspaceBook {
     try inTransaction {
@@ -723,7 +731,7 @@ public final class SQLiteStore {
         "SELECT \(Self.workspaceSelectColumns) FROM workspaces WHERE id = ?1;")
       defer { sqlite3_finalize(stmt) }
       try bindText(stmt, 1, workspaceId.uuidString)
-      guard sqlite3_step(stmt) == SQLITE_ROW else {
+      guard try hasRow(stmt) else {
         throw SQLiteStoreError.workspaceNotFound(workspaceId)
       }
       var (book, sortOrder) = try readWorkspaceRow(stmt)
@@ -737,6 +745,7 @@ public final class SQLiteStore {
       book.updatedAt = Date()
       book.syncSavedConnections()
       try upsertWorkspaceRow(book, sortOrder: sortOrder)
+      try applyConflictChange(conflictChange, to: book)
       return book
     }
   }
@@ -949,7 +958,7 @@ public final class SQLiteStore {
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, connId)
     try bindText(stmt, 2, path)
-    return sqlite3_step(stmt) == SQLITE_ROW ? colText(stmt, 0) : nil
+    return try hasRow(stmt) ? colText(stmt, 0) : nil
   }
 
   public func putV3Object(connId: String, object: CachedV3Object) throws {
@@ -1017,7 +1026,7 @@ public final class SQLiteStore {
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, connId)
     try bindText(stmt, 2, path)
-    guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+    guard try hasRow(stmt) else { return nil }
     return CachedV3Object(
       path: colText(stmt, 0) ?? path,
       objectId: colText(stmt, 1) ?? "",
@@ -1039,7 +1048,7 @@ public final class SQLiteStore {
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, connId)
     try bindText(stmt, 2, path)
-    return sqlite3_step(stmt) == SQLITE_ROW
+    return try hasRow(stmt)
   }
 
   /// Removes only the corrupted raw blob from `v3_objects` while preserving the immutable
@@ -1065,7 +1074,7 @@ public final class SQLiteStore {
     try bindText(stmt, 1, connId)
     try bindText(stmt, 2, ns)
     try bindText(stmt, 3, key)
-    return sqlite3_step(stmt) == SQLITE_ROW ? colText(stmt, 0) : nil
+    return try hasRow(stmt) ? colText(stmt, 0) : nil
   }
 
   public func indexPut(connId: String, ns: String, key: String, valueJson: String) throws {
@@ -1122,7 +1131,7 @@ public final class SQLiteStore {
       sqlite3_bind_int64(stmt, 5, ceiling)
     }
     var rows = [IndexRow]()
-    while sqlite3_step(stmt) == SQLITE_ROW {
+    while try hasRow(stmt) {
       rows.append(
         IndexRow(
           key: colText(stmt, 0) ?? "",
@@ -1140,7 +1149,7 @@ public final class SQLiteStore {
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, connId)
     try bindText(stmt, 2, ns)
-    return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+    return try hasRow(stmt) ? Int(sqlite3_column_int64(stmt, 0)) : 0
   }
 
   public func indexLastSeq(connId: String, ns: String) throws -> Int64 {
@@ -1151,7 +1160,7 @@ public final class SQLiteStore {
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, connId)
     try bindText(stmt, 2, ns)
-    return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0
+    return try hasRow(stmt) ? sqlite3_column_int64(stmt, 0) : 0
   }
 
   public func v3Diagnostics(connId: String) throws -> V3IndexDiagnostics {
@@ -1213,7 +1222,7 @@ public final class SQLiteStore {
       """)
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, workspaceId)
-    guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+    guard try hasRow(stmt) else { return nil }
     return StoredConflict(
       id: colText(stmt, 0) ?? "",
       workspaceId: colText(stmt, 1) ?? workspaceId,
@@ -1295,7 +1304,7 @@ public final class SQLiteStore {
     try bindText(stmt, 1, workspaceId)
     sqlite3_bind_int64(stmt, 2, Int64(limit))
     var result = [PublishLogEntry]()
-    while sqlite3_step(stmt) == SQLITE_ROW {
+    while try hasRow(stmt) {
       result.append(
         PublishLogEntry(
           id: sqlite3_column_int64(stmt, 0),
