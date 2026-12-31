@@ -25,7 +25,7 @@ public enum SyncPhase: String, Codable, Equatable, Sendable {
   case error = "同步失败（本机数据已保留）"
 }
 
-public struct Server: Codable, Equatable, Identifiable {
+public struct Server: Codable, Equatable, Identifiable, Sendable {
   public var id: UUID
   public var label: String
   public var url: String
@@ -97,7 +97,7 @@ public struct Server: Codable, Equatable, Identifiable {
 
 /// Captures local snapshot & revision before a WebDAV publish so edits made while uploading
 /// can be replayed deterministically once readback confirms the published candidate.
-public struct DAVCapture: Codable, Equatable {
+public struct DAVCapture: Codable, Equatable, Sendable {
   public let capturedLocal: String
   public let capturedRevision: Int
   public let createdAt: Date
@@ -109,7 +109,7 @@ public struct DAVCapture: Codable, Equatable {
   }
 }
 
-public struct DAV: Codable, Equatable, Identifiable {
+public struct DAV: Codable, Equatable, Identifiable, Sendable {
   public var id: UUID
   public var label: String
   public var url: String
@@ -248,7 +248,76 @@ public struct DAV: Codable, Equatable, Identifiable {
   }
 }
 
-public struct WorkspaceBook: Codable, Equatable, Identifiable {
+public struct WorkspaceDisplayPrefs: Codable, Equatable, Sendable {
+  public var startHour: Int
+  public var endHour: Int
+  public var fontSize: Double
+  public var gap: Double
+  public var radius: Double
+  public var zoom: Double
+  public var labels: Bool
+  public var teacher: Bool
+  public var times: Bool
+  public var countdown: Bool
+
+  public init(
+    startHour: Int = 8,
+    endHour: Int = 22,
+    fontSize: Double = 11.0,
+    gap: Double = 2.0,
+    radius: Double = 6.0,
+    zoom: Double = 1.25,
+    labels: Bool = true,
+    teacher: Bool = true,
+    times: Bool = true,
+    countdown: Bool = true
+  ) {
+    self.startHour = startHour
+    self.endHour = endHour
+    self.fontSize = fontSize
+    self.gap = gap
+    self.radius = radius
+    self.zoom = zoom
+    self.labels = labels
+    self.teacher = teacher
+    self.times = times
+    self.countdown = countdown
+  }
+
+  public static let defaults = WorkspaceDisplayPrefs()
+}
+
+public struct WorkspaceDeletionImpact: Equatable, Sendable {
+  public let workspaceId: UUID
+  public let name: String
+  public let mode: String
+  public let hasUnsyncedLocalChanges: Bool
+  public let hasPendingReceipt: Bool
+  public let hasActiveConflict: Bool
+  public let savedConnectionCount: Int
+  public let willDeleteRemoteShare: Bool
+
+  public init(
+    workspaceId: UUID,
+    name: String,
+    mode: String,
+    hasUnsyncedLocalChanges: Bool,
+    hasPendingReceipt: Bool,
+    hasActiveConflict: Bool,
+    savedConnectionCount: Int
+  ) {
+    self.workspaceId = workspaceId
+    self.name = name
+    self.mode = mode
+    self.hasUnsyncedLocalChanges = hasUnsyncedLocalChanges
+    self.hasPendingReceipt = hasPendingReceipt
+    self.hasActiveConflict = hasActiveConflict
+    self.savedConnectionCount = savedConnectionCount
+    self.willDeleteRemoteShare = false
+  }
+}
+
+public struct WorkspaceBook: Codable, Equatable, Identifiable, Sendable {
   public var id: UUID
   public var name: String
   public var state: String
@@ -261,7 +330,10 @@ public struct WorkspaceBook: Codable, Equatable, Identifiable {
   public var days: Int
   public var periods: Bool
   public var term: String
+  public var displayPrefs: WorkspaceDisplayPrefs
   public var updatedAt: Date
+  public var lastOpenedAt: Date
+  public var isDefaultLaunch: Bool
 
   public init(
     id: UUID = UUID(),
@@ -276,7 +348,10 @@ public struct WorkspaceBook: Codable, Equatable, Identifiable {
     days: Int = 0,
     periods: Bool = false,
     term: String = "",
-    updatedAt: Date = Date()
+    displayPrefs: WorkspaceDisplayPrefs = .defaults,
+    updatedAt: Date = Date(),
+    lastOpenedAt: Date = Date(),
+    isDefaultLaunch: Bool = false
   ) {
     self.id = id
     self.name = name
@@ -290,12 +365,15 @@ public struct WorkspaceBook: Codable, Equatable, Identifiable {
     self.days = days
     self.periods = periods
     self.term = term
+    self.displayPrefs = displayPrefs
     self.updatedAt = updatedAt
+    self.lastOpenedAt = lastOpenedAt
+    self.isDefaultLaunch = isDefaultLaunch
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, name, state, localRevision, mode, server, dav, savedServers, savedDavs
-    case days, periods, term, updatedAt
+    case days, periods, term, displayPrefs, updatedAt, lastOpenedAt, isDefaultLaunch
   }
 
   public init(from decoder: Decoder) throws {
@@ -316,7 +394,11 @@ public struct WorkspaceBook: Codable, Equatable, Identifiable {
     days = try c.decodeIfPresent(Int.self, forKey: .days) ?? 0
     periods = try c.decodeIfPresent(Bool.self, forKey: .periods) ?? false
     term = try c.decodeIfPresent(String.self, forKey: .term) ?? ""
-    updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    displayPrefs = try c.decodeIfPresent(WorkspaceDisplayPrefs.self, forKey: .displayPrefs) ?? .defaults
+    let updated = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    updatedAt = updated
+    lastOpenedAt = try c.decodeIfPresent(Date.self, forKey: .lastOpenedAt) ?? updated
+    isDefaultLaunch = try c.decodeIfPresent(Bool.self, forKey: .isDefaultLaunch) ?? false
   }
 
   /// Sync active server/dav changes back into savedServers/savedDavs lists.
@@ -336,9 +418,51 @@ public struct WorkspaceBook: Codable, Equatable, Identifiable {
       }
     }
   }
+
+  /// Returns a fresh independent local workspace copy stripping all sync bindings,
+  /// writer identities, device tokens, and pending publish candidates.
+  public func duplicatedAsLocalCopy(name newName: String) -> WorkspaceBook {
+    let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let now = Date()
+    return WorkspaceBook(
+      id: UUID(),
+      name: trimmed.isEmpty ? "\(self.name) · 副本" : trimmed,
+      state: self.state,
+      localRevision: 0,
+      mode: "本机",
+      server: nil,
+      dav: nil,
+      savedServers: [],
+      savedDavs: [],
+      days: self.days,
+      periods: self.periods,
+      term: self.term,
+      displayPrefs: self.displayPrefs,
+      updatedAt: now,
+      lastOpenedAt: now,
+      isDefaultLaunch: false
+    )
+  }
+
+  /// Collects all Keychain secret references owned by this workspace.
+  public var allSecretIds: [String] {
+    var ids = Set<String>()
+    if let s = server, !s.secret.isEmpty { ids.insert(s.secret) }
+    for s in savedServers where !s.secret.isEmpty { ids.insert(s.secret) }
+    if let d = dav, !d.secret.isEmpty { ids.insert(d.secret) }
+    for d in savedDavs where !d.secret.isEmpty { ids.insert(d.secret) }
+    return Array(ids).sorted()
+  }
+
+  public var allDavConnectionIds: [String] {
+    var ids = Set<String>()
+    if let d = dav { ids.insert(d.id.uuidString) }
+    for d in savedDavs { ids.insert(d.id.uuidString) }
+    return Array(ids).sorted()
+  }
 }
 
-public struct WorkspaceLibrary: Codable, Equatable {
+public struct WorkspaceLibrary: Codable, Equatable, Sendable {
   public var books: [WorkspaceBook]
   public var index: Int
 

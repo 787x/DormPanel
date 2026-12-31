@@ -10,6 +10,8 @@ public enum SQLiteStoreError: LocalizedError, Equatable {
   case migrationVerificationFailed(String)
   case legacyJSONCorrupt(String)
   case immutableObjectIdentityChanged(path: String)
+  case cannotDeleteLastWorkspace
+  case invalidWorkspaceName
 
   public var errorDescription: String? {
     switch self {
@@ -29,6 +31,10 @@ public enum SQLiteStoreError: LocalizedError, Equatable {
       return "旧版课表文件无法解析，已阻止用空库覆盖：\(msg)"
     case .immutableObjectIdentityChanged(let path):
       return "不可变共享对象哈希不一致，已阻止写入：\(path)"
+    case .cannotDeleteLastWorkspace:
+      return "至少保留一个课表空间，无法删除最后一个课表"
+    case .invalidWorkspaceName:
+      return "课表名称不能为空"
     }
   }
 }
@@ -238,9 +244,13 @@ public final class SQLiteStore {
           active_dav_json TEXT,
           saved_servers_json TEXT NOT NULL DEFAULT '[]',
           saved_davs_json TEXT NOT NULL DEFAULT '[]',
-          updated_at REAL NOT NULL
+          updated_at REAL NOT NULL,
+          display_prefs_json TEXT,
+          last_opened_at REAL,
+          is_default INTEGER NOT NULL DEFAULT 0
         );
         """)
+      try ensureWorkspaceColumns()
       try exec("""
         CREATE TABLE IF NOT EXISTS v3_objects (
           conn_id TEXT NOT NULL,
@@ -318,9 +328,25 @@ public final class SQLiteStore {
         CREATE INDEX IF NOT EXISTS idx_publish_log_ws
         ON publish_log(workspace_id, id DESC);
         """)
-      if try getMeta("schema_version") == nil {
-        try setMeta("schema_version", "1")
-      }
+      try setMeta("schema_version", "2")
+    }
+  }
+
+  private func ensureWorkspaceColumns() throws {
+    let stmt = try prepare("PRAGMA table_info(workspaces);")
+    defer { sqlite3_finalize(stmt) }
+    var columns = Set<String>()
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let name = colText(stmt, 1) { columns.insert(name) }
+    }
+    if !columns.contains("display_prefs_json") {
+      try exec("ALTER TABLE workspaces ADD COLUMN display_prefs_json TEXT;")
+    }
+    if !columns.contains("last_opened_at") {
+      try exec("ALTER TABLE workspaces ADD COLUMN last_opened_at REAL;")
+    }
+    if !columns.contains("is_default") {
+      try exec("ALTER TABLE workspaces ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;")
     }
   }
 
@@ -566,12 +592,19 @@ public final class SQLiteStore {
     return try decoder.decode(type, from: Data(text.utf8))
   }
 
+  private static let workspaceSelectColumns = """
+    id, sort_order, name, state, local_revision, mode, days, periods, term,
+    active_server_json, active_dav_json, saved_servers_json, saved_davs_json, updated_at,
+    display_prefs_json, last_opened_at, is_default
+    """
+
   private func upsertWorkspaceRow(_ book: WorkspaceBook, sortOrder: Int) throws {
     let stmt = try prepare("""
       INSERT OR REPLACE INTO workspaces(
         id, sort_order, name, state, local_revision, mode, days, periods, term,
-        active_server_json, active_dav_json, saved_servers_json, saved_davs_json, updated_at
-      ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14);
+        active_server_json, active_dav_json, saved_servers_json, saved_davs_json, updated_at,
+        display_prefs_json, last_opened_at, is_default
+      ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17);
       """)
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, book.id.uuidString)
@@ -588,6 +621,9 @@ public final class SQLiteStore {
     try bindText(stmt, 12, String(decoding: try encoder.encode(book.savedServers), as: UTF8.self))
     try bindText(stmt, 13, String(decoding: try encoder.encode(book.savedDavs), as: UTF8.self))
     sqlite3_bind_double(stmt, 14, book.updatedAt.timeIntervalSince1970)
+    try bindText(stmt, 15, try encodeOptionalJSON(book.displayPrefs))
+    sqlite3_bind_double(stmt, 16, book.lastOpenedAt.timeIntervalSince1970)
+    sqlite3_bind_int64(stmt, 17, book.isDefaultLaunch ? 1 : 0)
     try stepDone(stmt)
   }
 
@@ -609,6 +645,15 @@ public final class SQLiteStore {
     let savedServers = try decodeOptionalJSON(colText(stmt, 11), as: [Server].self) ?? []
     let savedDavs = try decodeOptionalJSON(colText(stmt, 12), as: [DAV].self) ?? []
     let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 13))
+    let displayPrefs =
+      try decodeOptionalJSON(colText(stmt, 14), as: WorkspaceDisplayPrefs.self) ?? .defaults
+    let lastOpenedAt: Date
+    if sqlite3_column_type(stmt, 15) == SQLITE_NULL {
+      lastOpenedAt = updatedAt
+    } else {
+      lastOpenedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 15))
+    }
+    let isDefaultLaunch = sqlite3_column_int64(stmt, 16) != 0
     let book = WorkspaceBook(
       id: id,
       name: name,
@@ -622,7 +667,10 @@ public final class SQLiteStore {
       days: days,
       periods: periods,
       term: term,
-      updatedAt: updatedAt
+      displayPrefs: displayPrefs,
+      updatedAt: updatedAt,
+      lastOpenedAt: lastOpenedAt,
+      isDefaultLaunch: isDefaultLaunch
     )
     return (book, sortOrder)
   }
@@ -630,12 +678,8 @@ public final class SQLiteStore {
   public func loadLibrary() throws -> WorkspaceLibrary {
     lock.lock()
     defer { lock.unlock() }
-    let stmt = try prepare("""
-      SELECT id, sort_order, name, state, local_revision, mode, days, periods, term,
-             active_server_json, active_dav_json, saved_servers_json, saved_davs_json, updated_at
-      FROM workspaces
-      ORDER BY sort_order ASC;
-      """)
+    let stmt = try prepare(
+      "SELECT \(Self.workspaceSelectColumns) FROM workspaces ORDER BY sort_order ASC;")
     defer { sqlite3_finalize(stmt) }
     var books = [WorkspaceBook]()
     while sqlite3_step(stmt) == SQLITE_ROW {
@@ -654,11 +698,8 @@ public final class SQLiteStore {
   public func loadWorkspace(id: UUID) throws -> WorkspaceBook? {
     lock.lock()
     defer { lock.unlock() }
-    let stmt = try prepare("""
-      SELECT id, sort_order, name, state, local_revision, mode, days, periods, term,
-             active_server_json, active_dav_json, saved_servers_json, saved_davs_json, updated_at
-      FROM workspaces WHERE id = ?1;
-      """)
+    let stmt = try prepare(
+      "SELECT \(Self.workspaceSelectColumns) FROM workspaces WHERE id = ?1;")
     defer { sqlite3_finalize(stmt) }
     try bindText(stmt, 1, id.uuidString)
     if sqlite3_step(stmt) == SQLITE_ROW {
@@ -678,11 +719,8 @@ public final class SQLiteStore {
     transform: (inout WorkspaceBook) throws -> Void
   ) throws -> WorkspaceBook {
     try inTransaction {
-      let stmt = try prepare("""
-        SELECT id, sort_order, name, state, local_revision, mode, days, periods, term,
-               active_server_json, active_dav_json, saved_servers_json, saved_davs_json, updated_at
-        FROM workspaces WHERE id = ?1;
-        """)
+      let stmt = try prepare(
+        "SELECT \(Self.workspaceSelectColumns) FROM workspaces WHERE id = ?1;")
       defer { sqlite3_finalize(stmt) }
       try bindText(stmt, 1, workspaceId.uuidString)
       guard sqlite3_step(stmt) == SQLITE_ROW else {
@@ -712,6 +750,183 @@ public final class SQLiteStore {
       try upsertWorkspaceRow(copy, sortOrder: count)
       if select {
         try setMeta("active_index", String(count))
+      }
+      return try loadLibrary()
+    }
+  }
+
+  @discardableResult
+  public func renameWorkspace(id: UUID, newName: String) throws -> WorkspaceBook {
+    let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { throw SQLiteStoreError.invalidWorkspaceName }
+    return try commitWorkspaceEdit(workspaceId: id, expectedRevision: nil, bumpRevision: false) {
+      $0.name = trimmed
+    }
+  }
+
+  /// Duplicates a workspace into a brand-new independent local copy without cloning
+  /// writer identities, device tokens, sync connections, or pending candidates.
+  @discardableResult
+  public func duplicateWorkspace(id: UUID, newName: String) throws -> WorkspaceBook {
+    try inTransaction {
+      guard let original = try loadWorkspace(id: id) else {
+        throw SQLiteStoreError.workspaceNotFound(id)
+      }
+      let copy = original.duplicatedAsLocalCopy(name: newName)
+      let count = try workspaceCount()
+      try upsertWorkspaceRow(copy, sortOrder: count)
+      return copy
+    }
+  }
+
+  /// Computes deletion impact before deleting a local workspace. Remote shared directories are never deleted.
+  public func workspaceDeletionImpact(id: UUID) throws -> WorkspaceDeletionImpact {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let book = try loadWorkspace(id: id) else {
+      throw SQLiteStoreError.workspaceNotFound(id)
+    }
+    let hasUnsynced: Bool
+    let hasPending: Bool
+    if book.mode == "协同服务器", let s = book.server {
+      hasPending = s.pending != nil
+      hasUnsynced = hasPending || s.acknowledged != book.state
+    } else if book.mode == "WebDAV", let d = book.dav {
+      hasPending = d.pending != nil
+      hasUnsynced = hasPending || d.baseline == nil || d.syncedLocalRevision != book.localRevision
+    } else {
+      hasPending = false
+      hasUnsynced = false
+    }
+    let hasConflict = (try activeConflict(workspaceId: id.uuidString)) != nil
+    let savedCount = book.savedServers.count + book.savedDavs.count
+    return WorkspaceDeletionImpact(
+      workspaceId: id,
+      name: book.name,
+      mode: book.mode,
+      hasUnsyncedLocalChanges: hasUnsynced,
+      hasPendingReceipt: hasPending,
+      hasActiveConflict: hasConflict,
+      savedConnectionCount: savedCount
+    )
+  }
+
+  /// Deletes a workspace from local SQLite only (never deletes remote WebDAV or server spaces).
+  /// Returns the updated library and Keychain secret IDs belonging exclusively to the deleted workspace.
+  public func deleteWorkspace(id: UUID) throws -> (library: WorkspaceLibrary, removedSecretIds: [String]) {
+    try inTransaction {
+      let current = try loadLibrary()
+      guard current.books.count > 1 else {
+        throw SQLiteStoreError.cannotDeleteLastWorkspace
+      }
+      guard let targetIdx = current.books.firstIndex(where: { $0.id == id }) else {
+        throw SQLiteStoreError.workspaceNotFound(id)
+      }
+      let target = current.books[targetIdx]
+      let remaining = current.books.filter { $0.id != id }
+      let remainingSecrets = Set(remaining.flatMap(\.allSecretIds))
+      let removedSecrets = target.allSecretIds.filter { !remainingSecrets.contains($0) }
+
+      let remainingDavIds = Set(remaining.flatMap(\.allDavConnectionIds))
+      let removedDavIds = target.allDavConnectionIds.filter { !remainingDavIds.contains($0) }
+
+      for table in ["v3_objects", "v3_receipts", "v3_index"] {
+        for connId in removedDavIds {
+          let stmt = try prepare("DELETE FROM \(table) WHERE conn_id = ?1;")
+          defer { sqlite3_finalize(stmt) }
+          try bindText(stmt, 1, connId)
+          try stepDone(stmt)
+        }
+      }
+      for table in ["conflicts", "publish_log"] {
+        let stmt = try prepare("DELETE FROM \(table) WHERE workspace_id = ?1;")
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, 1, id.uuidString)
+        try stepDone(stmt)
+      }
+      let delStmt = try prepare("DELETE FROM workspaces WHERE id = ?1;")
+      defer { sqlite3_finalize(delStmt) }
+      try bindText(delStmt, 1, id.uuidString)
+      try stepDone(delStmt)
+
+      // Re-compact sort_order cleanly
+      for (order, book) in remaining.enumerated() {
+        let upd = try prepare("UPDATE workspaces SET sort_order = ?1 WHERE id = ?2;")
+        defer { sqlite3_finalize(upd) }
+        sqlite3_bind_int64(upd, 1, Int64(order))
+        try bindText(upd, 2, book.id.uuidString)
+        try stepDone(upd)
+      }
+
+      let newActiveIndex: Int
+      if current.index == targetIdx {
+        newActiveIndex = min(targetIdx, remaining.count - 1)
+      } else if current.index > targetIdx {
+        newActiveIndex = current.index - 1
+      } else {
+        newActiveIndex = current.index
+      }
+      try setMeta("active_index", String(max(0, min(newActiveIndex, remaining.count - 1))))
+      return (try loadLibrary(), removedSecrets)
+    }
+  }
+
+  public func setDefaultWorkspace(id: UUID) throws {
+    try inTransaction {
+      guard try loadWorkspace(id: id) != nil else {
+        throw SQLiteStoreError.workspaceNotFound(id)
+      }
+      try exec("UPDATE workspaces SET is_default = 0;")
+      let stmt = try prepare("UPDATE workspaces SET is_default = 1 WHERE id = ?1;")
+      defer { sqlite3_finalize(stmt) }
+      try bindText(stmt, 1, id.uuidString)
+      try stepDone(stmt)
+    }
+  }
+
+  public func touchWorkspaceOpened(id: UUID, at date: Date = Date()) throws {
+    try inTransaction {
+      let stmt = try prepare("UPDATE workspaces SET last_opened_at = ?1 WHERE id = ?2;")
+      defer { sqlite3_finalize(stmt) }
+      sqlite3_bind_double(stmt, 1, date.timeIntervalSince1970)
+      try bindText(stmt, 2, id.uuidString)
+      try stepDone(stmt)
+    }
+  }
+
+  /// Atomically imports one or more sanitized restored workspaces as fresh independent local spaces.
+  @discardableResult
+  public func importRestoredWorkspaces(
+    _ books: [WorkspaceBook],
+    selectFirst: Bool = true
+  ) throws -> WorkspaceLibrary {
+    guard !books.isEmpty else { return try loadLibrary() }
+    return try inTransaction {
+      let startOrder = try workspaceCount()
+      for (offset, raw) in books.enumerated() {
+        let sanitized = WorkspaceBook(
+          id: UUID(),
+          name: raw.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "恢复的课表" : raw.name,
+          state: raw.state,
+          localRevision: 0,
+          mode: "本机",
+          server: nil,
+          dav: nil,
+          savedServers: [],
+          savedDavs: [],
+          days: raw.days,
+          periods: raw.periods,
+          term: raw.term,
+          displayPrefs: raw.displayPrefs,
+          updatedAt: Date(),
+          lastOpenedAt: Date(),
+          isDefaultLaunch: false
+        )
+        try upsertWorkspaceRow(sanitized, sortOrder: startOrder + offset)
+      }
+      if selectFirst {
+        try setMeta("active_index", String(startOrder))
       }
       return try loadLibrary()
     }
