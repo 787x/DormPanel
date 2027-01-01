@@ -12,10 +12,36 @@ import {
  previewProfileOp,duplicateProfileOp,previewAdjustmentOp,moveTaskOp,reorderTasksOp,
  importPreviewDetailed,commitImportSafe,icsPreviewOp,projectRangeOp,listAcademicCourses
 } from './stage-c.js'
+const WRITE_OPS=new Set([
+ 'import','courseSave','batchCourseEdit','duplicateCourse','deleteCourseSafe',
+ 'deleteSourceSafe','deleteSource','profile','duplicateProfile','adjust','resetDay',
+ 'upsertEvent','deleteEvent','moveTask','reorderTasks','slot','remove','course','edit'
+])
+function opaqueRecords(s){
+ return (s?.sharedRecords??[])
+  .filter(r=>!d.registry.supported(r))
+  .toSorted((a,b)=>(a.typeId+'/'+a.recordId).localeCompare(b.typeId+'/'+b.recordId))
+}
 function execute({op,state={},arg:a={}}){
  if(op==='davInspect')return davInspectObject(a)
  if(op==='davVerify')return davVerifyObject(a)
  let s=d.parseAndValidateState(state)
+ const isWrite=WRITE_OPS.has(op)
+ const hadShared=s.sharedRecords!==undefined
+ let opaqueBefore=null
+ if(isWrite&&hadShared){
+  d.registry.writable(d.wireRecords(s.sharedRecords))
+  opaqueBefore=JSON.stringify(opaqueRecords(s))
+ }
+ const out=runOp(op,s,a)
+ if(isWrite&&hadShared&&out&&typeof out==='object'&&Array.isArray(out.entries)){
+  d.ensure(out.sharedRecords!==undefined,'共享记录容器不能在普通编辑中移除')
+  d.registry.writable(d.wireRecords(out.sharedRecords))
+  d.ensure(JSON.stringify(opaqueRecords(out))===opaqueBefore,'未知扩展共享记录为只读，不得修改')
+ }
+ return out
+}
+function runOp(op,s,a){
  switch(op){
  case 'inspect':{const b=Buffer.from(a.bytes,'base64'),o=decode(b);return {hash:sha(b),business:o.state?businessHash(o.state):null}}
  case 'validate':return s

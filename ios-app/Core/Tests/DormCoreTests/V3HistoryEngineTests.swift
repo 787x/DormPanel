@@ -151,4 +151,112 @@ final class V3HistoryEngineTests: XCTestCase {
     XCTAssertTrue(try engine.isInitialScanComplete())
     XCTAssertEqual(try engine.nextTodoPaths(), [dpv])
   }
+
+  func testActiveEpochsSortedByEpochNumberAndCrissCrossIsAncestor() throws {
+    let (_, engine, dir) = try makeEngine()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let ds = "11111111-1111-1111-1111-111111111111"
+    // Intentionally give epoch 2 a lexicographically smaller UUID than epoch 1
+    let e1 = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    let e2 = "00000000-0000-0000-0000-000000000002"
+    let descHash = String(repeating: "a", count: 64)
+
+    let g1Ref = V3NodeRef(role: 1, type: 2, epochId: e1, epochNumber: 1, objectId: "g1", hash: "hg1")
+    let g1Path = g1Ref.objectPath(datasetId: ds)
+    try engine.recordVerifiedNode(
+      V3NodeMeta(
+        path: g1Path, objectId: "g1", hash: "hg1", type: 2, format: 4, datasetId: ds,
+        epochId: e1, epochNumber: 1, descriptorHash: descHash, refs: [], businessHash: "bh0",
+        size: 10, root: g1Path, depth: 0, jumps: []
+      ), rawBytes: Data([1]))
+
+    // Criss-cross branches with distinct businessHashes
+    let aRef = V3NodeRef(role: 1, type: 3, epochId: e1, epochNumber: 1, objectId: "ca", hash: "hca")
+    let bRef = V3NodeRef(role: 1, type: 3, epochId: e1, epochNumber: 1, objectId: "cb", hash: "hcb")
+    let aPath = aRef.objectPath(datasetId: ds)
+    let bPath = bRef.objectPath(datasetId: ds)
+    try engine.recordVerifiedNode(
+      V3NodeMeta(
+        path: aPath, objectId: "ca", hash: "hca", type: 3, format: 4, datasetId: ds,
+        epochId: e1, epochNumber: 1, descriptorHash: descHash, refs: [g1Ref], businessHash: "bhA",
+        size: 10, root: g1Path, depth: 1, jumps: try engine.computePrimaryJumps(primaryPath: g1Path)
+      ), rawBytes: Data([2]))
+    try engine.recordVerifiedNode(
+      V3NodeMeta(
+        path: bPath, objectId: "cb", hash: "hcb", type: 3, format: 4, datasetId: ds,
+        epochId: e1, epochNumber: 1, descriptorHash: descHash, refs: [g1Ref], businessHash: "bhB",
+        size: 10, root: g1Path, depth: 1, jumps: try engine.computePrimaryJumps(primaryPath: g1Path)
+      ), rawBytes: Data([3]))
+
+    let m1Ref = V3NodeRef(role: 1, type: 3, epochId: e1, epochNumber: 1, objectId: "m1", hash: "hm1")
+    let m2Ref = V3NodeRef(role: 1, type: 3, epochId: e1, epochNumber: 1, objectId: "m2", hash: "hm2")
+    let m1Path = m1Ref.objectPath(datasetId: ds)
+    let m2Path = m2Ref.objectPath(datasetId: ds)
+    try engine.recordVerifiedNode(
+      V3NodeMeta(
+        path: m1Path, objectId: "m1", hash: "hm1", type: 3, format: 4, datasetId: ds,
+        epochId: e1, epochNumber: 1, descriptorHash: descHash, refs: [aRef, bRef],
+        businessHash: "bhM1", size: 10, root: g1Path, depth: 2,
+        jumps: try engine.computePrimaryJumps(primaryPath: aPath)
+      ), rawBytes: Data([4]))
+    try engine.recordVerifiedNode(
+      V3NodeMeta(
+        path: m2Path, objectId: "m2", hash: "hm2", type: 3, format: 4, datasetId: ds,
+        epochId: e1, epochNumber: 1, descriptorHash: descHash, refs: [bRef, aRef],
+        businessHash: "bhM2", size: 10, root: g1Path, depth: 2,
+        jumps: try engine.computePrimaryJumps(primaryPath: bPath)
+      ), rawBytes: Data([5]))
+
+    // Criss-cross non-ancestors share {a, b} with different businessHashes; isAncestor must return false, NOT throw.
+    XCTAssertFalse(try engine.isAncestor(m1Path, m2Path))
+    XCTAssertFalse(try engine.isAncestor(m2Path, m1Path))
+    XCTAssertTrue(try engine.isAncestor(aPath, m2Path))
+    XCTAssertTrue(try engine.isAncestor(bPath, m1Path))
+
+    // Epoch 2 checkpoint on m1; activeEpochs must order [e1, e2] by epochNumber ascending despite e2 < e1 lexicographically.
+    let g2Ref = V3NodeRef(role: 5, type: 2, epochId: e2, epochNumber: 2, objectId: "g2", hash: "hg2")
+    let g2Path = g2Ref.objectPath(datasetId: ds)
+    let m1Src = V3NodeRef(role: 2, type: 3, epochId: e1, epochNumber: 1, objectId: "m1", hash: "hm1")
+    try engine.recordVerifiedNode(
+      V3NodeMeta(
+        path: g2Path, objectId: "g2", hash: "hg2", type: 2, format: 4, datasetId: ds,
+        epochId: e2, epochNumber: 2, descriptorHash: descHash, refs: [m1Src],
+        businessHash: "bhM1", size: 10, root: g2Path, depth: 3,
+        jumps: try engine.computePrimaryJumps(primaryPath: m1Path)
+      ), rawBytes: Data([6]))
+    let tRef = V3NodeRef(role: 1, type: 4, epochId: e1, epochNumber: 1, objectId: "t1", hash: "ht1")
+    try engine.recordVerifiedNode(
+      V3NodeMeta(
+        path: tRef.objectPath(datasetId: ds), objectId: "t1", hash: "ht1", type: 4, format: 4,
+        datasetId: ds, epochId: e1, epochNumber: 1, descriptorHash: descHash, refs: [m1Src, g2Ref],
+        businessHash: nil, size: 10, root: g1Path, depth: 3,
+        jumps: try engine.computePrimaryJumps(primaryPath: m1Path)
+      ), rawBytes: Data([7]))
+    XCTAssertEqual(try engine.activeEpochs(), [e1, e2])
+  }
+
+  func testPersistentWalkStackResumesAcrossReopen() throws {
+    let (_, engine, dir) = try makeEngine()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    var walk = try engine.beginOrResumeWalk(rootPath: "c3", expectedHash: "h3")
+    try engine.updateWalkFrame(
+      walk, frame: V3WalkFrame(path: "c3", expectedHash: "h3", refPaths: [V3WalkRef(role: 1, path: "c2", hash: "h2")]))
+    try engine.pushWalkFrame(&walk, path: "c2", expectedHash: "h2")
+    XCTAssertEqual(walk.depth, 2)
+    XCTAssertTrue(try engine.isVisiting(walk, path: "c3"))
+
+    // Reopen SQLite database and verify walk stack survived intact
+    let reopenedStore = try SQLiteStore(url: dir.appendingPathComponent("test.sqlite"))
+    let reopenedEngine = V3IndexEngine(store: reopenedStore, connId: "conn-1")
+    var resumed = try XCTUnwrap(reopenedEngine.currentWalk())
+    XCTAssertEqual(resumed.id, walk.id)
+    XCTAssertEqual(resumed.depth, 2)
+    XCTAssertEqual(try reopenedEngine.topWalkFrame(resumed).path, "c2")
+    try reopenedEngine.popWalkFrame(&resumed, path: "c2")
+    XCTAssertEqual(try reopenedEngine.topWalkFrame(resumed).path, "c3")
+    try reopenedEngine.popWalkFrame(&resumed, path: "c3")
+    XCTAssertNil(try reopenedEngine.currentWalk())
+  }
 }

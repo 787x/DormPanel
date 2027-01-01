@@ -14,6 +14,7 @@ export function objectPath(o){
  return prefix+leaf+['','descriptor','genesis','commit','transition'][o.type]+'-'+o.objectId+'.dpv'
 }
 function candidate(o){
+ if(o.state?.sharedRecords!==undefined)sharedRegistry.writable(wireRecords(o.state.sharedRecords))
  const bytes=encode(o,{registry:sharedRegistry})
  return {path:objectPath(o),bytes:bytes.toString('base64'),hash:sha(bytes),type:o.type,objectId:o.objectId,epochId:o.epochId,epochNumber:o.epochNumber,datasetId:o.datasetId,descriptorHash:o.descriptorHash}
 }
@@ -185,6 +186,7 @@ export function davPlanIncremental(local,{
  commonPath=null,
  commonState=null,
  tipCommonState=null,
+ carrierCommonState=null,
  localBaseState=null,
  lateCommonPath=null,
  convergenceRotations=0,
@@ -251,6 +253,7 @@ export function davPlanIncremental(local,{
  const carrierNode=tipNodes[parents[0]]
  const identity={format,datasetId:descriptor.datasetId,descriptorHash:descriptor.hash}
  const tipBase=tipCommonState??commonState??initial
+ const carrierBase=carrierCommonState??tipCommonState??commonState??initial
  const hasParallelEqualGen=other.some(p=>tipNodes[p].epochNumber>=carrierNode.epochNumber)
 
  // Fast-path for equivalent frontiers when local has no diverging edits.
@@ -271,28 +274,43 @@ export function davPlanIncremental(local,{
 
  // Perform technical rotation (parallel equal-generation convergence or epoch >= 160)
  // BEFORE prompting for local merge conflicts, so user conflict decisions are never lost across ROTATE.
+ // However, if the carrier epoch itself has conflicting parent branches (resolveSourceFirst),
+ // fall through to conflict resolution and publish a converging commit first (mirrors Android SyncV3Engine).
+ let resolveSourceFirst=false
  if(hasParallelEqualGen||count>=160){
   ensure(count<256,'当前分代已满')
   ensure(count<255,'当前分代缺少换代证明空间')
-  if(other.length)ensure(convergenceRotations<4,'并行分代汇聚重试已达上限，已保留本机候选')
   const parentStates=parents.map(p=>tipStates[p])
-  const carrierMerged=parentStates.length===1?parentStates[0]:joinStates(tipBase,parentStates)
-  const sourceRefs=parents.map(p=>ref(tipNodes[p],2))
-  const nextEpochId=randomUUID()
-  const checkpointObj={...fresh(),...identity,type:2,epochId:nextEpochId,epochNumber:carrierNode.epochNumber+1,refs:sourceRefs,state:carrierMerged}
-  const checkpointCand=candidate(checkpointObj)
-  const link=ref({...checkpointObj,hash:checkpointCand.hash},5)
-  const transitionObj={...fresh(),...identity,type:4,epochId:carrier,epochNumber:carrierNode.epochNumber,refs:[...sourceRefs,link],state:null}
-  const transitionCand=candidate(transitionObj)
-  return {
-   status:'ROTATE',
-   objects:[checkpointCand,transitionCand],
-   targetEpoch:nextEpochId,
-   isConvergence:other.length>0,
-   activeEpoch:nextEpochId,
-   baseline:tipNodes[parents[0]].hash,
-   baselinePath:parents[0],
-   state:local
+  let carrierMerged=null
+  if(parentStates.length===1){
+   carrierMerged=parentStates[0]
+  }else{
+   try{
+    carrierMerged=joinStates(carrierBase,parentStates)
+   }catch(e){
+    if(!String(e.message).includes('冲突'))throw e
+    resolveSourceFirst=true
+   }
+  }
+  if(!resolveSourceFirst){
+   if(other.length)ensure(convergenceRotations<4,'并行分代汇聚重试已达上限，已保留本机候选')
+   const sourceRefs=parents.map(p=>ref(tipNodes[p],2))
+   const nextEpochId=randomUUID()
+   const checkpointObj={...fresh(),...identity,type:2,epochId:nextEpochId,epochNumber:carrierNode.epochNumber+1,refs:sourceRefs,state:carrierMerged}
+   const checkpointCand=candidate(checkpointObj)
+   const link=ref({...checkpointObj,hash:checkpointCand.hash},5)
+   const transitionObj={...fresh(),...identity,type:4,epochId:carrier,epochNumber:carrierNode.epochNumber,refs:[...sourceRefs,link],state:null}
+   const transitionCand=candidate(transitionObj)
+   return {
+    status:'ROTATE',
+    objects:[checkpointCand,transitionCand],
+    targetEpoch:nextEpochId,
+    isConvergence:other.length>0,
+    activeEpoch:nextEpochId,
+    baseline:tipNodes[parents[0]].hash,
+    baselinePath:parents[0],
+    state:local
+   }
   }
  }
 
@@ -328,7 +346,7 @@ export function davPlanIncremental(local,{
  }
 
  ensure(count<256,'当前分代已满')
- ensure(count<192,'分代容量余量不足，需先换代')
+ ensure(count<192||(resolveSourceFirst&&count<255),'分代容量余量不足，需先换代')
  const refs=parents.map(p=>ref(tipNodes[p],1))
  const eligibleLate=other.filter(p=>tipNodes[p].epochNumber<carrierNode.epochNumber)
  if(eligibleLate.length){
