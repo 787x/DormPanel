@@ -132,6 +132,42 @@ public struct V3ScanTask: Equatable, Sendable {
   public let auditCursor: V3AuditCursor?
 }
 
+public struct V3WalkControl: Codable, Equatable, Sendable {
+  public let id: String
+  public let root: String
+  public var depth: Int
+
+  public init(id: String, root: String, depth: Int) {
+    self.id = id
+    self.root = root
+    self.depth = depth
+  }
+}
+
+public struct V3WalkRef: Codable, Equatable, Sendable {
+  public let role: Int
+  public let path: String
+  public let hash: String
+
+  public init(role: Int, path: String, hash: String) {
+    self.role = role
+    self.path = path
+    self.hash = hash
+  }
+}
+
+public struct V3WalkFrame: Codable, Equatable, Sendable {
+  public let path: String
+  public let expectedHash: String?
+  public var refPaths: [V3WalkRef]?
+
+  public init(path: String, expectedHash: String?, refPaths: [V3WalkRef]? = nil) {
+    self.path = path
+    self.expectedHash = expectedHash
+    self.refPaths = refPaths
+  }
+}
+
 public enum V3IndexError: LocalizedError, Equatable {
   case duplicateObjectId(String)
   case immutableIdentityChanged(String)
@@ -423,6 +459,7 @@ public final class V3IndexEngine {
         connId: connId, ns: "node", key: meta.path, valueJson: try encodeJSON(meta))
       try store.indexRemove(connId: connId, ns: "todo", key: meta.path)
       try store.indexRemove(connId: connId, ns: "error", key: meta.path)
+      try store.removeStagedV3Object(connId: connId, path: meta.path)
 
       if meta.type != 1 {
         let pathPayload = try encodeJSON(["path": meta.path])
@@ -435,6 +472,113 @@ public final class V3IndexEngine {
           try store.indexPut(
             connId: connId, ns: "activate", key: meta.path, valueJson: pathPayload)
         }
+      }
+    }
+  }
+
+  // MARK: - Persistent Verification Walk (mirrors Android SyncV3History.verify)
+
+  public func currentWalk() throws -> V3WalkControl? {
+    guard let raw = try store.indexGet(connId: connId, ns: "control", key: "walk") else {
+      return nil
+    }
+    return try decodeJSON(raw, as: V3WalkControl.self)
+  }
+
+  public func beginOrResumeWalk(rootPath: String, expectedHash: String?) throws -> V3WalkControl {
+    if let existing = try currentWalk() {
+      return existing
+    }
+    let walk = V3WalkControl(id: UUID().uuidString.lowercased(), root: rootPath, depth: 1)
+    let frame = V3WalkFrame(path: rootPath, expectedHash: expectedHash, refPaths: nil)
+    try store.inTransaction {
+      try store.indexPut(
+        connId: connId, ns: "control", key: "walk", valueJson: try encodeJSON(walk))
+      try store.indexPut(
+        connId: connId, ns: "stack:\(walk.id)", key: "0", valueJson: try encodeJSON(frame))
+    }
+    return walk
+  }
+
+  public func topWalkFrame(_ walk: V3WalkControl) throws -> V3WalkFrame {
+    guard walk.depth > 0,
+      let raw = try store.indexGet(connId: connId, ns: "stack:\(walk.id)", key: String(walk.depth - 1))
+    else {
+      throw V3IndexError.unverifiedAncestor("缺少持久化验证栈帧：\(walk.root)")
+    }
+    return try decodeJSON(raw, as: V3WalkFrame.self)
+  }
+
+  public func updateWalkFrame(_ walk: V3WalkControl, frame: V3WalkFrame) throws {
+    let key = String(walk.depth - 1)
+    try store.inTransaction {
+      try store.indexPut(
+        connId: connId, ns: "stack:\(walk.id)", key: key, valueJson: try encodeJSON(frame))
+      try store.indexPut(
+        connId: connId, ns: "visiting:\(walk.id)", key: frame.path,
+        valueJson: try encodeJSON(["depth": walk.depth]))
+    }
+  }
+
+  public func isVisiting(_ walk: V3WalkControl, path: String) throws -> Bool {
+    try store.indexGet(connId: connId, ns: "visiting:\(walk.id)", key: path) != nil
+  }
+
+  public func pushWalkFrame(_ walk: inout V3WalkControl, path: String, expectedHash: String?) throws {
+    let nextKey = String(walk.depth)
+    let frame = V3WalkFrame(path: path, expectedHash: expectedHash, refPaths: nil)
+    var updated = walk
+    updated.depth += 1
+    try store.inTransaction {
+      try store.indexPut(
+        connId: connId, ns: "stack:\(walk.id)", key: nextKey, valueJson: try encodeJSON(frame))
+      try store.indexPut(
+        connId: connId, ns: "control", key: "walk", valueJson: try encodeJSON(updated))
+    }
+    walk = updated
+  }
+
+  public func popWalkFrame(_ walk: inout V3WalkControl, path: String) throws {
+    let key = String(walk.depth - 1)
+    var updated = walk
+    updated.depth -= 1
+    try store.inTransaction {
+      try store.indexRemove(connId: connId, ns: "visiting:\(walk.id)", key: path)
+      try store.indexRemove(connId: connId, ns: "stack:\(walk.id)", key: key)
+      if updated.depth > 0 {
+        try store.indexPut(
+          connId: connId, ns: "control", key: "walk", valueJson: try encodeJSON(updated))
+      } else {
+        try store.indexRemove(connId: connId, ns: "control", key: "walk")
+        try store.indexRemoveNamespace(connId: connId, ns: "stack:\(walk.id)")
+        try store.indexRemoveNamespace(connId: connId, ns: "visiting:\(walk.id)")
+      }
+    }
+    walk = updated
+  }
+
+  public func finishWalk(_ walk: V3WalkControl) throws {
+    try store.inTransaction {
+      try store.indexRemove(connId: connId, ns: "control", key: "walk")
+      try store.indexRemoveNamespace(connId: connId, ns: "stack:\(walk.id)")
+      try store.indexRemoveNamespace(connId: connId, ns: "visiting:\(walk.id)")
+    }
+  }
+
+  public func failWalk(_ walk: V3WalkControl, reason: String, permanent: Bool) throws {
+    try store.inTransaction {
+      try store.indexPut(
+        connId: connId, ns: "error", key: walk.root,
+        valueJson: try encodeJSON(["reason": String(reason.prefix(512))]))
+      if permanent {
+        try store.indexPut(
+          connId: connId, ns: "failedWalk", key: walk.id,
+          valueJson: try encodeJSON([
+            "root": walk.root, "depth": String(walk.depth), "reason": String(reason.prefix(512)),
+          ]))
+        try store.indexRemove(connId: connId, ns: "control", key: "walk")
+        try store.indexRemoveNamespace(connId: connId, ns: "stack:\(walk.id)")
+        try store.indexRemoveNamespace(connId: connId, ns: "visiting:\(walk.id)")
       }
     }
   }
@@ -499,16 +643,20 @@ public final class V3IndexEngine {
     return rows.map(\.key).sorted()
   }
 
+  /// Returns active epoch IDs ordered by ascending `epochNumber` (tie-broken by `epochId`),
+  /// so `.suffix(8)` always refreshes the most recent active generations.
   public func activeEpochs() throws -> [String] {
     let currentTips = try tips()
-    var seen = Set<String>()
-    var ordered = [String]()
+    var byEpoch = [String: Int]()
     for p in currentTips {
-      if let n = try node(p), seen.insert(n.epochId).inserted {
-        ordered.append(n.epochId)
+      if let n = try node(p) {
+        byEpoch[n.epochId] = max(byEpoch[n.epochId] ?? n.epochNumber, n.epochNumber)
       }
     }
-    return ordered
+    return byEpoch.sorted { lhs, rhs in
+      if lhs.value != rhs.value { return lhs.value < rhs.value }
+      return lhs.key < rhs.key
+    }.map(\.key)
   }
 
   // MARK: - Ancestry & Common Baseline
@@ -548,7 +696,15 @@ public final class V3IndexEngine {
       if allDescend { return [p] }
     }
 
-    // Bounded multi-source BFS over causal parent edges
+    let proofKey = paths.joined(separator: "\n")
+    if let cachedRaw = try store.indexGet(connId: connId, ns: "proof", key: proofKey),
+      let cached = try? decodeJSON(cachedRaw, as: [String].self),
+      !cached.isEmpty
+    {
+      return cached
+    }
+
+    // Bounded multi-source BFS over causal parent edges with covered-ancestor pruning
     var seenBits = [String: Set<Int>]()
     var queue = [(path: String, bit: Int)]()
     var commonTips = Set<String>()
@@ -565,6 +721,7 @@ public final class V3IndexEngine {
       if work > 32768 { throw V3IndexError.ambiguousCommonBaseline }
       let item = queue[cursor]
       cursor += 1
+      if coveredCommon.contains(item.path) { continue }
       guard let n = try node(item.path) else {
         throw V3IndexError.unverifiedAncestor(item.path)
       }
@@ -572,18 +729,18 @@ public final class V3IndexEngine {
       if bits.insert(item.bit).inserted {
         seenBits[item.path] = bits
         if bits.count == paths.count {
-          if !coveredCommon.contains(item.path) {
-            commonTips.insert(item.path)
-          }
+          commonTips.insert(item.path)
           for r in n.causalRefs {
             let parent = r.objectPath(datasetId: n.datasetId)
             coveredCommon.insert(parent)
             commonTips.remove(parent)
           }
+          // Prune: no ancestor of a common tip can be a minimal common tip.
+          continue
         }
         for r in n.causalRefs {
           let parent = r.objectPath(datasetId: n.datasetId)
-          if seenBits[parent]?.contains(item.bit) != true {
+          if !coveredCommon.contains(parent), seenBits[parent]?.contains(item.bit) != true {
             queue.append((parent, item.bit))
           }
         }
@@ -598,12 +755,42 @@ public final class V3IndexEngine {
     guard hashes.count == 1 else {
       throw V3IndexError.ambiguousCommonBaseline
     }
+    try store.indexPut(connId: connId, ns: "proof", key: proofKey, valueJson: try encodeJSON(result))
     return result
   }
 
+  /// Checks whether `a` is a causal ancestor of `b` without relying on unique-common-baseline
+  /// businessHash agreement (so unrelated criss-cross merges never throw falsely).
   public func isAncestor(_ a: String, _ b: String) throws -> Bool {
+    if a == b { return true }
     if try primaryAncestor(a, b) { return true }
-    return try commonCandidates([a, b]).contains(a)
+    guard let target = try node(a) else { throw V3IndexError.unverifiedAncestor(a) }
+    guard let start = try node(b) else { throw V3IndexError.unverifiedAncestor(b) }
+    if target.depth >= start.depth { return false }
+
+    var visited = Set<String>([b])
+    var queue = [b]
+    var cursor = 0
+    var work = 0
+    while cursor < queue.count {
+      work += 1
+      if work > 32768 { throw V3IndexError.ambiguousCommonBaseline }
+      let curPath = queue[cursor]
+      cursor += 1
+      guard let cur = try node(curPath) else {
+        throw V3IndexError.unverifiedAncestor(curPath)
+      }
+      for r in cur.causalRefs {
+        let parent = r.objectPath(datasetId: cur.datasetId)
+        if parent == a { return true }
+        if visited.insert(parent).inserted {
+          if let pNode = try node(parent), pNode.depth >= target.depth {
+            queue.append(parent)
+          }
+        }
+      }
+    }
+    return false
   }
 
   public func common(_ paths: [String]) throws -> String {

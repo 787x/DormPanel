@@ -99,7 +99,7 @@ public enum EndpointPolicy {
     guard isPrivate else {
       throw EndpointPolicyError.publicHTTPNotAllowed(host: host)
     }
-    guard allowInsecureLocalHTTP || isDefaultECS else {
+    guard allowInsecureLocalHTTP else {
       throw EndpointPolicyError.localHTTPRequiresConfirmation(host: host)
     }
     return ValidatedEndpoint(
@@ -132,7 +132,7 @@ public struct NetworkDiagnostic: Equatable, Sendable {
         return NetworkDiagnostic(
           category: "ATS 传输安全拦截",
           summary: "iOS 系统阻止了该地址的明文 HTTP 连接",
-          suggestion: "iOS 允许标准局域网（如 192.168.x.x / 10.x.x.x / .local）和默认协同地址的 HTTP；其他内网/公网地址请配置 HTTPS 反向代理。"
+          suggestion: "iOS ATS 仅放行标准局域网（192.168.x.x / 10.x.x.x / .local），不支持为 IP 字面量（含 Tailscale 100.x）添加例外。请为服务器配置 HTTPS 域名反代。"
         )
       case .serverCertificateUntrusted, .serverCertificateHasBadDate,
         .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot, .secureConnectionFailed:

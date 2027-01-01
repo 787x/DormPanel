@@ -325,10 +325,20 @@ public final class SQLiteStore {
         );
         """)
       try exec("""
+        CREATE TABLE IF NOT EXISTS v3_staging (
+          conn_id TEXT NOT NULL,
+          path TEXT NOT NULL,
+          hash TEXT NOT NULL,
+          raw_bytes BLOB NOT NULL,
+          updated_at REAL NOT NULL,
+          PRIMARY KEY (conn_id, path)
+        );
+        """)
+      try exec("""
         CREATE INDEX IF NOT EXISTS idx_publish_log_ws
         ON publish_log(workspace_id, id DESC);
         """)
-      try setMeta("schema_version", "2")
+      try setMeta("schema_version", "3")
     }
   }
 
@@ -820,7 +830,7 @@ public final class SQLiteStore {
       let remainingDavIds = Set(remaining.flatMap(\.allDavConnectionIds))
       let removedDavIds = target.allDavConnectionIds.filter { !remainingDavIds.contains($0) }
 
-      for table in ["v3_objects", "v3_receipts", "v3_index"] {
+      for table in ["v3_objects", "v3_receipts", "v3_index", "v3_staging"] {
         for connId in removedDavIds {
           let stmt = try prepare("DELETE FROM \(table) WHERE conn_id = ?1;")
           defer { sqlite3_finalize(stmt) }
@@ -1044,6 +1054,71 @@ public final class SQLiteStore {
     }
   }
 
+  /// Stores downloaded but not-yet-ancestor-verified bytes on disk so bounded multi-round
+  /// cold-join verification never re-downloads objects or holds deep chains in memory.
+  /// Never writes to `v3_receipts` or `v3_objects` until full verification succeeds.
+  public func putStagedV3Object(connId: String, path: String, hash: String, rawBytes: Data) throws {
+    try inTransaction {
+      if let receiptHash = try v3ReceiptHash(connId: connId, path: path), receiptHash != hash {
+        throw SQLiteStoreError.immutableObjectIdentityChanged(path: path)
+      }
+      let stmt = try prepare("""
+        INSERT OR REPLACE INTO v3_staging(conn_id, path, hash, raw_bytes, updated_at)
+        VALUES(?1, ?2, ?3, ?4, ?5);
+        """)
+      defer { sqlite3_finalize(stmt) }
+      try bindText(stmt, 1, connId)
+      try bindText(stmt, 2, path)
+      try bindText(stmt, 3, hash)
+      try bindBlob(stmt, 4, rawBytes)
+      sqlite3_bind_double(stmt, 5, Date().timeIntervalSince1970)
+      try stepDone(stmt)
+    }
+  }
+
+  public func getStagedV3Object(connId: String, path: String) throws -> (hash: String, rawBytes: Data)? {
+    lock.lock()
+    defer { lock.unlock() }
+    let stmt = try prepare(
+      "SELECT hash, raw_bytes FROM v3_staging WHERE conn_id = ?1 AND path = ?2;")
+    defer { sqlite3_finalize(stmt) }
+    try bindText(stmt, 1, connId)
+    try bindText(stmt, 2, path)
+    guard try hasRow(stmt) else { return nil }
+    return (colText(stmt, 0) ?? "", colBlob(stmt, 1))
+  }
+
+  public func removeStagedV3Object(connId: String, path: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    let stmt = try prepare("DELETE FROM v3_staging WHERE conn_id = ?1 AND path = ?2;")
+    defer { sqlite3_finalize(stmt) }
+    try bindText(stmt, 1, connId)
+    try bindText(stmt, 2, path)
+    try stepDone(stmt)
+  }
+
+  public func stagedV3ObjectCount(connId: String) throws -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    let stmt = try prepare("SELECT COUNT(*) FROM v3_staging WHERE conn_id = ?1;")
+    defer { sqlite3_finalize(stmt) }
+    try bindText(stmt, 1, connId)
+    return try hasRow(stmt) ? Int(sqlite3_column_int64(stmt, 0)) : 0
+  }
+
+  /// Removes all cached V3 objects, receipts, staging blobs, and index rows for a removed connection.
+  public func deleteV3ConnectionData(connId: String) throws {
+    try inTransaction {
+      for table in ["v3_objects", "v3_receipts", "v3_index", "v3_staging"] {
+        let stmt = try prepare("DELETE FROM \(table) WHERE conn_id = ?1;")
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, 1, connId)
+        try stepDone(stmt)
+      }
+    }
+  }
+
   // MARK: - V3 Paged Incremental Index
 
   public func indexGet(connId: String, ns: String, key: String) throws -> String? {
@@ -1086,6 +1161,16 @@ public final class SQLiteStore {
     try bindText(stmt, 1, connId)
     try bindText(stmt, 2, ns)
     try bindText(stmt, 3, key)
+    try stepDone(stmt)
+  }
+
+  public func indexRemoveNamespace(connId: String, ns: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    let stmt = try prepare("DELETE FROM v3_index WHERE conn_id = ?1 AND ns = ?2;")
+    defer { sqlite3_finalize(stmt) }
+    try bindText(stmt, 1, connId)
+    try bindText(stmt, 2, ns)
     try stepDone(stmt)
   }
 
@@ -1216,25 +1301,50 @@ public final class SQLiteStore {
 
   public func resolveConflict(id: String, choiceJson: String?) throws {
     try inTransaction {
+      let wsStmt = try prepare("SELECT workspace_id FROM conflicts WHERE id = ?1;")
+      defer { sqlite3_finalize(wsStmt) }
+      try bindText(wsStmt, 1, id)
+      let workspaceId = try hasRow(wsStmt) ? colText(wsStmt, 0) : nil
+
       let stmt = try prepare(
-        "UPDATE conflicts SET resolved_at = ?2, choice_json = ?3 WHERE id = ?1;")
+        "UPDATE conflicts SET resolved_at = ?2, choice_json = ?3, payload_json = '{}' WHERE id = ?1;")
       defer { sqlite3_finalize(stmt) }
       try bindText(stmt, 1, id)
       sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
       try bindText(stmt, 3, choiceJson)
       try stepDone(stmt)
+
+      if let workspaceId {
+        try trimResolvedConflicts(workspaceId: workspaceId)
+      }
     }
   }
 
   public func clearActiveConflicts(workspaceId: String) throws {
     try inTransaction {
       let stmt = try prepare(
-        "UPDATE conflicts SET resolved_at = ?2 WHERE workspace_id = ?1 AND resolved_at IS NULL;")
+        "UPDATE conflicts SET resolved_at = ?2, payload_json = '{}' WHERE workspace_id = ?1 AND resolved_at IS NULL;")
       defer { sqlite3_finalize(stmt) }
       try bindText(stmt, 1, workspaceId)
       sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
       try stepDone(stmt)
+      try trimResolvedConflicts(workspaceId: workspaceId)
     }
+  }
+
+  private func trimResolvedConflicts(workspaceId: String, keep: Int = 20) throws {
+    let trim = try prepare("""
+      DELETE FROM conflicts
+      WHERE workspace_id = ?1 AND resolved_at IS NOT NULL AND id NOT IN (
+        SELECT id FROM conflicts
+        WHERE workspace_id = ?1 AND resolved_at IS NOT NULL
+        ORDER BY resolved_at DESC LIMIT ?2
+      );
+      """)
+    defer { sqlite3_finalize(trim) }
+    try bindText(trim, 1, workspaceId)
+    sqlite3_bind_int64(trim, 2, Int64(keep))
+    try stepDone(trim)
   }
 
   public func appendPublishLog(

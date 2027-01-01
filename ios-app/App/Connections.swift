@@ -341,6 +341,7 @@ struct Connections: View {
         book.savedDavs.removeAll { $0.id == d.id }
         if book.dav?.id == d.id { book.dav = book.savedDavs.first }
       }
+      store.deleteV3ConnectionDataIfUnused(connId: d.id.uuidString)
       Vault.delete(d.secret)
     }
   }
@@ -515,17 +516,28 @@ struct ConflictReview: View {
   }
 
   func resolve(_ choices: [String: String]?) {
-    store.attempt {
-      let snapshot = store.book
-      let result = try SyncDecision.plan(for: snapshot, row: row, choices: choices, run: store.domain.call)
-      _ = try store.updateWorkspace(id: snapshot.id, expectedRevision: snapshot.localRevision,
-        bumpRevision: result.state != snapshot.state, conflictChange: result.change) { current in
+    guard !store.busy else { return }
+    let snapshot = store.book
+    store.busy = true
+    Task {
+      defer { store.busy = false }
+      do {
+        let result = try await SyncDecision.planAsync(
+          for: snapshot, row: row, choices: choices, run: store.domain.run)
+        _ = try store.updateWorkspace(
+          id: snapshot.id, expectedRevision: snapshot.localRevision,
+          bumpRevision: result.state != snapshot.state, conflictChange: result.change
+        ) { current in
           guard current.dav?.id == result.dav.id else { throw SyncRecoveryError.staleDecision }
           current.state = result.state
           current.dav = result.dav
         }
-      if !result.needsReview {
-        Task { if store.book.id == snapshot.id { await store.sync() } }
+        store.busy = false
+        if !result.needsReview && store.book.id == snapshot.id {
+          await store.sync()
+        }
+      } catch {
+        store.message = error.localizedDescription
       }
     }
   }
@@ -549,11 +561,11 @@ private struct RenewCredentials: View {
         Button("创建独立的本机副本") {
           guard !store.busy, store.book.dav?.pending != nil else { return }
           store.attempt {
-            var lib = store.library
-            let copy = Book(name: store.book.name + " · 本机副本", state: store.book.state)
-            lib.index = lib.books.count
-            lib.books.append(copy)
-            try store.persist(lib)
+            let copy = try store.duplicateWorkspace(
+              id: store.book.id, name: store.book.name + " · 本机副本")
+            if let idx = store.library.books.firstIndex(where: { $0.id == copy.id }) {
+              store.select(idx)
+            }
             store.status = "本机副本已创建，原课表继续保留待确认的提交"
           }
         }

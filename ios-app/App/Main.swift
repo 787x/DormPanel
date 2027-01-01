@@ -253,7 +253,8 @@ extension Store {
   func scheduleRefresh() {
     let id = "com.dormpanel.timetable.refresh"
     BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
-    guard !ready || book.mode != "本机",
+    let hasCloudWorkspace = !ready || library.books.contains { $0.mode != "本机" }
+    guard hasCloudWorkspace,
       UserDefaults.standard.object(forKey: "background") as? Bool != false
     else { return }
     let r = BGAppRefreshTaskRequest(identifier: id)
@@ -264,7 +265,12 @@ extension Store {
     guard UserDefaults.standard.object(forKey: "background") as? Bool != false else { return }
     scheduleRefresh()
     guard UIApplication.shared.isProtectedDataAvailable else { return }
-    await sync()
+    loadIfAvailable()
+    let targets = library.books.filter { $0.mode != "本机" }.map(\.id)
+    for id in targets {
+      guard !Task.isCancelled else { break }
+      await sync(workspaceId: id)
+    }
     AppleServices.refresh(self)
     await AppleServices.work?.value
   }

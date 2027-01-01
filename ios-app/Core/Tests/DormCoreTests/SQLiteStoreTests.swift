@@ -16,8 +16,14 @@ final class SQLiteStoreTests: XCTestCase {
     XCTAssertTrue(https.isHTTPS)
     XCTAssertFalse(https.isPrivateOrLocal)
 
-    // Default ECS address allowed over HTTP
-    let ecs = try EndpointPolicy.validate("http://100.93.75.119:8780")
+    // Default ECS address is private/CGNAT and requires explicit HTTP confirmation
+    XCTAssertThrowsError(
+      try EndpointPolicy.validate("http://100.93.75.119:8780", allowInsecureLocalHTTP: false)
+    ) { err in
+      XCTAssertEqual(
+        err as? EndpointPolicyError, .localHTTPRequiresConfirmation(host: "100.93.75.119"))
+    }
+    let ecs = try EndpointPolicy.validate("http://100.93.75.119:8780", allowInsecureLocalHTTP: true)
     XCTAssertFalse(ecs.isHTTPS)
     XCTAssertTrue(ecs.isKnownECSDefault)
 
@@ -236,5 +242,33 @@ final class SQLiteStoreTests: XCTestCase {
 
     dav.finishRotation()
     XCTAssertTrue(dav.canCreate("dataset-1/epochs/aa/commit-1.dpv"))
+  }
+
+  func testV3StagingConnectionCleanupAndConflictTrimming() throws {
+    let dir = try tempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = try SQLiteStore(url: dir.appendingPathComponent("DormPanel.sqlite"))
+    let conn = "conn-clean"
+    try store.putStagedV3Object(connId: conn, path: "p/a.dpv", hash: "h1", rawBytes: Data([1, 2]))
+    XCTAssertEqual(try store.stagedV3ObjectCount(connId: conn), 1)
+    XCTAssertEqual(try store.getStagedV3Object(connId: conn, path: "p/a.dpv")?.hash, "h1")
+    try store.indexPut(connId: conn, ns: "scan", key: "dataset-1/", valueJson: "{}")
+
+    try store.deleteV3ConnectionData(connId: conn)
+    XCTAssertEqual(try store.stagedV3ObjectCount(connId: conn), 0)
+    XCTAssertEqual(try store.indexCount(connId: conn, ns: "scan"), 0)
+
+    // Resolved conflicts should compact payloads and trim beyond 20 rows.
+    let wsId = try store.loadLibrary().books[0].id.uuidString
+    for i in 0..<25 {
+      let row = StoredConflict(
+        id: "c-\(i)", workspaceId: wsId, kind: "dav-merge",
+        payloadJson: String(repeating: "a", count: 1024),
+        localRevision: i, createdAt: Date().addingTimeInterval(Double(i)))
+      try store.saveConflict(row)
+      try store.resolveConflict(id: row.id, choiceJson: "{\"k\":\"local\"}")
+    }
+    XCTAssertNil(try store.activeConflict(workspaceId: wsId))
   }
 }

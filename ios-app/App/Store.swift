@@ -317,6 +317,21 @@ private struct ProjectionKey: Hashable {
     refreshSyncIndicators()
   }
 
+  func reloadFromSQLite() {
+    guard !preview, let db = sqlite, var reloaded = try? db.loadLibrary() else { return }
+    let currentId = book.id
+    reloaded.index = reloaded.books.firstIndex { $0.id == currentId } ?? reloaded.index
+    broadcastLibrary(reloaded)
+  }
+
+  func deleteV3ConnectionDataIfUnused(connId: String) {
+    guard !preview, let db = sqlite else { return }
+    let stillUsed = library.books.contains { $0.allDavConnectionIds.contains(connId) }
+    if !stillUsed {
+      try? db.deleteV3ConnectionData(connId: connId)
+    }
+  }
+
   func persist(_ next: Library) throws {
     if preview {
       library = next

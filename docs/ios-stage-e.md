@@ -37,3 +37,13 @@
 - [ ] [B](ios-stage-b.md) 使用隔离 WebDAV 目录、签名 iOS、Android Phone 和 fnOS 重跑双格式。分断网、PUT 成功丢响应、回执时强退、重启后编辑、旧对象损坏、磁盘满逐项核对版本和业务身份。记录设备型号、系统、网络、步骤、回读次数和脱敏结果。
 - [ ] [C](ios-stage-c.md) 复验加密备份、空库恢复、共享记录与本地覆盖，确认恢复副本没有沿用原连接或发布候选。
 - [ ] [D](ios-stage-d.md) 复验升级安装、App Group、Widget、通知、锁屏、实时活动、性能和长时耗电，分开记录签名测试与公开发布。
+
+## 后续可靠性与工程化加固
+
+针对阶段 E 代码审查发现的长历史冷加入、换代边界与工程测试缺口，追加以下修复并接入 CI：
+
+- **长历史冷加入断点续跑**：`SQLiteStore`（schema v3）新增 `v3_staging` 暂存表，`V3IndexEngine` 持久化验证栈（`control:walk` / `stack:*` / `visiting:*`），`DAVSyncRunner` 落盘暂存已下载对象，单轮预算中断或重启后无缝续跑、零重复下载，消除 >500 提交冷加入活锁与内存堆积。
+- **WebDAV v3 换代与前向兼容对齐**：`dav.js` 的 `ROTATE` 检查点改用 `carrierCommonState`（`common(parents)`）与 `davVerifyObject`/Android/fnOS 校验一致；分代容量 `>= 160` 遇同代冲突分支时按 `resolveSourceFirst` 先解冲突再换代；`entry.js` 与 `dav.js` 补齐 `sharedRegistry.writable(...)` 与未知可选共享记录只读保护。
+- **生产同步引擎进入 `DormCore` 单测**：将 `DAVSyncRunner` 与 `ServerSyncRunner` 从 `App/Network.swift` 抽离到 `DormCore` 并以可替换传输层驱动真实 SQLite 回归测试（深链冷加入断点续跑、PUT 超时/404 防重传、协同服务器幂等重试与并发回放、切换连接防覆盖）。
+- **边界与资源清理**：`V3IndexEngine.activeEpochs()` 按分代数排序、`isAncestor` 改用直接有界 BFS 避免 criss-cross 误抛；移除 WebDAV 连接清理孤儿缓存、已解决冲突自动压缩并裁剪、`ConflictReview` 异步解冲突、应急副本改走事务 `duplicateWorkspace`、`EndpointPolicy` 统一要求内网 HTTP 显式确认、后台刷新覆盖全部云端工作区。
+
