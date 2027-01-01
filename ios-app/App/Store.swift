@@ -112,7 +112,8 @@ private struct ProjectionKey: Hashable {
   @Published var wsConnected = false
   @Published var lastDiagnostic: NetworkDiagnostic?
   @Published var message: String?
-  @Published var conflict: String?
+  @Published private(set) var activeDecision: StoredConflict?
+  var conflict: String? { activeDecision?.payloadJson }
   @Published private(set) var ready = false
 
   // Shared across all windows so writes serialize through one SQLite transaction entry.
@@ -239,11 +240,18 @@ private struct ProjectionKey: Hashable {
 
   func refreshConflictState() {
     guard !preview, let db = sqlite else { return }
-    if let stored = try? db.activeConflict(workspaceId: book.id.uuidString) {
-      conflict = stored.payloadJson
-    } else {
-      conflict = nil
+    do {
+      activeDecision = try db.activeConflict(workspaceId: book.id.uuidString)
+    } catch {
+      ready = false
+      message = "无法读取冲突记录，已暂停同步。" + error.localizedDescription
     }
+  }
+
+  func auditCurrent(_ dav: DAV) -> Bool {
+    guard let db = sqlite, let diag = try? db.v3Diagnostics(connId: dav.id.uuidString),
+      diag.initialComplete, diag.pendingScans == 0, diag.pendingTodos == 0, diag.observedErrors == 0 else { return false }
+    return (try? db.auditCurrent(dav.id.uuidString)) == true
   }
 
   func refreshSyncIndicators() {
@@ -283,7 +291,7 @@ private struct ProjectionKey: Hashable {
       } else if d.baseline != nil && d.syncedLocalRevision != book.localRevision {
         phase = .pendingUpload
         evidence = .localOnly
-      } else if d.oldHistoryAuditComplete {
+      } else if auditCurrent(d) {
         phase = .idle
         evidence = .oldHistoryAuditComplete
       } else if d.baseline != nil {
@@ -350,6 +358,7 @@ private struct ProjectionKey: Hashable {
     id: UUID,
     expectedRevision: Int? = nil,
     bumpRevision: Bool = false,
+    conflictChange: ConflictChange = .unchanged,
     _ edit: (inout Book) throws -> Void
   ) throws -> Book {
     if preview {
@@ -373,7 +382,7 @@ private struct ProjectionKey: Hashable {
     }
     let updated = try db.commitWorkspaceEdit(
       workspaceId: id, expectedRevision: expectedRevision, bumpRevision: bumpRevision,
-      transform: edit)
+      conflictChange: conflictChange, transform: edit)
     var reloaded = try db.loadLibrary()
     let currentSelectedId = book.id
     reloaded.index = reloaded.books.firstIndex { $0.id == currentSelectedId } ?? reloaded.index

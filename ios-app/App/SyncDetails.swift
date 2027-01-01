@@ -413,7 +413,7 @@ struct WebDAVDiagnosticsView: View {
             LabeledContent("待验证对象", value: "\(diag.pendingTodos)")
             LabeledContent("历史异常项", value: "\(diag.observedErrors)")
             LabeledContent("初始目录发现", value: diag.initialComplete ? "已完成" : "分轮推进中")
-            LabeledContent("旧历史回读审计", value: d.oldHistoryAuditComplete ? "已完成" : "尚未完成")
+            LabeledContent("旧历史回读审计", value: store.auditCurrent(d) ? "已完成" : "尚未完成")
           }
         }
 

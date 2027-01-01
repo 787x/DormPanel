@@ -28,6 +28,48 @@ class SyncV3EngineTest {
         if (binding != null) engine.bind(SyncV3Codec.decode(requireNotNull(remote.read(binding.getString("descriptorPath")))), binding.getString("descriptorHash"))
         return Client(dir, journal, engine, remote)
     }
+    /** Only the ephemeral loopback fixture created by ios-app/stage-e-interop.sh. */
+    @Test fun iosStageEExchange() {
+        val root = System.getenv("IOS_INTEROP_DIR")
+        org.junit.Assume.assumeTrue("iOS exchange fixture not configured", root != null)
+        val port = File(root, "port").readText().toInt()
+        val url = "http://127.0.0.1:$port/"
+        val account = WebDavAccount(url, "fixture", "fixture")
+        for (format in listOf(3, 4)) {
+            val binding = JSONObject(File(root, "$format.json").readText()).getJSONObject("root")
+            val dir = directory()
+            val journal = V3Journal(dir)
+            val android = V3Engine(journal, id())
+            fun transport() = V3WebDavStore(account, url, V3Budget(), sharedFormat = format == 4)
+            fun settle() {
+                repeat(5) {
+                    val store = transport()
+                    val cache = V3IndexedCache(dir, store.budget)
+                    try {
+                        android.round(store, store, cache, store.budget, 32)
+                    } catch (e: IllegalStateException) {
+                        if (it == 4 || !e.message.orEmpty().contains("incomplete")) throw e
+                    }
+                }
+            }
+            val descriptorPath = binding.getString("descriptorPath")
+            val hash = binding.getString("descriptorHash")
+            android.bind(SyncV3Codec.decode(requireNotNull(transport().read(descriptorPath))), hash)
+            settle()
+            val state = android.local()
+            assertEquals("iOS", state.entries.single().title)
+            val remote = transport()
+            val history = V3History(journal, V3IndexedCache(dir, remote.budget), remote,
+                descriptorPath, hash, remote.budget).open()
+            val baseline = journal.snapshot().getString("baselinePath")
+            history.verify(baseline)
+            android.rotate(history, remote, history.objectMetadata(baseline).epochId, listOf(baseline))
+            android.edit(state.copy(entries = listOf(state.entries.single().copy(location = "Android"))))
+            settle()
+            assertEquals("Android", android.local().entries.single().location)
+        }
+    }
+
     @Test fun independentEditsAndRestartableConflict() {
         val remote = Remote(); val a = client(remote); val binding = a.engine.initialize(remote); a.settle(); val b = client(remote, binding); b.settle()
         a.engine.edit(ScheduleState(entries = listOf(entry("a")))); b.engine.edit(ScheduleState(entries = listOf(entry("b"))))

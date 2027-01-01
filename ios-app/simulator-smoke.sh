@@ -4,6 +4,9 @@ set -euo pipefail
 app=DerivedData/Build/Products/Debug-iphonesimulator/DormPanel.app
 bundle=com.dormpanel.timetable
 mkdir -p Screenshots
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+xcrun swiftc Tests/CheckDemoFrame.swift -o "$work/check-frame"
 # Use a device/runtime pair known to this Xcode installation. Model identifiers
 # (especially iPad variants) differ across SDKs. Never boot a user's device.
 select_pair() {
@@ -37,18 +40,36 @@ capture() (
   launch() {
     result=$(xcrun simctl launch --terminate-running-process "$id" "$bundle" -DormPanelDemo -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
     pid=${result##* }
-    sleep 12
-    kill -0 "$pid"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+  }
+  screenshot() {
+    local mode=$1 label=$2 frame="$work/frame.png"
+    # A booted simulator can take tens of seconds to render a new scene.
+    # Never publish an old appearance or a blank launch screen as evidence.
+    for attempt in {1..30}; do
+      sleep 4
+      kill -0 "$pid"
+      rm -f "$frame"
+      if xcrun simctl io "$id" screenshot "$frame" && "$work/check-frame" "$mode" "$frame"; then
+        if [[ "$label" == large ]] && cmp -s "$frame" "Screenshots/$model-dark.png"; then
+          continue
+        fi
+        mv "$frame" "Screenshots/$model-$label.png"
+        return 0
+      fi
+      echo "Waiting for $model $label ($attempt/30)"
+    done
+    echo "Simulator did not render the $label demo for $model" >&2
+    return 1
   }
   launch
   for mode in light dark; do
     xcrun simctl ui "$id" appearance "$mode"
-    sleep 2
-    xcrun simctl io "$id" screenshot "Screenshots/$model-$mode.png"
+    screenshot "$mode" "$mode"
   done
   xcrun simctl ui "$id" content_size accessibility-large
   launch
-  xcrun simctl io "$id" screenshot "Screenshots/$model-large.png"
+  screenshot dark large
 )
 capture iPhone
 capture iPad
