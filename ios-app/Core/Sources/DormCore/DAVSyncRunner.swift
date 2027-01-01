@@ -721,7 +721,8 @@ import Foundation
     d.oldHistoryAuditComplete = isAuditCurrent()
 
     let diag = try store.v3Diagnostics(connId: d.id.uuidString)
-    if !diag.initialComplete || diag.pendingTodos > 0 || (try engine.currentWalk()) != nil {
+    let hasPendingWalk = try engine.currentWalk() != nil
+    if !diag.initialComplete || diag.pendingTodos > 0 || hasPendingWalk {
       return SyncRunResult(
         phase: .partialBudget,
         evidence: .localOnly,
